@@ -630,6 +630,8 @@ pub struct Vault {
     was_live: bool,
     refresh: Refresh,
     tasks_refresh: Refresh,
+    #[cfg(test)]
+    task_requests: Option<usize>,
     /// Cached task notes and inline dated checkboxes from the engine.
     pub tasks: Arc<TasksReply>,
     papers: papers::Papers,
@@ -663,8 +665,11 @@ pub struct Vault {
     #[cfg(test)]
     pub(crate) carets: Vec<(Option<String>, Option<usize>)>,
     reads: Reads,
-    /// The notes that a link card read and no window has shown since, oldest first.
+    /// Card reads and new notes waiting for a tab, oldest first.
     peeked: VecDeque<String>,
+    cards: Vec<WeakEntity<crate::peek::Peek>>,
+    shown: HashSet<String>,
+    trim_pending: bool,
 }
 
 /// The Recent row of a change. Your own highlight saves have none, and an agent's, which
@@ -809,6 +814,8 @@ impl Vault {
             was_live: false,
             refresh: Refresh::default(),
             tasks_refresh: Refresh::default(),
+            #[cfg(test)]
+            task_requests: None,
             tasks: Arc::new(TasksReply::default()),
             papers: Default::default(),
             undo: None,
@@ -834,6 +841,9 @@ impl Vault {
             carets: Vec::new(),
             reads: Reads::default(),
             peeked: VecDeque::new(),
+            cards: Vec::new(),
+            shown: HashSet::new(),
+            trim_pending: false,
         };
         v.recover_password(cx);
         for p in v.state.layout.paths() {
@@ -1114,6 +1124,10 @@ impl Vault {
     /// the list and the baseline would never be replayed.
     pub fn refresh_tree(&mut self, cx: &mut Context<Self>) {
         self.refresh_tasks(cx);
+        self.list_files(cx);
+    }
+
+    fn list_files(&mut self, cx: &mut Context<Self>) {
         if self.name.is_none() || !self.start.lets_read() || !self.refresh.begin() {
             return;
         }
@@ -1130,7 +1144,7 @@ impl Vault {
                     Err(e) => v.fail(format!("Cannot list the vault: {e}"), cx),
                 }
                 if stale {
-                    v.refresh_tree(cx);
+                    v.list_files(cx);
                 }
             })
             .ok();
@@ -1141,6 +1155,11 @@ impl Vault {
     /// Reads the vault's task notes and dated checkboxes from the engine.
     pub fn refresh_tasks(&mut self, cx: &mut Context<Self>) {
         if self.name.is_none() || !self.start.lets_read() || !self.tasks_refresh.begin() {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(n) = &mut self.task_requests {
+            *n += 1;
             return;
         }
         let call = self.call::<TasksReply>(Op::Tasks);
@@ -1550,7 +1569,13 @@ impl Vault {
         let paths = std::iter::once(record.path.clone()).chain(record.path2.clone());
         cx.emit(VaultEvent::Changed(paths.collect()));
         self.holds.record(&record);
-        if !replay {
+        let sidecar = rnote_pdf::is_highlights_sidecar(&record.path);
+        let updates_tree = match record.kind.as_str() {
+            "create" => !sidecar,
+            "move" | "delete" => true,
+            _ => false,
+        };
+        if !replay && !updates_tree {
             self.refresh_tasks(cx);
         }
         // With no papers, only a `.bib` file can change the list.
@@ -1565,7 +1590,7 @@ impl Vault {
         // order: a reply could land after a later record and undo it.
         match record.kind.as_str() {
             // The file list leaves out a sidecar, so no tree change tells its views.
-            "create" if rnote_pdf::is_highlights_sidecar(&record.path) => {
+            "create" if sidecar => {
                 if !replay && self.notes.contains_key(&record.path) {
                     self.read_note(&record.path, false, cx);
                 }
@@ -1700,6 +1725,13 @@ impl Vault {
         }
     }
 
+    fn put_body(&mut self, path: String, body: NoteBody, cx: &mut Context<Self>) {
+        self.shown.insert(path.clone());
+        self.notes.insert(path, body);
+        self.content_rev += 1;
+        self.trim_later(cx);
+    }
+
     /// Reads each note a view waits for, once the baseline is known.
     fn load_open_notes(&mut self, cx: &mut Context<Self>) {
         let paths: Vec<String> = self.notes.keys().cloned().collect();
@@ -1725,8 +1757,7 @@ impl Vault {
         // A history tab needs the note's text for its diffs.
         let path = history_view::note_path_of(path).unwrap_or(path);
         if !self.notes.contains_key(path) {
-            self.notes.insert(path.to_string(), NoteBody::Loading);
-            self.content_rev += 1;
+            self.put_body(path.to_string(), NoteBody::Loading, cx);
         }
         // `watch_events` reads every waiting note once the baseline is known.
         if self.name.is_none() || !self.start.lets_read() {
@@ -1795,10 +1826,16 @@ impl Vault {
 
     /// Reads `path` for a link card. The note leaves the loaded notes once
     /// `PEEK_KEEP` newer cards read theirs, unless a window shows it by then.
-    pub fn peek_note(&mut self, path: &str, cx: &mut Context<Self>) {
+    pub fn peek_note(
+        &mut self,
+        path: &str,
+        card: WeakEntity<crate::peek::Peek>,
+        cx: &mut Context<Self>,
+    ) {
         if rnote_core::is_sealed_path(path) {
             return;
         }
+        self.cards.push(card);
         if let Some(i) = self.peeked.iter().position(|p| p == path) {
             self.peeked.remove(i);
         } else if self.notes.contains_key(path) {
@@ -1809,28 +1846,45 @@ impl Vault {
         }
         self.peeked.push_back(path.to_string());
         if self.peeked.len() > PEEK_KEEP {
-            // A card can open while its window updates, so read the windows after that.
-            let this = cx.entity().downgrade();
-            cx.defer(move |cx| {
-                this.update(cx, |v, cx| v.trim_peeked(cx)).ok();
-            });
+            self.trim_later(cx);
         }
     }
 
+    pub(crate) fn trim_later(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.trim_pending, true) {
+            return;
+        }
+        // A window can still be updating its tabs when it asks.
+        let this = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            this.update(cx, |v, cx| v.trim_peeked(cx)).ok();
+        });
+    }
+
     fn trim_peeked(&mut self, cx: &mut Context<Self>) {
-        let shown: HashSet<String> = self
-            .windows()
-            .flat_map(|w| w.read(cx).tab_paths())
-            .collect();
-        while self.peeked.len() > PEEK_KEEP {
-            let Some(p) = self.peeked.pop_front() else {
-                break;
+        self.trim_pending = false;
+        let mut shown = HashSet::new();
+        for window in self.windows() {
+            window.read(cx).keep_bodies(&mut shown, cx);
+        }
+        self.cards.retain(|card| {
+            let Some(card) = card.upgrade() else {
+                return false;
             };
-            if !shown.contains(&p) && !self.peeked.contains(&p) {
-                self.notes.remove(&p);
-                self.content_rev += 1;
+            shown.insert(card.read(cx).path().to_string());
+            true
+        });
+        while self.peeked.len() > PEEK_KEEP {
+            if let Some(path) = self.peeked.pop_front() {
+                self.shown.insert(path);
             }
         }
+        for path in self.shown.difference(&shown) {
+            if !self.peeked.contains(path) && self.notes.remove(path).is_some() {
+                self.reads.open.remove(path);
+            }
+        }
+        self.shown = shown;
     }
 
     /// A window opened `path`: it is the last note, and it loads.
@@ -1842,6 +1896,8 @@ impl Vault {
             self.refresh_tasks(cx);
             return;
         }
+        self.shown
+            .insert(history_view::note_path_of(path).unwrap_or(path).to_string());
         if let Some(note) = history_view::note_path_of(path) {
             self.peeked.retain(|p| p != note);
             // Opening the tab again retries a failed read.
@@ -1985,8 +2041,11 @@ impl Vault {
                     } else {
                         NoteBody::Text(text.into(), hash.into())
                     };
-                    v.notes.insert(path.clone(), body);
-                    v.content_rev += 1;
+                    if listed {
+                        v.peeked.retain(|p| p != &path);
+                        v.peeked.push_back(path.clone());
+                    }
+                    v.put_body(path.clone(), body, cx);
                     v.refresh_tree(cx);
                     Some(path)
                 }
@@ -2093,8 +2152,7 @@ impl Vault {
         self.reads.forget(from);
         // A move of a note that is not loaded over a card's note leaves that entry.
         if let Some(b) = self.notes.remove(from) {
-            self.notes.insert(to.to_string(), b);
-            self.content_rev += 1;
+            self.put_body(to.to_string(), b, cx);
             self.peeked.retain(|p| p != to);
             for p in self.peeked.iter_mut().filter(|p| *p == from) {
                 *p = to.to_string();

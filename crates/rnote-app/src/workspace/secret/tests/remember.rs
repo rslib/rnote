@@ -84,6 +84,7 @@ fn only_explicit_actions_read_once_across_windows(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn clicking_recent_on_the_start_page_reads_the_saved_password(cx: &mut TestAppContext) {
     let d = Desk::new(cx);
+    let sealed = d.vault.read_with(cx, |v, _| v.notes[NOTE].clone());
     let mut change = crate::vault::tests::change(1, "write", NOTE, None);
     change.writer = "app".into();
     d.vault.update(cx, |v, _| {
@@ -96,6 +97,8 @@ fn clicking_recent_on_the_start_page_reads_the_saved_password(cx: &mut TestAppCo
         "start-row-100",
         &mut gpui_kit::VisualTestContext::from_window(d.win.into(), cx),
     );
+    draw(d.win, cx);
+    reload_sealed(&d.vault, sealed, cx);
     draw(d.win, cx);
     draw(d.win, cx);
     assert!(d.ws.read_with(cx, |w, _| w.layout.current() == Some(NOTE)));

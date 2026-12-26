@@ -1375,6 +1375,7 @@ fn an_opened_card_note_takes_no_place_from_older_ones(cx: &mut TestAppContext) {
     peek("N0.md", cx);
     peek("O.md", cx);
     ws.update(cx, |w, cx| w.open_note("O.md", cx));
+    peek("O.md", cx);
     for i in 1..PEEK_KEEP {
         peek(&format!("N{i}.md"), cx);
     }
@@ -1383,4 +1384,156 @@ fn an_opened_card_note_takes_no_place_from_older_ones(cx: &mut TestAppContext) {
         vault.read_with(cx, |v, _| v.notes.contains_key("N0.md")),
         "the oldest of 32 card notes stays"
     );
+}
+
+#[gpui_kit::test]
+fn completion_lists_only_copy_the_changed_source(cx: &mut TestAppContext) {
+    let v = setup(cx);
+    let (_, ws) = window(cx);
+    v.update(cx, |v, _| {
+        v.files = Arc::new((0..5000).map(|n| format!("{n}.md")).collect())
+    });
+    let (notes, tags) = ws.update(cx, |w, cx| w.completion_lists(cx));
+    assert_eq!(notes.len(), 5000);
+    v.update(cx, |v, _| v.tasks = Arc::default());
+    let (same, next) = ws.update(cx, |w, cx| w.completion_lists(cx));
+    assert!(Rc::ptr_eq(&notes, &same), "copied {} paths", same.len());
+    assert!(!Rc::ptr_eq(&tags, &next));
+    v.update(cx, |v, _| {
+        v.files = Arc::new(["A/Plan", "A/Plan.md", "renamed.md"].iter().collect())
+    });
+    let (renamed, kept) = ws.update(cx, |w, cx| w.completion_lists(cx));
+    assert_eq!(renamed.len(), 1);
+    assert_eq!(renamed[0].path, "renamed.md");
+    assert!(Rc::ptr_eq(&next, &kept));
+}
+
+#[gpui_kit::test]
+fn previews_release_unused_bodies_but_keep_other_windows_and_history(cx: &mut TestAppContext) {
+    let vault = setup(cx);
+    let (_, a) = window(cx);
+    let (_, b) = window(cx);
+    b.update(cx, |w, cx| w.open_history("0.md", None, cx));
+    for n in 0..60 {
+        let path = format!("{n}.md");
+        vault.update(cx, |v, _| {
+            v.notes.insert(
+                path.clone(),
+                NoteBody::Text("x".repeat(1024 * 1024).into(), "h".into()),
+            );
+        });
+        a.update(cx, |w, cx| w.preview_note(&path, cx));
+    }
+    cx.run_until_parked();
+    let bytes = vault.read_with(cx, |v, _| {
+        v.notes
+            .iter()
+            .filter(|(p, _)| p.as_bytes()[0].is_ascii_digit())
+            .map(|(_, b)| match b {
+                NoteBody::Text(t, _) => t.len(),
+                _ => 0,
+            })
+            .sum::<usize>()
+    });
+    assert_eq!(bytes, 2 * 1024 * 1024);
+    b.update(cx, |w, cx| w.leave(cx));
+    cx.run_until_parked();
+    vault.read_with(cx, |v, _| {
+        assert!(!v.notes.contains_key("0.md"));
+        assert!(v.notes.contains_key("59.md"));
+    });
+    a.update(cx, |w, cx| w.close_tab(cx));
+    cx.run_until_parked();
+    assert!(!vault.read_with(cx, |v, _| v.notes.contains_key("59.md")));
+}
+
+#[gpui_kit::test]
+fn closing_a_draft_keeps_the_body_until_its_save_finishes(cx: &mut TestAppContext) {
+    let vault = setup(cx);
+    let (win, ws) = window(cx);
+    ws.update(cx, |w, cx| w.open_note("B.md", cx));
+    draw(win, cx);
+    let ed = ws.read_with(cx, |w, _| w.eds.open[&key(0, "B.md")].view.clone());
+    type_in(&ws, "changed", cx);
+    ws.update(cx, |w, cx| w.close_tab(cx));
+    draw(win, cx);
+    assert!(vault.read_with(cx, |v, _| v.notes.contains_key("B.md")));
+    ed.update(cx, |v, cx| {
+        v.flush(cx);
+        v.saved(text_hash(&v.text()), cx);
+    });
+    draw(win, cx);
+    cx.run_until_parked();
+    assert!(!vault.read_with(cx, |v, _| v.notes.contains_key("B.md")));
+}
+
+#[gpui_kit::test]
+fn the_sidecar_body_stays_until_the_last_pdf_save_ends(cx: &mut TestAppContext) {
+    let vault = setup(cx);
+    let (win, ws) = window(cx);
+    let side = rnote_pdf::sidecar_path("file.pdf");
+    vault.update(cx, |v, _| v.took_save(&side, "{}".into()));
+    ws.update(cx, |w, cx| {
+        w.open_note("file.pdf", cx);
+        w.pdf_saves.insert(side.clone(), None);
+        w.close_tab(cx);
+    });
+    draw(win, cx);
+    assert!(vault.read_with(cx, |v, _| v.notes.contains_key(&side)));
+    ws.update(cx, |w, cx| {
+        w.pdf_saves.remove(&side);
+        w.pdf_saves
+            .insert(rnote_pdf::sidecar_path("other.pdf"), None);
+        cx.notify();
+    });
+    draw(win, cx);
+    cx.run_until_parked();
+    assert!(!vault.read_with(cx, |v, _| v.notes.contains_key(&side)));
+}
+
+#[gpui_kit::test]
+fn an_open_card_keeps_a_closed_tab_only_until_the_card_leaves(cx: &mut TestAppContext) {
+    let vault = setup(cx);
+    let (_, a) = window(cx);
+    let (_, b) = window(cx);
+    a.update(cx, |w, cx| w.open_note("B.md", cx));
+    b.update(cx, |w, cx| {
+        w.hover_link(Some(("B".into(), point(px(20.), px(10.)))), cx)
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(EDITOR_PEEK);
+    cx.run_until_parked();
+    assert!(b.read_with(cx, |w, _| w.peek.is_some()));
+    a.update(cx, |w, cx| w.close_tab(cx));
+    cx.run_until_parked();
+    assert!(vault.read_with(cx, |v, _| v.notes.contains_key("B.md")));
+    b.update(cx, |w, cx| w.drop_peek(cx));
+    cx.run_until_parked();
+    assert!(!vault.read_with(cx, |v, _| v.notes.contains_key("B.md")));
+}
+
+#[gpui_kit::test]
+fn embeds_across_two_panes_do_not_evict_each_other(cx: &mut TestAppContext) {
+    let vault = setup(cx);
+    vault.update(cx, |v, _| {
+        let paths: Vec<_> = (0..64).map(|i| format!("N{i:02}.md")).collect();
+        v.files = Arc::new(
+            ["A.md", "B.md"]
+                .into_iter()
+                .chain(paths.iter().map(String::as_str))
+                .collect(),
+        );
+        for (path, group) in ["A.md", "B.md"].into_iter().zip(paths.chunks(32)) {
+            v.took_save(path, group.iter().map(|p| format!("![[{p}]]\n")).collect());
+        }
+    });
+    let (win, _) = split_window(cx);
+    cx.run_until_parked();
+    let rev = vault.read_with(cx, |v, _| v.content_rev());
+    draw(win, cx);
+    cx.run_until_parked();
+    vault.read_with(cx, |v, _| {
+        assert_eq!(v.content_rev(), rev);
+        assert!((0..64).all(|i| v.notes.contains_key(&format!("N{i:02}.md"))));
+    });
 }

@@ -268,6 +268,7 @@ impl Workspace {
 
     fn finish_secret(&mut self, view: &Entity<EditorView>, cx: &mut Context<Self>) {
         if !view.read(cx).is_dirty() && self.secrets.finishing.remove(&view.entity_id()).is_some() {
+            self.vault.update(cx, |v, cx| v.trim_later(cx));
             cx.notify();
         }
     }
@@ -498,6 +499,7 @@ impl Workspace {
             }
             this.update(cx, |w, cx| {
                 w.secrets.pending.remove(&id);
+                w.vault.update(cx, |v, cx| v.trim_later(cx));
                 w.set_notice(format!("Saved your edits in {}.", paths.join(", ")), cx);
                 cx.notify();
             })

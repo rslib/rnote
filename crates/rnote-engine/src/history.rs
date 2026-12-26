@@ -245,25 +245,43 @@ fn list_after(
     .collect()
 }
 
+fn page_sql(filtered: bool, published: bool) -> String {
+    let (range, order) = if published {
+        ("seq < ?1", "seq DESC, id DESC")
+    } else {
+        ("seq IS NULL AND id <= ?1", "id DESC")
+    };
+    let select = format!("SELECT {COLS} FROM changes WHERE {range}");
+    let rows = if filtered {
+        format!("{select} AND path = ?2 UNION ALL {select} AND path2 = ?2 AND path != ?2")
+    } else {
+        select
+    };
+    format!("{rows} ORDER BY {order} LIMIT ?3")
+}
+
 fn list_before(
     c: &Connection,
     path: Option<&str>,
     before: Option<&Record>,
     limit: usize,
 ) -> rusqlite::Result<Vec<Record>> {
-    let (seq, id) = match before {
-        None => (Some(i64::MAX), i64::MAX),
-        Some(r) => (r.seq, r.id),
-    };
-    c.prepare(&format!(
-        "SELECT {COLS} FROM changes
-         WHERE (CASE WHEN ?1 IS NULL THEN seq IS NULL AND id < ?2
-                ELSE seq < ?1 OR seq IS NULL END)
-         AND (?3 IS NULL OR path = ?3 OR path2 = ?3)
-         ORDER BY seq IS NULL, seq DESC, id DESC LIMIT ?4"
-    ))?
-    .query_map(params![seq, id, path, limit as i64], record)?
-    .collect()
+    let mut rows = Vec::new();
+    let seq = before.map_or(Some(i64::MAX), |r| r.seq);
+    let last_id = before
+        .filter(|r| r.seq.is_none())
+        .map_or(Some(i64::MAX), |r| r.id.checked_sub(1));
+    for (published, cursor) in [(true, seq), (false, last_id)] {
+        let Some(cursor) = cursor else { continue };
+        if rows.len() == limit {
+            break;
+        }
+        let mut stmt = c.prepare_cached(&page_sql(path.is_some(), published))?;
+        for row in stmt.query_map(params![cursor, path, (limit - rows.len()) as i64], record)? {
+            rows.push(row?);
+        }
+    }
+    Ok(rows)
 }
 
 /// One read snapshot of the records, from `History::snapshot`.
@@ -784,6 +802,75 @@ mod tests {
             new: None,
             writer: w,
             reason: None,
+        }
+    }
+
+    #[test]
+    fn history_pages_seek_both_move_paths_and_match_the_scan() {
+        let h = History::open(Path::new(":memory:")).unwrap();
+        let paths = ["a/0.md", "a0/.md", "é/文.md"];
+        let mut seed = 14_u64;
+        let mut pick = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            paths[(seed >> 32) as usize % paths.len()]
+        };
+        h.with(|db| {
+            for id in 1..=257 {
+                let seq = (id % 5 != 0).then_some((id * 17) % 257 + 1);
+                let to = (id % 3 != 0).then(&mut pick);
+                db.execute(
+                    "INSERT INTO changes(kind,path,path2,writer,time_ms,state,seq)
+                     VALUES(?1,?2,?3,'app',42,?4,?5)",
+                    params![
+                        if to.is_some() { "move" } else { "write" },
+                        pick(),
+                        to,
+                        if seq.is_some() { "done" } else { "pending" },
+                        seq
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        for path in [None, Some(paths[0]), Some(paths[2]), Some("missing")] {
+            let expected = h
+                .query(
+                    &format!(
+                        "SELECT {COLS} FROM changes
+                         WHERE (CASE WHEN ?1 IS NULL THEN seq IS NULL AND id < ?2
+                                ELSE seq < ?1 OR seq IS NULL END)
+                         AND (?3 IS NULL OR path = ?3 OR path2 = ?3)
+                         ORDER BY seq IS NULL, seq DESC, id DESC LIMIT ?4"
+                    ),
+                    params![i64::MAX, i64::MAX, path, 500],
+                )
+                .unwrap();
+            let mut actual = Vec::new();
+            loop {
+                let page = h.list_before(path, actual.last(), 7).unwrap();
+                if page.is_empty() {
+                    break;
+                }
+                actual.extend(page);
+                assert!(actual.len() <= expected.len());
+            }
+            assert_eq!(actual, expected);
+            for published in [true, false] {
+                let sql = page_sql(path.is_some(), published);
+                let plan = h
+                    .with(|db| {
+                        db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                            .query_map(params![100, path, 7], |r| r.get::<_, String>(3))?
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                    })
+                    .unwrap();
+                assert!(
+                    plan.iter()
+                        .all(|line| !line.contains("SCAN") && !line.contains("TEMP B-TREE")),
+                    "{plan:?}"
+                );
+            }
         }
     }
 

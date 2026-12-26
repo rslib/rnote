@@ -1110,7 +1110,7 @@ fn set_ctx(view: &Entity<BoardView>, ctx: BoardContext, cx: &mut VisualTestConte
 }
 
 fn vault_context() -> BoardContext {
-    let peek: PeekNote = Rc::new(|path| match path {
+    let peek: PeekNote = std::sync::Arc::new(|path| match path {
         "Notes/Spec.md" => Some("# Spec\nintro\n\n## Goals\nship it\n".to_string()),
         "Sub/Child.rboard" => Some(
             r#"{"nodes":[{"id":"a","type":"text","text":"x","x":0,"y":0,"w":50,"h":50}]}"#
@@ -1213,7 +1213,7 @@ fn note_and_text_cards_render_markdown(cx: &mut TestAppContext) {
             {"id":"t","type":"text","text":"# Plan\n- [x] **done** `code`\n1. [[Spec|the spec]]\n> quote\n---\n```\nlet x = 1;\n```\n~~old~~ ==new== caf\u00e9 **open","x":0,"y":0,"w":200,"h":160},
             {"id":"n","type":"note","path":"Notes/Md.md","x":300,"y":0,"w":200,"h":160}]}"##;
     let (view, cx, _) = open(json, cx);
-    let peek: PeekNote = Rc::new(|path| {
+    let peek: PeekNote = std::sync::Arc::new(|path| {
         (path == "Notes/Md.md").then(|| "# Md\n# Title\n- **item**\n- [ ] todo\n".to_string())
     });
     let mut ctx = vault_context();

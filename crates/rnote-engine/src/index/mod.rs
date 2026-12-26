@@ -29,6 +29,10 @@ DROP TABLE IF EXISTS block_ids; DROP TABLE IF EXISTS cites; DROP TABLE IF EXISTS
 DROP TABLE IF EXISTS pdf_files; DROP TABLE IF EXISTS pdf_pages; DROP TABLE IF EXISTS pdf_fts;
 ";
 
+// In byte order '0' is the first byte after '/'.
+const LIST_FOLDER: &str = "SELECT id, path, size, mtime_ns, hash FROM files
+    WHERE path >= ?1 || '/' AND path < ?1 || '0' ORDER BY path";
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS files(
     id INTEGER PRIMARY KEY,
@@ -747,11 +751,13 @@ impl Index {
     /// Files under `folder` (the whole vault for an empty string), sorted by path.
     pub fn list(&self, folder: &str) -> Result<Vec<FileRow>> {
         let prefix = folder.trim_matches('/');
+        if prefix.is_empty() {
+            let mut files = Vec::new();
+            self.each_file_by_path(|row| files.push(row))?;
+            return Ok(files);
+        }
         self.read(|c| {
-            let mut st = c.prepare(
-                "SELECT id, path, size, mtime_ns, hash FROM files
-                 WHERE ?1 = '' OR substr(path, 1, length(?1) + 1) = ?1 || '/' ORDER BY path",
-            )?;
+            let mut st = c.prepare(LIST_FOLDER)?;
             let rows = st.query_map([prefix], row_of)?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })

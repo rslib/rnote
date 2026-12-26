@@ -71,9 +71,22 @@ fn unlock(
     .unwrap();
 }
 
+// The bare test vault has no engine to answer the new read.
+fn reload_sealed(vault: &Entity<Vault>, sealed: NoteBody, cx: &mut TestAppContext) {
+    vault.update(cx, |v, cx| {
+        assert!(matches!(
+            v.notes.insert(NOTE.into(), sealed),
+            Some(NoteBody::Loading)
+        ));
+        cx.notify();
+    });
+}
+
 #[gpui_kit::test]
 fn a_locked_page_rejects_wrong_password_and_late_results(cx: &mut TestAppContext) {
     let (_dir, win, ws) = desk(cx);
+    let vault = ws.read_with(cx, |w, _| w.vault.clone());
+    let sealed = vault.read_with(cx, |v, _| v.notes[NOTE].clone());
     unlock(win, &ws, "wrong", cx);
     draw(win, cx);
     ws.read_with(cx, |w, _| {
@@ -94,6 +107,7 @@ fn a_locked_page_rejects_wrong_password_and_late_results(cx: &mut TestAppContext
     draw(win, cx);
     ws.read_with(cx, |w, _| assert!(w.secrets.open.is_empty()));
     ws.update(cx, |w, cx| w.open_note(NOTE, cx));
+    reload_sealed(&vault, sealed, cx);
     draw(win, cx);
     unlock(win, &ws, "first", cx);
     ws.update(cx, |w, cx| {
@@ -1044,6 +1058,7 @@ fn agent_card_waits_for_unlock_and_stop_revokes_access(cx: &mut TestAppContext) 
     use gpui_kit::VisualTestContext;
     let (_dir, win, ws) = desk(cx);
     let vault = ws.read_with(cx, |w, _| w.vault.clone());
+    let sealed = vault.read_with(cx, |v, _| v.notes[NOTE].clone());
     ws.update(cx, |w, cx| w.close_tab(cx));
     draw(win, cx);
     let focus = win.update(cx, |_, w, cx| w.focused(cx)).unwrap();
@@ -1057,6 +1072,8 @@ fn agent_card_waits_for_unlock_and_stop_revokes_access(cx: &mut TestAppContext) 
         "secret-unlock",
         &mut VisualTestContext::from_window(win.into(), cx),
     );
+    reload_sealed(&vault, sealed, cx);
+    draw(win, cx);
     unlock(win, &ws, "first", cx);
     draw(win, cx);
     let vcx = &mut VisualTestContext::from_window(win.into(), cx);
@@ -1533,4 +1550,29 @@ fn a_new_window_shows_no_open_secret_note(cx: &mut TestAppContext) {
         assert!(w.secrets.open.is_empty());
     });
     assert!(ws.read_with(cx, |w, _| w.is_unlocked(NOTE)));
+}
+
+#[gpui_kit::test]
+fn a_closed_secret_releases_its_saved_body_without_a_frame(cx: &mut TestAppContext) {
+    let d = dir_vault(&[(NOTE, "")], cx);
+    let armor = seal("before", &"first".into()).unwrap();
+    std::fs::write(d.root.join(NOTE), &armor).unwrap();
+    d.vault.update(cx, |v, _| v.took_save(NOTE, armor));
+    fake_engine(&d, None, cx);
+    d.ws.update(cx, |w, cx| w.open_note(NOTE, cx));
+    draw(d.w, cx);
+    let view = opened(d.w, &d.ws, cx);
+    view.update(cx, |e, cx| e.insert("A", cx));
+    d.ws.update(cx, |w, cx| w.close_tab(cx));
+    for _ in 0..1000 {
+        cx.run_until_parked();
+        if !d.ws.read_with(cx, |w, cx| w.has_drafts(cx)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!d.ws.read_with(cx, |w, cx| w.has_drafts(cx)));
+    assert!(!d.vault.read_with(cx, |v, _| v.notes.contains_key(NOTE)));
+    let saved = std::fs::read_to_string(d.root.join(NOTE)).unwrap();
+    assert!(rnote_seal::open(&saved, &"first".into()).is_ok_and(|s| *s == "Abefore"));
 }

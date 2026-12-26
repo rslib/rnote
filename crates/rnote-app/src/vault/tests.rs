@@ -840,3 +840,89 @@ fn a_read_of_the_agents_that_an_event_overtook_is_dropped() {
     assert!(a.list.is_empty());
     assert!(!a.event(l(&[])), "no change");
 }
+
+#[gpui_kit::test]
+fn each_live_change_requests_tasks_once(cx: &mut gpui_kit::TestAppContext) {
+    let vault = crate::workspace::windows::setup(cx);
+    vault.update(cx, |v, cx| {
+        sync(v);
+        v.name = Some("test".into());
+        v.task_requests = Some(0);
+        assert!(v.refresh.begin());
+        v.on_change(change(1, "create", "C.md", None), false, cx);
+        assert_eq!(v.task_requests, Some(1));
+        assert!(!v.tasks_refresh.again);
+        v.on_change(change(2, "move", "C.md", Some("D.md")), false, cx);
+        assert!(v.tasks_refresh.end());
+        v.refresh_tasks(cx);
+        assert_eq!(v.task_requests, Some(2));
+        assert!(!v.tasks_refresh.end());
+        v.on_change(change(3, "write", "D.md", None), false, cx);
+        assert_eq!(v.task_requests, Some(3));
+        assert!(!v.tasks_refresh.end());
+        v.on_change(change(4, "delete", "D.md", None), false, cx);
+        assert_eq!(v.task_requests, Some(4));
+        assert!(!v.tasks_refresh.end());
+        v.on_change(change(5, "write", "A.md", None), true, cx);
+        assert_eq!(v.task_requests, Some(4));
+    });
+}
+
+#[gpui_kit::test]
+fn closing_the_last_tab_cancels_its_read_and_releases_sealed_text(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::workspace::windows::{setup, window};
+    let v = setup(cx);
+    let (_, w) = window(cx);
+    w.update(cx, |w, cx| w.open_note("S.md.enc", cx));
+    let id = v.update(cx, |v, _| {
+        v.took_save("S.md.enc", "armor".into());
+        v.reads.start("S.md.enc", true)
+    });
+    w.update(cx, |w, cx| w.close_tab(cx));
+    cx.run_until_parked();
+    v.update(cx, |v, _| {
+        assert!(!v.notes.contains_key("S.md.enc"));
+        assert_eq!(v.reads.finish("S.md.enc", id), None);
+    });
+}
+
+#[gpui_kit::test]
+fn closing_during_a_move_releases_the_new_path(cx: &mut gpui_kit::TestAppContext) {
+    use crate::workspace::windows::{setup, window};
+    let v = setup(cx);
+    let (_, w) = window(cx);
+    w.update(cx, |w, cx| w.open_note("A.md", cx));
+    cx.update(|cx| {
+        v.update(cx, |v, cx| v.moved("A.md", "Moved.md", false, cx));
+        w.update(cx, |w, cx| w.close_tab(cx));
+    });
+    cx.run_until_parked();
+    assert!(!v.read_with(cx, |v, _| v.notes.contains_key("Moved.md")));
+}
+
+#[gpui_kit::test]
+fn sealing_from_the_sidebar_leaves_no_body(cx: &mut gpui_kit::TestAppContext) {
+    use crate::workspace::windows::{setup, window};
+    let v = setup(cx);
+    let _win = window(cx);
+    v.update(cx, |v, cx| v.finish_conversion("B.md", "armor".into(), cx));
+    cx.run_until_parked();
+    assert!(!v.read_with(cx, |v, _| v.notes.contains_key("B.md.enc")));
+}
+
+#[gpui_kit::test]
+fn releasing_the_last_body_is_not_an_edit(cx: &mut gpui_kit::TestAppContext) {
+    use crate::workspace::windows::{setup, window};
+    let v = setup(cx);
+    let (_, w) = window(cx);
+    w.update(cx, |w, cx| w.open_note("A.md", cx));
+    let rev = v.read_with(cx, |v, _| v.content_rev());
+    w.update(cx, |w, cx| w.close_tab(cx));
+    cx.run_until_parked();
+    v.read_with(cx, |v, _| {
+        assert!(!v.notes.contains_key("A.md"));
+        assert_eq!(v.content_rev(), rev);
+    });
+}

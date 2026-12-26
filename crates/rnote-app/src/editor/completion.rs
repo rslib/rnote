@@ -50,22 +50,22 @@ pub(super) struct CompletionState {
 /// The first `COMPLETION_MAX` of `names` that `query` matches without regard to case:
 /// those that start with it, then those that hold it. `key` gives the text to match and
 /// the text to start with.
-fn rank<'a>(
-    names: &'a [String],
+fn rank<'a, T>(
+    names: &'a [T],
     query: &str,
-    key: impl Fn(&'a str) -> (&'a str, &'a str),
-) -> Vec<&'a str> {
+    key: impl Fn(&'a T) -> (&'a str, &'a str),
+) -> Vec<&'a T> {
     let q = lower(query);
     let (mut head, mut rest) = (Vec::new(), Vec::new());
     for n in names {
         let (whole, lead) = key(n);
         if lower(lead).starts_with(&*q) || lower(whole).starts_with(&*q) {
-            head.push(n.as_str());
+            head.push(n);
             if head.len() == COMPLETION_MAX {
                 break;
             }
         } else if rest.len() < COMPLETION_MAX && lower(whole).contains(&*q) {
-            rest.push(n.as_str());
+            rest.push(n);
         }
     }
     head.extend(rest);
@@ -73,33 +73,82 @@ fn rank<'a>(
     head
 }
 
-/// Wiki-link items for the notes that `query` matches by title or path. A link names the
-/// title, or the path when another note has the title too.
-fn note_items(notes: &[String], query: &str) -> Vec<CompletionItem> {
+pub(crate) struct NoteChoice {
+    pub path: String,
+    shared: bool,
+}
+
+impl NoteChoice {
+    pub fn list<'a>(paths: impl Iterator<Item = &'a str>) -> Rc<[Self]> {
+        let mut first = std::collections::HashMap::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut notes: Vec<Self> = Vec::new();
+        for path in paths {
+            let bare = rnote_core::strip_md(path);
+            if bare.is_empty() || rnote_core::is_sealed_path(path) || !seen.insert(bare) {
+                continue;
+            }
+            let offer = crate::workspace::is_note_path(path) || rnote_core::is_board_path(path);
+            let index = *first
+                .entry(note_title(path))
+                .or_insert(offer.then_some(notes.len()));
+            if let Some(i) = index
+                && i < notes.len()
+            {
+                notes[i].shared = true;
+            }
+            if offer {
+                notes.push(Self {
+                    path: path.into(),
+                    shared: index != Some(notes.len()),
+                });
+            }
+        }
+        notes.retain(|n| {
+            let target = n.target(note_title(&n.path));
+            target.trim() == target
+                && !target.contains(['|', '#', '\n', '\r'])
+                && !target.contains("[[")
+                && !target.contains("]]")
+        });
+        notes.into()
+    }
+
+    fn target<'a>(&'a self, title: &'a str) -> &'a str {
+        let mut target = if self.shared {
+            rnote_core::strip_md(&self.path)
+        } else {
+            title
+        };
+        if target.is_empty()
+            || target.trim() != target
+            || rnote_core::strip_md(target) != target
+            || rnote_core::is_sealed_path(target)
+            || target.ends_with(']')
+        {
+            target = &self.path;
+        }
+        target
+    }
+}
+
+/// Wiki-link items for the notes that `query` matches by title or path.
+fn note_items(notes: &[NoteChoice], query: &str) -> Vec<CompletionItem> {
     if query.contains(['|', '#', '^']) {
         return Vec::new();
     }
-    let strip = |p: &str| p.strip_suffix(".md").unwrap_or(p).to_string();
-    rank(notes, query, |p| {
-        let p = p.strip_suffix(".md").unwrap_or(p);
-        (p, note_title(p))
+    rank(notes, query, |n| {
+        (rnote_core::strip_md(&n.path), note_title(&n.path))
     })
     .into_iter()
-    .map(|path| {
+    .map(|choice| {
+        let path = &choice.path;
         let title = note_title(path);
-        let shared = notes.iter().filter(|p| note_title(p) == title).count() > 1;
-        let folder = path.rsplit_once('/').map(|(dir, _)| dir.to_string());
+        let target = choice.target(title);
         CompletionItem {
             label: title.to_string(),
-            insert: format!(
-                "[[{}]]",
-                if shared {
-                    strip(path)
-                } else {
-                    title.to_string()
-                }
-            ),
-            detail: folder,
+            insert: format!("[[{target}]]"),
+            detail: path.rsplit_once('/').map(|(dir, _)| dir.to_string()),
             caret_back: 0,
             run: None,
         }
@@ -143,12 +192,105 @@ fn tag_items(tags: &[String], query: &str) -> Vec<CompletionItem> {
         .collect()
 }
 
+#[derive(Default)]
+pub(super) struct Subpaths {
+    target: String,
+    resolved: Option<String>,
+    generation: u64,
+    headings: Vec<String>,
+    ids: Vec<String>,
+    read: Option<gpui_kit::Task<()>>,
+}
+
+impl Subpaths {
+    fn parse(text: &str) -> Self {
+        let parsed = rnote_core::parse(text);
+        Self {
+            headings: parsed
+                .headings
+                .iter()
+                .map(|h| subpath_text(&h.text))
+                .collect(),
+            ids: parsed.block_ids.into_iter().map(|(id, _)| id).collect(),
+            ..Self::default()
+        }
+    }
+}
+
 impl EditorView {
+    pub(crate) fn check_subpaths(
+        &mut self,
+        vault: &crate::vault::Vault,
+        changed: &[String],
+    ) -> bool {
+        let new_list = self.subpath_files.as_ptr() != Arc::as_ptr(&vault.files);
+        if !new_list && changed.is_empty() {
+            return false;
+        }
+        let old = std::mem::replace(&mut self.subpath_files, Arc::downgrade(&vault.files));
+        let Some(s) = &mut self.subpaths else {
+            return false;
+        };
+        if !new_list {
+            if let Some(path) = &s.resolved {
+                return changed.contains(path);
+            }
+            let key = rnote_core::link_key(&s.target);
+            if !changed
+                .iter()
+                .any(|path| rnote_core::link_matches(&key, path))
+            {
+                return false;
+            }
+        }
+        // Resolve only on invalidation so the first read searches the vault once.
+        let now = vault.resolve_link(&s.target);
+        if new_list {
+            if s.resolved.is_none() {
+                let Some(files) = old.upgrade() else {
+                    return true;
+                };
+                s.resolved = crate::vault::resolve_in(&files, &s.target);
+            }
+            if s.resolved != now {
+                return true;
+            }
+        }
+        s.resolved = now;
+        s.resolved
+            .as_ref()
+            .is_some_and(|path| changed.contains(path))
+    }
+
+    pub(crate) fn reload_subpaths(&mut self, peek: super::PeekNote, cx: &mut Context<Self>) {
+        let reopen =
+            self.completion.is_some() || self.subpaths.as_ref().is_some_and(|s| s.read.is_some());
+        self.clear_subpaths();
+        if reopen {
+            let previous = self.embed.peek.replace(peek);
+            self.refresh_completion(true, cx);
+            self.embed.peek = previous;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_subpaths(&mut self) {
+        if self.subpaths.take().is_some() {
+            self.completion = None;
+        }
+    }
+
     /// Replaces the popup's state from the caret: a `[[` or `#` trigger before it. With
     /// `open` false an open popup only follows its own trigger.
-    pub(super) fn refresh_completion(&mut self, open: bool) {
+    pub(super) fn refresh_completion(&mut self, open: bool, cx: &mut Context<Self>) {
         let can_open = open && self.active;
-        let state = self.completion_at().filter(|c| {
+        let state = self.completion_at(can_open, cx);
+        if !state.as_ref().is_some_and(|c| {
+            c.trigger.kind == TriggerKind::WikiLink && c.trigger.query.contains('#')
+        }) {
+            self.subpaths = None;
+        }
+        let state = state.filter(|c| {
             !c.items.is_empty()
                 && (can_open
                     || self.completion.as_ref().is_some_and(|old| {
@@ -166,14 +308,14 @@ impl EditorView {
         };
     }
 
-    fn completion_at(&self) -> Option<CompletionState> {
+    fn completion_at(&mut self, open: bool, cx: &mut Context<Self>) -> Option<CompletionState> {
         let (at, ix, start, line) = self.caret_in_prose()?;
         let trigger = markdown_edit::detect_trigger(&line[..at - start])?;
         let items = match trigger.kind {
             TriggerKind::WikiLink => {
                 let mut items = note_items(&self.notes, &trigger.query);
                 if items.is_empty() {
-                    items = self.subpath_items(&trigger.query);
+                    items = self.subpath_items(&trigger.query, open, cx);
                 }
                 items
             }
@@ -247,41 +389,79 @@ impl EditorView {
 
     /// Items for the headings or block IDs of a note: the current one for `#` and `^`, or
     /// the one that `Note#` names when `peek_note` can read it.
-    fn subpath_items(&self, query: &str) -> Vec<CompletionItem> {
+    fn subpath_items(
+        &mut self,
+        query: &str,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<CompletionItem> {
         let (note, rest) = match query.split_once('#') {
             Some(parts) => parts,
             None if query.starts_with('^') => ("", query),
             None => return Vec::new(),
         };
         if rest.contains('|') || note.contains(['|', '^']) {
+            self.subpaths = None;
             return Vec::new();
         }
-        let text = if note.is_empty() {
-            self.text()
+        let local;
+        let paths = if note.is_empty() {
+            self.subpaths = None;
+            local = Subpaths::parse(&self.text());
+            &local
         } else {
-            match self.embed.peek.as_ref().and_then(|peek| peek(note)) {
-                Some(t) => t,
-                None => return Vec::new(),
+            if self.subpaths.as_ref().is_none_or(|s| s.target != note) {
+                self.subpaths = None;
+                let Some(peek) = self.embed.peek.clone().filter(|_| open) else {
+                    return Vec::new();
+                };
+                let target = note.to_string();
+                let read = cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            peek(&target)
+                                .map(|s| Subpaths::parse(&s))
+                                .map(|s| (s.headings, s.ids))
+                                .unwrap_or_default()
+                        })
+                        .await;
+                    this.update(cx, |view, cx| {
+                        let Some(paths) = &mut view.subpaths else {
+                            return;
+                        };
+                        if paths.generation != view.edit_gen {
+                            view.subpaths = None;
+                            return;
+                        }
+                        (paths.headings, paths.ids) = result;
+                        paths.read = None;
+                        view.refresh_completion(true, cx);
+                        cx.notify();
+                    })
+                    .ok();
+                });
+                self.subpaths = Some(Subpaths {
+                    target: note.into(),
+                    read: Some(read),
+                    ..Subpaths::default()
+                });
             }
+            let Some(paths) = self.subpaths.as_mut() else {
+                return Vec::new();
+            };
+            if !open && paths.read.is_some() {
+                self.subpaths = None;
+                return Vec::new();
+            }
+            paths.generation = self.edit_gen;
+            paths
         };
-        let parsed = rnote_core::parse(&text);
-        let (names, mark, filter): (Vec<String>, &str, &str) = match rest.strip_prefix('^') {
-            Some(q) => (
-                parsed.block_ids.iter().map(|(id, _)| id.clone()).collect(),
-                "^",
-                q,
-            ),
-            None => (
-                parsed
-                    .headings
-                    .iter()
-                    .map(|h| subpath_text(&h.text))
-                    .collect(),
-                "",
-                rest,
-            ),
+        let (names, mark, filter) = match rest.strip_prefix('^') {
+            Some(q) => (&paths.ids, "^", q),
+            None => (&paths.headings, "", rest),
         };
-        rank(&names, filter, |n| (n, n))
+        rank(names, filter, |n| (n, n))
             .into_iter()
             .map(|n| CompletionItem {
                 label: format!("{note}#{mark}{n}"),
@@ -377,7 +557,7 @@ impl EditorView {
     }
 
     /// Hands the popup the note paths and tags to offer; the lists are shared.
-    pub fn set_completions(&mut self, notes: Rc<[String]>, tags: Rc<[String]>) {
+    pub fn set_completions(&mut self, notes: Rc<[NoteChoice]>, tags: Rc<[String]>) {
         self.notes = notes;
         self.tags = tags;
     }
@@ -458,5 +638,58 @@ impl EditorView {
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .children(rows),
         )
+    }
+}
+
+#[test]
+fn wiki_rows_resolve_among_all_vault_files() {
+    let mut paths = [
+        ".md",
+        "notes/x.pdf.md",
+        "Papers/x.pdf",
+        "A/README.md",
+        "README",
+        "A/Plan.md",
+        "A/Plan",
+        "B/Board.rboard",
+        "C/Board.rboard.md",
+        "D/One.md.enc",
+        "Settings.json",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let mut seed = 11u64;
+    for i in 0..250 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let suffix =
+            [".md", ".MD", ".rboard", ".md.enc", "", ".pdf", ".pdf.md"][(seed >> 32) as usize % 7];
+        paths.push(format!("R{}/N{}{suffix}", i % 8, seed % 13));
+    }
+    paths.sort();
+    paths.dedup();
+    let files: crate::paths::Paths = paths.iter().collect();
+    let notes = NoteChoice::list(files.iter());
+    for path in [
+        "notes/x.pdf.md",
+        "A/README.md",
+        "B/Board.rboard",
+        "C/Board.rboard.md",
+    ] {
+        assert!(notes.iter().any(|n| n.path == path), "{path}");
+    }
+    for choice in notes.iter() {
+        let path = &choice.path;
+        assert!(
+            crate::workspace::is_note_path(path) || rnote_core::is_board_path(path),
+            "{path}"
+        );
+        let items = note_items(std::slice::from_ref(choice), "");
+        let parsed = rnote_core::parse(&items[0].insert);
+        assert_eq!(parsed.links.len(), 1, "{path}");
+        assert_eq!(
+            crate::vault::resolve_in(&files, &parsed.links[0].target).as_ref(),
+            Some(path),
+            "{path}"
+        );
     }
 }

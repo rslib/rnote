@@ -544,10 +544,17 @@ fn plain(text: &str) -> LineMarks {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static FENCE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The line ranges of the code fences, with their fence lines, and of the front matter.
 /// A fence runs to the end when it does not close; a front matter that does not close
 /// is not one.
 pub fn verbatim_lines(buf: &Buffer) -> Vec<Range<usize>> {
+    #[cfg(test)]
+    FENCE_SCANS.set(FENCE_SCANS.get() + 1);
     let rope = buf.rope();
     let chars = |ix: usize| rope.line(ix).chars().peekable();
     let mut out = Vec::new();

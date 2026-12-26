@@ -405,7 +405,7 @@ async function restoreStates() {
 }
 
 /** With `tell` asks the windows to draw the states that changed. Then it saves them. */
-async function settle(native, tell) {
+async function settle(native, tell, quiet) {
   const now = states.map((s) => SubscriptionRef.getUnsafe(s.ref));
   if (tell && states.some((s, i) => s.told !== now[i])) {
     states.forEach((s, i) => (s.told = now[i]));
@@ -419,12 +419,14 @@ async function settle(native, tell) {
     s.saved = value;
     try {
       await native().storageSet(`state:${s.save}`, value);
+      s.refused = null;
     } catch (err) {
       // The next call tries again, and only the first one says so.
       s.saved = null;
-      if (s.refused === value) continue;
+      if (quiet || s.refused === value) continue;
       s.refused = value;
-      failed ??= new Error(`the state "${s.save}" was not saved: ${err?.message ?? err}`);
+      const message = `the state "${s.save}" was not saved: ${err?.message ?? err}`;
+      failed = failed ? `${failed}\n${message}` : message;
     }
   }
   return failed;
@@ -824,18 +826,27 @@ const withRegistry = (reg, native = nativeBridge) =>
     Context.add(Registry, reg),
   );
 
-async function runEffect(eff, timeoutMs, { native = nativeBridge, services, tell = true, judges } = {}) {
+async function runEffect(eff, timeoutMs, { native = nativeBridge, services, tell = true, quiet } = {}) {
   services ??= withRegistry(activeRegistry, native);
   let runnable = eff.pipe(Effect.provideContext(services));
   if (typeof timeoutMs === "number" && timeoutMs > 0) {
     runnable = runnable.pipe(Effect.timeout(Duration.millis(timeoutMs)));
   }
+  let problem;
   try {
     return await Effect.runPromise(runnable);
+  } catch (err) {
+    problem = err;
+    throw err;
   } finally {
-    const failed = await settle(native, tell);
-    // What a rule says counts more than a value that was not saved.
-    if (failed && !judges) throw failed;
+    const failed = await settle(native, tell, quiet);
+    if (failed) {
+      const message = problem?.message ?? problem;
+      throw Object.assign(new Error(message ? `${message}\n${failed}` : failed), {
+        _tag: problem?._tag,
+        reason: problem?.reason,
+      });
+    }
   }
 }
 
@@ -975,7 +986,7 @@ const hostApi = {
         deny: of("deny").map((v) => v.reason),
       };
     });
-    return runEffect(eff, timeoutMs, { services: Context.empty(), judges: true });
+    return runEffect(eff, timeoutMs, { services: Context.empty(), quiet: true });
   },
   stamp({ n, saved }, timeoutMs) {
     freeze(saved);
@@ -988,7 +999,7 @@ const hostApi = {
         return Effect.fail(new Error(`${failed.message ?? failed} (${at})`));
       }),
     );
-    return runEffect(eff, timeoutMs, { services: Context.empty(), judges: true });
+    return runEffect(eff, timeoutMs, { services: Context.empty(), quiet: true });
   },
   problems({ note, found }, timeoutMs) {
     freeze(note);
@@ -1002,7 +1013,7 @@ const hostApi = {
       }
       return out;
     });
-    return runEffect(eff, timeoutMs, { services: Context.empty(), judges: true });
+    return runEffect(eff, timeoutMs, { services: Context.empty(), quiet: true });
   },
   /** Gives what went wrong, or null. */
   runEvery(n, timeoutMs) {
@@ -1034,7 +1045,7 @@ const hostApi = {
     });
     // The call of an agent can run it, so it gets no `Commands`.
     const services = Context.add(servicesOf(hostApi.window), Registry, activeRegistry);
-    return runEffect(eff, timeoutMs, { services });
+    return runEffect(eff, timeoutMs, { services, quiet: true });
   },
   runDailyNote(input, timeoutMs) {
     const run = lastFn(readActive(dailies));

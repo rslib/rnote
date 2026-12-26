@@ -14,8 +14,7 @@ impl Vault {
             self.tree_rev += 1;
         }
         let hash = text_hash(&armor);
-        self.notes
-            .insert(target, NoteBody::Sealed(armor.into(), hash.into()));
+        self.put_body(target, NoteBody::Sealed(armor.into(), hash.into()), cx);
         self.refresh_tasks(cx);
         cx.refresh_windows();
     }

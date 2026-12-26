@@ -728,8 +728,8 @@ impl Workspace {
                     other.update(cx, |w, _| follow(w));
                 }
                 view.update(cx, |e, cx| e.saved(text_hash(&next.armor), cx));
-                if !view.read(cx).is_dirty() {
-                    self.secrets.closing_parts.remove(&id);
+                if !view.read(cx).is_dirty() && self.secrets.closing_parts.remove(&id).is_some() {
+                    self.vault.update(cx, |v, cx| v.trim_later(cx));
                 }
                 self.vault.update(cx, |v, cx| {
                     v.took_save(&path, wire);

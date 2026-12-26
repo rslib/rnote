@@ -563,6 +563,58 @@ async fn a_value_that_cannot_be_saved_still_shows() {
 }
 
 #[tokio::test]
+async fn a_guard_leaves_each_save_error_for_a_visible_call() {
+    let p = Program::new(
+        &live(
+            "const a = state({ text: '' }, { save: 'first' });
+             const b = state({ text: '' }, { save: 'second' });
+             export default config(function* () {
+               yield* guard('path:a.md', function* () {
+                 a.text = 'x'.repeat(2e6);
+                 yield* deny('closed');
+               });
+               yield* command('retry', () => {});
+               yield* command('both', () => {
+                 a.text = 'y'.repeat(2e6);
+                 b.text = 'z'.repeat(2e6);
+                 throw new Error('command failed');
+               });
+             });",
+        ),
+        true,
+    );
+    let mut a = p.open();
+    a.loaded().await;
+    assert_eq!(a.script.judge(agent_edit()).await.unwrap().deny, ["closed"]);
+    let first = a
+        .script
+        .command("retry", "a.md")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        first.matches("\"first\" was not saved").count(),
+        1,
+        "{first}"
+    );
+    a.script.command("retry", "a.md").await.unwrap();
+    let both = a
+        .script
+        .command("both", "a.md")
+        .await
+        .unwrap_err()
+        .to_string();
+    for message in [
+        "command failed",
+        "\"first\" was not saved",
+        "\"second\" was not saved",
+    ] {
+        assert_eq!(both.matches(message).count(), 1, "{both}");
+    }
+    a.script.command("retry", "a.md").await.unwrap();
+}
+
+#[tokio::test]
 async fn new_scripts_take_over_what_the_last_call_saved() {
     let config = |extra: &str| {
         live(&format!(
@@ -688,4 +740,62 @@ async fn a_change_of_scripts_that_wait_does_not_start_them() {
     assert!(matches!(answer, ConfigAnswer::Written { .. }));
     let state = a.state(|s| s.waiting.is_some() && s.waiting != waits).await;
     assert_eq!((state.load, state.code), (0, None));
+}
+
+#[tokio::test]
+async fn a_settings_theme_read_leaves_save_errors_for_a_visible_call() {
+    let p = Program::new(
+        &live(
+            "import {theme} from 'rnote';
+            const a = state({text:''}, {save:'first'});
+            export default config(function* () {
+                yield* theme(() => { a.text = 'x'.repeat(2e6); return {}; });
+                yield* command('retry', () => {});
+            });",
+        ),
+        true,
+    );
+    let mut a = p.open();
+    a.loaded().await;
+    for mode in ["light", "dark"] {
+        a.script.theme(mode, json!({})).await.unwrap();
+    }
+    let first = a
+        .script
+        .command("retry", "a.md")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        first.matches("\"first\" was not saved").count(),
+        1,
+        "{first}"
+    );
+    a.script.command("retry", "a.md").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_save_error_keeps_the_command_error_kind() {
+    let p = Program::new(
+        &live(
+            "import {CommandError} from 'rnote';
+            const a = state({text:''}, {save:'first'});
+            export default config(function* () {
+                yield* command('both', () => {
+                    a.text = 'x'.repeat(2e6);
+                    throw new CommandError({reason:'NotAllowed', message:'needs permission'});
+                });
+            });",
+        ),
+        true,
+    );
+    let mut a = p.open();
+    a.loaded().await;
+    let err = a.script.command("both", "a.md").await.unwrap_err();
+    assert!(
+        matches!(err, rnote_client::script::ExtError::NotAllowed(_)),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("needs permission"));
+    assert!(err.to_string().contains("\"first\" was not saved"));
 }

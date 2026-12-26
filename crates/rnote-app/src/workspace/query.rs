@@ -49,6 +49,7 @@ pub(super) struct QueryState {
     /// The notes of the last scan, sorted by path; before the first scan ends, the
     /// loaded notes.
     base: QueryNotes,
+    pending: Option<(QueryNotes, Option<usize>, FileRows)>,
     /// The vault's note count when the scan stopped at its cap.
     truncated: Option<usize>,
     /// The notes of the open editors, with the editor and `edit_gen` each was read at. A
@@ -209,7 +210,9 @@ impl Workspace {
                 .map(|(p, t)| Arc::new(QueryNote::read(p, t)))
                 .collect();
             first.sort_by(|a, b| a.path.cmp(&b.path));
-            self.set_query_base(first, None, FileRows::default());
+            self.query.base = Rc::new(first);
+            self.query.merged = self.query.base.clone();
+            self.query.new_rev();
         }
         let found: Vec<String> = self.query.found.keys().cloned().collect();
         let read = cx.background_executor().spawn(async move {
@@ -246,19 +249,13 @@ impl Workspace {
         files: FileRows,
     ) {
         let q = &mut self.query;
-        q.base = Rc::new(notes);
-        q.truncated = truncated;
+        q.pending = Some((Rc::new(notes), truncated, files));
         q.stamp = None;
-        q.diffs.clear();
-        q.files = files;
-        (q.merged, q.file_notes) = q.files.join(q.base.clone());
-        q.new_rev();
     }
 
     /// Puts the notes of the open editors over the scanned notes, so an edit that is not
     /// saved yet shows in the tables. An editor is read again only after it changed, off the
-    /// UI thread because a parse of a long note is slower than a frame. Until the read ends
-    /// the tables keep the editor's last note.
+    /// UI thread because a parse of a long note is slower than a frame.
     pub(super) fn overlay_open_editors(&mut self, cx: &mut Context<Self>) -> bool {
         let v = self.vault.read(cx);
         let mut stamp = 0u64;
@@ -278,20 +275,27 @@ impl Workspace {
             return false;
         }
         let q = &mut self.query;
-        q.live.retain(|k, (id, ..)| {
+        q.live.retain(|k, (id, generation, _)| {
             open.iter()
-                .any(|(o, _, view)| o == k && view.entity_id() == *id)
+                .any(|(o, g, view)| o == k && g == generation && view.entity_id() == *id)
         });
         let changed: Vec<_> = open
             .iter()
-            .filter(|(key, gen_, _)| q.live.get(key).is_none_or(|(_, g, _)| g != gen_))
+            .filter(|(key, ..)| !q.live.contains_key(key))
             .cloned()
             .collect();
         q.stamp = changed.is_empty().then_some(stamp);
-        if !changed.is_empty() && q.live_read.is_none() {
-            self.start_live_read(changed, cx);
+        if !changed.is_empty() {
+            if q.live_read.is_none() {
+                self.start_live_read(changed, cx);
+            }
+            // Keep the last table until the editors have a current result.
+            return false;
         }
-        let q = &mut self.query;
+        let scanned = q.pending.is_some();
+        if let Some(scan) = q.pending.take() {
+            (q.base, q.truncated, q.files) = scan;
+        }
         let mut diffs = Vec::new();
         for (key, ..) in &open {
             let Some((_, _, note)) = q.live.get(key) else {
@@ -307,7 +311,7 @@ impl Workspace {
                 diffs.push(note.clone());
             }
         }
-        if diffs == q.diffs {
+        if !scanned && diffs == q.diffs {
             return false;
         }
         let notes = if diffs.is_empty() {
@@ -336,13 +340,20 @@ impl Workspace {
     ) {
         let texts: Vec<_> = changed
             .into_iter()
-            .map(|(key, gen_, view)| (key, gen_, view.entity_id(), view.read(cx).text()))
+            .map(|(key, gen_, view)| {
+                (
+                    key,
+                    gen_,
+                    view.entity_id(),
+                    view.read(cx).editor().buffer().snapshot(),
+                )
+            })
             .collect();
         let read = cx.background_executor().spawn(async move {
             texts
                 .into_iter()
                 .map(|(key, gen_, id, text)| {
-                    let note = Arc::new(QueryNote::read(&key.1, &text));
+                    let note = Arc::new(QueryNote::read(&key.1, &text.to_string()));
                     (key, gen_, id, note)
                 })
                 .collect::<Vec<_>>()
@@ -352,7 +363,11 @@ impl Workspace {
             this.update(cx, |this, cx| {
                 this.query.live_read = None;
                 for (key, gen_, id, note) in notes {
-                    this.query.live.insert(key, (id, gen_, note));
+                    if this.eds.open.get(&key).is_some_and(|ed| {
+                        ed.view.entity_id() == id && ed.view.read(cx).edit_gen() == gen_
+                    }) {
+                        this.query.live.insert(key, (id, gen_, note));
+                    }
                 }
                 if this.overlay_open_editors(cx) {
                     this.redraw_query_blocks(cx);
@@ -361,4 +376,50 @@ impl Workspace {
             .ok();
         }));
     }
+}
+
+#[gpui_kit::test]
+fn live_queries_only_publish_the_current_revision_without_copying_on_edit(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use super::windows::{draw, setup, window};
+    let _vault = setup(cx);
+    let (win, ws) = window(cx);
+    ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(win, cx);
+    let key = (0, "A.md".to_string());
+    let view = ws.read_with(cx, |w, _| w.eds.open[&key].view.clone());
+    view.update(cx, |v, cx| v.insert("first", cx));
+    ws.update(cx, |w, cx| {
+        view.read(cx).text_copies.set(0);
+        w.overlay_open_editors(cx);
+        assert_eq!(view.read(cx).text_copies.get(), 0);
+    });
+    view.update(cx, |v, cx| v.insert("second", cx));
+    cx.run_until_parked();
+    ws.update(cx, |w, cx| {
+        let (_, gen_, note) = &w.query.live[&key];
+        assert_eq!(*gen_, view.read(cx).edit_gen());
+        assert_eq!(**note, QueryNote::read("A.md", &view.read(cx).text()));
+        view.update(cx, |v, cx| v.insert(" #third ", cx));
+        w.overlay_open_editors(cx);
+        assert!(!w.query.live.contains_key(&key));
+        let displayed = w.query.merged.clone();
+        let rev = w.query.rev;
+        w.set_query_base(
+            vec![Arc::new(QueryNote::read("A.md", "# Saved\n#saved"))],
+            None,
+            FileRows::default(),
+        );
+        w.overlay_open_editors(cx);
+        assert_eq!(w.query.merged, displayed);
+        assert_eq!(w.query.rev, rev);
+    });
+    cx.run_until_parked();
+    ws.read_with(cx, |w, cx| {
+        assert_eq!(
+            *w.query.merged[0],
+            QueryNote::read("A.md", &view.read(cx).text())
+        );
+    });
 }
