@@ -32,6 +32,10 @@ fn minute_text(secs: i64) -> String {
 }
 
 impl FileRows {
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
     pub fn scan(root: &Path, files: &Paths) -> FileRows {
         let shown = |p: &&str| !is_note_path(p) && !p.split('/').any(|part| part.starts_with('.'));
         let mut paths: Vec<&str> = files.iter().filter(shown).collect();

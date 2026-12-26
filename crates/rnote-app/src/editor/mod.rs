@@ -2195,6 +2195,7 @@ impl EditorView {
             origin.map_edit(r.clone(), *len);
         }
         self.find_origin = origin.iter().next().map_or(0, |s| s.head);
+        self.tables.map(self.editor.buffer(), edits);
         self.conflicts
             .retain_mut(|c| match map_through(&c.range_in_merged, edits) {
                 Some(r) => {

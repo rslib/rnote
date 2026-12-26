@@ -8,7 +8,11 @@ use std::rc::Rc;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Entity, Focusable, Subscription, Window, px};
-use rnote_core::{NewRow, QueryRow, is_property_column, set_query_sort};
+use rnote_core::{
+    NewRow, QueryNote, QueryRow, is_property_column, parse_query_spec, query_matches,
+    set_query_sort,
+};
+use rnote_editor::{Buffer, Replace, Selection, Selections};
 
 use super::custom_blocks::{self, CellStep, RenderedBlock, TableAction};
 use super::paging::{Held, Page, Shown};
@@ -27,9 +31,16 @@ pub(super) struct Tables {
     naming: Option<Naming>,
 }
 
+/// The line that opens the fence of a table, which edits above it move.
+#[derive(Clone, Copy)]
+struct Fence {
+    line: usize,
+    byte: usize,
+}
+
 /// The field for the name of a new note.
 struct Naming {
-    fence_start: usize,
+    fence: Fence,
     /// The source of the table.
     source: String,
     lane: usize,
@@ -39,7 +50,7 @@ struct Naming {
 }
 
 struct OpenCell {
-    fence_start: usize,
+    fence: Fence,
     /// The source of the table.
     source: String,
     held: Rc<Held>,
@@ -91,6 +102,20 @@ impl Tables {
         }
     }
 
+    /// Moves the open fields through the `edits` that made the text of `buf`.
+    pub fn map(&mut self, buf: &Buffer, edits: &[Replace]) {
+        let cell = self.open.as_mut().map(|cell| &mut cell.fence);
+        let naming = self.naming.as_mut().map(|naming| &mut naming.fence);
+        for fence in cell.into_iter().chain(naming) {
+            let mut at = Selections::new(vec![Selection::cursor(fence.byte)]);
+            for (range, len) in edits.iter().rev() {
+                at.map_edit(range.clone(), *len);
+            }
+            fence.byte = at.iter().next().map_or(0, |s| s.head);
+            fence.line = buf.byte_to_line(fence.byte.min(buf.len()));
+        }
+    }
+
     fn show(&mut self, source: &str, page: Option<usize>) {
         match page {
             Some(page) => self.pages.insert(source.to_string(), page),
@@ -100,17 +125,14 @@ impl Tables {
 
     /// The note path, column and field of the open cell in the table of `fence_start`.
     pub fn open_cell(&self, fence_start: usize) -> Option<(String, usize, Entity<InputState>)> {
-        let cell = self
-            .open
-            .as_ref()
-            .filter(|c| c.fence_start == fence_start)?;
+        let cell = self.open.as_ref().filter(|c| c.fence.line == fence_start)?;
         Some((cell.path.clone(), cell.column, cell.input.clone()))
     }
 
     /// The lane and field for the name of a new note in the table of `fence_start`.
     pub fn naming(&self, fence_start: usize) -> Option<(usize, Entity<InputState>)> {
         let naming = self.naming.as_ref();
-        let naming = naming.filter(|n| n.fence_start == fence_start)?;
+        let naming = naming.filter(|n| n.fence.line == fence_start)?;
         Some((naming.lane, naming.input.clone()))
     }
 }
@@ -330,7 +352,7 @@ impl EditorView {
         self.show_span(fence_start, custom_blocks::row_span(&table.columns, row));
         self.tables.opened += 1;
         self.tables.open = Some(OpenCell {
-            fence_start,
+            fence: self.fence(fence_start),
             source: self.table_source(table),
             held: Rc::new(Held {
                 id: self.tables.opened,
@@ -344,6 +366,11 @@ impl EditorView {
             input,
             _blur: blur,
         });
+    }
+
+    fn fence(&self, line: usize) -> Fence {
+        let byte = self.editor.buffer().line_to_byte(line);
+        Fence { line, byte }
     }
 
     /// Opens the field for the name of a new note.
@@ -362,7 +389,7 @@ impl EditorView {
         let blur = self.take_keyboard(&input, window, cx);
         self.show_span(fence_start, span);
         self.tables.naming = Some(Naming {
-            fence_start,
+            fence: self.fence(fence_start),
             source: self.table_source(table),
             lane,
             row,
@@ -440,7 +467,7 @@ impl EditorView {
     }
 
     /// The table with the property cell a `step` away from `column` of the note `path`, and
-    /// the row and column of that cell. Goes to the next page at the end of one.
+    /// the row and column of that cell. Goes to another page at the end of one.
     fn step_cell(
         &mut self,
         fence_start: usize,
@@ -461,34 +488,44 @@ impl EditorView {
         if let Some((row, column)) = property_cell(&table, cells, forward) {
             return Some((table, row, column));
         }
-        let was = |row: &QueryRow| table.rows.iter().any(|old| old.path == row.path);
-        let mut now = self.table_at(fence_start)?;
-        if now.page.at != table.page.at {
-            return None;
-        }
-        // Edits can have moved rows of the next page to this one, so look here first.
-        for here in [true, false] {
-            let new = if forward {
-                let last = now.rows.iter().rposition(was);
-                last.map_or(0, |last| last + 1)..now.rows.len()
-            } else {
-                let first = now.rows.iter().position(was);
-                0..first.unwrap_or(if here { 0 } else { now.rows.len() })
-            };
-            let cells = new.start * width..new.end * width;
-            if let Some((row, column)) = property_cell(&now, cells, forward) {
-                return Some((now, row, column));
-            }
-            if here {
-                let page = match now.page.at {
-                    None if forward && now.page.is_long() => 0,
-                    _ => now.page.next(forward)?,
-                };
-                self.show_page(&now, Some(page));
-                now = self.table_at(fence_start)?;
+        // Edits can have moved rows to another page, so the next one comes from the whole list.
+        let next = self.next_row(&table, row, forward)?;
+        let source = self.table_source(&table);
+        self.tables.made = Some((source, next.clone()));
+        let table = self.table_at(fence_start)?;
+        let row = table.rows.iter().position(|r| r.path == next)?;
+        let (row, column) = property_cell(&table, row * width..(row + 1) * width, forward)?;
+        Some((table, row, column))
+    }
+
+    /// The path of the first row after `row` that `table` does not show and that has a cell
+    /// to edit, or of the last one before it when not `forward`.
+    fn next_row(&self, table: &Table, row: usize, forward: bool) -> Option<String> {
+        let data = self.query.as_ref()?();
+        let spec = parse_query_spec(&self.table_source(table));
+        let found = query_matches(&spec, &data.notes);
+        let shown = table.rows.iter().enumerate();
+        let shown: HashMap<&str, usize> = shown.map(|(i, r)| (r.path.as_str(), i)).collect();
+        let mut at = vec![None; table.rows.len()];
+        for (i, note) in found.iter().enumerate() {
+            if let Some(&row) = shown.get(note.path.as_str()) {
+                at[row] = Some(i);
             }
         }
-        None
+        let first = (table.page.rows(usize::MAX).start).min(found.len());
+        let new = |note: &&&QueryNote| {
+            let edits = |column: &String| is_property_column(column, note.file.is_some());
+            !shown.contains_key(note.path.as_str()) && table.columns.iter().any(edits)
+        };
+        // The row itself can be gone, and then its place is that of the closest one behind.
+        let next = if forward {
+            let from = at[..=row].iter().rev().flatten().next();
+            found[from.map_or(first, |i| i + 1)..].iter().find(new)
+        } else {
+            let to = at[row..].iter().flatten().next();
+            found[..to.copied().unwrap_or(first)].iter().rfind(new)
+        };
+        next.map(|note| note.path.clone())
     }
 }
 

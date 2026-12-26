@@ -22,7 +22,7 @@ use crate::vault::{NoteBody, PropOp};
 
 /// The most bytes that a `query` block reads of a note.
 const NOTE_BYTES: u64 = 1024 * 1024;
-/// In a vault with more notes, the first scan takes long enough to tell the reader.
+/// A scan with more new files takes long enough to tell the reader.
 const SLOW_SCAN: usize = 5_000;
 
 /// If a drawn block read the notes since the last change of `rev`. With none, no save and
@@ -50,7 +50,7 @@ pub(super) struct QueryState {
     /// The notes of the last scan; before the first scan ends, the loaded notes.
     base: Scanned,
     pending: Option<(Scanned, FileRows)>,
-    /// True until the first scan of a large vault ends.
+    /// True while a scan reads many files for the first time.
     reading: bool,
     /// The notes of the open editors, with the editor and `edit_gen` each was read at. A
     /// note that was replaced has the same key in a new editor.
@@ -250,7 +250,13 @@ impl Workspace {
                 notes: Arc::new(first),
             };
             self.query.merged = self.query.base.notes.clone();
-            self.query.reading = files.len() > SLOW_SCAN;
+            self.query.new_rev();
+        }
+        // The first scan can find an empty list, because the tree of the vault comes later.
+        let known = self.query.base.notes.len() + self.query.files.len();
+        let reading = files.len() > known + SLOW_SCAN;
+        if self.query.reading != reading {
+            self.query.reading = reading;
             self.query.new_rev();
         }
         let found: Vec<String> = self.query.found.keys().cloned().collect();

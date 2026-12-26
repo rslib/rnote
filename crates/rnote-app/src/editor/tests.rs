@@ -5883,6 +5883,93 @@ fn an_edit_that_moves_rows_keeps_the_open_cell_and_skips_no_row(cx: &mut TestApp
     assert_eq!(row_paths(&view, cx), ["N007.md"], "the closed cell lets go");
 }
 
+/// The rows that Tab goes to, from the first one. The table reads each of the `edits`, a
+/// path and its new status, once Tab left that row.
+fn tab_down(
+    query: &str,
+    mut notes: Vec<rnote_core::QueryNote>,
+    edits: &[(&str, &str)],
+    cx: &mut TestAppContext,
+) -> Vec<String> {
+    let (view, cx) = open_in_root(cx, &format!("x\n```query\n{query}\n```\ny"));
+    provide_notes(&view, notes.clone(), 1, cx);
+    click_on("block-cell-0-1", Modifiers::default(), cx);
+    let mut seen = Vec::new();
+    for rev in 2..30 {
+        let open = view.read_with(cx, |v, _| v.tables.open_cell(1).map(|c| c.0));
+        let Some(path) = open else {
+            break;
+        };
+        if let Some((_, value)) = edits.iter().find(|(edit, _)| *edit == path) {
+            let note = notes.iter_mut().find(|n| n.path == path).unwrap();
+            note.props[0].1 = value.to_string();
+        }
+        seen.push(path);
+        cx.simulate_keystrokes("tab");
+        draw(cx);
+        provide_notes(&view, notes.clone(), rev, cx);
+    }
+    seen
+}
+
+#[gpui_kit::test]
+fn tab_goes_to_each_row_when_edits_move_rows_to_another_page(cx: &mut TestAppContext) {
+    let names = [
+        "A.md", "B.md", "C.md", "D.md", "E.md", "F.md", "G.md", "H.md",
+    ];
+    let note = |(i, name): (usize, &&str)| query_note(name, &format!("{}", i + 1));
+    let notes = names.iter().enumerate().map(note).collect();
+    let query = "columns: title, status\nsort: status\nlimit: 5";
+    let seen = tab_down(query, notes, &[("A.md", "7"), ("B.md", "8")], cx);
+    let moved = [
+        "A.md", "B.md", "C.md", "D.md", "E.md", "F.md", "A.md", "G.md", "B.md", "H.md",
+    ];
+    assert_eq!(seen, moved, "none is skipped");
+
+    let query = "prop:status=todo\ncolumns: title, status\nlimit: 3";
+    let mut notes = many_notes(7);
+    let (view, cx) = open_in_root(cx, &format!("x\n```query\n{query}\n```\ny"));
+    provide_notes(&view, notes.clone(), 1, cx);
+    click_on("block-next", Modifiers::default(), cx);
+    click_on("block-cell-2-1", Modifiers::default(), cx);
+    for note in &mut notes[..5] {
+        note.props[0].1 = "done".into();
+    }
+    provide_notes(&view, notes, 2, cx);
+    let open =
+        |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.tables.open_cell(1).map(|c| c.0));
+    assert_eq!(open(cx).as_deref(), Some("N005.md"));
+    cx.simulate_keystrokes("tab");
+    draw(cx);
+    assert_eq!(open(cx).as_deref(), Some("N006.md"), "it came to page 1");
+}
+
+#[gpui_kit::test]
+fn an_open_cell_stays_when_a_line_comes_in_above_its_table(cx: &mut TestAppContext) {
+    let src = "x\n```query\ncolumns: title, status\n```\ny";
+    for new in [false, true] {
+        let (view, cx) = open_in_root(cx, src);
+        let log = events(&view, cx);
+        provide_notes(&view, vec![query_note("A.md", "todo")], 1, cx);
+        let on = if new { "block-new" } else { "block-cell-0-1" };
+        click_on(on, Modifiers::default(), cx);
+        cx.simulate_input("do");
+        let added = format!("closed: today\n{src}");
+        view.update(cx, |v, cx| v.set_text_in_place(&added, cx));
+        draw(cx);
+        cx.simulate_input("ne");
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        let want = if new {
+            new_row("", "", "done")
+        } else {
+            set_cell("A.md", "status", "todo", "done")
+        };
+        assert!(log.borrow().contains(&want), "{:?}", log.borrow());
+        assert_eq!(text(&view, cx), added, "no key went to the note");
+    }
+}
+
 #[gpui_kit::test]
 fn the_second_click_of_a_double_click_on_next_changes_no_row(cx: &mut TestAppContext) {
     for (query, status) in [
