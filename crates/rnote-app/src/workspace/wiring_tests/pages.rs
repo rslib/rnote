@@ -240,6 +240,12 @@ fn a_plot_is_on_the_page_once_it_may_run(cx: &mut TestAppContext) {
     click("pages-Clean", &d, cx);
     let clean = svg(cx).unwrap();
     assert!(clean.contains("Helvetica"));
+
+    d.ws.update(cx, |w, _| w.ext.code_read = false);
+    click("pages-Two columns", &d, cx);
+    let narrow = svg(cx).unwrap();
+    let width = |svg: &str| svg.split("width=").nth(1).unwrap()[..5].to_string();
+    assert_ne!(width(&clean), width(&narrow), "a layout needs no scripts");
 }
 
 #[gpui_kit::test]
