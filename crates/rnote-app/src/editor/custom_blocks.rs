@@ -19,7 +19,7 @@ use gpui_kit::{
 use rnote_core::{
     CustomBlockOutput, DiagramEdge, DiagramNode, EdgeStyle, MermaidLayout, NewRow, NodeShape,
     PREVIEW_COLUMN, QueryFilter, QueryNote, QueryRow, ShapeKind, evaluate_query,
-    evaluate_query_counted, is_property_column, layout_mermaid, new_row, parse_query_spec,
+    is_property_column, layout_mermaid, new_row, parse_query_spec, query_matches,
 };
 use rnote_pdf::{HighlightColor, HighlightKind};
 use tokio::sync::mpsc::UnboundedSender;
@@ -28,6 +28,7 @@ use super::blocks;
 use super::canvas::{self, CanvasBlock, Canvases};
 use super::highlights::{Highlights, HighlightsData};
 use super::lanes::LaneBoard;
+use super::paging::{Page, Shown, foot_line, foot_text};
 use super::previews::Preview;
 use crate::board_view::{arrow_head, shape_polylines};
 use crate::pdf_view::swatch;
@@ -46,7 +47,7 @@ const PREVIEW_ROW_H: f32 = 56.0;
 const PREVIEW_PAD: f32 = 4.0;
 /// The hairline over a table's head.
 const TABLE_LINE: f32 = 1.0;
-/// The most table rows a block draws.
+/// The most table rows a block draws before "Show more".
 pub(super) const TABLE_ROWS: usize = 10;
 const TYPST_LINE_H: f32 = 18.0;
 const TYPST_PAD: f32 = 12.0;
@@ -101,7 +102,7 @@ impl Scripts {
     }
 
     fn get(&self, rev: u64, lang: &str, source: &str, note_path: &str) -> RenderedBlock {
-        let key = cache_key(lang, source, Some(rev), Some(note_path));
+        let key = cache_key(lang, source, &[&rev.to_le_bytes(), note_path.as_bytes()]);
         let mut cache = self.cache.borrow_mut();
         if let Some(block) = cache.hit(&key) {
             return block;
@@ -172,6 +173,8 @@ pub struct BlockContext<'a> {
     pub cols: usize,
     /// True where a query table can make notes.
     pub adds_notes: bool,
+    /// The part of a query to show.
+    pub shown: Shown,
 }
 
 /// The rows of a `highlights` block.
@@ -198,24 +201,18 @@ pub enum RenderedBlock {
     Mermaid(Rc<MermaidLayout>),
     Table {
         columns: Vec<String>,
+        /// The rows of `page`.
         rows: Rc<[QueryRow]>,
+        page: Page,
         /// The column the rows go by, and `true` for ascending.
         sort: (String, bool),
-        /// Shows all the rows and not only the first ten.
-        expanded: bool,
-        /// The notes that matched, before the block's limit cut them.
-        total: usize,
         /// The vault's note count when it is too big to have been read whole.
         truncated_vault: Unread,
         /// What the "New note" line makes; `None` draws no such line.
         new_row: Option<Rc<NewRow>>,
     },
     /// A query as cards in lanes.
-    Lanes {
-        board: Rc<LaneBoard>,
-        /// Shows all the cards and not only the first ten of a lane.
-        expanded: bool,
-    },
+    Lanes(Rc<LaneBoard>),
     Typst {
         preview_lines: Vec<String>,
         hint: Option<String>,
@@ -298,29 +295,29 @@ impl BlockRenderer for QueryRenderer {
             ..ctx.truncated
         };
         if let Some(by) = &spec.board {
-            let board = LaneBoard::new(&spec, by, ctx.notes, truncated_vault, ctx.adds_notes);
-            return match board {
-                Ok(board) => RenderedBlock::Lanes {
-                    board: Rc::new(board),
-                    expanded: false,
-                },
+            return match LaneBoard::new(&spec, by, ctx, truncated_vault) {
+                Ok(board) => RenderedBlock::Lanes(Rc::new(board)),
                 Err(why) => RenderedBlock::Error(why),
             };
         }
-        let (rows, total) = evaluate_query_counted(&spec, ctx.notes);
+        let found = query_matches(&spec, ctx.notes);
+        let made = ctx.shown.row.as_ref();
+        let made = made.and_then(|path| found.iter().position(|note| note.path == *path));
+        let page = Page::new(&ctx.shown, made, spec.page_size(), found.len());
+        let rows = found[page.rows(found.len())].iter();
+        let rows = rows.map(|note| spec.row(note)).collect();
         let new_row = if ctx.adds_notes {
             new_row(&spec, ctx.notes).map(Rc::new)
         } else {
             None
         };
         RenderedBlock::Table {
-            total,
+            rows,
+            page,
             truncated_vault,
             new_row,
             columns: spec.columns,
-            rows: rows.into(),
             sort: spec.sort_by.unwrap_or_else(|| ("title".into(), true)),
-            expanded: false,
         }
     }
 
@@ -593,8 +590,14 @@ impl BlockCache {
         if renderer.keeps_own_cache() {
             return Some(renderer.render(lang, source, ctx));
         }
-        let rev = renderer.uses_vault(lang).then_some(ctx.rev);
-        let key = cache_key(lang, source, rev, None);
+        let key = if renderer.uses_vault(lang) {
+            let page = ctx.shown.page.map_or(0, |page| page as u64 + 1);
+            let made = ctx.shown.row.as_deref().unwrap_or_default();
+            let read = [&ctx.rev.to_le_bytes(), &page.to_le_bytes(), made.as_bytes()];
+            cache_key(lang, source, &read)
+        } else {
+            cache_key(lang, source, &[])
+        };
         let is_gone = |b: &RenderedBlock| matches!(b, RenderedBlock::Canvas(c) if c.is_gone());
         if let Some(block) = self.hit(&key).filter(|b| !is_gone(b)) {
             return Some(block);
@@ -632,30 +635,17 @@ impl BlockCache {
     }
 }
 
-fn cache_key(
-    lang: &str,
-    source: &str,
-    rev: Option<u64>,
-    note_path: Option<&str>,
-) -> rnote_core::Hash {
+/// `read` is what the block renders from besides its source.
+fn cache_key(lang: &str, source: &str, read: &[&[u8]]) -> rnote_core::Hash {
     let mut buf = Vec::with_capacity(lang.len() + source.len() + 10);
     buf.extend_from_slice(lang.to_ascii_lowercase().as_bytes());
     buf.push(0);
     buf.extend_from_slice(source.as_bytes());
-    if let Some(rev) = rev {
+    for part in read {
         buf.push(0);
-        buf.extend_from_slice(&rev.to_le_bytes());
-    }
-    if let Some(note_path) = note_path {
-        buf.push(0);
-        buf.extend_from_slice(note_path.as_bytes());
+        buf.extend_from_slice(part);
     }
     rnote_core::hash(&buf)
-}
-
-/// How many of `rows` rows a table draws.
-pub fn shown_rows(rows: usize, expanded: bool) -> usize {
-    if expanded { rows } else { rows.min(TABLE_ROWS) }
 }
 
 /// The height of a row of a table with these columns.
@@ -699,19 +689,14 @@ fn rows_in_view(columns: &[String], rows: usize, view: &Range<f32>) -> Range<usi
 /// The rows of `block` in `view` when it is a table that draws pictures.
 pub fn rows_with_previews<'a>(block: &'a RenderedBlock, view: &Range<f32>) -> &'a [QueryRow] {
     match block {
-        RenderedBlock::Table {
-            columns,
-            rows,
-            expanded,
-            ..
-        } if row_height(columns) > ROW_H => {
-            &rows[rows_in_view(columns, shown_rows(rows.len(), *expanded), view)]
+        RenderedBlock::Table { columns, rows, .. } if row_height(columns) > ROW_H => {
+            &rows[rows_in_view(columns, rows.len(), view)]
         }
         _ => &[],
     }
 }
 
-/// The px a block takes: a diagram between 80 and 360, a table of ten rows or all and
+/// The px a block takes: a diagram between 80 and 360, a table of the rows of its page and
 /// the rest by line, item or pair count. A line of text holds `cols` chars.
 pub fn rendered_height(block: &RenderedBlock, cols: usize) -> f32 {
     match block {
@@ -721,16 +706,14 @@ pub fn rendered_height(block: &RenderedBlock, cols: usize) -> f32 {
         RenderedBlock::Table {
             columns,
             rows,
-            total,
+            page,
             truncated_vault,
-            expanded,
             new_row,
             ..
         } => {
-            let shown = shown_rows(rows.len(), *expanded);
-            let above = new_row_span(columns, shown).start;
+            let above = new_row_span(columns, rows.len()).start;
             let new = if new_row.is_some() { ROW_H } else { 0.0 };
-            let foot = if table_foot(rows.len(), *total, *truncated_vault, *expanded).is_some() {
+            let foot = if table_foot(page, *truncated_vault).is_some() {
                 FOOT_H
             } else {
                 0.0
@@ -745,7 +728,7 @@ pub fn rendered_height(block: &RenderedBlock, cols: usize) -> f32 {
             let hint_h = if hint.is_some() { TYPST_HINT_H } else { 0.0 };
             preview_lines.len().max(1) as f32 * TYPST_LINE_H + 2.0 * TYPST_PAD + hint_h
         }
-        RenderedBlock::Lanes { board, expanded } => board.height(*expanded),
+        RenderedBlock::Lanes(board) => board.height(),
         RenderedBlock::Script(output) => script_height(output, cols),
         RenderedBlock::Highlights(h) => {
             let foot = if h.more > 0 { FOOT_H } else { 0.0 };
@@ -831,8 +814,8 @@ pub type EditSource = Rc<dyn Fn(&mut Window, &mut App)>;
 pub enum TableAction {
     /// A click on a column head.
     Sort { column: usize },
-    /// A click on the footer.
-    ToggleRows,
+    /// A click on a button under the rows. `None` is for the first rows alone.
+    ShowPage { page: Option<usize> },
     /// A click on a property cell of the note at `path`.
     Edit { path: String, column: usize },
     /// Writes the open cell and closes it, then opens another one for a `step`.
@@ -901,18 +884,16 @@ pub fn element(
         RenderedBlock::Table {
             columns,
             rows,
-            total,
+            page,
             truncated_vault,
             sort,
-            expanded,
             new_row,
         } => {
-            let foot = table_foot(rows.len(), *total, *truncated_vault, *expanded);
+            let foot = table_foot(page, *truncated_vault);
             if let Some(ui) = table {
-                let shown = &rows[..shown_rows(rows.len(), *expanded)];
-                let foot = foot.map(|text| (text, rows.len() > TABLE_ROWS, *expanded));
+                let foot = foot.map(|text| foot_line(st, text, page, &ui.act));
                 let adds = new_row.is_some();
-                return query_table_el(frame, columns, shown, sort, adds, foot, st, ui, open);
+                return query_table_el(frame, columns, rows, sort, adds, foot, st, ui, open);
             }
             let row_h = row_height(columns);
             let rows = rows
@@ -933,9 +914,7 @@ pub fn element(
             hint,
             svg_path,
         } => typst_el(frame, preview_lines, hint.as_deref(), svg_path.as_ref(), st),
-        RenderedBlock::Lanes { board, expanded } => {
-            board.element(frame, *expanded, st, table, open)
-        }
+        RenderedBlock::Lanes(board) => board.element(frame, st, table, open),
         RenderedBlock::Script(output) => script_el(frame, output, st, open),
         RenderedBlock::Highlights(h) => highlights_el(frame, h, st, open),
         // Drawn above, because a click on a plot can mean something else than an edit.
@@ -1042,7 +1021,8 @@ fn script_el(
             rows,
             links,
         } => {
-            let foot = table_foot(rows.len(), rows.len(), Unread::default(), false);
+            let total = rows.len();
+            let foot = (total > TABLE_ROWS).then(|| format!("Showing {TABLE_ROWS} of {total}"));
             let rows = rows.iter().enumerate().map(|(i, cells)| {
                 let link = links.get(i).and_then(|l| l.as_deref());
                 (link, cells.as_slice())
@@ -1266,8 +1246,7 @@ fn table_el<'a>(
         .into_any_element()
 }
 
-/// A query table whose cells edit the properties of the notes. `foot` is its text, whether
-/// it can show more or fewer rows, and whether it shows them all.
+/// A query table whose cells edit the properties of the notes.
 #[allow(clippy::too_many_arguments)]
 fn query_table_el(
     frame: gpui_kit::Stateful<gpui_kit::Div>,
@@ -1275,7 +1254,7 @@ fn query_table_el(
     rows: &[QueryRow],
     sort: &(String, bool),
     adds: bool,
-    foot: Option<(String, bool, bool)>,
+    foot: Option<gpui_kit::Div>,
     st: &BlockStyle,
     ui: TableUi,
     open: OpenRow,
@@ -1386,8 +1365,6 @@ fn query_table_el(
                 .into_any_element(),
         }
     });
-    let foot =
-        foot.map(|(text, toggles, expanded)| foot_line(st, text, toggles, expanded, &ui.act));
     frame
         .border_t_1()
         .border_b_1()
@@ -1405,29 +1382,6 @@ fn query_table_el(
         .children(new_row)
         .children(foot)
         .into_any_element()
-}
-
-/// The footer; a click on it shows more or fewer rows when it `toggles`.
-pub(super) fn foot_line(
-    st: &BlockStyle,
-    text: String,
-    toggles: bool,
-    expanded: bool,
-    act: &TableAct,
-) -> gpui_kit::Div {
-    if !toggles {
-        return foot_row(st, text);
-    }
-    let (p, act) = (st.p, act.clone());
-    let more = if expanded { "Show less" } else { "Show all" };
-    foot_row(st, format!("{text} \u{b7} {more}"))
-        .debug_selector(|| "block-foot".into())
-        .cursor(CursorStyle::PointingHand)
-        .hover(move |d| d.text_color(fill(p.text)))
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            act(TableAction::ToggleRows, window, cx);
-            cx.stop_propagation();
-        })
 }
 
 /// The picture of row `row`, or an empty box until it is ready.
@@ -1495,37 +1449,9 @@ pub(super) fn cell_input(
         .into_any_element()
 }
 
-/// The footer line of a table that shows `rows_len` rows of `total` matches, or `None`
-/// when it shows them all from a vault that was read whole.
-fn table_foot(
-    rows_len: usize,
-    total: usize,
-    truncated_vault: Unread,
-    expanded: bool,
-) -> Option<String> {
-    let shown = shown_rows(rows_len, expanded);
-    let counts = shown < total || shown > TABLE_ROWS;
-    foot_text(shown, total, truncated_vault, counts)
-}
-
-/// The text of a footer, with how many of `total` show when it `counts`.
-pub(super) fn foot_text(
-    shown: usize,
-    total: usize,
-    truncated_vault: Unread,
-    counts: bool,
-) -> Option<String> {
-    let mut parts = Vec::new();
-    if counts {
-        parts.push(format!("Showing {shown} of {total}"));
-    }
-    if let Some(n) = truncated_vault.notes {
-        parts.push(format!("Only part of the vault's {n} notes was read"));
-    }
-    if let Some(n) = truncated_vault.files {
-        parts.push(format!("Only part of its {n} other files was read"));
-    }
-    (!parts.is_empty()).then(|| parts.join(" \u{b7} "))
+/// The text under a table, or `None` when it shows all the rows of a vault that was read whole.
+fn table_foot(page: &Page, truncated_vault: Unread) -> Option<String> {
+    foot_text(page.is_long().then(|| page.count()), truncated_vault)
 }
 
 /// Where a layout sits in its frame: the scale, and the offset of the layout's origin.
@@ -1883,7 +1809,6 @@ mod tests {
         let RenderedBlock::Table {
             columns,
             rows,
-            total,
             truncated_vault,
             ..
         } = c.get(&r, "query", src, &ctx(&notes, 1)).unwrap()
@@ -1892,7 +1817,7 @@ mod tests {
         };
         assert_eq!(truncated_vault, Unread::default());
         assert_eq!(columns, ["title", "status"]);
-        assert_eq!(total, 1);
+        assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].path, "A.md");
         assert_eq!(rows[0].cells, ["A", "open"]);
     }
@@ -1915,7 +1840,7 @@ mod tests {
     }
 
     #[test]
-    fn a_query_table_counts_matches_before_its_limit_and_says_when_the_vault_was_cut() {
+    fn a_query_table_has_pages_and_says_when_the_vault_was_cut() {
         let notes = [
             note("A.md", "open"),
             note("B.md", "open"),
@@ -1931,35 +1856,39 @@ mod tests {
             },
             ..ctx(&notes, 1)
         };
-        let RenderedBlock::Table {
-            rows,
-            total,
-            truncated_vault,
-            ..
-        } = c.get(&r, "query", src, &cut).unwrap()
-        else {
-            panic!("a table");
+        let mut table = |ctx: &BlockContext| match c.get(&r, "query", src, ctx).unwrap() {
+            RenderedBlock::Table {
+                rows,
+                page,
+                truncated_vault,
+                ..
+            } => (rows, page, truncated_vault),
+            other => panic!("a table, got {other:?}"),
         };
+        let (rows, page, truncated_vault) = table(&cut);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(truncated_vault.files, None, "the query lists no files");
         assert_eq!(
-            (rows.len(), total, truncated_vault),
-            (
-                2,
-                3,
-                Unread {
-                    notes: Some(9000),
-                    files: None
-                }
-            )
+            table_foot(&page, truncated_vault).as_deref(),
+            Some("1 to 2 of 3 \u{b7} Only part of the vault's 9,000 notes was read")
         );
-        assert_eq!(
-            table_foot(rows.len(), total, truncated_vault, false).as_deref(),
-            Some("Showing 2 of 3 \u{b7} Only part of the vault's 9000 notes was read")
-        );
-        assert_eq!(table_foot(3, 3, Unread::default(), false), None);
-        assert_eq!(
-            table_foot(30, 30, Unread::default(), false).as_deref(),
-            Some("Showing 10 of 30")
-        );
+        let mut last = |shown: Shown| {
+            let (rows, page, _) = table(&BlockContext {
+                shown,
+                ..ctx(&notes, 1)
+            });
+            (rows[0].path.clone(), page.at)
+        };
+        let shown = Shown {
+            page: Some(1),
+            row: None,
+        };
+        assert_eq!(last(shown), ("C.md".into(), Some(1)), "not from the cache");
+        let made = Shown {
+            page: None,
+            row: Some("C.md".into()),
+        };
+        assert_eq!(last(made), ("C.md".into(), Some(1)));
     }
 
     #[test]
@@ -2068,10 +1997,9 @@ mod tests {
         let empty = RenderedBlock::Table {
             columns: vec!["title".into()],
             rows: Rc::from([]),
-            total: 0,
+            page: Page::new(&Shown::default(), None, 50, 0),
             truncated_vault: Unread::default(),
             sort: ("title".into(), true),
-            expanded: false,
             new_row: None,
         };
         assert_eq!(
@@ -2085,11 +2013,10 @@ mod tests {
         };
         let many = RenderedBlock::Table {
             columns: vec!["title".into()],
-            rows: (0..30).map(row).collect(),
-            total: 30,
+            rows: (0..10).map(row).collect(),
+            page: Page::new(&Shown::default(), None, 50, 30),
             truncated_vault: Unread::default(),
             sort: ("title".into(), true),
-            expanded: false,
             new_row: None,
         };
         assert_eq!(

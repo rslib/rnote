@@ -2398,11 +2398,7 @@ impl Workspace {
                 self.set_cell(path, op, cx);
             }
             EditorEvent::NewRow { row, name } => {
-                let beside = match row.folder.as_str() {
-                    "" => "new.md".to_string(),
-                    folder => format!("{folder}/new.md"),
-                };
-                let Some(path) = sidebar::tree::renamed_path(&beside, name) else {
+                let Some(path) = crate::editor::new_note_path(row, name) else {
                     self.set_notice(format!("A note cannot have the name \"{name}\"."), cx);
                     return;
                 };

@@ -19,6 +19,7 @@ mod markdown_edit;
 pub(crate) mod math_render;
 mod mouse;
 mod overlays;
+mod paging;
 pub mod papers;
 mod parts;
 mod pdf_embed;
@@ -72,6 +73,7 @@ use pdf_embed::Figures;
 pub use pdf_embed::{HighlightEmbed, PeekHighlight};
 use previews::Previews;
 pub use style::EditorStyle;
+pub(crate) use table::new_note_path;
 
 /// Edits this long apart end a save pause.
 pub const SAVE_PAUSE: Duration = Duration::from_secs(1);
@@ -1359,13 +1361,10 @@ impl EditorView {
             highlights: self.highlights.clone(),
             cols,
             adds_notes: !self.secret,
+            shown: self.tables.shown(source),
         };
-        let mut block = self.block_cache.get(&self.blocks, lang, source, &ctx)?;
-        if let RenderedBlock::Table { expanded, .. } | RenderedBlock::Lanes { expanded, .. } =
-            &mut block
-        {
-            *expanded = self.tables.expanded.contains(source);
-        }
+        let block = self.block_cache.get(&self.blocks, lang, source, &ctx)?;
+        self.tables.settle(source, &block);
         let extra = (custom_blocks::rendered_height(&block, cols) + EMBED_GAP) as u32;
         Some((block, extra))
     }

@@ -1,7 +1,7 @@
-//! Query tables in the editor: which show all their rows, the open cell, and the edits of
+//! Query tables in the editor: the page each shows, the open cell, and the edits of
 //! the fence and of the notes.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -11,12 +11,16 @@ use gpui_kit::{Context, Entity, Focusable, Subscription, Window, px};
 use rnote_core::{NewRow, QueryRow, is_property_column, set_query_sort};
 
 use super::custom_blocks::{self, CellStep, RenderedBlock, TableAction};
+use super::paging::{Page, Shown};
 use super::{EditorEvent, EditorView, Overlay};
+use crate::sidebar;
 
 #[derive(Default)]
 pub(super) struct Tables {
-    /// The sources of the tables that show all their rows.
-    pub expanded: HashSet<String>,
+    /// The page of each table that shows more than its first rows, by source.
+    pages: HashMap<String, usize>,
+    /// The source of a table and the path of its new note, until it shows that note.
+    made: Option<(String, String)>,
     open: Option<OpenCell>,
     naming: Option<Naming>,
 }
@@ -42,7 +46,51 @@ struct OpenCell {
     _blur: Subscription,
 }
 
+/// Where the note of a "New note" line goes, or `None` when a file cannot have the name.
+pub(crate) fn new_note_path(row: &NewRow, name: &str) -> Option<String> {
+    let beside = match row.folder.as_str() {
+        "" => "new.md".to_string(),
+        folder => format!("{folder}/new.md"),
+    };
+    sidebar::tree::renamed_path(&beside, name)
+}
+
 impl Tables {
+    /// What the table of `source` shows.
+    pub fn shown(&self, source: &str) -> Shown {
+        let made = self.made.as_ref().filter(|(of, _)| of == source);
+        Shown {
+            page: self.pages.get(source).copied(),
+            row: made.map(|(_, path)| path.clone()),
+        }
+    }
+
+    /// Keeps the page of the new note once `block`, the table of `source`, shows it.
+    pub fn settle(&mut self, source: &str, block: &RenderedBlock) {
+        let made = self.made.as_ref().filter(|(of, _)| of == source);
+        let Some((_, path)) = made else {
+            return;
+        };
+        let page = match block {
+            RenderedBlock::Table { rows, page, .. } => {
+                rows.iter().any(|row| row.path == *path).then_some(page)
+            }
+            RenderedBlock::Lanes(board) => board.has(path).then(|| board.page()),
+            _ => None,
+        };
+        if let Some(page) = page {
+            self.made = None;
+            self.show(source, page.at);
+        }
+    }
+
+    fn show(&mut self, source: &str, page: Option<usize>) {
+        match page {
+            Some(page) => self.pages.insert(source.to_string(), page),
+            None => self.pages.remove(source),
+        };
+    }
+
     /// The note path, column and field of the open cell in the table of `fence_start`.
     pub fn open_cell(&self, fence_start: usize) -> Option<(String, usize, Entity<InputState>)> {
         let cell = self
@@ -65,8 +113,9 @@ struct Table {
     /// The bytes between the fence lines.
     source: Range<usize>,
     columns: Vec<String>,
-    /// The rows that draw, without those that the footer counts.
-    rows: Vec<QueryRow>,
+    /// The rows of `page`.
+    rows: Rc<[QueryRow]>,
+    page: Page,
     sort: (String, bool),
     /// What the "New note" line of each lane makes and where it is, in px from the top of
     /// the block. A table is one lane.
@@ -100,10 +149,11 @@ impl EditorView {
         match action {
             TableAction::Cancel => {}
             TableAction::Sort { column } => self.sort_table(&table, column, cx),
-            TableAction::ToggleRows => {
-                let source = self.table_source(&table);
-                if !self.tables.expanded.remove(&source) {
-                    self.tables.expanded.insert(source);
+            TableAction::ShowPage { page } => {
+                self.show_page(&table, page);
+                // "Show more" adds rows below those that the reader sees.
+                if table.page.at.is_some() {
+                    self.show_span(fence_start, 0.0..custom_blocks::HEAD_H);
                 }
             }
             TableAction::NewRow { lane } => self.name_note(fence_start, &table, lane, window, cx),
@@ -129,8 +179,11 @@ impl EditorView {
                 }
             }
             TableAction::Commit { step } => {
-                match from.and_then(|(path, column)| step_cell(&table, &path, column, step)) {
-                    Some((row, column)) => {
+                let to = from.and_then(|(path, column)| {
+                    self.step_cell(fence_start, table, &path, column, step)
+                });
+                match to {
+                    Some((table, row, column)) => {
                         let path = table.rows[row].path.clone();
                         self.open_cell(fence_start, &table, &path, column, window, cx);
                     }
@@ -151,27 +204,28 @@ impl EditorView {
             RenderedBlock::Table {
                 columns,
                 rows,
+                page,
                 sort,
-                expanded,
                 new_row,
                 ..
             } => {
-                let shown = custom_blocks::shown_rows(rows.len(), expanded);
-                let span = custom_blocks::new_row_span(&columns, shown);
+                let span = custom_blocks::new_row_span(&columns, rows.len());
                 Some(Table {
                     source,
                     columns,
-                    rows: rows[..shown].to_vec(),
+                    rows,
+                    page,
                     sort,
                     new_rows: vec![new_row.map(|row| (row, span))],
                 })
             }
-            RenderedBlock::Lanes { board, expanded } => Some(Table {
+            RenderedBlock::Lanes(board) => Some(Table {
                 source,
                 columns: Vec::new(),
-                rows: Vec::new(),
+                rows: Rc::default(),
+                page: *board.page(),
                 sort: Default::default(),
-                new_rows: board.new_rows(expanded),
+                new_rows: board.new_rows(),
             }),
             _ => None,
         }
@@ -182,6 +236,12 @@ impl EditorView {
         let source = self.editor.buffer().slice(table.source.clone());
         let source = source.unwrap_or_default();
         source.trim_end_matches(['\n', '\r']).to_string()
+    }
+
+    fn show_page(&mut self, table: &Table, page: Option<usize>) {
+        self.tables.made = None;
+        let source = self.table_source(table);
+        self.tables.show(&source, page);
     }
 
     /// Writes the new order into the fence; a second sort by a column turns it around.
@@ -203,8 +263,9 @@ impl EditorView {
             return;
         };
         let new = new.trim_end_matches(nl).to_string();
-        if self.tables.expanded.remove(&old) {
-            self.tables.expanded.insert(new.clone());
+        self.tables.made = None;
+        if self.tables.pages.remove(&old).is_some() {
+            self.tables.show(&new, Some(0));
         }
         let end = table.source.start + old.len();
         // An empty fence has no line break of its own.
@@ -341,9 +402,9 @@ impl EditorView {
         if let Some(naming) = self.tables.naming.take() {
             let name = naming.input.read(cx).value().trim().to_string();
             if !name.is_empty() {
-                // The new row can be past the first ones.
-                self.tables.expanded.insert(naming.source);
                 let row = naming.row;
+                // The new row can be on another page.
+                self.tables.made = new_note_path(&row, &name).map(|path| (naming.source, path));
                 cx.emit(EditorEvent::NewRow { row, name });
             }
         }
@@ -360,23 +421,54 @@ impl EditorView {
             });
         }
     }
+
+    /// The table with the property cell a `step` away from `column` of the note `path`, and
+    /// the row and column of that cell. Goes to the next page at the end of one.
+    fn step_cell(
+        &mut self,
+        fence_start: usize,
+        table: Table,
+        path: &str,
+        column: usize,
+        step: CellStep,
+    ) -> Option<(Table, usize, usize)> {
+        let forward = match step {
+            CellStep::None => return None,
+            CellStep::Next => true,
+            CellStep::Previous => false,
+        };
+        let row = table.rows.iter().position(|r| r.path == path)?;
+        let (width, len) = (table.columns.len(), table.rows.len());
+        let at = row * width + column;
+        let cells = if forward { at + 1..len * width } else { 0..at };
+        if let Some((row, column)) = property_cell(&table, cells, forward) {
+            return Some((table, row, column));
+        }
+        // The first rows are also the first ones of page 0.
+        let (page, seen) = match table.page.at {
+            None if forward && table.page.is_long() => (0, len * width),
+            _ => (table.page.next(forward)?, 0),
+        };
+        self.show_page(&table, Some(page));
+        let table = self.table_at(fence_start)?;
+        let cells = seen..table.rows.len() * width;
+        let (row, column) = property_cell(&table, cells, forward)?;
+        Some((table, row, column))
+    }
 }
 
-/// The row and column of the property cell a `step` away from `column` of the note `path`.
-fn step_cell(table: &Table, path: &str, column: usize, step: CellStep) -> Option<(usize, usize)> {
-    let row = table.rows.iter().position(|r| r.path == path)?;
+/// The row and column of the first cell of `cells` that edits a property, or the last one
+/// when not `forward`. Cells count from the first row, row by row.
+fn property_cell(table: &Table, mut cells: Range<usize>, forward: bool) -> Option<(usize, usize)> {
     let width = table.columns.len();
     let edits = |at: &usize| {
-        is_property_column(
-            &table.columns[at % width],
-            table.rows[at / width].file.is_some(),
-        )
+        let row = &table.rows[at / width];
+        is_property_column(&table.columns[at % width], row.file.is_some())
     };
-    let at = row * width + column;
-    let to = match step {
-        CellStep::None => None,
-        CellStep::Next => (at + 1..table.rows.len() * width).find(edits),
-        CellStep::Previous => (0..at).rev().find(edits),
+    let at = if forward {
+        cells.find(edits)
+    } else {
+        cells.rev().find(edits)
     }?;
-    Some((to / width, to % width))
+    Some((at / width, at % width))
 }

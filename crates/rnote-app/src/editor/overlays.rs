@@ -129,7 +129,7 @@ pub(super) fn build_overlays(
         };
         let table = match &ov {
             Overlay::CustomBlock {
-                block: b @ (RenderedBlock::Table { .. } | RenderedBlock::Lanes { .. }),
+                block: b @ (RenderedBlock::Table { .. } | RenderedBlock::Lanes(_)),
                 fence_start,
                 y,
                 ..
