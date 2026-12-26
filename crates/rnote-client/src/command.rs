@@ -363,6 +363,20 @@ pub fn password_command(
     })
 }
 
+#[cfg(not(target_os = "macos"))]
+const GUARD_SHELL: &str = "/bin/sh";
+/// `/bin/sh` can be zsh or dash on a Mac, and `GUARD` does not work in these.
+#[cfg(target_os = "macos")]
+const GUARD_SHELL: &str = "/bin/bash";
+
+/// Leads the group and kills it at the end of its input, which also comes when the app dies.
+#[cfg(not(target_os = "macos"))]
+const GUARD: &str = "read -r line; kill -KILL 0";
+/// A job in a group of its own can repeat the kill, as `kill_groups` does.
+#[cfg(target_os = "macos")]
+const GUARD: &str = "read -r line; set -m; (n=0; \
+    while [ $n -lt 50 ] && kill -KILL -$$ 2>/dev/null; do n=$((n+1)); /bin/sleep 0.002; done) &";
+
 struct Group(Option<u32>);
 
 impl Drop for Group {
@@ -384,9 +398,8 @@ pub async fn run_password(
     if folder != ask.folder || program != ask.program || !trust.allows(root, &ask.password_key()) {
         return Err(Reason::NotAllowed);
     }
-    // The guard leads the group and sees EOF even if the app crashes.
-    let mut guard = Command::new("/bin/sh")
-        .args(["-c", "read -r line; kill -KILL 0"])
+    let mut guard = Command::new(GUARD_SHELL)
+        .args(["-c", GUARD])
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -488,6 +501,39 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, "#!/bin/sh\n").unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_guard_also_ends_a_program_that_starts_during_the_kill() {
+        async fn crash() {
+            let run = |script, group| {
+                let mut cmd = Command::new(GUARD_SHELL);
+                cmd.args(["-c", script]).env_clear().process_group(group);
+                cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+                cmd.spawn().unwrap()
+            };
+            let mut guard = run(GUARD, 0);
+            let pid = guard.id().unwrap();
+            let start = "echo up; for n in 1 2 3 4 5; do /bin/sleep 20 & done; wait";
+            let mut child = run(start, pid as i32);
+            let mut out = child.stdout.take().unwrap();
+            out.read_exact(&mut [0; 3]).await.unwrap();
+            drop(guard.stdin.take());
+            let mut rest = Vec::new();
+            let end = out.read_to_end(&mut rest);
+            let end = tokio::time::timeout(Duration::from_secs(10), end).await;
+            kill_groups([pid]);
+            end.expect("nobody is left").unwrap();
+            guard.wait().await.unwrap();
+            child.wait().await.unwrap();
+        }
+        for _ in 0..25 {
+            let mut crashes = tokio::task::JoinSet::new();
+            for _ in 0..8 {
+                crashes.spawn(crash());
+            }
+            crashes.join_all().await;
+        }
     }
 
     #[test]
