@@ -3689,9 +3689,7 @@ fn saves_and_new_highlights_run_their_hooks(cx: &mut TestAppContext) {
         file(&["hl-1", "hl-000000", "hl-2", "hl-000001", "hl-3"]),
     );
     assert_eq!(rnote_pdf::parse_highlights(&one)[3].id, "hl-000001");
-    d.ws.update(cx, |w, cx| {
-        w.report_highlights("d.pdf", ".d.pdf.highlights.json", Some(&one), &two, cx)
-    });
+    d.ws.update(cx, |w, cx| w.report_highlights("d.pdf", &one, &two, cx));
     wait(&d, cx, "the second mark", |cx| {
         notice(&d, cx).as_deref() == Some("marked d.pdf hl-2 hl-3")
     });
