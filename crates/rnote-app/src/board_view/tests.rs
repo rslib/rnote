@@ -1516,14 +1516,14 @@ fn vault_context() -> BoardContext {
     });
     let query: QueryProvider = Rc::new(|| QueryData {
         rev: 1,
-        notes: Rc::new(vec![std::sync::Arc::new(rnote_core::QueryNote {
+        notes: std::sync::Arc::new(vec![std::sync::Arc::new(rnote_core::QueryNote {
             path: "Notes/Spec.md".into(),
             title: "Spec".into(),
             props: Vec::new(),
             tags: Vec::new(),
             ..Default::default()
         })]),
-        truncated: Default::default(),
+        reading: false,
     });
     BoardContext {
         blocks: Default::default(),

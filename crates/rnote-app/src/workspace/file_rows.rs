@@ -3,31 +3,25 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use gpui_kit::{Context, Task};
 use rnote_core::{FileKind, QueryFile, QueryNote, Resolution, link_key, link_matches, name_key};
 
+use super::query::Joined;
 use super::{Workspace, is_note_path};
 use crate::editor::QueryNotes;
 use crate::paths::Paths;
 use crate::sidebar::recent::local_offset;
 use crate::vault::PropOp;
 
-/// The most files that are not notes a table reads the size and date of.
-pub(super) const FILE_SCAN: usize = 5_000;
-
 /// The files of the vault that are not notes, sorted by path.
 #[derive(Default)]
 pub(super) struct FileRows {
     rows: Vec<Arc<QueryNote>>,
-    /// The paths by the name that a link looks up, with those past the cap: a link to one
-    /// of them must not fall through to the next link of its note.
+    /// The paths by the name that a link looks up.
     by_name: HashMap<String, Vec<String>>,
-    /// How many files there are when the scan stopped at its cap.
-    pub truncated: Option<usize>,
 }
 
 /// `YYYY-MM-DD HH:MM` in local time.
@@ -39,14 +33,10 @@ fn minute_text(secs: i64) -> String {
 }
 
 impl FileRows {
-    pub fn scan(root: &Path, files: &Paths, cap: usize) -> FileRows {
+    pub fn scan(root: &Path, files: &Paths) -> FileRows {
         let shown = |p: &&str| !is_note_path(p) && !p.split('/').any(|part| part.starts_with('.'));
         let mut paths: Vec<&str> = files.iter().filter(shown).collect();
-        let truncated = (paths.len() > cap).then_some(paths.len());
-        let mut out = FileRows {
-            truncated,
-            ..Default::default()
-        };
+        let mut out = FileRows::default();
         for path in &paths {
             let name = name_key(&link_key(path)).to_string();
             let named = out.by_name.entry(name).or_default();
@@ -58,7 +48,6 @@ impl FileRows {
                 named.push(path.to_string());
             }
         }
-        paths.truncate(cap);
         paths.sort_unstable();
         for path in paths {
             let Ok(meta) = std::fs::symlink_metadata(root.join(path)) else {
@@ -101,9 +90,9 @@ impl FileRows {
 
     /// `notes` and after them each file with the properties of its file note, the first by
     /// path. The map names the file note of each file that has one.
-    pub fn join(&self, notes: QueryNotes) -> (QueryNotes, HashMap<String, String>) {
+    pub fn join(&self, notes: QueryNotes) -> Joined {
         if self.rows.is_empty() {
-            return (notes, HashMap::new());
+            return (notes, Arc::default());
         }
         let mut holders: HashMap<String, &QueryNote> = HashMap::new();
         for note in notes.iter().filter(|n| !n.holds.is_empty()) {
@@ -129,7 +118,7 @@ impl FileRows {
             .into_iter()
             .map(|(file, note)| (file, note.path.clone()))
             .collect();
-        (Rc::new(all), by_file)
+        (Arc::new(all), Arc::new(by_file))
     }
 }
 
@@ -171,7 +160,7 @@ impl Workspace {
             return;
         }
         self.query.making.insert(path.to_string(), vec![op]);
-        // The scan reads only part of a large vault, so the index has the last word.
+        // The last scan can be older than the vault, so the index has the last word.
         let found = self.vault.update(cx, |v, cx| v.file_note_of(path, cx));
         let path = path.to_string();
         cx.spawn(async move |this, cx| {
@@ -246,7 +235,7 @@ mod tests {
             std::fs::write(root.join(name), "1234").unwrap();
         }
         let files: Paths = names.iter().chain(&["n.md"]).collect();
-        let rows = FileRows::scan(root, &files, 10);
+        let rows = FileRows::scan(root, &files);
         let notes = vec![
             note("z.md", "---\nabout: file\nstatus: late\n---\n[[in/a.pdf]]"),
             note(
@@ -255,7 +244,7 @@ mod tests {
             ),
             note("m.md", "---\nstatus: other\n---\n[[b.png]]"),
         ];
-        let (all, by_file) = rows.join(Rc::new(notes));
+        let (all, by_file) = rows.join(Arc::new(notes));
         let got: Vec<_> = all[3..]
             .iter()
             .map(|r| (r.path.as_str(), r.props.last().map(|p| p.1.as_str())))
@@ -265,23 +254,15 @@ mod tests {
             [("a.pdf", None), ("b.png", None), ("in/a.pdf", Some("read"))]
         );
         assert_eq!(all[3].file.as_ref().unwrap().size, 4);
-        assert_eq!(by_file, [("in/a.pdf".into(), "n.md".into())].into());
-
-        let cut = FileRows::scan(root, &files, 1);
-        assert_eq!(cut.truncated, Some(4));
-        let two = note("p.md", "---\ncitekey: p\n---\n[[in/a.pdf]] [[a.pdf]]");
-        let (all, by_file) = cut.join(Rc::new(vec![two]));
-        assert_eq!((all.len(), all[1].path.as_str()), (2, "a.pdf"));
-        assert!(all[1].props.is_empty(), "the note is about the unread file");
-        assert_eq!(by_file["in/a.pdf"], "p.md");
+        assert_eq!(*by_file, [("in/a.pdf".into(), "n.md".into())].into());
 
         let shadowed: Paths = ["a.pdf.md", "in/a.pdf", "b.png"].into_iter().collect();
-        let rows = FileRows::scan(root, &shadowed, 10);
-        let (_, by_file) = rows.join(Rc::new(vec![note(
+        let rows = FileRows::scan(root, &shadowed);
+        let (_, by_file) = rows.join(Arc::new(vec![note(
             "n.md",
             "---\nabout: file\n---\n[[a.pdf]] [[b.png]]",
         )]));
-        assert_eq!(by_file, [("b.png".into(), "n.md".into())].into());
+        assert_eq!(*by_file, [("b.png".into(), "n.md".into())].into());
     }
 
     #[test]

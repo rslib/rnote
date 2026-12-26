@@ -47,8 +47,8 @@ pub use props::{
 };
 pub use query_block::{
     CellEdit, CellRefusal, FileKind, Lane, LaneSpec, NewRow, PREVIEW_COLUMN, QueryFile,
-    QueryFilter, QueryNote, QueryRow, QuerySpec, cell_edit, evaluate_query, evaluate_query_counted,
-    file_note, file_note_targets, is_property_column, lanes, new_row, parse_query_spec,
+    QueryFilter, QueryNote, QueryRow, QuerySpec, cell_edit, evaluate_query, file_note,
+    file_note_targets, is_property_column, lanes, new_row, parse_query_spec, query_matches,
     set_query_sort,
 };
 pub use resolve::{

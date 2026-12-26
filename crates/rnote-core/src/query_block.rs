@@ -2,6 +2,7 @@
 
 use std::borrow::Borrow;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use crate::parse::{Note, parse_front_matter};
 use crate::props::{
@@ -11,6 +12,7 @@ use crate::task::{TaskPriority, TaskStatus};
 
 const MIN_LIMIT: usize = 1;
 const MAX_LIMIT: usize = 500;
+const DEFAULT_LIMIT: usize = 50;
 const DEFAULT_COLUMNS: [&str; 4] = ["title", "status", "priority", "deadline"];
 
 /// Parsed configuration for a note query block.
@@ -20,7 +22,8 @@ pub struct QuerySpec {
     pub columns: Vec<String>,
     /// `(column, ascending)`: `true` for ascending, `false` for descending.
     pub sort_by: Option<(String, bool)>,
-    pub limit: usize,
+    /// The rows of a page, or all that a `view` gets.
+    pub limit: Option<usize>,
     /// The file of `.rnote/lib` that draws the rows in place of the table.
     pub view: Option<String>,
     /// Shows the rows as cards in lanes in place of the table.
@@ -39,9 +42,16 @@ pub struct LaneSpec {
 impl LaneSpec {
     /// True when the two values go in one lane, such as `doing` and `in-progress` of `status`.
     pub fn same_lane(&self, a: &str, b: &str) -> bool {
-        a.trim().to_lowercase() == b.trim().to_lowercase()
-            || self.key.eq_ignore_ascii_case("status")
-                && TaskStatus::parse(a).is_some_and(|status| TaskStatus::parse(b) == Some(status))
+        self.lane_of(a) == self.lane_of(b)
+    }
+
+    /// The same text for each value of one lane.
+    fn lane_of(&self, value: &str) -> String {
+        let status = self.key.eq_ignore_ascii_case("status");
+        match TaskStatus::parse(value).filter(|_| status) {
+            Some(status) => status.as_str().to_string(),
+            None => value.trim().to_lowercase(),
+        }
     }
 }
 
@@ -165,6 +175,32 @@ impl QueryNote {
         }
     }
 
+    /// What the column `col` shows of this note.
+    pub fn cell(&self, col: &str) -> String {
+        if col.eq_ignore_ascii_case("title") {
+            return self.title.clone();
+        }
+        if col.eq_ignore_ascii_case("path") {
+            return self.path.clone();
+        }
+        if col.eq_ignore_ascii_case("tags") {
+            return self.tags.join(", ");
+        }
+        if let Some(file) = &self.file {
+            match col.to_ascii_lowercase().as_str() {
+                "type" => return file.kind.as_str().to_string(),
+                "size" => return size_text(file.size),
+                "modified" => return file.modified.clone(),
+                _ => {}
+            }
+        }
+        self.props
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(col))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    }
+
     /// Only what the path tells.
     pub fn named(path: &str) -> QueryNote {
         let name = path.rsplit('/').next().unwrap_or(path);
@@ -200,6 +236,20 @@ impl QuerySpec {
         })
     }
 
+    /// The rows or cards of a page.
+    pub fn page_size(&self) -> usize {
+        self.limit.unwrap_or(DEFAULT_LIMIT)
+    }
+
+    /// The row of `note`, with a cell for each column.
+    pub fn row(&self, note: &QueryNote) -> QueryRow {
+        QueryRow {
+            path: note.path.clone(),
+            cells: self.columns.iter().map(|col| note.cell(col)).collect(),
+            file: note.file.clone(),
+        }
+    }
+
     /// True when `note` passes each filter. Without a `type:` filter only a note does, or any
     /// file with `any_kind`.
     pub fn matches(&self, note: &QueryNote, any_kind: bool) -> bool {
@@ -208,7 +258,7 @@ impl QuerySpec {
     }
 }
 
-/// One projected result row produced by [`evaluate_query`].
+/// A note as [`QuerySpec::row`] shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryRow {
     pub path: String,
@@ -223,7 +273,7 @@ pub fn parse_query_spec(src: &str) -> QuerySpec {
         filters: Vec::new(),
         columns: DEFAULT_COLUMNS.iter().map(|s| (*s).to_string()).collect(),
         sort_by: None,
-        limit: MAX_LIMIT,
+        limit: None,
         view: None,
         board: None,
     };
@@ -264,7 +314,7 @@ pub fn parse_query_spec(src: &str) -> QuerySpec {
             .filter(|b| !b.key.is_empty());
         } else if let Some(rest) = strip_directive(line, "limit:") {
             if let Ok(n) = rest.trim().parse::<usize>() {
-                spec.limit = n.clamp(MIN_LIMIT, MAX_LIMIT);
+                spec.limit = Some(n.clamp(MIN_LIMIT, MAX_LIMIT));
             }
         } else {
             for token in tokenize_preserving_quotes(line) {
@@ -278,44 +328,39 @@ pub fn parse_query_spec(src: &str) -> QuerySpec {
     spec
 }
 
-/// Filters, sorts, truncates, and projects notes according to `spec`.
+/// The first rows of `spec`, up to its limit.
 pub fn evaluate_query<N: Borrow<QueryNote>>(spec: &QuerySpec, notes: &[N]) -> Vec<QueryRow> {
-    evaluate_query_counted(spec, notes).0
+    let found = query_matches(spec, notes).into_iter();
+    let limit = spec.limit.unwrap_or(MAX_LIMIT);
+    found.take(limit).map(|note| spec.row(note)).collect()
 }
 
 /// Puts each of `values` in its lane: the named lanes first, then the other values in the
 /// order of a sort, then the lane of the empty ones. No value is left out, and there is
 /// always a lane.
 pub fn lanes(spec: &LaneSpec, values: &[&str]) -> Vec<Lane> {
-    let is_status = spec.key.eq_ignore_ascii_case("status");
-    let same = |a: &str, b: &str| spec.same_lane(a, b);
     let mut out: Vec<Lane> = Vec::new();
-    for name in &spec.named {
-        if !out.iter().any(|lane| same(&lane.value, name)) {
+    let mut place: HashMap<String, usize> = HashMap::new();
+    let mut lane_at = |out: &mut Vec<Lane>, value: &str| {
+        *place.entry(spec.lane_of(value)).or_insert_with(|| {
             out.push(Lane {
-                value: name.clone(),
+                value: value.trim().to_string(),
                 rows: Vec::new(),
             });
-        }
+            out.len() - 1
+        })
+    };
+    for name in &spec.named {
+        lane_at(&mut out, name);
     }
     let named = out.len();
     for (row, value) in values.iter().enumerate() {
-        match out.iter_mut().find(|lane| same(&lane.value, value)) {
-            Some(lane) => lane.rows.push(row),
-            None => out.push(Lane {
-                value: value.trim().to_string(),
-                rows: vec![row],
-            }),
-        }
+        let at = lane_at(&mut out, value);
+        out[at].rows.push(row);
     }
-    if is_status && named == 0 {
+    if named == 0 && spec.key.eq_ignore_ascii_case("status") {
         for status in [TaskStatus::Todo, TaskStatus::InProgress, TaskStatus::Done] {
-            if !out.iter().any(|lane| same(&lane.value, status.as_str())) {
-                out.push(Lane {
-                    value: status.as_str().to_string(),
-                    rows: Vec::new(),
-                });
-            }
+            lane_at(&mut out, status.as_str());
         }
     }
     if out.is_empty() {
@@ -332,11 +377,11 @@ pub fn lanes(spec: &LaneSpec, values: &[&str]) -> Vec<Lane> {
     out
 }
 
-/// Like [`evaluate_query`], with the count of notes that matched before `spec.limit` cut them.
-pub fn evaluate_query_counted<N: Borrow<QueryNote>>(
+/// Every note that `spec` lists, in its order.
+pub fn query_matches<'a, N: Borrow<QueryNote>>(
     spec: &QuerySpec,
-    notes: &[N],
-) -> (Vec<QueryRow>, usize) {
+    notes: &'a [N],
+) -> Vec<&'a QueryNote> {
     let (sort_col, ascending) = spec
         .sort_by
         .as_ref()
@@ -350,7 +395,7 @@ pub fn evaluate_query_counted<N: Borrow<QueryNote>>(
                 Some(f) if sort_col.eq_ignore_ascii_case("size") => {
                     Some(SortKey::Number(f.size as f64))
                 }
-                _ => SortKey::new(sort_col, &note_column_value(note, sort_col)),
+                _ => SortKey::new(sort_col, &note.cell(sort_col)),
             };
             (key, note)
         })
@@ -366,22 +411,7 @@ pub fn evaluate_query_counted<N: Borrow<QueryNote>>(
         ord.then_with(|| a.path.cmp(&b.path))
     });
 
-    let total = matched.len();
-    matched.truncate(spec.limit);
-
-    let rows = matched
-        .into_iter()
-        .map(|(_, note)| QueryRow {
-            path: note.path.clone(),
-            cells: spec
-                .columns
-                .iter()
-                .map(|col| note_column_value(note, col))
-                .collect(),
-            file: note.file.clone(),
-        })
-        .collect();
-    (rows, total)
+    matched.into_iter().map(|(_, note)| note).collect()
 }
 
 /// `source` with its table sorted by `column`: the last `sort:` line changes, or a new one goes
@@ -962,31 +992,6 @@ fn matches_filter(note: &QueryNote, filter: &QueryFilter) -> bool {
     if negated { !raw } else { raw }
 }
 
-fn note_column_value(note: &QueryNote, col: &str) -> String {
-    if col.eq_ignore_ascii_case("title") {
-        return note.title.clone();
-    }
-    if col.eq_ignore_ascii_case("path") {
-        return note.path.clone();
-    }
-    if col.eq_ignore_ascii_case("tags") {
-        return note.tags.join(", ");
-    }
-    if let Some(file) = &note.file {
-        match col.to_ascii_lowercase().as_str() {
-            "type" => return file.kind.as_str().to_string(),
-            "size" => return size_text(file.size),
-            "modified" => return file.modified.clone(),
-            _ => {}
-        }
-    }
-    note.props
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(col))
-        .map(|(_, v)| v.clone())
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1044,7 +1049,7 @@ mod tests {
             spec.columns,
             vec!["title", "status", "priority", "deadline"]
         );
-        assert_eq!(spec.limit, 500);
+        assert_eq!(spec.limit, None);
         assert_eq!(spec.sort_by, None);
         assert_eq!(
             spec.filters,
@@ -1085,7 +1090,7 @@ limit: 9999
         let spec = parse_query_spec(src);
         assert_eq!(spec.columns, vec!["title", "status", "tags", "path"]);
         assert_eq!(spec.sort_by, Some(("priority".into(), false)));
-        assert_eq!(spec.limit, 500);
+        assert_eq!(spec.limit, Some(500));
         assert_eq!(
             spec.filters,
             vec![
@@ -1096,7 +1101,7 @@ limit: 9999
             ]
         );
 
-        assert_eq!(parse_query_spec("limit: 0").limit, 1);
+        assert_eq!(parse_query_spec("limit: 0").limit, Some(1));
     }
 
     #[test]
@@ -1152,14 +1157,15 @@ limit: 9999
     }
 
     #[test]
-    fn the_counted_form_reports_the_matches_before_the_limit_cut_them() {
+    fn a_limit_cuts_a_view_and_sets_the_pages_of_a_table() {
         let notes = sample_notes();
         let spec = parse_query_spec("limit: 2");
-        let (rows, total) = evaluate_query_counted(&spec, &notes);
-        assert_eq!((rows.len(), total), (2, 3));
-        assert_eq!(rows, evaluate_query(&spec, &notes));
+        assert_eq!(evaluate_query(&spec, &notes).len(), 2);
+        assert_eq!(query_matches(&spec, &notes).len(), 3);
+        assert_eq!(spec.page_size(), 2);
+        assert_eq!(parse_query_spec("").page_size(), 50);
         let none = parse_query_spec("tag:nothing");
-        assert_eq!(evaluate_query_counted(&none, &notes), (vec![], 0));
+        assert!(query_matches(&none, &notes).is_empty());
     }
 
     fn order(column: &str, values: &[&str], src: &str) -> Vec<String> {

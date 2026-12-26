@@ -226,7 +226,7 @@ sort: priority
 | `type:pdf` | Lists [files that are not notes](#files-in-a-table) |
 | `columns:` | The columns: `title`, `path`, `tags` or any property |
 | `sort: key` or `sort: key desc` | The order, by title when left out |
-| `limit: 20` | The most rows, 500 when left out and at most |
+| `limit: 20` | The rows on a page, 50 when left out and 500 at most. A `view:` gets only that many rows, or 500 when left out. |
 | `board: status` | Shows the rows as [cards in lanes](#a-board-of-a-query) in place of the table |
 | `view: name` | Draws the rows with a [function of `.rnote/lib`](canvas.md#draw-the-rows-of-a-query) in place of the table |
 
@@ -239,14 +239,17 @@ Numbers sort by size, `status` and `priority` in task order, and empty cells go 
 | Cmd+click on any cell | Opens the note in a split |
 | A column head | Sorts by it, and a second click turns the order around; the fence gets the `sort:` line, so Cmd+Z takes it back |
 | "+ New note" under the rows | [Makes a note](#new-notes-from-a-table) that the table lists |
-| "Show all" under the table | Shows the rows past the first 10, until you edit the fence or close the note |
+| "Show more" under the table | Shows the first page in place of the first 10 rows, until you edit the fence or close the note |
+| "Next" and "Previous" | Shows another page |
+| "Show less" | Shows only the first 10 rows again |
 
 | Key in a cell | Does |
 |---|---|
 | Return, or a click elsewhere | Writes the text to the note |
-| Tab / Shift+Tab | Writes it and goes to the next or previous property cell |
+| Tab / Shift+Tab | Writes it and goes to the next or previous property cell, also on another page |
 | Escape | Leaves the note as it was |
 
+While a cell is open, the rows keep their place, also when an edit moves one out of the table.
 Empty text removes the property.
 A list takes commas between its items.
 Setting `status` to `done` stamps `closed` with today's date.
@@ -258,15 +261,16 @@ rnote writes nothing and says so when the property changed since the table showe
 It also refuses a value that one line cannot hold, such as a map or a list item with a comma in it.
 A note that is open gets the edit in its editor, so Cmd+Z works there.
 
-A table in a board is read-only, and a click on its row opens the note.
-A table reads at most 5,000 notes and 5,000 other files from disk, and its last line says when the vault has more.
+A table in a board is read-only and shows only the first 10 rows, and a click on its row opens the note.
+A table reads all notes and files of the vault, and the first read of a large vault can take a few seconds.
+Of a note it reads the first 1 MiB.
 
 #### New notes from a table
 
 Click "+ New note", type a name and press Return or click elsewhere.
 Escape or an empty name makes nothing.
 
-The new note gets what the query asks for, so it shows as a row at once.
+The new note gets what the query asks for, so the table goes to the page that holds its row.
 
 | In the query | In the new note |
 |---|---|
@@ -277,7 +281,6 @@ The new note gets what the query asks for, so it shows as a row at once.
 The line is not there when no new note is sure to fit, such as with `type:pdf`, a plain word that its tags and properties do not hold or `prop:key` with no value.
 A `path:` with no `/` at its end counts only when it names a folder that has files.
 rnote refuses a name that the query keeps out, such as `draft 2` for `-draft`.
-A `limit:` can still hide the new row.
 Tables in a board do not have the line.
 
 #### A board of a query
@@ -302,6 +305,7 @@ board: status
 
 The first column is the title of a card, and the other columns go under it.
 Cards follow the `sort:` line, so you cannot drag them up or down in a lane.
+All lanes turn their pages together, and `limit:` sets the cards of each lane on a page.
 
 The "No status" lane shows only when a note has no value.
 A board with no notes and no named lanes, such as `board: stage`, shows one lane, "No stage".

@@ -19,6 +19,7 @@ mod markdown_edit;
 pub(crate) mod math_render;
 mod mouse;
 mod overlays;
+mod paging;
 pub mod papers;
 mod parts;
 mod pdf_embed;
@@ -72,6 +73,7 @@ use pdf_embed::Figures;
 pub use pdf_embed::{HighlightEmbed, PeekHighlight};
 use previews::Previews;
 pub use style::EditorStyle;
+pub(crate) use table::new_note_path;
 
 /// Edits this long apart end a save pause.
 pub const SAVE_PAUSE: Duration = Duration::from_secs(1);
@@ -248,15 +250,15 @@ struct EmbedContext {
 pub type QueryProvider = Rc<dyn Fn() -> QueryData>;
 
 /// The rows that a query reads. An edit makes a new list, and the lists share their notes.
-pub type QueryNotes = Rc<Vec<Arc<rnote_core::QueryNote>>>;
+pub type QueryNotes = Arc<Vec<Arc<rnote_core::QueryNote>>>;
 
 /// The notes that `query` blocks read.
 pub struct QueryData {
     /// Changes whenever `notes` do.
     pub rev: u64,
     pub notes: QueryNotes,
-    /// What `notes` leaves out.
-    pub truncated: custom_blocks::Unread,
+    /// True while the first read of a large vault runs, so `notes` lacks some.
+    pub reading: bool,
 }
 
 /// Gives the text of the note that a link target names, when it is loaded.
@@ -1342,15 +1344,15 @@ impl EditorView {
             (Some(q), true) => q(),
             _ => QueryData {
                 rev: 0,
-                notes: Rc::default(),
-                truncated: Default::default(),
+                notes: Arc::default(),
+                reading: false,
             },
         };
         let cols = self.block_cols();
         let ctx = BlockContext {
             notes: &data.notes,
             rev: data.rev,
-            truncated: data.truncated,
+            reading: data.reading,
             note_path: self.embed.note_path.clone(),
             config_ts: self.block_config.config_ts.clone(),
             config_blocks: self.block_config.config_blocks.clone(),
@@ -1359,13 +1361,10 @@ impl EditorView {
             highlights: self.highlights.clone(),
             cols,
             adds_notes: !self.secret,
+            shown: self.tables.shown(source),
         };
-        let mut block = self.block_cache.get(&self.blocks, lang, source, &ctx)?;
-        if let RenderedBlock::Table { expanded, .. } | RenderedBlock::Lanes { expanded, .. } =
-            &mut block
-        {
-            *expanded = self.tables.expanded.contains(source);
-        }
+        let block = self.block_cache.get(&self.blocks, lang, source, &ctx)?;
+        self.tables.settle(source, &block);
         let extra = (custom_blocks::rendered_height(&block, cols) + EMBED_GAP) as u32;
         Some((block, extra))
     }
@@ -2196,6 +2195,7 @@ impl EditorView {
             origin.map_edit(r.clone(), *len);
         }
         self.find_origin = origin.iter().next().map_or(0, |s| s.head);
+        self.tables.map(self.editor.buffer(), edits);
         self.conflicts
             .retain_mut(|c| match map_through(&c.range_in_merged, edits) {
                 Some(r) => {
