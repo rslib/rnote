@@ -39,6 +39,8 @@ const SCOPE: &str = "canvas, state, bar, rect, line, dot, text, rule, partition,
 
 /// How long a script runs before it gives way. The wait for a note or the network is free.
 const TURN: Duration = Duration::from_secs(2);
+const QUEUE_WAIT: Duration = Duration::from_secs(10);
+static RUNS: AtomicU64 = AtomicU64::new(1);
 static DRAWS: AtomicU32 = AtomicU32::new(1);
 const MAX_PLOT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PLOT_NUMBERS: usize = MAX_PLOT_BYTES / 8;
@@ -48,7 +50,11 @@ const SETTLE: Duration = Duration::from_millis(500);
 
 enum Command {
     Draw(DrawAsk, oneshot::Sender<Drawing>),
-    Run { block: u64, source: String },
+    Run {
+        block: u64,
+        run: u64,
+        source: String,
+    },
     Stop(u64),
     Show(u64, bool),
     Click(u64, PlotSpot),
@@ -60,7 +66,7 @@ enum Command {
 #[derive(Debug, Clone)]
 pub struct CanvasRuntime {
     send: mpsc::UnboundedSender<Command>,
-    live: watch::Sender<HashSet<u64>>,
+    live: watch::Sender<HashMap<u64, u64>>,
 }
 
 impl CanvasRuntime {
@@ -76,9 +82,10 @@ impl CanvasRuntime {
             .enable_all()
             .build()
             .map_err(|e| ExtError::Io(e.to_string()))?;
-        let (live, mut active) = watch::channel(HashSet::new());
+        let (live, mut active) = watch::channel(HashMap::new());
         let worker = Worker {
             live: active.clone(),
+            running: Arc::default(),
             host,
             files,
             events,
@@ -111,13 +118,18 @@ impl CanvasRuntime {
 
     /// Runs `source` as the block `block`, in place of what the block ran before.
     pub fn run(&self, block: u64, source: String) {
-        self.live.send_if_modified(|blocks| blocks.insert(block));
-        self.tell(Command::Run { block, source });
+        let run = RUNS.fetch_add(1, Ordering::Relaxed);
+        self.live.send_modify(|blocks| {
+            blocks.insert(block, run);
+            self.tell(Command::Run { block, run, source });
+        });
     }
 
     pub fn stop(&self, block: u64) {
-        self.live.send_if_modified(|blocks| blocks.remove(&block));
-        self.tell(Command::Stop(block));
+        self.live.send_modify(|blocks| {
+            blocks.remove(&block);
+            self.tell(Command::Stop(block));
+        });
     }
 
     /// A block out of view draws nothing, and its timers wait.
@@ -157,7 +169,8 @@ struct Block {
 }
 
 struct Worker {
-    live: watch::Receiver<HashSet<u64>>,
+    running: Arc<Mutex<HashMap<u64, u64>>>,
+    live: watch::Receiver<HashMap<u64, u64>>,
     host: Arc<dyn ExtHost>,
     files: Option<Arc<ModuleFiles>>,
     events: mpsc::Sender<CanvasEvent>,
@@ -195,22 +208,39 @@ impl Worker {
     }
 
     async fn send(&self, block: u64, event: CanvasEvent) {
+        if block == 0 {
+            let _ = self.events.send(event).await;
+            return;
+        }
+        let Some(run) = self.running.lock().unwrap().get(&block).copied() else {
+            return;
+        };
         let mut live = self.live.clone();
-        let mut send = std::pin::pin!(self.events.send(event));
-        tokio::select! {
-            _ = &mut send => (),
-            stopped = live.wait_for(|blocks| !blocks.contains(&block)) => {
-                if stopped.is_err() {
-                    drop(stopped);
-                    let _ = send.await;
-                }
+        let mut reserve = std::pin::pin!(self.events.reserve());
+        let permit = tokio::select! {
+            biased;
+            stopped = live.wait_for(|blocks| blocks.get(&block) != Some(&run)) => {
+                if stopped.is_ok() { return; }
+                drop(stopped);
+                reserve.await
             }
+            permit = &mut reserve => permit,
+        };
+        let active = self.live.borrow();
+        if let Ok(permit) = permit
+            && active.get(&block) == Some(&run)
+        {
+            permit.send(event);
         }
     }
 
     async fn on_command(&mut self, command: Command) {
         match command {
-            Command::Run { block, source } => {
+            Command::Run { block, run, source } => {
+                if self.live.borrow().get(&block) != Some(&run) {
+                    return;
+                }
+                self.running.lock().unwrap().insert(block, run);
                 let shown = self.blocks.get(&block).is_none_or(|b| b.shown);
                 let entry = Block {
                     source,
@@ -222,9 +252,10 @@ impl Worker {
                 self.start(block).await;
             }
             Command::Stop(block) => {
+                self.running.lock().unwrap().remove(&block);
                 self.blocks.remove(&block);
                 let stop = |f: Function| f.call::<_, ()>((block as f64,));
-                self.call(block, "stop", stop).await;
+                self.call(0, "stop", stop).await;
             }
             Command::Show(block, shown) => {
                 if let Some(b) = self.blocks.get_mut(&block) {
@@ -270,6 +301,7 @@ impl Worker {
         f: impl for<'js> FnOnce(Function<'js>) -> rquickjs::Result<T> + Send,
     ) -> Option<T> {
         let engine = self.engine.as_ref()?;
+        engine.watch.block.store(block, Ordering::Relaxed);
         let result = engine
             .with(move |ctx| {
                 let run = || f(api(ctx)?.get(name)?);
@@ -281,7 +313,7 @@ impl Worker {
             Ok(v) => Some(v),
             Err(message) => {
                 engine.watch.look(&message);
-                if engine.watch.fault() == Fault::None {
+                if engine.watch.fault() == Fault::None && self.live.has_changed().is_ok() {
                     self.send(block, CanvasEvent::Error { block, message })
                         .await;
                 }
@@ -313,6 +345,7 @@ impl Worker {
             }
         }
         let engine = self.engine.as_ref().expect("made above");
+        engine.watch.block.store(block, Ordering::Relaxed);
         let code = wrap(&source);
         let result = engine
             .with(move |ctx| start_block(ctx, block, shown, code))
@@ -320,7 +353,7 @@ impl Worker {
         engine.jobs().await;
         if let Err(message) = result {
             engine.watch.look(&message);
-            if engine.watch.fault() == Fault::None {
+            if engine.watch.fault() == Fault::None && self.live.has_changed().is_ok() {
                 self.send(block, CanvasEvent::Error { block, message })
                     .await;
             }
@@ -568,7 +601,8 @@ enum Fault {
 
 /// Watches the turns of the runtime and knows which block runs.
 struct Watch {
-    live: watch::Receiver<HashSet<u64>>,
+    running: Arc<Mutex<HashMap<u64, u64>>>,
+    live: watch::Receiver<HashMap<u64, u64>>,
     waiting: AtomicU64,
     start: Instant,
     /// The ms at which the turn began, plus one. 0 when no script runs.
@@ -579,9 +613,10 @@ struct Watch {
 }
 
 impl Watch {
-    fn new(live: watch::Receiver<HashSet<u64>>) -> Self {
+    fn new(worker: &Worker) -> Self {
         Self {
-            live,
+            running: worker.running.clone(),
+            live: worker.live.clone(),
             waiting: AtomicU64::new(0),
             start: Instant::now(),
             began: AtomicU64::new(0),
@@ -625,6 +660,14 @@ impl Watch {
     /// True when the script that runs now must end.
     fn is_over(&self) -> bool {
         let began = self.began.load(Ordering::Relaxed);
+        if self.live.has_changed().is_err() || self.fault() == Fault::Slow {
+            return true;
+        }
+        let block = self.block();
+        if block != 0 && self.live.borrow().get(&block) != self.running.lock().unwrap().get(&block)
+        {
+            return true;
+        }
         let over = began != 0 && self.now() - began >= TURN.as_millis() as u64;
         if over {
             self.set_fault(Fault::Slow);
@@ -650,8 +693,8 @@ impl Wake for Again {
 struct Turn<F> {
     inner: Pin<Box<F>>,
     watch: Arc<Watch>,
-    /// Where the turn began when its last poll left jobs that can run at once.
-    carried: Option<u64>,
+    /// Start time and queue wait when the last poll left jobs that can run at once.
+    carried: Option<(u64, u64)>,
 }
 
 impl<F> Turn<F> {
@@ -668,7 +711,8 @@ impl<F: Future> Future for Turn<F> {
     type Output = F::Output;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
-        let began = self.carried.unwrap_or_else(|| self.watch.now());
+        let (began, waited) = self.carried.unwrap_or_else(|| (self.watch.now(), 0));
+        self.watch.waiting.store(waited, Ordering::Relaxed);
         self.watch.began.store(began, Ordering::Relaxed);
         let again = Arc::new(Again {
             waker: cx.waker().clone(),
@@ -678,7 +722,8 @@ impl<F: Future> Future for Turn<F> {
         let out = self.inner.as_mut().poll(&mut Context::from_waker(&waker));
         self.watch.began.store(0, Ordering::Relaxed);
         let more = out.is_pending() && again.asked.load(Ordering::Relaxed);
-        self.carried = more.then_some(began);
+        let waited = self.watch.waiting.swap(0, Ordering::Relaxed);
+        self.carried = more.then_some((began, waited));
         out
     }
 }
@@ -703,7 +748,7 @@ impl Engine {
         let runtime = AsyncRuntime::new().map_err(js)?;
         runtime.set_memory_limit(JS_MEMORY_LIMIT).await;
         runtime.set_max_stack_size(JS_STACK_LIMIT).await;
-        let watch = Arc::new(Watch::new(worker.live.clone()));
+        let watch = Arc::new(Watch::new(worker));
         let over = watch.clone();
         let handler = Box::new(move || over.is_over());
         runtime.set_interrupt_handler(Some(handler)).await;
@@ -798,16 +843,23 @@ impl Engine {
 
 // Only the canvas thread waits here. Its receiver runs on the server's runtime.
 fn send_event(watch: &Watch, events: &mpsc::Sender<CanvasEvent>, block: u64, event: CanvasEvent) {
-    let event = {
+    let Some(run) = watch.running.lock().unwrap().get(&block).copied() else {
+        return;
+    };
+    let deliver = |permit: mpsc::Permit<'_, CanvasEvent>| {
         let live = watch.live.borrow();
-        if !live.contains(&block) {
-            return;
-        }
-        match events.try_send(event) {
-            Err(mpsc::error::TrySendError::Full(event)) => event,
-            _ => return,
+        if live.get(&block) == Some(&run) && watch.live.has_changed().is_ok() {
+            permit.send(event);
         }
     };
+    if watch.fault() != Fault::None {
+        return;
+    }
+    match events.try_reserve() {
+        Ok(permit) => return deliver(permit),
+        Err(mpsc::error::TrySendError::Closed(_)) => return,
+        Err(mpsc::error::TrySendError::Full(_)) => (),
+    }
     struct Resume(std::thread::Thread);
     impl Wake for Resume {
         fn wake(self: Arc<Self>) {
@@ -815,17 +867,18 @@ fn send_event(watch: &Watch, events: &mpsc::Sender<CanvasEvent>, block: u64, eve
         }
     }
     let waker = Waker::from(Arc::new(Resume(std::thread::current())));
+    let left =
+        QUEUE_WAIT.saturating_sub(Duration::from_nanos(watch.waiting.load(Ordering::Relaxed)));
     let start = Instant::now();
     let mut live = watch.live.clone();
     // A synchronous JS callback must not wait for the same scheduler to renew its budget.
     let mut send = std::pin::pin!(tokio::task::unconstrained(async {
         tokio::select! {
             biased;
-            _ = live.wait_for(|blocks| !blocks.contains(&block)) => (),
+            _ = live.wait_for(|blocks| blocks.get(&block) != Some(&run)) => (),
             permit = events.reserve() => {
-                let active = watch.live.borrow();
-                if let Ok(permit) = permit && active.contains(&block) {
-                    permit.send(event);
+                if let Ok(permit) = permit {
+                    deliver(permit);
                 }
             },
         }
@@ -835,7 +888,12 @@ fn send_event(watch: &Watch, events: &mpsc::Sender<CanvasEvent>, block: u64, eve
         .poll(&mut Context::from_waker(&waker))
         .is_pending()
     {
-        std::thread::park();
+        let remaining = left.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            watch.set_fault(Fault::Slow);
+            break;
+        }
+        std::thread::park_timeout(remaining);
     }
     watch
         .waiting
@@ -1067,4 +1125,32 @@ fn read_column(
 
 fn gone() -> ReadError {
     ReadError::Plot("a column is gone".into())
+}
+
+#[tokio::test]
+async fn reader_errors_wait_for_room_without_a_live_block() {
+    let (events, mut rx) = mpsc::channel(1);
+    events.try_send(CanvasEvent::Quiet { block: 9 }).unwrap();
+    let (_live, live) = watch::channel(Default::default());
+    let worker = Worker {
+        running: Arc::default(),
+        host: Arc::new(crate::NoopHost),
+        live,
+        events,
+        files: None,
+        blocks: BTreeMap::new(),
+        engine: None,
+    };
+    let error = CanvasEvent::Error {
+        block: 0,
+        message: "reader failed".into(),
+    };
+    let mut send = std::pin::pin!(worker.send(0, error.clone()));
+    tokio::select! {
+        biased;
+        _ = &mut send => panic!("reader error dropped"),
+        _ = rx.recv() => (),
+    }
+    send.await;
+    assert_eq!(rx.recv().await, Some(error));
 }

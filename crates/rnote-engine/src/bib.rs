@@ -28,7 +28,7 @@ struct BibEntry {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct BibFile {
     entries: Vec<BibEntry>,
-    /// The line of each entry that was left out and why.
+    /// Zero marks a warning that does not skip an entry.
     problems: Vec<(usize, String)>,
 }
 
@@ -68,7 +68,9 @@ fn parse(text: &str) -> BibFile {
         let key = entry.v.key.v;
         let limit = remaining.min(MAX_EXPANSION);
         let mut budget = limit;
-        let checked = check_entry(entry, &strings, &mut budget);
+        let mut omitted = Vec::new();
+        let checked = check_entry(entry, &strings, &mut budget, &mut omitted);
+        remaining -= limit - budget;
         let paper = match checked {
             Ok(paper) => paper,
             Err(why) => {
@@ -87,7 +89,9 @@ fn parse(text: &str) -> BibFile {
             return false;
         }
         let bytes = entry.span.len() + (limit - budget);
-        remaining -= limit - budget;
+        for field in omitted {
+            out.problems.push((0, format!("Line {line}: {key} is shown without the field {field}. Check the length and references in that field.")));
+        }
         keys.insert(key.to_string(), refs.len());
         aliases.push(ids);
         standalone.push((line, entry_of(&paper)));
@@ -124,12 +128,10 @@ fn parse(text: &str) -> BibFile {
             true
         });
     }
-    let mut papers = standalone.into_iter().enumerate();
     let mut has_links = false;
     let mut inherited = BIB_MAX as usize;
     let mut file_visits = 2 * 1024 * 1024;
-    raw.entries.retain(|entry| {
-        let (i, (line, paper)) = papers.next().unwrap();
+    for (i, (entry, (line, paper))) in raw.entries.iter_mut().zip(standalone).enumerate() {
         let limit = file_visits.min(4096);
         let mut visits = limit;
         let cost = link_cost(i, &keys, &refs, &mut visits, 0);
@@ -139,17 +141,19 @@ fn parse(text: &str) -> BibFile {
         {
             inherited = left;
             has_links |= bytes > 0;
-            out.entries.push(paper);
         } else {
+            entry.v.fields.retain(|pair| {
+                !pair.key.v.eq_ignore_ascii_case("crossref")
+                    && !pair.key.v.eq_ignore_ascii_case("xdata")
+            });
             let key = entry.v.key.v;
             out.problems.push((
-                line,
-                format!("{key}: Check for circular links or shorten the list of shared fields."),
+                0,
+                format!("Line {line}: {key} is shown without shared fields. Check for circular links or shorten the list of shared fields."),
             ));
-            return false;
         }
-        true
-    });
+        out.entries.push(paper);
+    }
     if has_links {
         match Bibliography::from_raw(raw) {
             Ok(bib) => out.entries = bib.iter().map(entry_of).collect(),
@@ -183,27 +187,7 @@ fn parse_each<'a>(text: &'a str, out: &mut BibFile) -> RawBibliography<'a> {
                 raw.entries.extend(part.entries);
                 raw.abbreviations.extend(part.abbreviations);
             }
-            Err(e) => {
-                if matches!(
-                    e.kind,
-                    biblatex::ParseErrorKind::Expected(biblatex::Token::Comma)
-                ) && let Some(head) = c.text.trim_end().strip_suffix('}')
-                    && let Some((kind, key)) =
-                        head.strip_prefix('@').and_then(|h| h.split_once('{'))
-                    && !key.trim().is_empty()
-                    && e.span.start == head.len()
-                {
-                    let entry = RawEntry {
-                        kind: Spanned::detached(kind.trim()),
-                        key: Spanned::detached(key.trim()),
-                        fields: vec![],
-                    };
-                    raw.entries
-                        .push(Spanned::new(entry, c.start..c.start + head.len()));
-                } else {
-                    out.problems.push((line, e.kind.to_string()));
-                }
-            }
+            Err(e) => out.problems.push((line, e.kind.to_string())),
         }
     }
     raw
@@ -300,6 +284,7 @@ fn check_entry<'a>(
     entry: &mut Spanned<RawEntry<'a>>,
     strings: &HashMap<&str, Field<'a>>,
     budget: &mut usize,
+    omitted: &mut Vec<String>,
 ) -> std::result::Result<Entry, String> {
     let mut failure = None;
     entry.v.fields.retain_mut(|pair| {
@@ -313,12 +298,8 @@ fn check_entry<'a>(
         } else {
             MAX_PARTS
         };
-        let mut left = *budget;
-        match check_field(&mut pair.value.v, strings, &mut left, max_parts) {
-            Ok(()) => {
-                *budget = left;
-                true
-            }
+        match check_field(&mut pair.value.v, strings, budget, max_parts) {
+            Ok(()) => true,
             Err(why) => {
                 if people
                     || matches!(
@@ -342,6 +323,8 @@ fn check_entry<'a>(
                     )
                 {
                     failure = Some(format!("{why} in `{name}`."));
+                } else if matches!(name.as_str(), "crossref" | "xdata" | "ids") {
+                    omitted.push(name);
                 }
                 false
             }
@@ -418,15 +401,7 @@ fn split(text: &str) -> Vec<Chunk<'_>> {
         };
         // Text in a field, such as `{A} @cite{x}`, has no comma after the key.
         let end = body.find([',', '{', '}', '=', '\n']);
-        if word > 0
-            && (starts_line
-                || end.is_some_and(|i| {
-                    body[i..].starts_with(',')
-                        || body[i..].strip_prefix('}').is_some_and(|tail| {
-                            tail.trim_start().is_empty() || tail.trim_start().starts_with('@')
-                        })
-                }))
-        {
+        if word > 0 && (starts_line || end.is_some_and(|i| body[i..].starts_with(','))) {
             heads.push(at);
         }
     }
@@ -690,6 +665,72 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_cites_stay_in_the_field_when_another_entry_is_broken() {
+        let b = parse(
+            "@book{broken,title=}\n@book{a,title={T},note={see {A} @cite{x} @cite{y}},year={2020}}",
+        );
+        assert_eq!(keys(&b), ["a"]);
+        assert_eq!(b.entries[0].paper.year, "2020");
+        assert_eq!(b.problems.len(), 1);
+    }
+
+    #[test]
+    fn a_key_without_a_comma_is_reported() {
+        assert!(Bibliography::parse("@book{b}").is_err());
+        let b = parse("@book{b}\n@book{good,title={Good}}");
+        assert_eq!(keys(&b), ["good"]);
+        assert_eq!(b.problems.len(), 1);
+    }
+
+    #[test]
+    fn shared_text_limit_keeps_the_papers_without_the_shared_fields() {
+        let mut file = format!(
+            "@proceedings{{p,year=2024,abstract={{{}}}}}\n",
+            "x".repeat(2048)
+        );
+        for i in 0..40000 {
+            file.push_str(&format!(
+                "@inproceedings{{paper{i},title={{Local}},crossref={{p}}}}\n"
+            ));
+        }
+        let b = parse(&file);
+        assert_eq!(b.entries.len(), 40001);
+        assert_eq!(b.entries[1].paper.year, "2024");
+        let last = &b.entries.last().unwrap().paper;
+        assert_eq!(last.title, "Local");
+        assert!(last.year.is_empty());
+        assert!(b.problems.iter().any(|(line, why)| *line == 0
+            && why.contains("paper39999")
+            && why.contains("without shared fields")));
+    }
+
+    #[test]
+    fn oversized_links_and_ids_warn_without_discarding_the_paper() {
+        for field in ["CrossRef", "XData", "ids"] {
+            let b = parse(&format!(
+                "@book{{a,title={{Good}},{field}={{{}}}}}",
+                "{x}".repeat(3000)
+            ));
+            assert_eq!(keys(&b), ["a"]);
+            assert_eq!(b.problems.len(), 1);
+            assert_eq!(b.problems[0].0, 0);
+            assert!(b.problems[0].1.contains(&field.to_ascii_lowercase()));
+        }
+    }
+
+    #[test]
+    fn failed_expansions_use_the_entry_and_file_allowances() {
+        let prefix = format!("@string{{big={{{}}}}}\n", "x".repeat(900000));
+        let b = parse(&format!("{prefix}@book{{a,annote=big # big, title=big}}"));
+        assert!(b.entries.is_empty());
+        let b = parse(&format!(
+            "{prefix}{}@book{{last,title=big}}\n@book{{good,title={{Local}}}}",
+            "@book{a,title=big # big}\n".repeat(75)
+        ));
+        assert_eq!(keys(&b), ["good"]);
+    }
+
+    #[test]
     fn fifty_thousand_papers_can_share_one_parent() {
         let mut file = String::from("@proceedings{p,year=2024}\n");
         for i in 0..50000 {
@@ -707,7 +748,13 @@ mod tests {
             "@book{{bad,xdata={{{}last}}}}\n@book{{good,title={{Hi}}}}",
             "missing,".repeat(4096)
         );
-        assert_eq!(keys(&parse(&file)), ["good"]);
+        let b = parse(&file);
+        assert_eq!(keys(&b), ["bad", "good"]);
+        assert!(
+            b.problems[0]
+                .1
+                .contains("bad is shown without shared fields")
+        );
         let mut file = String::from("@xdata{x,xdata={");
         file.push_str(&"n,".repeat(2047));
         file.push_str("z}}\n");
@@ -717,14 +764,24 @@ mod tests {
         file.push_str("@book{last,title={Good}}");
         let b = parse(&file);
         assert!(keys(&b).contains(&"p100"));
-        assert!(!keys(&b).contains(&"p1099"));
+        assert!(keys(&b).contains(&"p1099"));
+        assert!(
+            b.problems
+                .iter()
+                .any(|(_, why)| why.contains("p1099 is shown without shared fields"))
+        );
+        assert!(
+            !b.problems
+                .iter()
+                .any(|(_, why)| why.contains("p100 is shown"))
+        );
         assert!(keys(&b).contains(&"last"));
     }
 
     #[test]
     fn keeping_other_ids_preserves_punctuation() {
         let b = parse(
-            "@book{a, ids={b, smith~2020, x--y, a^b},year=1998} @book{b} @book{c,crossref={smith~2020}} @book{d,crossref={x--y}} @book{e,crossref={a^b}}",
+            "@book{a, ids={b, smith~2020, x--y, a^b},year=1998}\n@book{b,title={B}}\n@book{c,crossref={smith~2020}}\n@book{d,crossref={x--y}}\n@book{e,crossref={a^b}}",
         );
         assert_eq!(keys(&b), ["a", "b", "c", "d", "e"]);
         for entry in &b.entries[2..] {
@@ -803,13 +860,18 @@ mod tests {
         }
         let b = parse(&file);
         assert!(keys(&b).contains(&"x1"));
-        assert!(!keys(&b).contains(&"x13"));
+        assert!(keys(&b).contains(&"x13"));
+        assert!(
+            b.problems
+                .iter()
+                .any(|(_, why)| why.contains("x13 is shown without shared fields"))
+        );
     }
 
     #[test]
     fn a_real_key_wins_over_an_alternate_id() {
         let b = parse(
-            "@book{a,ids={b,old},year=1997} @book{b,ids={a,old},year=1998} @book{c,crossref={b}} @book{d,crossref={old}}",
+            "@book{a,ids={b,old},year=1997}\n@book{b,ids={a,old},year=1998}\n@book{c,crossref={b}}\n@book{d,crossref={old}}",
         );
         assert_eq!(keys(&b), ["a", "b", "c", "d"]);
         assert!(b.problems.is_empty());
@@ -834,13 +896,18 @@ mod tests {
             "x".repeat(400000)
         );
         let b = parse(&text);
-        assert_eq!(keys(&b), ["big", "ok"]);
-        assert_eq!(b.problems[0].0, 2);
-        assert_eq!(b.entries[1].paper.year, "2024");
+        assert_eq!(keys(&b), ["big", "lost", "ok"]);
+        assert!(
+            b.problems[0]
+                .1
+                .contains("Line 2: lost is shown without shared fields")
+        );
+        assert!(b.entries[1].paper.year.is_empty());
+        assert_eq!(b.entries[2].paper.year, "2024");
     }
 
     #[test]
-    fn unsafe_references_name_the_skipped_papers_and_keep_the_others() {
+    fn unsafe_references_keep_papers_with_readable_local_fields() {
         let mut strings = String::from("@string{s0 = {0123456789}}\n");
         for i in 1..=17 {
             let prev = i - 1;
@@ -856,7 +923,18 @@ mod tests {
         ] {
             for extra in ["", "@book{cut, title = }\n"] {
                 let b = parse(&format!("{extra}{bad}\n@book{{ok, title={{Book}}}}"));
-                assert_eq!(keys(&b), ["ok"], "{bad}");
+                let expected = if bad.contains("title=") {
+                    vec!["ok"]
+                } else if bad.contains("@xdata{other") {
+                    vec!["lost", "other", "ok"]
+                } else {
+                    vec!["lost", "ok"]
+                };
+                assert_eq!(keys(&b), expected, "{bad}");
+                if !bad.contains("title=") {
+                    assert!(b.problems.iter().any(|(line, why)| *line == 0
+                        && why.contains("lost is shown without shared fields")));
+                }
                 assert!(
                     b.problems.iter().any(|(_, why)| why.contains("lost")),
                     "{bad}"

@@ -76,6 +76,7 @@ pub struct Server {
 struct Window {
     revoked: Arc<Notify>,
     refresh: Arc<Notify>,
+    refresh_pending: Arc<AtomicBool>,
     send: mpsc::Sender<FromScript>,
     note: Option<String>,
     state: Value,
@@ -86,7 +87,9 @@ struct Window {
 impl Window {
     fn tell(&self, command: ExtUiCommand) -> Result<(), ExtError> {
         if command == ExtUiCommand::Refresh {
-            self.refresh.notify_one();
+            if !self.refresh_pending.swap(true, Ordering::Relaxed) {
+                self.refresh.notify_one();
+            }
             return Ok(());
         }
         self.send
@@ -586,9 +589,11 @@ impl Shared {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let revoked = Arc::new(Notify::new());
         let refresh = Arc::new(Notify::new());
+        let refresh_pending = Arc::new(AtomicBool::new(false));
         let window = Window {
             revoked: revoked.clone(),
             refresh: refresh.clone(),
+            refresh_pending: refresh_pending.clone(),
             send: send.clone(),
             note: None,
             state: Value::Null,
@@ -611,6 +616,9 @@ impl Shared {
                         None => break,
                     }
                 };
+                if matches!(line, FromScript::Ui(ExtUiCommand::Refresh)) {
+                    refresh_pending.store(false, Ordering::Relaxed);
+                }
                 if let FromScript::Canvas { run, .. } = &line
                     && *lock(&active) != Some(*run)
                 {
@@ -1189,6 +1197,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_blocked_writer_queues_only_one_refresh_until_it_takes_it() {
+        let (_dir, server) = test_server();
+        let (stream, client) = UnixStream::pair().unwrap();
+        server.serve(stream);
+        let mut open = server.shared.open.subscribe();
+        open.wait_for(|n| *n == 1).await.unwrap();
+        server
+            .shared
+            .tell_all(ExtUiCommand::Notice("x".repeat(2 * 1024 * 1024)))
+            .unwrap();
+        for _ in 0..8 {
+            server.shared.tell_all(ExtUiCommand::Refresh).unwrap();
+            tokio::task::yield_now().await;
+        }
+        let marker = ExtUiCommand::Notice("done".into());
+        server.shared.tell_all(marker.clone()).unwrap();
+        let (reader, _write) = client.into_split();
+        let mut read = BufReader::new(reader);
+        let mut buf = Vec::new();
+        for expected in [ExtUiCommand::Refresh, marker, ExtUiCommand::Refresh] {
+            loop {
+                let next = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    read_line::<FromScript>(&mut read, &mut buf),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+                if let FromScript::Ui(command) = next {
+                    if matches!(&command, ExtUiCommand::Notice(text) if text.len() > 100) {
+                        continue;
+                    }
+                    assert_eq!(command, expected);
+                    break;
+                }
+            }
+            if expected == ExtUiCommand::Notice("done".into()) {
+                server.shared.tell_all(ExtUiCommand::Refresh).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_refresh_follows_the_queued_notice() {
         let (_dir, server) = test_server();
         let (stream, client) = UnixStream::pair().unwrap();
@@ -1291,6 +1343,7 @@ mod tests {
             Window {
                 revoked: Arc::default(),
                 refresh: Arc::default(),
+                refresh_pending: Arc::default(),
                 send,
                 note: None,
                 state: Value::Null,

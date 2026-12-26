@@ -1026,6 +1026,15 @@ mod tests {
     }
 
     #[test]
+    fn a_duplicate_key_with_an_alias_is_a_yaml_error() {
+        let text = "---\na: &x one\nb: 1\nb: *x\n---\n";
+        assert_eq!(
+            try_front_matter_tree(text).unwrap_err(),
+            crate::parse::INVALID_YAML
+        );
+    }
+
+    #[test]
     fn mapping_keys_and_compact_flow_values_count_copies() {
         let key = "a".repeat(100000);
         for body in [

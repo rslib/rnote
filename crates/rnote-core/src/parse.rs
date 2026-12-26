@@ -393,10 +393,13 @@ pub(crate) fn load_yaml(body: &str) -> Result<Vec<Yaml<'_>>, &'static str> {
                 *levels = (*levels).max(height + 1);
             }
         }
-        let alias = matches!(event, Event::Alias(_));
         loader.on_event(event, span);
-        if loader.error().is_some() {
-            return Err(if alias { COPIES } else { INVALID_YAML });
+        if let Some(error) = loader.error() {
+            return Err(if error.info().starts_with("alias expansion") {
+                COPIES
+            } else {
+                INVALID_YAML
+            });
         }
     }
     Ok(loader.into_documents())
