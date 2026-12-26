@@ -3025,12 +3025,26 @@ fn rename_sees_a_link_the_watch_has_not_reported() {
 
 #[test]
 fn group_rollback_takes_back_landed_steps_on_a_disk_error() {
-    for fault in ["before", "after", "outside edit"] {
+    for fault in ["before", "after", "publish", "outside edit"] {
         let t = T::new(&[("a.md", "target"), ("ref.md", "[[a]]")]);
         let app = Who::app();
         let moved = t.v.rename("a.md", "b.md", &app).unwrap();
         let events = t.v.history.events();
+        let db = rusqlite::Connection::open(t._dir.path().join("data/history.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE sent(state TEXT);
+             CREATE TRIGGER log AFTER UPDATE OF seq ON changes WHEN NEW.seq IS NOT NULL
+             BEGIN INSERT INTO sent VALUES (NEW.state); END",
+        )
+        .unwrap();
         match fault {
+            "publish" => db
+                .execute_batch(
+                    "CREATE TRIGGER stuck BEFORE UPDATE OF seq ON changes
+                 WHEN NEW.seq IS NOT NULL AND NEW.state = 'done'
+                 BEGIN SELECT RAISE(ABORT, 'stuck'); END",
+                )
+                .unwrap(),
             "after" => AFTER_STAGE.set(Some(|_| AFTER_STAGE.set(Some(|_| FAIL_SYNC.set(true))))),
             "before" => AFTER_STAGE.set(Some(|_| AFTER_CHECK.set(Some(|_| FAIL_SYNC.set(true))))),
             _ => AFTER_STAGE.set(Some(|_| {
@@ -3041,6 +3055,7 @@ fn group_rollback_takes_back_landed_steps_on_a_disk_error() {
             })),
         }
         let err = t.v.rollback(moved.record, &app).unwrap_err();
+        db.execute_batch("DROP TRIGGER IF EXISTS stuck").unwrap();
         assert_eq!(
             t.text("ref.md"),
             if fault == "outside edit" {
@@ -3075,6 +3090,14 @@ fn group_rollback_takes_back_landed_steps_on_a_disk_error() {
             let cancelled = t.records()[0].group.unwrap();
             assert_ne!(cancelled, moved.group);
             let rows = t.v.history.group(cancelled).unwrap();
+            let published: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM sent WHERE state != 'aborted'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(published, 0);
             assert_eq!(events.len(), rows.len());
             assert!(rows.iter().all(|r| r.state == State::Aborted));
             t.v.rollback(moved.record, &app).unwrap();
@@ -3108,6 +3131,52 @@ fn a_move_back_that_landed_before_a_sync_error_counts_as_restored() {
     t.v.rollback(moved.record, &app).unwrap();
     assert_eq!(t.text("a.md"), "target");
     assert_eq!(t.text("ref.md"), "[[a]]");
+}
+
+#[test]
+fn a_failed_highlights_move_back_still_restores_links_to_the_pdf() {
+    let side = ".p.pdf.highlights.json";
+    let t = T::new(&[("p.pdf", "%PDF"), (side, "marks"), ("ref.md", "[[p.pdf]]")]);
+    let app = Who::app();
+    let moved = t.v.rename("p.pdf", "q.pdf", &app).unwrap();
+    AFTER_STAGE.set(Some(|_| {
+        AFTER_STAGE.set(Some(|_| {
+            AFTER_CHECK.set(Some(|path| {
+                sync_note(&path.with_file_name(".p.pdf.highlights.json"));
+                FAIL_SYNC.set(true);
+            }));
+        }));
+    }));
+    let e = t.v.rollback(moved.record, &app).unwrap_err().to_string();
+    assert_eq!(t.text("q.pdf"), "%PDF");
+    assert_eq!(t.text(side), "synced");
+    assert_eq!(t.text("ref.md"), "[[q.pdf]]");
+    assert!(e.contains(side) && !e.contains("ref.md"), "{e}");
+    assert!(t.v.history.pending().unwrap().is_empty());
+}
+
+#[test]
+fn an_aborted_move_restores_links_only_when_the_file_is_back() {
+    use crate::vault::{MOVE_PREFIX, named_files};
+    for (from, to, link) in [("a.md", "b.md", "[[a]]"), ("b.md", "a.md", "[[b]]")] {
+        let t = T::new(&[(from, "target"), ("ref.md", link)]);
+        let app = Who::app();
+        let moved = t.v.rename(from, to, &app).unwrap();
+        AFTER_STAGE.set(Some(|_| {
+            AFTER_STAGE.set(Some(|p| {
+                let staged = named_files(p.parent().unwrap(), |n| n.starts_with(MOVE_PREFIX));
+                let dest = p.with_file_name("a.md");
+                fs::rename(&staged[0], &dest).unwrap();
+                sync_note(&dest);
+            }))
+        }));
+        let msg = t.v.rollback(moved.record, &app).unwrap_err().to_string();
+        assert_eq!(t.text("a.md"), "synced");
+        assert!(!t.path("b.md").exists());
+        assert_eq!(t.text("ref.md"), "[[a]]");
+        assert_eq!(msg.contains("ref.md"), from == "a.md", "{msg}");
+        assert!(t.v.history.pending().unwrap().is_empty());
+    }
 }
 
 #[test]

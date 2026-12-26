@@ -275,15 +275,21 @@ impl Vault {
     }
 
     fn reverse_undo(&self, row: &mut Record, group: i64, who: &Who) -> Result<bool> {
+        let restored = |r: &Record| -> Result<bool> {
+            Ok(r.kind != Kind::Move
+                || (crate::write::seal::regular(&self.full(&r.path)?)?
+                    && self.exists_exact(&r.path)?))
+        };
         match row.state {
             State::Done => {}
             State::Pending => match self.recover_record(row)? {
                 Outcome::Done => {}
-                Outcome::Drop | Outcome::Abort => return Ok(true),
+                Outcome::Drop => return Ok(true),
+                Outcome::Abort => return restored(row),
                 Outcome::Keep => return Ok(false),
             },
             State::Kept => return Ok(false),
-            State::Aborted => return Ok(true),
+            State::Aborted => return restored(row),
         }
         let last = self.history.last_id()?;
         if self.undo(row, Some(group), who).is_ok() {
@@ -293,9 +299,14 @@ impl Vault {
         let Some(mut back) = self.history.group(group)?.pop().filter(|r| r.id > last) else {
             return Ok(false);
         };
-        Ok(back.state == State::Done
-            || (back.state == State::Pending
-                && matches!(self.recover_record(&mut back)?, Outcome::Done)))
+        if back.state != State::Pending {
+            return Ok(back.state == State::Done);
+        }
+        match self.recover_record(&mut back)? {
+            Outcome::Done => Ok(true),
+            Outcome::Abort => restored(row),
+            Outcome::Drop | Outcome::Keep => Ok(false),
+        }
     }
 
     pub(crate) fn cancel_rollback(
@@ -321,9 +332,11 @@ impl Vault {
                 let mut remaining = rows.into_iter().rev();
                 while let Some(mut row) = remaining.next() {
                     if !matches!(self.reverse_undo(&mut row, group, who), Ok(true)) {
+                        let moved_target =
+                            row.kind == Kind::Move && !rnote_pdf::is_highlights_sidecar(&row.path);
                         changed.push(row.path);
                         changed.extend(row.path2);
-                        if row.kind == Kind::Move {
+                        if moved_target {
                             // Restoring the links now would point them at the wrong file.
                             changed.extend(
                                 remaining.flat_map(|r| std::iter::once(r.path).chain(r.path2)),
@@ -338,6 +351,9 @@ impl Vault {
                     msg.push_str(&format!(". Could not cancel undo group {group}. {e}"));
                 }
             }
+        }
+        if let Err(e) = self.history.publish_now() {
+            msg.push_str(&format!(". Could not publish undo group {group}. {e}"));
         }
         match error {
             Error::Conflict(_) => Error::Conflict(msg),

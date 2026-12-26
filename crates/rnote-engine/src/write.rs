@@ -1637,16 +1637,19 @@ impl Vault {
                 )?;
                 out.extend(gone.highlights);
                 out.push(gone.id);
-            } else {
+            } else if let Some(group) = group {
+                let _batch = self.history.defer_publish();
                 for (i, r) in recs.iter().enumerate().rev() {
-                    match self.undo(r, group, &who) {
+                    match self.undo(r, Some(group), &who) {
                         Ok(id) => out.push(id),
-                        Err(e) => {
-                            let Some(group) = group else { return Err(e) };
-                            return Err(self.cancel_rollback(group, &who, &recs[i..], e));
-                        }
+                        Err(e) => return Err(self.cancel_rollback(group, &who, &recs[i..], e)),
                     }
                 }
+                if let Err(e) = self.history.publish_now() {
+                    return Err(self.cancel_rollback(group, &who, &recs, e));
+                }
+            } else {
+                out.push(self.undo(&recs[0], None, &who)?);
             }
             let paths: Vec<&str> = recs
                 .iter()

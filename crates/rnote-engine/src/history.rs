@@ -2,7 +2,7 @@
 //! record exists on disk before the file change it describes.
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock, TryLockError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rnote_core::Hash;
@@ -310,6 +310,7 @@ const EVENTS: usize = 1024;
 
 pub struct History {
     conn: Mutex<Connection>,
+    batch: RwLock<()>,
     /// The ID of each record when it becomes final, for `subscribe`.
     events: tokio::sync::broadcast::Sender<i64>,
 }
@@ -360,6 +361,7 @@ impl History {
         tx.commit()?;
         Ok(History {
             conn: Mutex::new(c),
+            batch: RwLock::new(()),
             events: tokio::sync::broadcast::channel(EVENTS).0,
         })
     }
@@ -397,12 +399,24 @@ impl History {
         self.insert(r, State::Done)
     }
 
+    // A failed undo can still cancel every row. The vault writer serializes changes.
+    pub(crate) fn defer_publish(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.batch.write().unwrap()
+    }
+
     /// Gives each final record without a `seq` its `seq`, in record order, and
     /// tells subscribers, so a reader of `history` sees a record only once the
     /// caller has updated the index. A record whose publish failed goes out with
     /// the next one, so `seq` never puts a later change first. Callers hold the
     /// vault's writer lock, so no other final record waits for its index.
     pub fn publish(&self) -> Result<()> {
+        if matches!(self.batch.try_read(), Err(TryLockError::WouldBlock)) {
+            return Ok(());
+        }
+        self.publish_now()
+    }
+
+    pub(crate) fn publish_now(&self) -> Result<()> {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
             let ids: Vec<i64> = tx
@@ -559,8 +573,8 @@ impl History {
                 "UPDATE changes SET state = 'aborted' WHERE grp = ?1 AND state = 'done'",
                 [group],
             )
-        })?;
-        self.publish()
+            .map(drop)
+        })
     }
 
     /// Aborted changes and unverified deletes do not block rollback.
@@ -634,6 +648,7 @@ impl History {
     /// Runs `f` on one read snapshot of the records, so the pages of one request
     /// neither skip nor repeat a record that is published meanwhile.
     pub fn snapshot<T>(&self, f: impl FnOnce(&Snapshot) -> Result<T>) -> Result<T> {
+        let _read = self.batch.read().unwrap();
         let c = self.conn.lock().unwrap();
         let tx = c.unchecked_transaction()?;
         let out = f(&Snapshot(&tx))?;

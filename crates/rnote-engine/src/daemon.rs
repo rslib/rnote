@@ -95,6 +95,9 @@ impl Slot {
     fn resume_watch(&self) -> Result<()> {
         let mut watcher = self.watcher.lock().unwrap();
         let w = watcher.as_mut().ok_or_else(closing)?;
+        if self.stop.load(Ordering::Acquire) {
+            return Err(closing());
+        }
         if !self.rewatch.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -105,10 +108,9 @@ impl Slot {
         let _ = w.unwatch(root);
         w.watch(root, notify::RecursiveMode::Recursive)
             .map_err(|e| io::Error::other(e.to_string()))?;
-        self.rewatch.store(false, Ordering::Release);
-        drop(watcher);
         self.vault.recover()?;
         self.vault.pass_quick()?;
+        self.rewatch.store(false, Ordering::Release);
         self.pdf_notify.notify_one();
         Ok(())
     }
@@ -119,8 +121,9 @@ impl Slot {
         self.stop.store(true, Ordering::Release);
         self.pdf_notify.notify_one();
         self.closed.send_replace(true);
-        self.watcher.lock().unwrap().take();
+        // A resume holds the watcher through the scan on a blocking thread.
         drop(self.gate.write().await);
+        self.watcher.lock().unwrap().take();
         self.gate_of_agents.close().await;
         self.script.lock().await.stop().await;
     }
@@ -395,8 +398,11 @@ impl Engine {
                     let r = blocking(move || {
                         let _guard = guard;
                         let v = &slot.vault;
-                        if slot.rewatch.load(Ordering::Acquire) && !slot.same_vault()? {
-                            return Ok(false);
+                        if slot.rewatch.load(Ordering::Acquire) {
+                            if !slot.same_vault()? {
+                                return Ok(false);
+                            }
+                            slot.resume_watch()?;
                         }
                         if rescan {
                             // Lost events may hide an edit that kept size and mtime.
@@ -1157,8 +1163,6 @@ async fn stream_events(
                     }
                     let (v, who) = (s.vault.clone(), who.clone());
                     let rec = tokio::task::spawn_blocking(move || -> Result<_> {
-                        // A failed undo can still cancel every record in this group.
-                        let _writer = v.lock();
                         let Some(r) = v.history.get(id)? else { return Ok(None) };
                         Ok(v.visible(&r, &who)?.then_some(r))
                     })
@@ -1483,14 +1487,11 @@ async fn serve_vaults(trash: Option<crate::write::trash::Mover>) -> io::Result<(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn a_request_after_the_vault_returns_restores_file_events() {
+    async fn watched_vault(dir: &Path) -> (Arc<Engine>, Arc<Slot>, String) {
         use tokio::time::{Duration, timeout};
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("vault");
-        let away = dir.path().join("away");
+        let root = dir.join("vault");
         fs::create_dir(&root).unwrap();
-        let e = Engine::new(dir.path().join("data")).unwrap();
+        let e = Engine::new(dir.join("data")).unwrap();
         let (name, entry) = e.registry.lock().unwrap().open(&root).unwrap();
         let s = e.start_locked(name.clone(), entry).await.unwrap();
         let wait = Duration::from_secs(5);
@@ -1501,6 +1502,175 @@ mod tests {
         })
         .await
         .unwrap();
+        (e, s, name)
+    }
+
+    async fn hold_writer(
+        vault: Arc<Vault>,
+    ) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+        use tokio::time::Duration;
+        let (locked, ready) = tokio::sync::oneshot::channel();
+        let (release, waiting) = std::sync::mpsc::channel();
+        let writer = tokio::task::spawn_blocking(move || {
+            let _guard = vault.lock();
+            locked.send(()).unwrap();
+            waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        ready.await.unwrap();
+        (release, writer)
+    }
+
+    #[tokio::test]
+    async fn a_subscriber_reads_a_published_change_while_the_writer_is_busy() {
+        use tokio::time::{Duration, timeout};
+        let dir = tempfile::tempdir().unwrap();
+        let (e, s, _) = watched_vault(dir.path()).await;
+        let stream = Stream::new(s.clone(), None, &e);
+        s.vault.create("saved.md", b"done", &Who::app()).unwrap();
+        let (release, writer) = hold_writer(s.vault.clone()).await;
+        let (client, server) = UnixStream::pair().unwrap();
+        let (r, mut w) = server.into_split();
+        let task = tokio::spawn(async move {
+            stream_events(&e, None, stream, &mut BufReader::new(r), &mut w).await;
+        });
+        let mut input = BufReader::new(client);
+        let mut line = String::new();
+        let received = timeout(Duration::from_secs(2), input.read_line(&mut line)).await;
+        release.send(()).unwrap();
+        writer.await.unwrap();
+        received.unwrap().unwrap();
+        assert!(line.contains("saved.md"), "{line}");
+        drop(input);
+        task.await.unwrap();
+        s.close().await;
+    }
+
+    async fn start_resume(
+        e: Arc<Engine>,
+        s: &Slot,
+        name: String,
+    ) -> tokio::task::JoinHandle<Result<Arc<Slot>>> {
+        use tokio::time::{Duration, timeout};
+        let first = tokio::spawn(async move { e.slot(Some(&name)).await });
+        let wait = Duration::from_secs(5);
+        timeout(wait, async {
+            while s.watcher.try_lock().is_ok() && !first.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        first
+    }
+
+    #[tokio::test]
+    async fn close_leaves_the_runtime_free_to_finish_a_resume() {
+        use tokio::time::{Duration, timeout};
+        let dir = tempfile::tempdir().unwrap();
+        let (e, s, name) = watched_vault(dir.path()).await;
+        let (release, writer) = hold_writer(s.vault.clone()).await;
+        s.rewatch.store(true, Ordering::Release);
+        let request = start_resume(e, &s, name).await;
+        let close = s.close();
+        tokio::pin!(close);
+        assert!(
+            timeout(Duration::from_millis(100), &mut close)
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        writer.await.unwrap();
+        request.await.unwrap().unwrap();
+        timeout(Duration::from_secs(5), close).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn requests_wait_for_the_scan_and_retry_a_failed_scan_on_return() {
+        use tokio::time::{Duration, timeout};
+        let dir = tempfile::tempdir().unwrap();
+        let (e, s, name) = watched_vault(dir.path()).await;
+        let root = &s.vault.root;
+        s.watcher
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .unwatch(root)
+            .unwrap();
+        fs::write(root.join("offline.md"), "while away").unwrap();
+        let db = rusqlite::Connection::open(e.data.join(&s.vault_id).join("index.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER stuck BEFORE INSERT ON files BEGIN SELECT RAISE(ABORT, 'stuck'); END",
+        )
+        .unwrap();
+        s.rewatch.store(true, Ordering::Release);
+        assert!(matches!(e.slot(Some(&name)).await, Err(Error::Sql(_))));
+        assert!(s.rewatch.load(Ordering::Acquire));
+        db.execute_batch("DROP TRIGGER stuck").unwrap();
+        let (release, writer) = hold_writer(s.vault.clone()).await;
+        let first = start_resume(e.clone(), &s, name.clone()).await;
+        let second = e.slot(Some(&name));
+        tokio::pin!(second);
+        assert!(
+            timeout(Duration::from_millis(100), &mut second)
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        writer.await.unwrap();
+        first.await.unwrap().unwrap();
+        second.await.unwrap();
+        assert!(!s.rewatch.load(Ordering::Acquire));
+        assert!(s.vault.index.file("offline.md").unwrap().is_some());
+        timeout(Duration::from_secs(5), s.close()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_file_event_can_resume_the_watch_without_a_request() {
+        use tokio::time::{Duration, timeout};
+        let dir = tempfile::tempdir().unwrap();
+        let (e, s, _) = watched_vault(dir.path()).await;
+        let root = &s.vault.root;
+        {
+            let mut guard = s.watcher.lock().unwrap();
+            let watcher = guard.as_mut().unwrap();
+            watcher.unwatch(root).unwrap();
+            s.vault.create("seed.md", b"seed", &Who::app()).unwrap();
+            fs::write(root.join("missed.md"), "while away").unwrap();
+            watcher
+                .watch(root, notify::RecursiveMode::Recursive)
+                .unwrap();
+        }
+        let mut events = s.vault.history.events();
+        s.rewatch.store(true, Ordering::Release);
+        fs::write(root.join("wake.md"), "back").unwrap();
+        let wait = Duration::from_secs(5);
+        timeout(wait, async {
+            while s.rewatch.load(Ordering::Acquire) {
+                e.worked.notified().await;
+            }
+        })
+        .await
+        .expect("the event did not resume the watch");
+        let mut paths = BTreeSet::new();
+        while let Ok(id) = events.try_recv() {
+            paths.insert(s.vault.history.get(id).unwrap().unwrap().path);
+        }
+        assert_eq!(
+            paths,
+            BTreeSet::from(["missed.md".into(), "wake.md".into()])
+        );
+        timeout(wait, s.close()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_request_after_the_vault_returns_restores_file_events() {
+        use tokio::time::{Duration, timeout};
+        let dir = tempfile::tempdir().unwrap();
+        let (e, s, name) = watched_vault(dir.path()).await;
+        let root = dir.path().join("vault");
+        let away = dir.path().join("away");
+        let wait = Duration::from_secs(5);
         fs::rename(&root, &away).unwrap();
         timeout(wait, async {
             while e.slot(Some(&name)).await.is_ok() {
@@ -1513,15 +1683,12 @@ mod tests {
         assert!(matches!(e.slot(Some(&name)).await, Err(Error::NotFound(_))));
         fs::remove_dir(&root).unwrap();
         fs::write(away.join("offline.md"), "while away").unwrap();
-        fs::rename(&away, &root).unwrap();
-        // Linux drops the watch on unmount.
-        let _ = s
-            .watcher
-            .lock()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .unwatch(&s.vault.root);
+        {
+            let mut guard = s.watcher.lock().unwrap();
+            fs::rename(&away, &root).unwrap();
+            // Linux drops the watch on unmount.
+            let _ = guard.as_mut().unwrap().unwatch(&s.vault.root);
+        }
         e.slot(Some(&name)).await.unwrap();
         assert!(s.vault.index.file("offline.md").unwrap().is_some());
         let mut events = s.vault.history.events();
