@@ -150,6 +150,8 @@ struct Folders {
     own: Option<PathBuf>,
     global: Option<(PathBuf, FolderId)>,
     targets: BTreeSet<PathBuf>,
+    /// The targets of links that have the name of a script.
+    scripts: BTreeSet<PathBuf>,
     target_dirs: BTreeMap<PathBuf, FolderId>,
     /// The targets that are folders of an extension.
     tools: Vec<(PathBuf, FolderId)>,
@@ -175,7 +177,16 @@ impl Folders {
             is_loaded && file.is_symlink()
         });
         files.sort_unstable();
-        let targets: BTreeSet<_> = files.iter().map(|f| follow(f, &mut links)).collect();
+        let mut scripts = BTreeSet::new();
+        let mut targets = BTreeSet::new();
+        for file in files {
+            let target = follow(&file, &mut links);
+            let name = file.file_name().and_then(|name| name.to_str());
+            if name.is_some_and(is_ext_script_name) && !target.is_dir() {
+                scripts.insert(target.clone());
+            }
+            targets.insert(target);
+        }
         Self {
             rnote: rnote.ok().and_then(FolderId::new),
             global: global.as_deref().and_then(nearest_dir),
@@ -188,6 +199,7 @@ impl Folders {
                 .filter_map(|p| Some((p.clone(), FolderId::new(fs::metadata(p).ok()?)?)))
                 .collect(),
             targets,
+            scripts,
             own: global,
             links,
         }
@@ -298,9 +310,9 @@ impl ExtWatcher {
         let target_dirs = folders.target_dirs.keys().map(PathBuf::as_path);
         // Only the home folder can tell that a linked script in it changed or came back.
         let has_script = |dir: &Path| {
-            let is_script = |p: &Path| p.file_name()?.to_str().map(is_ext_script_name);
-            let mut scripts = (folders.targets.iter()).filter(|p| is_script(p) == Some(true));
-            scripts.any(|p| (p.parent().and_then(nearest_dir)).is_some_and(|(near, _)| near == dir))
+            let nearest = |path: &PathBuf| nearest_dir(path.parent()?);
+            let mut dirs = folders.scripts.iter().filter_map(nearest);
+            dirs.any(|(near, _)| near == dir)
         };
         let target_dirs = target_dirs.filter(|dir| {
             let is_needed = home.as_deref() == Some(dir) && has_script(dir);
@@ -421,6 +433,22 @@ mod tests {
             assert_eq!(is_too_wide(Path::new(dir), home), expected, "{dir}");
             assert_eq!(holds_home(Path::new(dir), home), wide, "{dir}");
         }
+    }
+
+    #[test]
+    fn the_name_of_the_link_tells_a_script_from_a_folder() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(dir.path()).unwrap();
+        let own = home.join("own");
+        fs::create_dir_all(own.join(EXTENSIONS_DIR)).unwrap();
+        symlink(home.join(".rnoterc"), own.join("config.ts")).unwrap();
+        fs::create_dir(home.join("foo.js")).unwrap();
+        symlink(home.join("foo.js"), own.join("extensions/foo.js")).unwrap();
+        symlink(home.join("gone"), own.join("extensions/kit")).unwrap();
+        let folders = Folders::now(&home.join("vault"), Some(&own));
+        assert_eq!(folders.scripts, BTreeSet::from([home.join(".rnoterc")]));
+        assert!(folders.targets.contains(&home.join("gone")));
     }
 
     #[tokio::test]
