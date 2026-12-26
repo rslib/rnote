@@ -18,6 +18,8 @@ use crate::workspace::in_process;
 use crate::workspace::windows::{draw, setup, type_in};
 use crate::workspace::wiring_tests::{Dir, answer_with, dir_vault, wait};
 
+mod remember;
+
 pub struct OwnDir(pub PathBuf);
 impl Global for OwnDir {}
 
@@ -40,16 +42,16 @@ fn config(d: &Dir) -> String {
 /// settings open.
 fn open(calls: &str, global: &str, cx: &mut TestAppContext) -> (Dir, Entity<SettingsView>) {
     cx.executor().allow_parking();
+    let own = tempfile::tempdir().unwrap().keep();
+    cx.update(|cx| cx.set_global(OwnDir(own.clone())));
     let d = dir_vault(&[("A.md", "alpha")], cx);
     cx.update(crate::actions::bind_keys);
     write_config(&d.root.join(".rnote"), calls);
-    let own = tempfile::tempdir().unwrap().keep();
     if !global.is_empty() {
         write_config(&own, global);
     }
     let trust = CodeTrust::new(None);
     trust.allow_always(&d.root).unwrap();
-    cx.update(|cx| cx.set_global(OwnDir(own.clone())));
     answer_with(&d, trust, &own, cx);
     d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
     wait(&d, cx, "the scripts", |cx| {
@@ -156,6 +158,7 @@ fn says(view: &Entity<SettingsView>, id: &str, cx: &TestAppContext) -> String {
     let said = row(view, id, cx, |row| {
         let control = match &row.control {
             Control::Switch { on, .. } => if *on { "on" } else { "off" }.into(),
+            Control::Password => "masked".into(),
             Control::Field(_) => text.clone().unwrap(),
             Control::Choice { value, .. } => value.to_string(),
             Control::Button(text, _) | Control::Link(text, _) | Control::Text(text) => {

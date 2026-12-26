@@ -317,7 +317,10 @@ impl SettingsView {
         };
         Some(match &row.control {
             Control::None => return None,
-            Control::Switch { on, .. } => control(cx)
+            Control::Switch { on, act } => control(cx)
+                .when(matches!(act, Act::Disabled), |d| {
+                    d.opacity(0.5).cursor_default()
+                })
                 .w(px(34.))
                 .h(px(20.))
                 .p(px(1.))
@@ -337,11 +340,17 @@ impl SettingsView {
                         .shadow_sm(),
                 )
                 .into_any_element(),
-            Control::Field(setting) => {
-                let field = self
-                    .fields
-                    .iter()
-                    .find(|f| f.setting.path == setting.path)?;
+            Control::Password | Control::Field(_) => {
+                let input = match &row.control {
+                    Control::Field(setting) => {
+                        &self
+                            .fields
+                            .iter()
+                            .find(|f| f.setting.path == setting.path)?
+                            .input
+                    }
+                    _ => &self.password.as_ref()?.input,
+                };
                 h_flex()
                     .debug_selector(move || format!("control-{id}"))
                     .flex_none()
@@ -352,7 +361,7 @@ impl SettingsView {
                     .border_1()
                     .border_color(fill(if focused { p.text } else { p.line }))
                     .bg(fill(p.page))
-                    .child(bare(&field.input, p.sizes.ui(13.)).text_color(fill(p.text)))
+                    .child(bare(input, p.sizes.ui(13.)).text_color(fill(p.text)))
                     .into_any_element()
             }
             Control::Choice { value, .. } => control(cx)
@@ -471,7 +480,11 @@ impl SettingsView {
                 self.menu = Some(super::Menu { item: i, at });
                 return cx.notify();
             }
-            Control::Field(_) | Control::Text(_) | Control::Keys(_) | Control::None => return,
+            Control::Password
+            | Control::Field(_)
+            | Control::Text(_)
+            | Control::Keys(_)
+            | Control::None => return,
         };
         self.act(&act, window, cx);
     }

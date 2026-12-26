@@ -940,6 +940,7 @@ impl Workspace {
         let path = &shown_path(path);
         self.focus_note = true;
         self.layout.open_preview(path);
+        self.try_remembered(path, cx);
         self.vault.update(cx, |v, cx| v.opened(path, cx));
         self.layout_changed(cx);
     }
@@ -1455,6 +1456,7 @@ impl Workspace {
             self.split(Axis::Row, cx);
         }
         self.open_note(path, cx);
+        self.try_remembered(path, cx);
     }
 
     /// Opens a search hit: a note at `line`, or a PDF at `page` (both 1-based), in a
@@ -2566,6 +2568,7 @@ impl Workspace {
                     )
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                         this.focus_tab(id, i, cx);
+                        this.try_remembered(&keep, cx);
                         if ev.click_count() == 2 {
                             this.keep_tab(id, &keep, cx);
                         }
@@ -2622,19 +2625,23 @@ impl Workspace {
                     .children(tabs),
             )
             .children(v.and_then(|v| self.reader_label(v, p, cx)))
-            .when(v.is_some_and(|v| self.secret_open(v)), |d| {
-                d.child(
-                    div()
-                        .id(("lock", key))
-                        .flex()
-                        .items_center()
-                        .text_size(px(p.sizes.ui(12.)))
-                        .cursor_pointer()
-                        .hover(|d| d.underline())
-                        .child("Lock now")
-                        .on_click(cx.listener(|w, _, _, cx| w.lock_windows(cx))),
-                )
-            })
+            .when(
+                v.is_some_and(|v| self.secret_open(v) || self.opens_alone(v, cx)),
+                |d| {
+                    d.child(
+                        div()
+                            .id(("lock", key))
+                            .debug_selector(|| "lock-now".into())
+                            .flex()
+                            .items_center()
+                            .text_size(px(p.sizes.ui(12.)))
+                            .cursor_pointer()
+                            .hover(|d| d.underline())
+                            .child("Lock now")
+                            .on_click(cx.listener(|w, _, _, cx| w.lock_windows(cx))),
+                    )
+                },
+            )
             .when(dot, |d| {
                 d.child(
                     div()
@@ -3126,7 +3133,8 @@ impl Workspace {
                 me.update(cx, |w, cx| w.open_daily_note(window, cx)).ok();
             }
             StartAction::Open(path) => {
-                me.update(cx, |w, cx| w.open_note(path, cx)).ok();
+                me.update(cx, |w, cx| w.open_from_list(path, false, cx))
+                    .ok();
             }
         });
         note_view::start(page, p, &agents, &recent, on)

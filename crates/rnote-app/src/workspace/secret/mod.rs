@@ -9,6 +9,7 @@ pub(super) const CHANGE: &str = "@secret/Change main password";
 pub(super) const NEW: &str = "@secret/New secret note";
 #[cfg(target_os = "macos")]
 mod mac;
+mod remember;
 mod save;
 use super::*;
 use crate::secret::{MainPassword, seal, serial};
@@ -108,43 +109,24 @@ impl Vault {
         &mut self,
         path: String,
         password: SecretString,
-        check: Option<String>,
+        main: Option<MainPassword>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(main) = &self.secrets.main {
-            if main.password.expose_secret() != password.expose_secret() {
-                self.secrets.own.insert(path, password);
-                cx.refresh_windows();
-            }
-            return;
+        if let Some(main) = main {
+            self.secrets.own.retain(|key, pass| {
+                key != &path && pass.expose_secret() != main.password.expose_secret()
+            });
+            self.typed_main(&main, cx);
+            self.secrets.main = Some(main);
+        } else if self
+            .secrets
+            .main
+            .as_ref()
+            .is_none_or(|m| m.password.expose_secret() != password.expose_secret())
+        {
+            self.secrets.own.insert(path, password);
         }
-        self.secrets.own.insert(path, password.clone());
         cx.refresh_windows();
-        let Some(check) = check else { return };
-        let lifetime = Rc::downgrade(&self.secrets.lifetime);
-        let root = PathBuf::from(&self.path);
-        cx.spawn(async move |this, cx| {
-            let main = cx
-                .background_executor()
-                .spawn(async move {
-                    let main = MainPassword::checked(check, password).ok()?;
-                    (crate::secret::read_check(&root).as_ref() == Some(&main.check)).then_some(main)
-                })
-                .await;
-            if let Some(main) = main
-                && lifetime.upgrade().is_some()
-            {
-                this.update(cx, |v, cx| {
-                    v.secrets
-                        .own
-                        .retain(|_, pass| pass.expose_secret() != main.password.expose_secret());
-                    v.secrets.main = Some(main);
-                    cx.refresh_windows();
-                })
-                .ok();
-            }
-        })
-        .detach();
     }
 }
 
@@ -174,7 +156,14 @@ struct Open {
 
 impl Workspace {
     fn lock(&mut self, cx: &mut Context<Self>) {
-        self.vault.update(cx, |v, _| v.secrets.lock());
+        self.vault.update(cx, |v, _| {
+            if self.has_secrets() || v.secrets.has_password() {
+                v.remember.block();
+            } else {
+                v.remember.cancel_read();
+            }
+            v.secrets.lock();
+        });
         self.close_secrets(cx);
     }
 
@@ -280,6 +269,16 @@ impl Workspace {
         if history_view::is_history_tab(&key.1) {
             return self.restore_secret(key, password, cx);
         }
+        if !automatic {
+            if password.expose_secret().is_empty() && self.vault.read(cx).can_open_alone() {
+                if let Some(prompt) = self.secrets.prompts.get_mut(&key) {
+                    prompt.state = PromptState::Locked;
+                }
+                self.try_remembered(&key.1, cx);
+                return;
+            }
+            self.vault.read(cx).remember.cancel_read();
+        }
         let Some(prompt) = self.secrets.prompts.get_mut(&key) else {
             return;
         };
@@ -309,19 +308,21 @@ impl Workspace {
             } else {
                 None
             };
-            let check = crate::secret::read_check(&root);
-            let offer = !automatic
+            let mut check = crate::secret::read_check(&root);
+            let verified = if !automatic
                 && text.is_ok()
-                && check.as_ref().is_some_and(|s| {
-                    matches!(
-                        serial(|| rnote_seal::open(s, &password)),
-                        Err(rnote_seal::Error::WrongPassphrase)
-                    )
-                });
-            (text, password, check, hint, offer)
+                && let Some(before) = check.take()
+            {
+                let result = MainPassword::checked(before.clone(), password.clone());
+                check = crate::secret::read_check(&root);
+                (check.as_ref() == Some(&before)).then_some(result)
+            } else {
+                None
+            };
+            (text, password, check, hint, verified)
         });
         cx.spawn_in(window, async move |this, cx| {
-            let (result, password, check, hint, offer) = job.await;
+            let (result, password, check, hint, verified) = job.await;
             this.update_in(cx, |w, window, cx| {
                 if w.expire_secrets(cx)
                     || w.secrets
@@ -443,13 +444,13 @@ impl Workspace {
                 );
                 w.vault.update(cx, |_, cx| cx.notify());
                 w.reopen_part(&key, window, cx);
-                if offer {
+                if matches!(verified, Some(Err(rnote_seal::Error::WrongPassphrase))) {
                     w.secrets.offer = Some(key.clone());
                 }
                 if !automatic {
-                    let check = check.filter(|_| !offer);
+                    let main = verified.and_then(Result::ok);
                     w.vault
-                        .update(cx, |v, cx| v.remember_password(key.1, password, check, cx));
+                        .update(cx, |v, cx| v.remember_password(key.1, password, main, cx));
                 }
             })
             .ok();
@@ -458,17 +459,24 @@ impl Workspace {
     }
 
     fn password_prompt(&mut self, key: &EdKey, window: &mut Window, cx: &mut Context<Self>) {
-        self.secrets.prompts.entry(key.clone()).or_insert_with(|| {
+        let remembered =
+            self.vault.read(cx).remember.can_read() && !history_view::is_history_tab(&key.1);
+        const USUAL: [&str; 2] = ["Password", "Press Return, or type the password"];
+        let placeholder = USUAL[usize::from(remembered)];
+        let prompt = self.secrets.prompts.entry(key.clone()).or_insert_with(|| {
             let input = cx.new(|cx| {
                 InputState::new(window, cx)
                     .masked(true)
-                    .placeholder("Password")
+                    .placeholder(placeholder)
             });
             let at = key.clone();
             let submit = cx.subscribe_in(
                 &input,
                 window,
                 move |w, input, ev: &InputEvent, window, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        w.vault.read(cx).remember.cancel_read();
+                    }
                     if matches!(ev, InputEvent::PressEnter { .. }) {
                         let pass = input.read(cx).value().to_string();
                         w.unlock(at.clone(), pass.into(), false, window, cx);
@@ -481,6 +489,16 @@ impl Workspace {
                 state: PromptState::Locked,
             }
         });
+        let input = prompt.input.read(cx).presentation();
+        let shown = input.placeholder().as_str();
+        if matches!(prompt.state, PromptState::Locked)
+            && shown != placeholder
+            && USUAL.contains(&shown)
+        {
+            prompt
+                .input
+                .update(cx, |i, cx| i.set_placeholder(placeholder, window, cx));
+        }
     }
 
     pub(super) fn secret_page(
@@ -726,6 +744,7 @@ impl Workspace {
         };
         let base = base.to_string();
         let armor = armor.to_string();
+        let typed = password.clone();
         let root = PathBuf::from(&self.vault.read(cx).path);
         let note = path.clone();
         let id = prompt.input.entity_id();
@@ -763,6 +782,7 @@ impl Workspace {
                         return None;
                     }
                 };
+                w.vault.update(cx, |v, cx| v.typed_password(typed, cx));
                 if w.saving_secret(&path, cx) {
                     let p = w.secrets.prompts.get_mut(&key)?;
                     p.state = PromptState::Saving;

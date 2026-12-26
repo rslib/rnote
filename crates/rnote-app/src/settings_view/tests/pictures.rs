@@ -11,7 +11,9 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::engine::Engine;
+use crate::secret::MainPassword;
 use crate::state::Saved;
+use crate::vault::remember::store::Fake;
 use crate::vault::{self, EngineHandle, Vault};
 
 const CONFIG: &str = r#"import { attachments, config, daily, encryption, hide } from "rnote";
@@ -166,6 +168,20 @@ impl Pictures {
         self.settle();
     }
 
+    fn ask_remember(&mut self) {
+        self.cx.update(|cx| cx.set_global(Fake::default()));
+        self.change(|view, _, cx| {
+            view.menu = None;
+            let open = view.open.as_ref().unwrap();
+            MainPassword::setup(&open.root, "first".into()).unwrap();
+            let vault = &open.vault;
+            vault.read(cx).remember.refresh(vault.downgrade(), cx);
+        });
+        self.change(|view, window, cx| view.toggle_remember(true, window, cx));
+        let asks = self.view.read_with(&self.cx, |v, _| v.password.is_some());
+        assert!(asks);
+    }
+
     fn search(&mut self, text: &'static str) {
         self.change(|view, window, cx| {
             view.search
@@ -188,6 +204,8 @@ fn take_all(theme: &'static str) {
         view.menu = Some(super::super::Menu { item: 1, at: 1 });
     });
     wide.take("choice-1100");
+    wide.ask_remember();
+    wide.take("remember-1100");
     wide.change(|view, window, cx| {
         view.go_to(Page::Notes, window, cx);
         view.say("Saved in .rnote/config.ts, line 6".into(), false, cx);

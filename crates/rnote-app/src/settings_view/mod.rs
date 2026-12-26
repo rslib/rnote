@@ -19,13 +19,17 @@ use crate::workspace::{ScriptFacts, Workspace, WorkspaceEvent};
 use appearance::Appearance;
 use code::Code;
 pub use code::{kept_texts, vault_of};
-use files::{Edit, EditKind, Files, own_config_dir};
+pub(crate) use files::own_config_dir;
+use files::{Edit, EditKind, Files};
 use rows::{Act, Item, Shown};
+#[cfg(test)]
+pub(crate) use tests::OwnDir;
 
 mod appearance;
 mod code;
 mod draw;
 mod files;
+mod remember;
 mod rows;
 #[cfg(test)]
 mod tests;
@@ -104,6 +108,7 @@ pub struct SettingsView {
     reading: bool,
     /// Something asked for a read while one ran, and if new facts came with it.
     read_again: Option<bool>,
+    password: Option<remember::Password>,
     fields: Vec<Field>,
     items: Vec<Item>,
     /// The focus of each item, for the ones with no text field.
@@ -168,6 +173,15 @@ impl SettingsView {
             events.push(cx.observe_in(&open.vault, window, |this, _, window, cx| {
                 this.take_facts(window, cx);
                 this.take_offers(window, cx);
+                if this.page == Page::Secret
+                    || !this.query.is_empty()
+                        && this
+                            .items
+                            .iter()
+                            .any(|item| matches!(item, Item::Row(r) if r.id == "remember"))
+                {
+                    this.show(window, cx);
+                }
             }));
         }
         let fields = SETTINGS.iter().filter_map(|setting| {
@@ -226,6 +240,7 @@ impl SettingsView {
             writes: 0,
             reading: false,
             read_again: None,
+            password: None,
             fields,
             items: Vec::new(),
             handles: Vec::new(),
@@ -487,6 +502,16 @@ impl SettingsView {
         {
             self.built += 1;
         }
+        if self.scope != ConfigScope::Vault
+            || self.page != Page::Secret
+            || !self.query.is_empty()
+            || self
+                .password
+                .as_ref()
+                .is_some_and(|p| p.lifetime.upgrade().is_none())
+        {
+            self.password = None;
+        }
         self.read_theme();
         self.sync_offer(cx);
         self.items = self.make_items(cx);
@@ -519,6 +544,8 @@ impl SettingsView {
             Act::Set(setting, value) => self.change(setting, value.clone(), window, cx),
             Act::Code(scope, line) => self.go_to_code(*scope, *line, window, cx),
             Act::ShowAll => self.set_scope(ConfigScope::Global, window, cx),
+            Act::Remember(on) => self.toggle_remember(*on, window, cx),
+            Act::Disabled => (),
             Act::ChangePassword => cx.emit(SettingsEvent::ChangePassword),
             Act::Review => cx.emit(SettingsEvent::Review),
             Act::StopScripts => self.answer(window, cx, |w, cx| w.revoke_vault_code(cx)),
@@ -553,6 +580,7 @@ impl SettingsView {
     fn typing(&self, window: &Window, cx: &App) -> bool {
         let inputs = self.fields.iter().map(|f| &f.input);
         inputs
+            .chain(self.password.iter().map(|p| &p.input))
             .chain([&self.search])
             .chain(self.look.inputs())
             .any(|input| input.focus_handle(cx).is_focused(window))
@@ -568,6 +596,9 @@ impl SettingsView {
             let plain = || self.handles[i].clone().tab_stop(true);
             return item.is_row().then(|| own.unwrap_or_else(plain));
         };
+        if matches!(row.control, rows::Control::Password) {
+            return self.password.as_ref().map(|p| p.input.focus_handle(cx));
+        }
         let field = row
             .field()
             .and_then(|path| self.fields.iter().find(|f| f.setting.path == path));
@@ -637,6 +668,10 @@ impl SettingsView {
         }
         if self.code.asks && self.shows_code() && plain && key == "escape" {
             self.keep_editing(window, cx);
+            return cx.stop_propagation();
+        }
+        if plain && key == "escape" && self.password.take().is_some() {
+            self.show(window, cx);
             return cx.stop_propagation();
         }
         if !plain && self.menu.take().is_some() {

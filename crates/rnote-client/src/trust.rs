@@ -22,8 +22,8 @@ const MAX_ALLOWED_CODE: usize = 5000;
 
 /// A small JSON file in the config folder that several windows and apps share.
 #[derive(Debug, Clone)]
-struct JsonStore {
-    path: PathBuf,
+pub struct JsonStore {
+    pub path: PathBuf,
 }
 
 impl JsonStore {
@@ -44,7 +44,7 @@ impl JsonStore {
         })
     }
 
-    fn load<T: DeserializeOwned + Default>(&self) -> Result<T, ExtError> {
+    pub fn load<T: DeserializeOwned + Default>(&self) -> Result<T, ExtError> {
         let (dir, name) = self.parent_and_name()?;
         let display = self.path.display().to_string();
         #[cfg(unix)]
@@ -74,7 +74,7 @@ impl JsonStore {
     }
 
     /// Reads the value again under the file's lock and saves it when `change` returns true.
-    fn update<T: DeserializeOwned + Serialize + Default>(
+    pub fn update<T: DeserializeOwned + Serialize + Default>(
         &self,
         change: impl FnOnce(&mut T) -> bool,
     ) -> Result<(), ExtError> {
@@ -96,6 +96,9 @@ impl JsonStore {
                 return Ok(());
             }
             let bytes = serde_json::to_vec(&value).map_err(|e| ExtError::Io(e.to_string()))?;
+            if bytes.len() > MAX_STORE_BYTES {
+                return Err(ExtError::Io("config file too large".into()));
+            }
             write_file_atomic_in_dir(&dir_fd, name, "trust", &bytes)
         }
         #[cfg(not(unix))]

@@ -41,6 +41,10 @@ Existing notes open without this setting.
 Later notes can use separate passwords.
 The app saves after about three seconds and on lock.
 
+## Remember on this Mac
+
+[Save your main password](remember.md).
+
 ## Lock an existing note
 
 Select the top right lock or press Cmd+K and choose **Encrypt note**.
@@ -97,15 +101,15 @@ Type the new password when prompted.
 
 ## Lock and open notes
 
-Select **Lock now**, or choose **Lock Secret Notes** from **View** or **Lock secret notes** from Cmd+K, even after closing all secret tabs.
-All windows share passwords and one idle timer until lock.
-Input in any window resets the timer.
-Select a locked note, type its password and press Enter.
-A wrong try reveals any hint.
+Select **Lock now**, **View > Lock Secret Notes** or **Lock secret notes** in Cmd+K, even with all secret tabs closed.
+All windows share passwords and one idle timer.
+Input resets it.
+Type the password and press Enter.
+A wrong try shows any hint.
 
-Sync `.rnote/secret-check.age` so other devices can check the main password.
-If missing, set it up again on a new note.
-Existing passwords stay unchanged.
+Sync `.rnote/secret-check.age` to verify the main password across devices.
+If missing, create it with a new note.
+Passwords stay unchanged.
 
 ## Let an agent read one note
 

@@ -20,6 +20,9 @@ fn open_look(calls: &str, global: &str, cx: &mut TestAppContext) -> (Dir, Entity
         fonts::tests::install(&all, &["Monaco", "Menlo"], cx);
     });
     let (d, view) = open(calls, global, cx);
+    wait(&d, cx, "the theme", |cx| {
+        d.ws.read_with(cx, |w, cx| w.script_facts(cx).theme.is_some())
+    });
     cx.simulate_window_resize(d.w.into(), size(px(1100.), px(860.)));
     draw(d.w, cx);
     (d, view)

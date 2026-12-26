@@ -1,6 +1,16 @@
 use super::*;
 use std::time::Instant;
 
+#[derive(Clone, Copy)]
+pub(super) enum Reason {
+    Hand,
+    Idle,
+    #[cfg(any(target_os = "macos", test))]
+    Sleep,
+    Changed,
+    Quit,
+}
+
 pub(super) struct Idle {
     last: Instant,
     pub(super) wall: std::time::SystemTime,
@@ -24,12 +34,25 @@ impl Workspace {
     }
 
     pub(crate) fn lock_windows(&mut self, cx: &mut Context<Self>) {
+        self.lock_for(Reason::Hand, cx);
+    }
+
+    pub(crate) fn lock_for_quit(&mut self, cx: &mut Context<Self>) {
+        self.lock_for(Reason::Quit, cx);
+    }
+
+    pub(super) fn lock_for(&mut self, reason: Reason, cx: &mut Context<Self>) {
         let others = self
             .vault
             .read(cx)
             .windows()
             .filter(|w| w.entity_id() != self.id)
             .collect::<Vec<_>>();
+        if matches!(reason, Reason::Hand) {
+            self.vault.update(cx, |v, cx| v.mark_locked(cx));
+        } else if others.iter().any(|w| w.read(cx).has_secrets()) {
+            self.vault.read(cx).remember.block();
+        }
         self.lock(cx);
         cx.refresh_windows();
         for w in others {
@@ -65,7 +88,7 @@ impl Workspace {
                     && before != check
                     && v.secrets.main.as_ref().map(|m| &m.check) == before.as_ref()
                 {
-                    w.lock_windows(cx);
+                    w.lock_for(Reason::Changed, cx);
                     w.vault.update(cx, |v, cx| {
                         v.set_notice(
                             "The main password was changed on another device. Type the new one."
@@ -102,7 +125,7 @@ impl Workspace {
     pub(in crate::workspace) fn expire_secrets(&mut self, cx: &mut Context<Self>) -> bool {
         let v = self.vault.read(cx);
         if v.secrets.idle.is_some() && v.remaining(cx).is_zero() {
-            self.lock_windows(cx);
+            self.lock_for(Reason::Idle, cx);
             return true;
         }
         false
@@ -117,11 +140,9 @@ impl Workspace {
 
 impl Vault {
     pub(crate) fn can_lock(&self, cx: &App) -> bool {
-        self.secrets.main.is_some()
-            || !self.secrets.own.is_empty()
-            || self
-                .windows()
-                .any(|w| w.read(cx).secrets.part.is_some() || !w.read(cx).secrets.open.is_empty())
+        self.remember.on()
+            || self.secrets.has_password()
+            || self.windows().any(|w| w.read(cx).has_secrets())
     }
 
     pub(super) fn touch_idle(&mut self, cx: &App) {
@@ -159,7 +180,7 @@ impl Vault {
             #[cfg(target_os = "macos")]
             _sleep: cx.on_system_sleep(move |cx| {
                 if let Some(w) = weak.upgrade().and_then(|v| v.read(cx).windows().next()) {
-                    w.update(cx, |w, cx| w.lock_windows(cx));
+                    w.update(cx, |w, cx| w.lock_for(Reason::Sleep, cx));
                 }
             }),
             _timer: cx.spawn(async move |this, cx| {

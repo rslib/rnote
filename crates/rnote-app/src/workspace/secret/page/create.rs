@@ -69,6 +69,7 @@ impl Workspace {
         let clue = f.hint.read(cx).value().to_string();
         let hint_root = root.clone();
         let (setup, own) = (f.setup && !f.own, f.own);
+        let typed_main = !setup && held.is_none();
         let existing = panel.is_some();
         let check = f.check.clone();
         let password = if setup || own {
@@ -159,6 +160,11 @@ impl Workspace {
                 }
                 if main.is_some() {
                     w.vault.update(cx, |v, cx| {
+                        if let Some(main) = &main
+                            && typed_main
+                        {
+                            v.typed_main(main, cx);
+                        }
                         v.secrets.main = main.clone();
                         cx.refresh_windows();
                     });

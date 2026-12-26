@@ -61,6 +61,9 @@ const GITIGNORE: &str = "# Files that rnote makes on each computer.
 /ext-state.json.lock
 /trusted-code.json
 /trusted-code.json.lock
+/remembered.json
+/remembered.json.lock
+/remembered.writer.*.lock
 /trusted-vaults.json
 /trusted-vaults.json.lock
 ";
@@ -968,7 +971,15 @@ mod tests {
         ensure_vault_ext_types(vault.path()).unwrap();
         let mine = vault.path().join("mine");
         fs::create_dir(&mine).unwrap();
-        for name in ["config.ts", "trusted-code.json", "trusted-vaults.json.lock"] {
+        for name in [
+            "config.ts",
+            "trusted-code.json",
+            "trusted-vaults.json.lock",
+            "remembered.json",
+            "remembered.json.lock",
+            "remembered.writer.abc.lock",
+            "remembered.mine.lock",
+        ] {
             fs::write(mine.join(name), "").unwrap();
         }
         ensure_user_ext_types(&mine).unwrap();
@@ -979,6 +990,7 @@ mod tests {
             "?? .rnote/ext-state.json.ts",
             "?? .rnote/extensions/tree/tsconfig.json",
             "?? mine/config.ts",
+            "?? mine/remembered.mine.lock",
         ];
         assert_eq!(new.lines().collect::<Vec<_>>(), want);
         let paths = |dir: &Path| {
