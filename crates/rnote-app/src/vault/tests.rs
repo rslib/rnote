@@ -123,6 +123,11 @@ fn property_edits_report_refusals_but_accept_equivalent_input() {
     ] {
         assert!(edit.try_apply(note, today).is_err(), "{edit:?}");
     }
+    let twice = PropOp::AddEntry(vec![], "title".into(), text_node("new"));
+    let err = twice
+        .try_apply("---\ntitle: old\n---\n", today)
+        .unwrap_err();
+    assert!(err.contains("already has"), "{err}");
     let note = "---\nversion: 1.10\nstatus: done\nclosed: 2026-12-16\n---\nbody\n";
     for edit in [
         PropOp::Set(

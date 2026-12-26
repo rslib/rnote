@@ -524,6 +524,13 @@ impl PropOp {
                     }
                     return rnote_core::set_front_matter_status(text, st, today);
                 }
+                if path.is_empty()
+                    && rnote_core::parse_front_matter_tree(text)
+                        .iter()
+                        .any(|(k, _)| k == key)
+                {
+                    return Err("This note already has this property. Edit it instead.");
+                }
                 return changed(rnote_core::add_map_entry(text, path, key, node.clone()));
             }
         };
