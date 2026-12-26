@@ -134,6 +134,23 @@ impl<'a> File<'a> {
                 });
             }
         }
+        for (range, replacement) in &mut edits {
+            let first = self.all.partition_point(|t| t.start < range.start);
+            let removed = &self.src[range.clone()];
+            let whole = removed.ends_with(['\n', '\r']);
+            for token in self.all[first..].iter().take_while(|t| t.start < range.end) {
+                if !matches!(token.kind, TokKind::LineComment | TokKind::BlockComment) {
+                    continue;
+                }
+                if whole {
+                    replacement.push_str(self.indent(range.start));
+                }
+                replacement.push_str(token.text(self.src));
+                if whole || token.kind == TokKind::LineComment {
+                    replacement.push_str(self.line_end(token.start));
+                }
+            }
+        }
         Ok(edits)
     }
 

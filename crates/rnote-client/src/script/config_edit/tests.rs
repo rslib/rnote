@@ -132,6 +132,12 @@ fn an_edit_changes_only_its_bytes() {
 fn an_edit_in_a_body_keeps_the_comments_and_the_other_values() {
     let cases: &[(&str, &str, Option<Value>, &str)] = &[
         (
+            "  yield* theme({\n    // Keep this for the projector\n    textSize: 20, // try 18 next\n  });\n",
+            "theme.textSize",
+            None,
+            "  // Keep this for the projector\n  // try 18 next\n",
+        ),
+        (
             "  yield* theme({\n    // big\n    textSize: 20, // for my eyes\n    light: { page: '#fff' as const, },\n  } as const);\n",
             "theme.light.page",
             Some(json!("#eee")),
