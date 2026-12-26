@@ -106,10 +106,18 @@ fn follow(path: &Path, links: &mut Vec<Link>) -> PathBuf {
     real_path(&at)
 }
 
+fn holds_home(dir: &Path, home: Option<&Path>) -> bool {
+    dir.parent().is_none() || home.is_some_and(|home| home.starts_with(dir))
+}
+
 /// macOS tells about each change below a folder, so a watch of the home folder never rests.
 fn is_too_wide(dir: &Path, home: Option<&Path>) -> bool {
-    let is_root = dir.parent().is_none();
-    cfg!(target_os = "macos") && (is_root || home.is_some_and(|home| home.starts_with(dir)))
+    cfg!(target_os = "macos") && holds_home(dir, home)
+}
+
+fn is_hidden(path: &Path) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str());
+    name.is_none_or(|name| name.starts_with('.'))
 }
 
 /// Tells a folder from another one that has its name now.
@@ -144,7 +152,7 @@ struct Folders {
     targets: BTreeSet<PathBuf>,
     target_dirs: BTreeMap<PathBuf, FolderId>,
     /// The targets that are folders of an extension.
-    tools: Vec<PathBuf>,
+    tools: Vec<(PathBuf, FolderId)>,
     links: Vec<Link>,
 }
 
@@ -157,11 +165,13 @@ impl Folders {
         if let Some(dir) = &global {
             files.extend([EXT_CONFIG_FILE, EXTENSIONS_DIR].map(|name| dir.join(name)));
             let entries = fs::read_dir(dir.join(EXTENSIONS_DIR)).into_iter().flatten();
-            files.extend(entries.flatten().map(|e| e.path()));
+            let entries = entries.flatten().map(|e| e.path());
+            files.extend(entries.filter(|path| !is_hidden(path)));
         }
         files.retain(|file| {
             let name = file.file_name().and_then(|name| name.to_str());
-            let is_loaded = name.is_some_and(is_ext_script_name) || file.is_dir();
+            // A folder can be gone for a while, as with another branch of git.
+            let is_loaded = name.is_some_and(is_ext_script_name) || !file.is_file();
             is_loaded && file.is_symlink()
         });
         files.sort_unstable();
@@ -173,7 +183,10 @@ impl Folders {
                 .iter()
                 .filter_map(|p| nearest_dir(p.parent()?))
                 .collect(),
-            tools: targets.iter().filter(|p| p.is_dir()).cloned().collect(),
+            tools: targets
+                .iter()
+                .filter_map(|p| Some((p.clone(), FolderId::new(fs::metadata(p).ok()?)?)))
+                .collect(),
             targets,
             own: global,
             links,
@@ -211,6 +224,7 @@ impl ExtWatcher {
         let (tx, rx) = mpsc::channel::<()>(1);
         let (links, targets) = (folders.links.clone(), folders.targets.clone());
         let tools = folders.tools.clone();
+        let own_extensions = (global_root.as_ref()).map(|dir| real_path(&dir.join(EXTENSIONS_DIR)));
         let lost = Arc::new(AtomicBool::new(false));
         let has_lost = lost.clone();
         let filter_rnote = rnote_root.clone();
@@ -230,11 +244,15 @@ impl ExtWatcher {
             if ev.paths.iter().any(|p| {
                 let is_near = links.iter().any(|(link, _)| link.starts_with(p))
                     || targets.iter().any(|target| target.starts_with(p));
-                if targets.contains(p) || (is_near && is_stale()) {
+                let is_tool = tools.iter().any(|(tool, _)| tool == p);
+                if (targets.contains(p) && !is_tool) || (is_near && is_stale()) {
+                    return true;
+                }
+                if own_extensions.as_deref() == p.parent() && !is_hidden(p) {
                     return true;
                 }
                 let is_script = |p: &Path| p.ends_with(MANIFEST_FILE) || is_importable(p);
-                if is_script(p) && tools.iter().any(|tool| p.starts_with(tool)) {
+                if is_script(p) && tools.iter().any(|(tool, _)| p.starts_with(tool)) {
                     return true;
                 }
                 is_relevant_ext_path(p, &filter_rnote, filter_global.as_deref(), &is_stale)
@@ -265,18 +283,23 @@ impl ExtWatcher {
             }
         }
         let home = std::env::var_os("HOME").map(|home| real_path(Path::new(&home)));
-        for tool in folders
-            .tools
-            .iter()
-            .filter(|dir| !is_too_wide(dir, home.as_deref()))
-        {
+        let tools = folders.tools.iter().map(|(dir, _)| dir);
+        for tool in tools.filter(|dir| !holds_home(dir, home.as_deref())) {
             if !whole.iter().any(|whole| tool.starts_with(whole)) {
                 let _ = watcher.watch(tool, RecursiveMode::Recursive);
                 whole.push(tool.clone());
             }
         }
         let target_dirs = folders.target_dirs.keys().map(PathBuf::as_path);
-        let target_dirs = target_dirs.filter(|dir| !is_too_wide(dir, None));
+        // The watch of a file is on its folder, but a linked folder has a watch of its own.
+        let has_file = |dir: &Path| {
+            let is_tool = |path: &Path| folders.tools.iter().any(|(tool, _)| tool == path);
+            (folders.targets.iter()).any(|path| path.parent() == Some(dir) && !is_tool(path))
+        };
+        let target_dirs = target_dirs.filter(|dir| {
+            let home = home.as_deref().filter(|_| !has_file(dir));
+            !is_too_wide(dir, home)
+        });
         let parents = folders.links.iter().filter_map(|(link, _)| link.parent());
         let parents = parents.filter(|dir| !is_too_wide(dir, home.as_deref()));
         let dirs: BTreeSet<_> = parents.chain(target_dirs).collect();
@@ -390,6 +413,7 @@ mod tests {
         ] {
             let expected = wide && cfg!(target_os = "macos");
             assert_eq!(is_too_wide(Path::new(dir), home), expected, "{dir}");
+            assert_eq!(holds_home(Path::new(dir), home), wide, "{dir}");
         }
     }
 
@@ -484,9 +508,33 @@ mod tests {
         symlink(at("dev/kit"), own.join("extensions/kit")).unwrap();
         fires(&|| fs::write(at("dev/kit/index.ts"), "1").unwrap(), false).await;
         fires(&|| fs::write(at("dev/kit/src/a.ts"), "1").unwrap(), false).await;
+        fires(&|| fs::rename(at("dev/kit"), at("dev/off")).unwrap(), true).await;
+        fires(&|| fs::rename(at("dev/off"), at("dev/kit")).unwrap(), true).await;
+        let replace = || {
+            fs::rename(at("dev/kit"), at("dev/old")).unwrap();
+            fs::create_dir(at("dev/kit")).unwrap();
+        };
+        fires(&replace, true).await;
         fs::rename(own.join("extensions"), at("dev/all")).unwrap();
         symlink(at("dev/all"), own.join("extensions")).unwrap();
         fires(&|| fs::write(at("dev/all/more.ts"), "1").unwrap(), false).await;
+        fs::create_dir_all(at("dev/other/src")).unwrap();
+        fires(
+            &|| symlink(at("dev/other"), at("dev/all/other")).unwrap(),
+            true,
+        )
+        .await;
+        fires(
+            &|| fs::rename(at("dev/other"), at("dev/all/moved")).unwrap(),
+            true,
+        )
+        .await;
+        fs::create_dir_all(at("dev/third")).unwrap();
+        fires(
+            &|| fs::rename(at("dev/third"), at("dev/all/third")).unwrap(),
+            false,
+        )
+        .await;
     }
 
     #[tokio::test]

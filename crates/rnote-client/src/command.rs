@@ -417,6 +417,8 @@ pub async fn run_password(
     let _ = tokio::time::timeout(DRAIN, async {
         let _ = guard.wait().await;
         if let Ok(child) = &mut child {
+            // It can have left the group.
+            let _ = child.start_kill();
             let _ = child.wait().await;
         }
     })
