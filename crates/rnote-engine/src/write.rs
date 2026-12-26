@@ -1744,9 +1744,17 @@ impl Vault {
     /// bytes may now belong to a newer note, such as one deleted and made again.
     fn check_later(&self, id: i64, recs: &[Record], group: Option<i64>) -> Result<()> {
         let last = recs.iter().filter_map(|r| r.seq).max().unwrap_or(0);
+        let highlights: Vec<_> = recs
+            .iter()
+            .filter(|r| r.kind == Kind::Move)
+            .flat_map(|r| std::iter::once(r.path.as_str()).chain(r.path2.as_deref()))
+            .filter(|path| rnote_pdf::is_pdf_path(path))
+            .map(rnote_pdf::sidecar_path)
+            .collect();
         let paths: Vec<&str> = recs
             .iter()
             .flat_map(|r| std::iter::once(r.path.as_str()).chain(r.path2.as_deref()))
+            .chain(highlights.iter().map(String::as_str))
             .collect();
         match self.history.touched_after(&paths, last, group)? {
             Some(r) => Err(conflict(

@@ -406,6 +406,35 @@ fn a_hold_taken_before_a_drop_ends_on_the_replay_after_it() {
 }
 
 #[test]
+fn a_lost_reply_holds_the_moved_path_until_the_last_replay() {
+    let mut h = Holds::default();
+    let held = h.hold("A.md");
+    h.refused(
+        &held,
+        &EngineError {
+            kind: None,
+            message: "lost".into(),
+        },
+    );
+    h.record(&change(1, "move", "A.md", Some("B.md")));
+    assert!(h.holds("B.md"));
+    h.hold("C.md");
+    assert!(h.replayed());
+    assert!(!h.holds("B.md"));
+    assert!(h.holds("C.md"));
+}
+
+#[test]
+fn a_pdf_hold_covers_its_highlights_until_the_pdf_moves() {
+    let mut h = Holds::default();
+    h.hold("sub/P.PDF");
+    assert!(h.holds("sub/.P.PDF.highlights.json"));
+    assert!(!h.holds(".P.PDF.highlights.json"));
+    h.record(&change(1, "move", "sub/P.PDF", Some("q.pdf")));
+    assert!(!h.holds("sub/.P.PDF.highlights.json"));
+}
+
+#[test]
 fn saves_at_a_renamed_path_wait_for_its_stream_record() {
     let mut h = Holds::default();
     h.hold("Work");
@@ -420,9 +449,9 @@ fn saves_at_a_renamed_path_wait_for_its_stream_record() {
     h.hold("C.md");
     h.record(&change(3, "delete", "C.md", None));
     assert!(h.holds("C.md"), "one record ends one hold");
-    h.release("C.md");
+    h.release("C.md", None);
     assert!(!h.holds("C.md"), "a refused change ends its hold");
-    h.release("C.md");
+    h.release("C.md", None);
     let mut aborted = change(4, "move", "D.md", Some("E.md"));
     aborted.state = "aborted".into();
     h.hold("D.md");
@@ -623,16 +652,223 @@ fn move_request(
     });
     let (stream, _) = connected.unwrap();
     stream.set_nonblocking(false).unwrap();
+    let id = request_id(&stream, op);
+    (stream, id)
+}
+
+fn request_id(stream: &UnixStream, op: &str) -> serde_json::Value {
     stream
         .set_read_timeout(Some(Duration::from_secs(1)))
         .unwrap();
     let mut line = String::new();
-    std::io::BufReader::new(&stream)
+    std::io::BufReader::new(stream)
         .read_line(&mut line)
         .unwrap();
     let req: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(req["op"], op);
-    (stream, req["id"].clone())
+    req["id"].clone()
+}
+
+fn tree_undo_request(
+    d: &Dir,
+    listener: &UnixListener,
+    cx: &mut gpui_kit::TestAppContext,
+) -> (UnixStream, serde_json::Value) {
+    d.vault.update(cx, |v, cx| {
+        v.renamed("A.md");
+        v.undo_rename(cx);
+    });
+    move_request(d, listener, "rollback", cx)
+}
+
+#[gpui_kit::test]
+fn tree_undo_cannot_run_the_previous_rename_while_a_new_one_waits(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (d, _listener, _main) = slow_vault(cx);
+    d.vault.update(cx, |v, cx| {
+        v.renamed("sub/A.md");
+        v.rename_note("A.md", "B.md", cx);
+        assert!(!v.can_undo_rename());
+        v.undo_rename(cx);
+        assert!(!v.holds_saves("sub/A.md"));
+    });
+}
+
+#[gpui_kit::test]
+fn tree_undo_keeps_the_rename_while_a_delete_holds_its_path(cx: &mut gpui_kit::TestAppContext) {
+    let (d, _listener, _main) = slow_vault(cx);
+    d.vault.update(cx, |v, cx| {
+        v.renamed("A.md");
+        v.delete_note("A.md", Some(text_hash("one")), cx);
+        v.undo_rename(cx);
+        assert_eq!(v.notice.as_deref(), Some(NOT_IN_SYNC));
+        assert!(v.can_undo_rename());
+        v.on_change(change(1, "delete", "A.md", None), true, cx);
+        assert!(!v.holds_saves("A.md"));
+    });
+}
+
+#[gpui_kit::test]
+fn tree_undo_retries_a_disk_error_unless_a_newer_rename_took_its_place(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for newer in [false, true] {
+        let (d, listener, _main) = slow_vault(cx);
+        let (mut stream, id) = tree_undo_request(&d, &listener, cx);
+        if newer {
+            d.vault.update(cx, |v, _| v.renamed("sub/A.md"));
+        }
+        writeln!(
+            stream,
+            "{}",
+            serde_json::json!({"id": id, "error":{"kind":"io","message":"io: disk full"}})
+        )
+        .unwrap();
+        wait(&d, cx, "disk error", |cx| {
+            d.vault.read_with(cx, |v, _| v.error.is_some())
+        });
+        d.vault.read_with(cx, |v, _| {
+            assert!(v.can_undo_rename());
+            assert_eq!(
+                v.undo.as_ref().unwrap().to,
+                if newer { "sub/A.md" } else { "A.md" }
+            );
+            assert_eq!(
+                v.error.as_deref(),
+                Some("Cannot undo the rename. disk full")
+            );
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn a_late_disk_error_cannot_enable_tree_undo_during_a_new_rename(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (d, listener, _main) = slow_vault(cx);
+    let (mut stream, id) = tree_undo_request(&d, &listener, cx);
+    d.vault
+        .update(cx, |v, cx| v.rename_note("sub/A.md", "sub/B.md", cx));
+    let _pending = move_request(&d, &listener, "rename", cx);
+    writeln!(
+        stream,
+        "{}",
+        serde_json::json!({"id": id, "error":{"kind":"io","message":"io: disk full"}})
+    )
+    .unwrap();
+    wait(&d, cx, "late error", |cx| {
+        d.vault.read_with(cx, |v, _| v.error.is_some())
+    });
+    assert!(!d.vault.read_with(cx, |v, _| v.can_undo_rename()));
+}
+
+#[gpui_kit::test]
+fn tree_undo_shows_the_files_a_failed_rollback_could_not_restore(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    for (kind, message, expected) in [
+        (
+            "conflict",
+            "conflict: Could not undo A.md. conflict: changed. Could not restore B.md, C.md",
+            "The note was renamed again, a file changed or the rename was already undone. Could not restore B.md, C.md",
+        ),
+        (
+            "not_found",
+            "not found: change 1",
+            "It is no longer in the history.",
+        ),
+        ("bad", "bad request: invalid path", "invalid path"),
+    ] {
+        let (d, listener, _main) = slow_vault(cx);
+        let (mut stream, id) = tree_undo_request(&d, &listener, cx);
+        writeln!(
+            stream,
+            "{}",
+            serde_json::json!({"id": id, "error":{"kind":kind,"message":message}})
+        )
+        .unwrap();
+        wait(&d, cx, "rollback error", |cx| {
+            d.vault.read_with(cx, |v, _| v.error.is_some())
+        });
+        d.vault.read_with(cx, |v, _| {
+            assert_eq!(
+                v.error.as_ref().unwrap(),
+                &format!("Cannot undo the rename. {expected}")
+            );
+            assert!(!v.can_undo_rename());
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn a_lost_rename_reply_keeps_the_save_held_until_history_recovers(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (d, listener, main) = slow_vault(cx);
+    d.vault
+        .update(cx, |v, cx| v.rename_note("A.md", "B.md", cx));
+    request_id(&main, "rename");
+    drop(main);
+    wait(&d, cx, "lost rename", |cx| {
+        d.vault.read_with(cx, |v, _| v.error.is_some())
+    });
+    assert!(d.vault.read_with(cx, |v, _| v.holds_saves("A.md")));
+    drop(move_request(&d, &listener, "history", cx));
+    let mut retry = None;
+    wait(&d, cx, "history retry", |cx| {
+        cx.executor().advance_clock(CATCH_UP_RETRY);
+        assert!(d.vault.read_with(cx, |v, _| v.holds_saves("A.md")));
+        retry = listener.accept().ok();
+        retry.is_some()
+    });
+    let (mut stream, _) = retry.unwrap();
+    stream.set_nonblocking(false).unwrap();
+    let id = request_id(&stream, "history");
+    writeln!(
+        stream,
+        "{}",
+        serde_json::json!({"id":id,"ok":[change(1,"move","A.md",Some("B.md"))]})
+    )
+    .unwrap();
+    wait(&d, cx, "replayed rename", |cx| {
+        d.vault.read_with(cx, |v, _| v.catching.is_none())
+    });
+    d.vault.read_with(cx, |v, _| {
+        assert!(v.files.contains("B.md"));
+        assert!(!v.holds_saves("A.md"));
+        assert!(!v.holds_saves("B.md"));
+    });
+}
+
+#[gpui_kit::test]
+fn tree_undo_keeps_a_lost_reply_held_through_a_second_lag(cx: &mut gpui_kit::TestAppContext) {
+    let (d, listener, mut main) = slow_vault(cx);
+    drop(tree_undo_request(&d, &listener, cx));
+    wait(&d, cx, "lost reply", |cx| {
+        d.vault.read_with(cx, |v, _| v.error.is_some())
+    });
+    d.vault.update(cx, |v, _| {
+        assert!(v.holds_saves("A.md"));
+        assert_eq!(
+            v.error.as_deref(),
+            Some("Could not check whether the rename was undone. Look at the file tree.")
+        );
+        v.catching.as_mut().unwrap().1 = true;
+    });
+    let id = request_id(&main, "history");
+    writeln!(main, "{}", serde_json::json!({"id":id,"ok":[]})).unwrap();
+    wait(&d, cx, "second replay", |cx| {
+        d.vault
+            .read_with(cx, |v, _| matches!(v.catching, Some((_, false))))
+    });
+    assert!(d.vault.read_with(cx, |v, _| v.holds_saves("A.md")));
+    let id = request_id(&main, "history");
+    writeln!(main, "{}", serde_json::json!({"id":id,"ok":[]})).unwrap();
+    wait(&d, cx, "empty replay", |cx| {
+        d.vault.read_with(cx, |v, _| v.catching.is_none())
+    });
+    assert!(!d.vault.read_with(cx, |v, _| v.holds_saves("A.md")));
 }
 
 #[gpui_kit::test]
@@ -761,6 +997,7 @@ fn a_lost_reply_of_a_rename_rollback_reads_the_history_before_the_next_move(
         d.vault.read_with(cx, |v, _| v.error.is_some())
     });
     assert!(d.vault.read_with(cx, |v, _| v.catching.is_some()));
+    assert!(d.vault.read_with(cx, |v, _| v.holds_saves("A.md")));
 }
 
 #[gpui_kit::test]
