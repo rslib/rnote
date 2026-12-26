@@ -2576,8 +2576,8 @@ impl BoardView {
             (Some(q), true) => q(),
             _ => QueryData {
                 rev: 0,
-                notes: Rc::default(),
-                truncated: Default::default(),
+                notes: Arc::default(),
+                reading: false,
             },
         }
     }
@@ -2721,7 +2721,7 @@ impl BoardView {
         let ctx = BlockContext {
             notes: &data.notes,
             rev: data.rev,
-            truncated: data.truncated,
+            reading: data.reading,
             note_path: self.ctx.path.clone(),
             config_ts: self.ctx.blocks.config_ts.clone(),
             config_blocks: self.ctx.blocks.config_blocks.clone(),

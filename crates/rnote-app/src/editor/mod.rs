@@ -250,15 +250,15 @@ struct EmbedContext {
 pub type QueryProvider = Rc<dyn Fn() -> QueryData>;
 
 /// The rows that a query reads. An edit makes a new list, and the lists share their notes.
-pub type QueryNotes = Rc<Vec<Arc<rnote_core::QueryNote>>>;
+pub type QueryNotes = Arc<Vec<Arc<rnote_core::QueryNote>>>;
 
 /// The notes that `query` blocks read.
 pub struct QueryData {
     /// Changes whenever `notes` do.
     pub rev: u64,
     pub notes: QueryNotes,
-    /// What `notes` leaves out.
-    pub truncated: custom_blocks::Unread,
+    /// True while the first read of a large vault runs, so `notes` lacks some.
+    pub reading: bool,
 }
 
 /// Gives the text of the note that a link target names, when it is loaded.
@@ -1344,15 +1344,15 @@ impl EditorView {
             (Some(q), true) => q(),
             _ => QueryData {
                 rev: 0,
-                notes: Rc::default(),
-                truncated: Default::default(),
+                notes: Arc::default(),
+                reading: false,
             },
         };
         let cols = self.block_cols();
         let ctx = BlockContext {
             notes: &data.notes,
             rev: data.rev,
-            truncated: data.truncated,
+            reading: data.reading,
             note_path: self.embed.note_path.clone(),
             config_ts: self.block_config.config_ts.clone(),
             config_blocks: self.block_config.config_blocks.clone(),

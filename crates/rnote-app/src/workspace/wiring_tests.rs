@@ -1444,30 +1444,51 @@ fn a_link_that_names_a_vault_path_with_a_hash_opens_that_note(cx: &mut TestAppCo
 }
 
 #[test]
-fn the_query_scan_stops_at_its_cap_and_counts_the_notes_it_left_unread() {
+fn a_scan_reads_again_only_the_notes_that_changed() {
+    use super::query::Scanned;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    let names = ["a.md", "b.md", "c.md", "d.md", "e.md"];
-    for n in names {
-        std::fs::write(root.join(n), "---\nstatus: open\n---\n").unwrap();
+    let write = |name: &str, status: &str| {
+        std::fs::write(root.join(name), format!("---\nstatus: {status}\n---\n")).unwrap();
+    };
+    for name in ["a.md", "b.md", "c.md", "e.md"] {
+        write(name, "open");
     }
-    let files: crate::paths::Paths = names.iter().chain(&["pic.png"]).collect();
-    let loaded: HashMap<String, SharedString> = [(
-        "e.md".to_string(),
-        SharedString::from("---\nstatus: done\n---\n"),
-    )]
-    .into();
-    let (notes, truncated) = super::query::scan_query_notes(&root, &files, &loaded, 2);
-    let got: Vec<&str> = notes.iter().map(|n| n.path.as_str()).collect();
-    assert_eq!(
-        got,
-        ["a.md", "b.md", "e.md"],
-        "two from disk and the loaded one"
+    let tail = "word ".repeat(20_000);
+    std::fs::write(root.join("long.md"), format!("{tail}\n#late\n")).unwrap();
+    let names = [
+        "c.md", "a.md", "b.md", "gone.md", "e.md", "long.md", "p.png",
+    ];
+    let files: crate::paths::Paths = names.iter().collect();
+    let text = SharedString::from("---\nstatus: done\n---\n");
+    let loaded: HashMap<String, SharedString> = [("e.md".to_string(), text)].into();
+    let status = |scan: &Scanned| {
+        let notes = scan.notes.iter().filter(|n| n.path != "long.md");
+        let notes = notes.map(|n| format!("{} {}", n.path, n.props[0].1));
+        notes.collect::<Vec<_>>().join(", ")
+    };
+    let first = Scanned::default().next(&root, &files, &loaded);
+    assert_eq!(status(&first), "a.md open, b.md open, c.md open, e.md done");
+    assert_eq!(first.notes[4].tags, ["late"], "the whole note is read");
+
+    write("b.md", "todo");
+    std::fs::remove_file(root.join("c.md")).unwrap();
+    let next = first.next(&root, &files, &HashMap::new());
+    assert_eq!(status(&next), "a.md open, b.md todo, e.md open");
+    assert!(
+        Arc::ptr_eq(&next.notes[0], &first.notes[0]),
+        "not read again"
     );
-    assert_eq!(truncated, Some(5));
-    assert_eq!(notes[2].props[0].1, "done", "loaded text wins over disk");
-    let (all, truncated) = super::query::scan_query_notes(&root, &files, &loaded, 10);
-    assert_eq!((all.len(), truncated), (5, None));
+    // The same length and time, as after a copy that keeps the time.
+    let old = std::fs::metadata(root.join("a.md"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    write("a.md", "late");
+    let file = std::fs::File::options().write(true).open(root.join("a.md"));
+    file.unwrap().set_modified(old).unwrap();
+    let last = next.next(&root, &files, &HashMap::new());
+    assert_eq!(status(&last), "a.md late, b.md todo, e.md open");
 }
 
 #[gpui_kit::test]

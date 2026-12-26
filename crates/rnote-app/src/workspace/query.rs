@@ -1,11 +1,12 @@
 //! The vault data that `query` blocks read: the notes and files of a background scan, with
 //! the text of the open editors over them.
 
-use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::path::PathBuf;
+use std::io::Read as _;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -14,15 +15,15 @@ use rnote_core::QueryNote;
 use tokio::sync::Notify;
 
 use super::editors::EdKey;
-use super::file_rows::{FILE_SCAN, FileRows};
-use super::{Workspace, is_note_path, read_vault_head};
-use crate::editor::custom_blocks::Unread;
+use super::file_rows::FileRows;
+use super::{Workspace, is_note_path};
 use crate::editor::{EditorView, QueryData, QueryNotes, QueryProvider};
 use crate::vault::{NoteBody, PropOp};
 
-/// The most notes a `query` block reads from disk, and the bytes it reads of each.
-const QUERY_SCAN_NOTES: usize = 5_000;
-const QUERY_HEAD: usize = 32 * 1024;
+/// The most bytes that a `query` block reads of a note.
+const NOTE_BYTES: u64 = 1024 * 1024;
+/// In a vault with more notes, the first scan takes long enough to tell the reader.
+const SLOW_SCAN: usize = 5_000;
 
 /// If a drawn block read the notes since the last change of `rev`. With none, no save and
 /// no edit starts a scan or a parse.
@@ -46,12 +47,11 @@ pub(super) struct QueryState {
     asked: Rc<Asked>,
     /// Draws the window again when a block asks.
     wake: Option<Task<()>>,
-    /// The notes of the last scan, sorted by path; before the first scan ends, the
-    /// loaded notes.
-    base: QueryNotes,
-    pending: Option<(QueryNotes, Option<usize>, FileRows)>,
-    /// The vault's note count when the scan stopped at its cap.
-    truncated: Option<usize>,
+    /// The notes of the last scan; before the first scan ends, the loaded notes.
+    base: Scanned,
+    pending: Option<(Scanned, FileRows)>,
+    /// True until the first scan of a large vault ends.
+    reading: bool,
     /// The notes of the open editors, with the editor and `edit_gen` each was read at. A
     /// note that was replaced has the same key in a new editor.
     live: HashMap<EdKey, (EntityId, u64, Arc<QueryNote>)>,
@@ -93,37 +93,76 @@ impl QueryState {
     }
 }
 
-/// Each note of `files`, sorted by path: from its loaded text, else from the head of its
-/// file for at most `cap` files. The second value is the count of notes when the cap left
-/// some unread.
-pub(super) fn scan_query_notes(
-    root: &std::path::Path,
-    files: &crate::paths::Paths,
-    loaded: &HashMap<String, SharedString>,
-    cap: usize,
-) -> (Vec<Arc<QueryNote>>, Option<usize>) {
-    let (mut from_disk, mut unread, mut total) = (0, 0, 0);
-    let mut out = Vec::new();
-    for path in files.iter().filter(|p| is_note_path(p)) {
-        total += 1;
-        let text = match loaded.get(path) {
-            Some(t) => Cow::Borrowed(&**t),
-            None if from_disk < cap => {
-                from_disk += 1;
-                match read_vault_head(root, path, QUERY_HEAD) {
-                    Some(t) => Cow::Owned(t),
-                    None => continue,
-                }
-            }
-            None => {
-                unread += 1;
-                continue;
-            }
-        };
-        out.push(Arc::new(QueryNote::read(path, &text)));
+/// What tells that a file is as it was: its inode, size and the times of its last changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Stamp(u64, u64, (i64, i64), (i64, i64));
+
+impl Stamp {
+    fn of(meta: &std::fs::Metadata) -> Stamp {
+        Stamp(
+            meta.ino(),
+            meta.size(),
+            (meta.mtime(), meta.mtime_nsec()),
+            (meta.ctime(), meta.ctime_nsec()),
+        )
     }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
-    (out, (unread > 0).then_some(total))
+}
+
+/// The notes of a scan, sorted by path.
+#[derive(Clone, Default)]
+pub(super) struct Scanned {
+    pub notes: QueryNotes,
+    /// The file that each note was read from; `None` for a loaded text.
+    stamps: Arc<Vec<Option<Stamp>>>,
+}
+
+impl Scanned {
+    fn find(&self, path: &str) -> Option<usize> {
+        let notes = &self.notes;
+        notes.binary_search_by(|n| n.path.as_str().cmp(path)).ok()
+    }
+
+    /// Each note of `files`: from its loaded text, else from its file. A file that did not
+    /// change since this scan is not read again.
+    pub fn next(
+        &self,
+        root: &Path,
+        files: &crate::paths::Paths,
+        loaded: &HashMap<String, SharedString>,
+    ) -> Scanned {
+        let mut out = Vec::new();
+        for path in files.iter().filter(|p| is_note_path(p)) {
+            let read = match loaded.get(path) {
+                Some(text) => Some((Arc::new(QueryNote::read(path, text)), None)),
+                None => self.kept(root, path).or_else(|| read_note(root, path)),
+            };
+            out.extend(read);
+        }
+        out.sort_by(|(a, _), (b, _)| a.path.cmp(&b.path));
+        let (notes, stamps) = out.into_iter().unzip();
+        Scanned {
+            notes: Arc::new(notes),
+            stamps: Arc::new(stamps),
+        }
+    }
+
+    /// The note of `path` when its file is as this scan read it.
+    fn kept(&self, root: &Path, path: &str) -> Option<(Arc<QueryNote>, Option<Stamp>)> {
+        let at = self.find(path)?;
+        let was = self.stamps[at]?;
+        let now = Stamp::of(&std::fs::symlink_metadata(root.join(path)).ok()?);
+        (was == now).then(|| (self.notes[at].clone(), Some(was)))
+    }
+}
+
+fn read_note(root: &Path, path: &str) -> Option<(Arc<QueryNote>, Option<Stamp>)> {
+    let file = rnote_client::safe_fs::open_in_vault(root, path).ok()?;
+    // Taken before the read, so a write during it is seen by the next scan.
+    let stamp = Stamp::of(&file.metadata().ok()?);
+    let mut text = Vec::new();
+    file.take(NOTE_BYTES).read_to_end(&mut text).ok()?;
+    let note = QueryNote::read(path, &String::from_utf8_lossy(&text));
+    Some((Arc::new(note), Some(stamp)))
 }
 
 impl Workspace {
@@ -153,11 +192,7 @@ impl Workspace {
             }));
         }
         let q = &self.query;
-        let (rev, notes) = (q.rev, q.merged.clone());
-        let truncated = Unread {
-            notes: q.truncated,
-            files: q.files.truncated,
-        };
+        let (rev, notes, reading) = (q.rev, q.merged.clone(), q.reading);
         Rc::new(move || {
             if !asked.yes.replace(true) {
                 asked.wake.notify_one();
@@ -165,7 +200,7 @@ impl Workspace {
             QueryData {
                 rev,
                 notes: notes.clone(),
-                truncated,
+                reading,
             }
         })
     }
@@ -210,24 +245,26 @@ impl Workspace {
                 .map(|(p, t)| Arc::new(QueryNote::read(p, t)))
                 .collect();
             first.sort_by(|a, b| a.path.cmp(&b.path));
-            self.query.base = Rc::new(first);
-            self.query.merged = self.query.base.clone();
+            self.query.base = Scanned {
+                stamps: Arc::new(vec![None; first.len()]),
+                notes: Arc::new(first),
+            };
+            self.query.merged = self.query.base.notes.clone();
+            self.query.reading = files.len() > SLOW_SCAN;
             self.query.new_rev();
         }
         let found: Vec<String> = self.query.found.keys().cloned().collect();
+        let last = self.query.base.clone();
         let read = cx.background_executor().spawn(async move {
-            let rows = FileRows::scan(&root, &files, FILE_SCAN);
-            (
-                scan_query_notes(&root, &files, &loaded, QUERY_SCAN_NOTES),
-                rows,
-            )
+            let rows = FileRows::scan(&root, &files);
+            (last.next(&root, &files, &loaded), rows)
         });
         self.query.scan = Some(cx.spawn(async move |this, cx| {
-            let ((notes, truncated), files) = read.await;
+            let (notes, files) = read.await;
             this.update(cx, |this, cx| {
                 this.query.scan = None;
                 this.query.found.retain(|file, _| !found.contains(file));
-                this.set_query_base(notes, truncated, files);
+                this.set_query_base(notes, files);
                 this.overlay_open_editors(cx);
                 this.redraw_query_blocks(cx);
             })
@@ -242,14 +279,9 @@ impl Workspace {
         cx.notify();
     }
 
-    fn set_query_base(
-        &mut self,
-        notes: Vec<Arc<QueryNote>>,
-        truncated: Option<usize>,
-        files: FileRows,
-    ) {
+    fn set_query_base(&mut self, notes: Scanned, files: FileRows) {
         let q = &mut self.query;
-        q.pending = Some((Rc::new(notes), truncated, files));
+        q.pending = Some((notes, files));
         q.stamp = None;
     }
 
@@ -294,18 +326,15 @@ impl Workspace {
         }
         let scanned = q.pending.is_some();
         if let Some(scan) = q.pending.take() {
-            (q.base, q.truncated, q.files) = scan;
+            (q.base, q.files) = scan;
+            q.reading = false;
         }
         let mut diffs = Vec::new();
         for (key, ..) in &open {
             let Some((_, _, note)) = q.live.get(key) else {
                 continue;
             };
-            let in_base = q
-                .base
-                .binary_search_by(|n| n.path.as_str().cmp(&note.path))
-                .ok()
-                .map(|i| &q.base[i]);
+            let in_base = q.base.find(&note.path).map(|i| &q.base.notes[i]);
             if in_base != Some(note) && !diffs.iter().any(|d: &Arc<QueryNote>| d.path == note.path)
             {
                 diffs.push(note.clone());
@@ -315,16 +344,17 @@ impl Workspace {
             return false;
         }
         let notes = if diffs.is_empty() {
-            q.base.clone()
+            q.base.notes.clone()
         } else {
             let mut all: Vec<_> = q
                 .base
+                .notes
                 .iter()
                 .filter(|n| !diffs.iter().any(|d| d.path == n.path))
                 .cloned()
                 .collect();
             all.extend(diffs.iter().cloned());
-            Rc::new(all)
+            Arc::new(all)
         };
         (q.merged, q.file_notes) = q.files.join(notes);
         q.diffs = diffs;
@@ -407,8 +437,10 @@ fn live_queries_only_publish_the_current_revision_without_copying_on_edit(
         let displayed = w.query.merged.clone();
         let rev = w.query.rev;
         w.set_query_base(
-            vec![Arc::new(QueryNote::read("A.md", "# Saved\n#saved"))],
-            None,
+            Scanned {
+                notes: Arc::new(vec![Arc::new(QueryNote::read("A.md", "# Saved\n#saved"))]),
+                stamps: Arc::new(vec![None]),
+            },
             FileRows::default(),
         );
         w.overlay_open_editors(cx);

@@ -18,8 +18,8 @@ use gpui_kit::{
 };
 use rnote_core::{
     CustomBlockOutput, DiagramEdge, DiagramNode, EdgeStyle, MermaidLayout, NewRow, NodeShape,
-    PREVIEW_COLUMN, QueryFilter, QueryNote, QueryRow, ShapeKind, evaluate_query,
-    is_property_column, layout_mermaid, new_row, parse_query_spec, query_matches,
+    PREVIEW_COLUMN, QueryNote, QueryRow, ShapeKind, evaluate_query, is_property_column,
+    layout_mermaid, new_row, parse_query_spec, query_matches,
 };
 use rnote_pdf::{HighlightColor, HighlightKind};
 use tokio::sync::mpsc::UnboundedSender;
@@ -144,13 +144,6 @@ pub struct BlockConfig {
     pub canvases: Option<Canvases>,
 }
 
-/// How many notes and other files the vault has, when only a part of them was read.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Unread {
-    pub notes: Option<usize>,
-    pub files: Option<usize>,
-}
-
 /// What a renderer reads besides the block's source: the vault's notes, the note that holds
 /// the block and the vault's extension blocks.
 #[derive(Default)]
@@ -158,8 +151,8 @@ pub struct BlockContext<'a> {
     pub notes: &'a [Arc<QueryNote>],
     /// Changes whenever `notes` do.
     pub rev: u64,
-    /// What the notes above leave out.
-    pub truncated: Unread,
+    /// True while the notes above lack some, because the first read of the vault runs.
+    pub reading: bool,
     /// The vault path of the note or board that holds the block; empty when unknown.
     pub note_path: String,
     /// The fields of [`BlockConfig`].
@@ -206,8 +199,8 @@ pub enum RenderedBlock {
         page: Page,
         /// The column the rows go by, and `true` for ascending.
         sort: (String, bool),
-        /// The vault's note count when it is too big to have been read whole.
-        truncated_vault: Unread,
+        /// [`BlockContext::reading`]
+        reading: bool,
         /// What the "New note" line makes; `None` draws no such line.
         new_row: Option<Rc<NewRow>>,
     },
@@ -286,16 +279,8 @@ impl BlockRenderer for QueryRenderer {
                 }
             };
         }
-        let lists_files = |_: &usize| {
-            let mut filters = spec.filters.iter();
-            filters.any(|f| matches!(f, QueryFilter::Kind(..)))
-        };
-        let truncated_vault = Unread {
-            files: ctx.truncated.files.filter(lists_files),
-            ..ctx.truncated
-        };
         if let Some(by) = &spec.board {
-            return match LaneBoard::new(&spec, by, ctx, truncated_vault) {
+            return match LaneBoard::new(&spec, by, ctx) {
                 Ok(board) => RenderedBlock::Lanes(Rc::new(board)),
                 Err(why) => RenderedBlock::Error(why),
             };
@@ -314,7 +299,7 @@ impl BlockRenderer for QueryRenderer {
         RenderedBlock::Table {
             rows,
             page,
-            truncated_vault,
+            reading: ctx.reading,
             new_row,
             columns: spec.columns,
             sort: spec.sort_by.unwrap_or_else(|| ("title".into(), true)),
@@ -707,13 +692,13 @@ pub fn rendered_height(block: &RenderedBlock, cols: usize) -> f32 {
             columns,
             rows,
             page,
-            truncated_vault,
+            reading,
             new_row,
             ..
         } => {
             let above = new_row_span(columns, rows.len()).start;
             let new = if new_row.is_some() { ROW_H } else { 0.0 };
-            let foot = if table_foot(page, *truncated_vault).is_some() {
+            let foot = if table_foot(page, *reading).is_some() {
                 FOOT_H
             } else {
                 0.0
@@ -885,11 +870,11 @@ pub fn element(
             columns,
             rows,
             page,
-            truncated_vault,
+            reading,
             sort,
             new_row,
         } => {
-            let foot = table_foot(page, *truncated_vault);
+            let foot = table_foot(page, *reading);
             if let Some(ui) = table {
                 let foot = foot.map(|text| foot_line(st, text, page, &ui.act));
                 let adds = new_row.is_some();
@@ -1449,9 +1434,9 @@ pub(super) fn cell_input(
         .into_any_element()
 }
 
-/// The text under a table, or `None` when it shows all the rows of a vault that was read whole.
-fn table_foot(page: &Page, truncated_vault: Unread) -> Option<String> {
-    foot_text(page.is_long().then(|| page.count()), truncated_vault)
+/// The text under a table, or `None` when it shows all the rows.
+fn table_foot(page: &Page, reading: bool) -> Option<String> {
+    foot_text(page.is_long().then(|| page.count()), reading)
 }
 
 /// Where a layout sits in its frame: the scale, and the offset of the layout's origin.
@@ -1806,16 +1791,11 @@ mod tests {
         let r = BlockRegistry::builtin();
         let mut c = BlockCache::default();
         let src = "columns: title, status\nprop:status=open";
-        let RenderedBlock::Table {
-            columns,
-            rows,
-            truncated_vault,
-            ..
-        } = c.get(&r, "query", src, &ctx(&notes, 1)).unwrap()
+        let RenderedBlock::Table { columns, rows, .. } =
+            c.get(&r, "query", src, &ctx(&notes, 1)).unwrap()
         else {
             panic!("a table");
         };
-        assert_eq!(truncated_vault, Unread::default());
         assert_eq!(columns, ["title", "status"]);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].path, "A.md");
@@ -1840,7 +1820,7 @@ mod tests {
     }
 
     #[test]
-    fn a_query_table_has_pages_and_says_when_the_vault_was_cut() {
+    fn a_query_table_has_pages_and_says_when_the_vault_is_still_read() {
         let notes = [
             note("A.md", "open"),
             note("B.md", "open"),
@@ -1850,27 +1830,23 @@ mod tests {
         let mut c = BlockCache::default();
         let src = "prop:status=open\nlimit: 2";
         let cut = BlockContext {
-            truncated: Unread {
-                notes: Some(9000),
-                files: Some(7000),
-            },
+            reading: true,
             ..ctx(&notes, 1)
         };
         let mut table = |ctx: &BlockContext| match c.get(&r, "query", src, ctx).unwrap() {
             RenderedBlock::Table {
                 rows,
                 page,
-                truncated_vault,
+                reading,
                 ..
-            } => (rows, page, truncated_vault),
+            } => (rows, page, reading),
             other => panic!("a table, got {other:?}"),
         };
-        let (rows, page, truncated_vault) = table(&cut);
+        let (rows, page, reading) = table(&cut);
         assert_eq!(rows.len(), 2);
-        assert_eq!(truncated_vault.files, None, "the query lists no files");
         assert_eq!(
-            table_foot(&page, truncated_vault).as_deref(),
-            Some("1 to 2 of 3 \u{b7} Only part of the vault's 9,000 notes was read")
+            table_foot(&page, reading).as_deref(),
+            Some("1 to 2 of 3 \u{b7} Reading the vault...")
         );
         let mut last = |shown: Shown| {
             let (rows, page, _) = table(&BlockContext {
@@ -1998,7 +1974,7 @@ mod tests {
             columns: vec!["title".into()],
             rows: Rc::from([]),
             page: Page::new(&Shown::default(), None, 50, 0),
-            truncated_vault: Unread::default(),
+            reading: false,
             sort: ("title".into(), true),
             new_row: None,
         };
@@ -2015,7 +1991,7 @@ mod tests {
             columns: vec!["title".into()],
             rows: (0..10).map(row).collect(),
             page: Page::new(&Shown::default(), None, 50, 30),
-            truncated_vault: Unread::default(),
+            reading: false,
             sort: ("title".into(), true),
             new_row: None,
         };

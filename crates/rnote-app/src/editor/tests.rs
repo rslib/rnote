@@ -4713,11 +4713,11 @@ fn provide_notes(
     rev: u64,
     cx: &mut VisualTestContext,
 ) {
-    let notes: QueryNotes = Rc::new(notes.into_iter().map(Arc::new).collect());
+    let notes: QueryNotes = Arc::new(notes.into_iter().map(Arc::new).collect());
     let provider: QueryProvider = Rc::new(move || QueryData {
         rev,
         notes: notes.clone(),
-        truncated: Default::default(),
+        reading: false,
     });
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {

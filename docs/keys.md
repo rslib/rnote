@@ -261,7 +261,8 @@ It also refuses a value that one line cannot hold, such as a map or a list item 
 A note that is open gets the edit in its editor, so Cmd+Z works there.
 
 A table in a board is read-only and shows only the first 10 rows, and a click on its row opens the note.
-A table reads at most 5,000 notes and 5,000 other files from disk, and its last line says when the vault has more.
+A table reads all notes and files of the vault, and the first read of a large vault can take a few seconds.
+Of a note it reads the first 1 MiB.
 
 #### New notes from a table
 

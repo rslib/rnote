@@ -6,7 +6,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{CursorStyle, Div, MouseButton, div, px};
 
 use super::custom_blocks::{
-    BlockStyle, CELL_PAD, FOOT_H, TABLE_ROWS, TableAct, TableAction, Unread, small,
+    BlockStyle, CELL_PAD, FOOT_H, TABLE_ROWS, TableAct, TableAction, small,
 };
 use crate::theme::{fill, tint};
 
@@ -99,17 +99,10 @@ pub fn grouped(n: usize) -> String {
     out
 }
 
-/// The text under a query: `count` and what was not read of the vault.
-pub fn foot_text(count: Option<String>, truncated_vault: Unread) -> Option<String> {
-    let mut parts: Vec<String> = count.into_iter().collect();
-    if let Some(n) = truncated_vault.notes {
-        let n = grouped(n);
-        parts.push(format!("Only part of the vault's {n} notes was read"));
-    }
-    if let Some(n) = truncated_vault.files {
-        let n = grouped(n);
-        parts.push(format!("Only part of its {n} other files was read"));
-    }
+/// The text under a query, with a sign while the vault is `reading`.
+pub fn foot_text(count: Option<String>, reading: bool) -> Option<String> {
+    let sign = reading.then(|| "Reading the vault...".to_string());
+    let parts: Vec<String> = count.into_iter().chain(sign).collect();
     (!parts.is_empty()).then(|| parts.join(" \u{b7} "))
 }
 

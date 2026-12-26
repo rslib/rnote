@@ -14,7 +14,7 @@ use rnote_core::{
 
 use super::custom_blocks::{
     BlockContext, BlockStyle, CELL_PAD, FOOT_H, HEAD_H, OpenRow, ROW_H, TableAction, TableUi,
-    Unread, cell_input, foot_row, one_line, small,
+    cell_input, foot_row, one_line, small,
 };
 use super::paging::{Page, foot_line, foot_text, grouped};
 use crate::theme::{Skin, fill, tint};
@@ -37,7 +37,7 @@ pub struct LaneBoard {
     page: Page,
     /// The cards of all lanes and pages.
     total: usize,
-    truncated_vault: Unread,
+    reading: bool,
 }
 
 #[derive(Debug)]
@@ -89,12 +89,7 @@ impl Render for DraggedCard {
 
 impl LaneBoard {
     /// The board of `spec`, or why there is none.
-    pub fn new(
-        spec: &QuerySpec,
-        by: &LaneSpec,
-        ctx: &BlockContext,
-        truncated_vault: Unread,
-    ) -> Result<Self, String> {
+    pub fn new(spec: &QuerySpec, by: &LaneSpec, ctx: &BlockContext) -> Result<Self, String> {
         // `type`, `size` and `modified` are properties of a note but not of a file.
         if !is_property_column(&by.key, false) {
             return Err(format!(
@@ -188,7 +183,7 @@ impl LaneBoard {
             card_h: 2.0 * CARD_PAD + CARD_LINE * if has_detail { 2.0 } else { 1.0 },
             page,
             total: found.len(),
-            truncated_vault,
+            reading: ctx.reading,
         })
     }
 
@@ -228,7 +223,7 @@ impl LaneBoard {
             let (shown, total) = (self.page.range(), grouped(self.total));
             format!("{shown} of each lane, {total} cards")
         });
-        foot_text(count, self.truncated_vault)
+        foot_text(count, self.reading)
     }
 
     pub fn page(&self) -> &Page {
