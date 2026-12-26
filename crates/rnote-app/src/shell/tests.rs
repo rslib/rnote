@@ -1092,12 +1092,15 @@ fn a_window_that_did_not_open_is_named_in_the_first_one(cx: &mut TestAppContext)
     );
 }
 
-fn conflicting_pdf(cx: &mut TestAppContext) -> crate::workspace::wiring_tests::Dir {
+fn conflicting_pdf(hold: bool, cx: &mut TestAppContext) -> crate::workspace::wiring_tests::Dir {
     use crate::workspace::wiring_tests::{dir_vault, fake_engine, highlight};
     let side = rnote_pdf::sidecar_path("doc.pdf");
     let before = rnote_pdf::serialize_highlights(&[highlight("hl-1", 1, "first")]);
     let d = dir_vault(&[(&side, &before)], cx);
     std::fs::write(d.root.join(side), r#"{"highlights":[]}"#).unwrap();
+    if hold {
+        std::fs::write(d.root.join("hold-conflict"), "").unwrap();
+    }
     fake_engine(&d, None, cx);
     d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
     draw(d.w, cx);
@@ -1109,16 +1112,40 @@ fn conflicting_pdf(cx: &mut TestAppContext) -> crate::workspace::wiring_tests::D
 
 #[gpui_kit::test]
 fn a_pdf_conflict_stops_only_the_current_close_or_quit(cx: &mut TestAppContext) {
-    for quitting in [false, true] {
-        let d = conflicting_pdf(cx);
+    for (quitting, switch) in [(false, false), (true, false), (false, true), (true, true)] {
+        let d = conflicting_pdf(switch, cx);
         if quitting {
             cx.update(quit);
         } else {
             assert!(!VisualTestContext::from_window(d.w.into(), cx).simulate_close());
         }
+        if switch {
+            cx.run_until_parked();
+            std::fs::remove_file(d.root.join("hold-conflict")).unwrap();
+        }
         crate::workspace::wiring_tests::wait(&d, cx, "the refused save", |cx| {
             !d.ws.read_with(cx, |w, cx| w.saving(cx))
         });
+        if switch {
+            let other = crate::test_dir().to_string_lossy().into_owned();
+            let vault = cx.new(|cx| crate::vault::Vault::bare(other.clone(), cx));
+            cx.update(|cx| crate::vault::share(&vault, cx));
+            d.w.update(cx, |s, window, cx| {
+                assert!(s.was_refused(cx));
+                s.open_vault(other, None, window, cx);
+                assert!(s.was_refused(cx));
+                assert!(
+                    s.workspace()
+                        .unwrap()
+                        .read(cx)
+                        .notice(cx)
+                        .unwrap()
+                        .0
+                        .contains("not saved")
+                );
+            })
+            .unwrap();
+        }
         cx.executor().advance_clock(SAVE_POLL);
         cx.run_until_parked();
         d.w.read_with(cx, |s, cx| {
@@ -1133,7 +1160,7 @@ fn a_pdf_conflict_stops_only_the_current_close_or_quit(cx: &mut TestAppContext) 
 
 #[gpui_kit::test]
 fn a_pdf_conflict_after_a_switch_reaches_the_open_window(cx: &mut TestAppContext) {
-    let d = conflicting_pdf(cx);
+    let d = conflicting_pdf(false, cx);
     let other = crate::test_dir().to_string_lossy().into_owned();
     let vault = cx.new(|cx| crate::vault::Vault::bare(other.clone(), cx));
     cx.update(|cx| crate::vault::share(&vault, cx));

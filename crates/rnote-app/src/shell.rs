@@ -1079,6 +1079,7 @@ impl Shell {
     ) {
         self.close_settings(window, cx);
         let mut hidden = false;
+        let mut refusal = None;
         if let Some(old) = self.open.take() {
             hidden = old.workspace.read(cx).sidebar_hidden();
             old.workspace.update(cx, |w, cx| {
@@ -1088,8 +1089,9 @@ impl Shell {
                 w.flush_all(cx);
                 w.leave(cx);
             });
-            if old.workspace.read(cx).has_drafts(cx) {
-                let mut told = None;
+            refusal = old.workspace.read(cx).pdf_refusal.clone();
+            if old.workspace.read(cx).has_drafts(cx) || refusal.is_some() {
+                let mut told = refusal.clone();
                 let sub = cx.observe(&old.workspace, move |s, w, cx| {
                     if !w.read(cx).has_drafts(cx) {
                         cx.notify();
@@ -1170,6 +1172,9 @@ impl Shell {
             right_panel,
             _subs: vec![title, note, reveal, panel_events],
         });
+        if let Some(msg) = refusal {
+            self.tell(msg, cx);
+        }
         if window.is_window_active() || theme::no_front(cx) {
             let vault = self.vault_root(cx);
             theme::bring_to_front(cx, vault);

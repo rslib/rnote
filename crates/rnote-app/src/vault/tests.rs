@@ -743,6 +743,44 @@ fn a_kept_delete_releases_saves_and_rereads_the_live_note(cx: &mut gpui_kit::Tes
 }
 
 #[gpui_kit::test]
+fn reopening_a_pdf_retries_a_failed_read_once_per_open(cx: &mut gpui_kit::TestAppContext) {
+    use crate::workspace::windows::draw;
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine, highlight, wait};
+
+    let side = rnote_pdf::sidecar_path("doc.pdf");
+    let d = dir_vault(&[], cx);
+    let text = rnote_pdf::serialize_highlights(&[highlight("hl-1", 1, "confirmed")]);
+    std::fs::write(d.root.join(&side), &text).unwrap();
+    std::fs::write(d.root.join("offline"), "").unwrap();
+    fake_engine(&d, None, cx);
+    d.vault.update(cx, |v, _| sync(v));
+    let first = d.vault.read_with(cx, |v, _| v.reads.last);
+    for attempt in 1..=2 {
+        d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+        draw(d.w, cx);
+        assert_eq!(d.vault.read_with(cx, |v, _| v.reads.last), first + attempt);
+        wait(&d, cx, "the sidecar read", |cx| {
+            d.vault
+                .read_with(cx, |v, _| !v.reads.open.contains_key(&side))
+        });
+        for _ in 0..4 {
+            d.ws.update(cx, |_, cx| cx.notify());
+            draw(d.w, cx);
+        }
+        assert_eq!(d.vault.read_with(cx, |v, _| v.reads.last), first + attempt);
+        d.ws.update(cx, |w, cx| w.close_tab(cx));
+        draw(d.w, cx);
+        if attempt == 1 {
+            std::fs::remove_file(d.root.join("offline")).unwrap();
+        }
+    }
+    assert!(d.vault.read_with(
+        cx,
+        |v, _| matches!(&v.notes[&side], NoteBody::Text(t, _) if t.as_ref() == text)
+    ));
+}
+
+#[gpui_kit::test]
 fn a_failed_write_and_read_keep_the_last_pdf_list(cx: &mut gpui_kit::TestAppContext) {
     use crate::workspace::windows::draw;
     use crate::workspace::wiring_tests::{dir_vault, fake_engine, highlight, wait};

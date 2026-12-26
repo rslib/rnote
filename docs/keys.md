@@ -1070,8 +1070,9 @@ The highlights live in a hidden JSON file beside the PDF, `.paper.pdf.highlights
 The app does not save over a highlight file that it cannot read in full.
 If a save fails, each pane shows the highlights from disk again.
 If the file cannot be read, the panes keep the last confirmed highlights.
+If the first read failed, open the PDF again to retry.
 Pending edits follow the PDF when you rename it or move its folder.
-Deleting the PDF cancels the pending edits and the app tells you which file did not save.
+If you delete the PDF, replace it or change its file type, the app tells you which edits it could not save.
 `[[paper.pdf#hl-3f9a1c]]` opens the PDF at highlight `hl-3f9a1c` and marks it; Copy link gives you this link.
 
 The Highlights tab of the right panel lists the highlights of the PDF in page order.
@@ -1086,6 +1087,8 @@ The Highlights tab of the right panel lists the highlights of the PDF in page or
 
 Put `![[paper.pdf#hl-3f9a1c]]` on its own line in a note to show the highlight there.
 A text highlight shows its quote and comment, and an area highlight shows its part of the page.
+Each window can show embedded highlights from up to 32 PDFs at a time.
+To make room for another PDF, close a note that shows one of the others.
 A click on `paper.pdf · p. 3` below it opens the PDF at the highlight.
 
 ## What's next

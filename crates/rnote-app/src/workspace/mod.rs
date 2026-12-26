@@ -98,7 +98,7 @@ pub(crate) use scripts::in_process;
 use serde_json::{Value, json};
 use surfaces::Surfaces;
 use templates::PromptBar;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 pub use vault_files::ensure_config;
 use vault_files::{LinkJump, Stamp};
 
@@ -260,6 +260,7 @@ pub struct Workspace {
     /// text asked for meanwhile.
     pdf_saves: HashMap<String, pdfs::PdfSave>,
     closing_sidecars: Vec<String>,
+    pdf_write: u64,
     pub(crate) pdf_refusal: Option<String>,
     /// The graph view of each pane whose `@graph` tab has been shown.
     graphs: HashMap<PaneId, GraphEntry>,
@@ -349,6 +350,7 @@ struct ExtState {
     /// Follows the connection.
     link: Option<Task<()>>,
     script: Option<Script>,
+    pdf_hook: Option<oneshot::Receiver<()>>,
     /// The number of the newest load that this window took.
     load: Option<u64>,
     /// Why no script runs.
@@ -550,6 +552,7 @@ impl Workspace {
             pdf_embeds: Default::default(),
             pdf_saves: HashMap::new(),
             closing_sidecars: Vec::new(),
+            pdf_write: 0,
             pdf_refusal: None,
             graphs: HashMap::new(),
             jump: None,
@@ -2036,7 +2039,23 @@ impl Workspace {
         let Some(script) = self.ext.script.as_ref().filter(|_| listens) else {
             return;
         };
-        let run = script.hook(event, payload);
+        // The script server runs concurrent calls in any order.
+        let run = if event == "pdf.highlighted" {
+            let (done, wait) = oneshot::channel();
+            let previous = self.ext.pdf_hook.replace(wait);
+            let script = script.clone();
+            cx.spawn(async move |_, _| {
+                if let Some(previous) = previous {
+                    let _ = previous.await;
+                }
+                let result = script.hook(event, payload).await;
+                let _ = done.send(());
+                result
+            })
+        } else {
+            let call = script.hook(event, payload);
+            cx.spawn(async move |_, _| call.await)
+        };
         cx.spawn(async move |this, cx| {
             if let Err(e) = run.await {
                 this.update(cx, |w, cx| w.set_notice(format!("{event}: {e}"), cx))

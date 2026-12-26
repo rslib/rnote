@@ -382,7 +382,7 @@ pub struct EditorView {
     embed_boards: HashMap<String, Option<Rc<Board>>>,
     /// What draws the figures of highlight embeds and finds the highlight of one.
     pdf: Option<(PdfService, PeekHighlight)>,
-    pdf_rev: (u64, u64, u64),
+    pdf_rev: (u64, u64),
     /// The highlight of a `![[file.pdf#hl-x]]` embed by its target.
     embed_highlights: HashMap<String, Option<Rc<HighlightEmbed>>>,
     figures: Figures,
@@ -527,7 +527,7 @@ impl EditorView {
             embed_notes: HashMap::new(),
             embed_boards: HashMap::new(),
             pdf: None,
-            pdf_rev: (0, 0, 0),
+            pdf_rev: (0, 0),
             embed_highlights: HashMap::new(),
             figures: Figures::default(),
             previews: Previews::default(),
@@ -789,7 +789,6 @@ impl EditorView {
     /// Sets what `![[file.pdf#hl-x]]` lines draw from: the finder of the highlight a
     /// target names and the service that renders an area. The next frame draws them.
     pub fn set_pdf_embeds(&mut self, pdf: Option<(PdfService, PeekHighlight)>, rev: (u64, u64)) {
-        let rev = (rev.0, rev.1, self.edit_gen);
         if self.pdf_rev != rev || self.pdf.is_some() != pdf.is_some() {
             self.pdf = pdf;
             self.pdf_rev = rev;
