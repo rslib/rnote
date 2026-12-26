@@ -375,11 +375,18 @@ fn after_refusal(n: Read) -> Save {
 
 /// Why a delete failed, for the error line.
 fn delete_error(path: &str, e: &EngineError) -> String {
+    let name = tree::file_name(path);
+    let message = e.message.strip_prefix("io: ").unwrap_or(&e.message);
     match e.kind {
-        Some(ErrorKind::Conflict) => {
-            format!("{path} changed since you asked to delete it, so it was not deleted.")
+        Some(ErrorKind::Conflict) => format!("{name} changed. Check it before you try again."),
+        None => "Could not verify the move. Check the vault and Trash.".into(),
+        Some(ErrorKind::Io)
+            if message.starts_with("Cannot move ")
+                || message.starts_with("Could not verify the move.") =>
+        {
+            message.to_owned()
         }
-        _ => format!("Cannot delete {path}: {e}"),
+        _ => format!("Cannot move {name} to Trash. {message}"),
     }
 }
 
@@ -658,7 +665,7 @@ pub struct Vault {
 fn recent_entry(record: &ChangeRecord) -> Option<recent::Entry> {
     let mut row = recent::entry(record)?;
     if rnote_pdf::is_highlights_sidecar(&row.path) {
-        if !row.is_agent() {
+        if !row.is_agent() || (row.kind == "delete" && row.group.is_some()) {
             return None;
         }
         let name = row.path.rsplit('/').next().unwrap_or(&row.path);
@@ -1498,6 +1505,12 @@ impl Vault {
                 cx.notify();
             }
             "create" => self.refresh_tree(cx),
+            "delete" if record.state == "kept" => {
+                if !replay && self.notes.contains_key(&record.path) {
+                    self.read_note(&record.path, true, cx);
+                }
+                self.refresh_tree(cx);
+            }
             "delete" => {
                 self.forget(&record.path, cx);
                 self.refresh_tree(cx);
@@ -2098,7 +2111,10 @@ impl Vault {
     pub fn delete_note(&mut self, path: &str, base: Option<String>, cx: &mut Context<Self>) {
         self.error = None;
         let Some(base) = base else {
-            self.fail(format!("Cannot read {path}, so it was not deleted."), cx);
+            self.fail(
+                format!("Cannot read {path}. The file was not moved to Trash."),
+                cx,
+            );
             return;
         };
         if !self.may_delete(path, cx) {
@@ -2781,12 +2797,14 @@ fn rereads(records: &[ChangeRecord], open: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for r in records.iter().filter(|r| has_effect(r)) {
         match (r.kind.as_str(), &r.path2) {
-            ("write", _) if open.contains(&r.path) && !out.contains(&r.path) => {
-                out.push(r.path.clone());
-            }
-            ("delete", _) => {
+            ("delete", _) if r.state != "kept" => {
                 open.retain(|p| *p != r.path);
                 out.retain(|p| *p != r.path);
+            }
+            ("write" | "delete", _) => {
+                if open.contains(&r.path) && !out.contains(&r.path) {
+                    out.push(r.path.clone());
+                }
             }
             ("move", Some(to)) if open.contains(&r.path) => {
                 open.retain(|p| p != &r.path && p != to);

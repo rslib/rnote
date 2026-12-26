@@ -184,6 +184,14 @@ pub fn rename_synced(from: &Path, to: &Path, noreplace: bool) -> io::Result<()> 
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+pub fn with_path(f: &File, check: impl FnOnce(&Path) -> bool) -> bool {
+    let mut buf = [0u8; libc::PATH_MAX as usize];
+    let rc = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    rc != -1 && check(Path::new(std::ffi::OsStr::from_bytes(&buf[..end])))
+}
+
 /// True when the kernel names the open file `name`. On a case-insensitive disk an
 /// open of `note.md` finds `Note.md`. `false` can also mean a hard link under
 /// another name, so callers fall back to the folder listing.
@@ -194,13 +202,7 @@ pub fn has_name(f: &File, name: &std::ffi::OsStr) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        let mut buf = [0u8; libc::PATH_MAX as usize];
-        let rc = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
-        if rc == -1 {
-            return false;
-        }
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        Path::new(std::ffi::OsStr::from_bytes(&buf[..end])).file_name() == Some(name)
+        with_path(f, |path| path.file_name() == Some(name))
     }
     #[cfg(not(target_os = "macos"))]
     {

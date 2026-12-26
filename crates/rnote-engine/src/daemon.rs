@@ -97,6 +97,7 @@ impl Slot {
 }
 
 pub struct Engine {
+    trash: Option<crate::write::trash::Mover>,
     data: PathBuf,
     registry: Mutex<Registry>,
     vaults: Mutex<HashMap<String, Arc<Slot>>>,
@@ -124,6 +125,13 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 
 impl Engine {
     pub fn new(data: PathBuf) -> io::Result<Arc<Engine>> {
+        Self::with_trash(data, None)
+    }
+
+    fn with_trash(
+        data: PathBuf,
+        trash: Option<crate::write::trash::Mover>,
+    ) -> io::Result<Arc<Engine>> {
         let registry = Registry::load(&data)?;
         let hash_pool = rayon::ThreadPoolBuilder::new()
             .num_threads(HASH_THREADS)
@@ -131,6 +139,7 @@ impl Engine {
             .build()
             .map_err(io::Error::other)?;
         Ok(Arc::new(Engine {
+            trash,
             data,
             registry: Mutex::new(registry),
             vaults: Mutex::new(HashMap::new()),
@@ -182,7 +191,8 @@ impl Engine {
         }
         let data = self.data.join(&entry.id);
         let root = entry.path.clone();
-        let v = Arc::new(blocking(move || Vault::open(&root, &data)).await?);
+        let trash = self.trash.clone();
+        let v = Arc::new(blocking(move || Vault::open_with_trash(&root, &data, trash)).await?);
         let (tx, rx) = mpsc::unbounded_channel::<Watched>();
         let mut w = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
             let msg = match ev {
@@ -1320,6 +1330,39 @@ async fn trimmer(engine: Arc<Engine>) {
 
 /// Runs the engine until a `shutdown` request or SIGTERM.
 pub async fn run() -> io::Result<()> {
+    serve_vaults(None).await
+}
+
+/// Starts the engine or its helper. Tests supply a private data folder for every move.
+pub fn start(test_data: Option<&Path>) {
+    #[cfg(target_os = "macos")]
+    rnote_client::no_large_cache("rnote-engine");
+    let mut args = std::env::args_os().skip(1);
+    match args.next() {
+        None => {}
+        #[cfg(all(target_os = "macos", not(test)))]
+        Some(role) if role == "trash" && test_data.is_none() => {
+            return crate::write::trash::trash_helper();
+        }
+        Some(role) if role == "check-config" => rnote_ext::program::check_config(),
+        Some(role) if role == "password" => rnote_ext::program::password(args),
+        Some(role) if role == "script" => rnote_ext::program::main(args),
+        Some(_) => {
+            eprintln!("usage: rnote-engine");
+            std::process::exit(2);
+        }
+    }
+    let rt = tokio::runtime::Runtime::new().expect("start the tokio runtime");
+    if let Err(e) = rt.block_on(async {
+        let trash = test_data.map(crate::write::trash::temporary).transpose()?;
+        serve_vaults(trash).await
+    }) {
+        eprintln!("rnote-engine: {e}");
+        std::process::exit(1);
+    }
+}
+
+async fn serve_vaults(trash: Option<crate::write::trash::Mover>) -> io::Result<()> {
     let rt = registry::ensure_runtime_dir()?;
     let lock = fs::File::options()
         .create(true)
@@ -1338,7 +1381,7 @@ pub async fn run() -> io::Result<()> {
     let listener = UnixListener::bind(&sock)?;
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
 
-    let engine = Engine::new(registry::data_dir())?;
+    let engine = Engine::with_trash(registry::data_dir(), trash)?;
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     tokio::spawn(trimmer(engine.clone()));
     engine.open_registered().await;

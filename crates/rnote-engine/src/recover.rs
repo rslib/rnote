@@ -127,9 +127,13 @@ impl Vault {
                         self.place_staged(&staged, &r.path, 1, None)?;
                     }
                 }
-                Kind::Delete if Some(held) == parent && (at == At::Gone || stored()?) => {
-                    fsutil::remove_synced(&staged)?;
-                    return Ok(Outcome::Done);
+                Kind::Delete => {
+                    let to = self.restore_staged(&staged, &r.path)?;
+                    self.observe_locked(&to)?;
+                    if to != r.path {
+                        self.observe_locked(&r.path)?;
+                    }
+                    return Ok(Outcome::Drop);
                 }
                 Kind::Move if held == dst => {
                     retire()?;

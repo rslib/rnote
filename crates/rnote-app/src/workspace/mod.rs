@@ -2793,8 +2793,11 @@ impl Workspace {
             let pane = v.id;
             let ws = cx.weak_entity();
             let hash = picked.as_ref().and_then(|(r, _)| r.new.clone());
+            let deleted = picked
+                .as_ref()
+                .is_some_and(|(r, _)| r.kind == "delete" && r.state == "done");
             Rc::new(move |id, cx: &mut App| {
-                if rnote_core::is_sealed_path(&note) {
+                if rnote_core::is_sealed_path(&note) && !deleted {
                     ws.update(cx, |w, cx| {
                         if let Some(armor) = hash.as_ref().and_then(|h| vault.read(cx).text_of(h)) {
                             w.ask_restore(pane, &note, armor, cx)

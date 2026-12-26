@@ -108,7 +108,7 @@ fn indexes_pdf_pages_and_searches_with_page_numbers() {
     .unwrap();
     fs::write(root.join("note.md"), "# Note\ncheckpointing summary\n").unwrap();
 
-    let v = Vault::open(&root, &data).unwrap();
+    let v = Vault::open_for_test(&root, &data).unwrap();
     v.pass_quick().unwrap();
     let pending = v.index.pdfs_needing_index().unwrap();
     assert_eq!(pending.len(), 1);
@@ -164,7 +164,7 @@ fn skips_unchanged_and_marks_empty_and_corrupt_pdfs() {
     fs::write(root.join("empty.pdf"), b"").unwrap();
     fs::write(root.join("good.pdf"), build_pdf(&["alpha beta"])).unwrap();
 
-    let v = Vault::open(&root, &data).unwrap();
+    let v = Vault::open_for_test(&root, &data).unwrap();
     v.pass_quick().unwrap();
     let stop = AtomicBool::new(false);
     assert_eq!(v.index_pending_pdfs(&stop).unwrap(), 4);
@@ -206,7 +206,7 @@ fn remove_cleans_pdf_tables_and_put_rejects_missing_file_id() {
     )
     .unwrap();
 
-    let v = Vault::open(&root, &data).unwrap();
+    let v = Vault::open_for_test(&root, &data).unwrap();
     v.pass_quick().unwrap();
     v.index_pending_pdfs(&AtomicBool::new(false)).unwrap();
 
@@ -251,7 +251,7 @@ fn reused_file_id_cannot_attach_deleted_pdf_text_to_another_file() {
     fs::create_dir_all(root.join("secret")).unwrap();
     fs::write(root.join("secret/a.pdf"), build_pdf(&["topsecret"])).unwrap();
 
-    let v = Vault::open(&root, &data).unwrap();
+    let v = Vault::open_for_test(&root, &data).unwrap();
     v.pass_quick().unwrap();
     let pending = v.index.pdfs_needing_index().unwrap();
     assert_eq!(pending.len(), 1);
@@ -315,7 +315,7 @@ fn filters_and_keep_predicate_apply_to_pdf_hits() {
     .unwrap();
     fs::write(root.join("notes.md"), "neural #hpc\n").unwrap();
 
-    let v = Vault::open(&root, &data).unwrap();
+    let v = Vault::open_for_test(&root, &data).unwrap();
     v.pass_quick().unwrap();
     v.index_pending_pdfs(&AtomicBool::new(false)).unwrap();
 
@@ -383,7 +383,7 @@ fn highlights_sidecar_is_tracked_as_text_without_polluting_note_search_and_moves
     assert_eq!(side_rel, "papers/.sample.pdf.highlights.json");
 
     fs::write(root.join(pdf_rel), build_pdf(&["quantum sample"])).unwrap();
-    let v = Vault::open(&root, &data).unwrap();
+    let v = Vault::open_for_test(&root, &data).unwrap();
     v.pass_quick().unwrap();
 
     let payload = r#"{"version":1,"highlights":[{"id":"hl-abcdef","page":1,"kind":"text","color":"yellow","rects":[[0.1,0.1,0.2,0.03]],"quote":"uniquesidecartoken"}]}"#;
@@ -441,13 +441,18 @@ fn deleting_a_pdf_also_deletes_its_sidecar_and_rollback_restores_both() {
     let who = rnote_engine::Who::app();
 
     fs::write(root.join(pdf_rel), &pdf_bytes).unwrap();
-    let v = Vault::open(&root, &data).unwrap();
+    let v = Vault::open_for_test(&root, &data).unwrap();
     v.pass_quick().unwrap();
     v.create(&side_rel, payload.as_bytes(), &who).unwrap();
     assert!(root.join(pdf_rel).exists());
     assert!(root.join(&side_rel).exists());
 
     let del = v.delete(pdf_rel, None, &who).unwrap();
+    assert_eq!(
+        fs::read(data.join("test-trash/sample.pdf")).unwrap(),
+        pdf_bytes
+    );
+    assert_eq!(fs::read_dir(data.join("test-trash")).unwrap().count(), 1);
     assert!(!root.join(pdf_rel).exists());
     assert!(!root.join(&side_rel).exists());
     assert!(v.index.file(pdf_rel).unwrap().is_none());

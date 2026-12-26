@@ -60,7 +60,11 @@ pub fn undos(rows: &[Entry]) -> Vec<Option<&'static str>> {
         .map(|r| match r.group {
             _ if !r.is_agent() => None,
             None => Some("Undo"),
-            Some(g) => (carrier(g) == Some(r.id)).then_some("Undo rename"),
+            Some(g) => (carrier(g) == Some(r.id)).then_some(if r.kind == "delete" {
+                "Undo delete"
+            } else {
+                "Undo rename"
+            }),
         })
         .collect()
 }
@@ -85,7 +89,7 @@ pub fn who(writer: &str) -> String {
 
 /// The row of a change record; none for an aborted change.
 pub fn entry(r: &ChangeRecord) -> Option<Entry> {
-    if r.state == "aborted" {
+    if r.state == "aborted" || (r.kind == "delete" && r.state != "done") {
         return None;
     }
     let path = match (r.kind.as_str(), &r.path2) {
@@ -331,6 +335,20 @@ mod tests {
             [Some("Undo rename"), None, Some("Undo"), None],
             "the move fell out of the list: its newest row takes the Undo"
         );
+    }
+
+    #[test]
+    fn a_pdf_group_has_one_undo_delete_and_a_kept_delete_has_none() {
+        let mut r = rec(7, "delete", "agent:x", 5);
+        r.group = Some(2);
+        let mut side = r.clone();
+        side.id = 6;
+        assert_eq!(
+            undos(&[entry(&r).unwrap(), entry(&side).unwrap()]),
+            [Some("Undo delete"), None]
+        );
+        r.state = "kept".into();
+        assert!(entry(&r).is_none());
     }
 
     #[test]

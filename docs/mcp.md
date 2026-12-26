@@ -5,7 +5,7 @@ page-type: howto
 # Connect an AI agent to a vault
 
 Give an AI agent, such as Claude Code, its own tools to read, search and edit the notes in a vault.
-Each change the agent makes goes to the vault's history with the agent's name, so you can see it and roll it back.
+The vault history shows each change with the agent's name.
 
 ```bash
 claude mcp add rnote -- ~/.cargo/bin/rnote-mcp --agent claude-code --vault ~/Notes
@@ -26,6 +26,9 @@ claude mcp add rnote -- ~/.cargo/bin/rnote-mcp --agent claude-code --vault ~/Not
    A vault of 100,000 notes takes about a minute the first time and under a second after that.
 3. Ask the agent to rename or delete a note.
    The agent hears that the change waits, and a line over your page shows it with **Accept** and **Dismiss**.
+   When you accept a `delete`, rnote moves one file to Trash.
+   A [rollback](keys.md#move-a-file-to-trash) needs a copy in history, which saves files up to 10 MiB.
+   Undoing a create moves the file to Trash too.
 4. To change what waits, write [rules in the vault's config](rules.md).
    A rule can hide a folder, let the agent rename in it or say what a note must be.
 5. Ask the agent for the history, then to roll back one of its changes.

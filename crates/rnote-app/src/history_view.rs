@@ -226,7 +226,9 @@ impl ViewState {
     pub fn show(&mut self, r: &ChangeRecord, text: impl Fn(&str) -> Option<SharedString>) -> Shown {
         if rnote_core::is_sealed_path(&r.path) {
             return Shown::Note(
-                if r.new.is_some() {
+                if r.kind == "delete" && r.state == "done" && r.parent.is_some() {
+                    "Undo delete restores the encrypted file. It stays locked."
+                } else if r.new.is_some() {
                     "Restore this version with its password."
                 } else {
                     "This version is unavailable."
@@ -313,6 +315,7 @@ pub struct Page<'a> {
 fn link(id: (&'static str, usize), label: &'static str, act: Act) -> AnyElement {
     div()
         .id(id)
+        .debug_selector(move || label.into())
         .flex_none()
         .underline()
         .cursor_pointer()
@@ -482,8 +485,14 @@ fn detail(page: &Page<'_>) -> AnyElement {
     };
     let id = r.id;
     let rollback = page.rollback.clone();
-    let label = if rnote_core::is_sealed_path(page.note) {
+    let secret = rnote_core::is_sealed_path(page.note);
+    let deleted = r.kind == "delete" && r.parent.is_some();
+    let label = if secret && deleted {
+        "Undo delete"
+    } else if secret {
         "Restore"
+    } else if r.group.is_some() && r.kind == "delete" {
+        "Rollback delete"
     } else if r.group.is_some() {
         "Rollback rename"
     } else {
@@ -512,7 +521,7 @@ fn detail(page: &Page<'_>) -> AnyElement {
         )
         .map(|d| {
             // The engine refuses to roll back a record that is not done.
-            if r.state == "done" && (!rnote_core::is_sealed_path(page.note) || r.new.is_some()) {
+            if r.state == "done" && (!secret || deleted || r.new.is_some()) {
                 let act: Act = Rc::new(move |cx| rollback(id, cx));
                 d.child(link(("history-rollback", page.pane), label, act))
             } else {

@@ -338,9 +338,9 @@ pub static COMMANDS: &[Row] = &[
         .at(Bar::File, 3, "Show in Finder")
         .words("reveal file folder")
         .when(When::File),
-    row("Delete note", act!(TrashFile))
-        .at(Bar::File, 4, "Delete...")
-        .words("file remove")
+    row("Move file to Trash", act!(TrashFile))
+        .at(Bar::File, 4, "Move to Trash...")
+        .words("delete remove note")
         .when(When::File),
     row("Import Canvas or Excalidraw", act!(ImportBoard)),
     // Edit
@@ -641,7 +641,7 @@ pub static COMMANDS: &[Row] = &[
     tree("Open the folder", act!(TreeRight)).keys(&["right"]),
     tree("Open the row", act!(TreeToggle)).keys(&["space"]),
     tree("Rename the row", act!(TreeRename)).keys(&["enter"]),
-    tree("Delete the row", act!(TreeDelete)).keys(&["cmd-backspace"]),
+    tree("Move to Trash...", act!(TreeDelete)).keys(&["cmd-backspace"]),
     tree("Undo the rename", act!(TreeUndo)).keys(&["cmd-z"]),
 ];
 

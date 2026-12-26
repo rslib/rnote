@@ -395,9 +395,48 @@ fn a_delete_refused_for_a_changed_note_says_why() {
     };
     assert_eq!(
         delete_error("A.md", &e(Some(ErrorKind::Conflict))),
-        "A.md changed since you asked to delete it, so it was not deleted."
+        "A.md changed. Check it before you try again."
     );
-    assert_eq!(delete_error("A.md", &e(None)), "Cannot delete A.md: x");
+    assert_eq!(
+        delete_error("A.md", &e(None)),
+        "Could not verify the move. Check the vault and Trash."
+    );
+    let refused = EngineError {
+        kind: Some(ErrorKind::Io),
+        message: "io: Cannot move A.md to Trash. The file is still in the vault. Permission denied"
+            .into(),
+    };
+    assert_eq!(
+        delete_error("sub/A.md", &refused),
+        "Cannot move A.md to Trash. The file is still in the vault. Permission denied"
+    );
+}
+
+#[test]
+fn a_hidden_highlight_delete_never_offers_an_undo_for_an_unresolved_pdf() {
+    let mut side = change(1, "delete", ".a.pdf.highlights.json", None);
+    side.writer = "agent:x".into();
+    side.group = Some(7);
+    assert!(recent_entry(&side).is_none());
+    side.kind = "write".into();
+    assert!(recent_entry(&side).is_some());
+}
+
+#[gpui_kit::test]
+fn a_kept_delete_releases_saves_and_rereads_the_live_note(cx: &mut gpui_kit::TestAppContext) {
+    let vault = crate::workspace::windows::setup(cx);
+    vault.update(cx, |v, cx| {
+        for replay in [false, true] {
+            let mut r = change(if replay { 2 } else { 1 }, "delete", "A.md", None);
+            r.state = "kept".into();
+            v.holds.hold("A.md");
+            v.on_change(r.clone(), replay, cx);
+            assert!(!v.holds_saves("A.md"));
+            assert!(v.files.contains("A.md"));
+            assert!(v.notes.contains_key("A.md"));
+            assert_eq!(rereads(&[r], &["A.md".into()]), ["A.md"]);
+        }
+    });
 }
 
 #[gpui_kit::test]

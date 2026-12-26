@@ -26,6 +26,8 @@ export default config(function* () {
 
 With no rule, an agent can read, search, create and edit.
 A rename or a delete waits for your answer.
+The `delete` action moves one file to Trash.
+If the disk refuses the move, the file stays in the vault.
 
 ## Before you begin
 

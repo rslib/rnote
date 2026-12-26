@@ -23,6 +23,8 @@ macro_rules! step {
     };
 }
 
+pub(crate) mod trash;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
@@ -178,6 +180,7 @@ pub(crate) struct Deleted {
 }
 
 pub struct Vault {
+    pub(crate) trash: trash::Mover,
     pub root: PathBuf,
     data: PathBuf,
     /// When to finish a purge that failed, in ms. 0 when none waits.
@@ -250,8 +253,25 @@ fn read_all(mut f: &fs::File) -> io::Result<Vec<u8>> {
 impl Vault {
     /// Opens a vault at `root` with its index, history and store under `data`.
     pub fn open(root: &Path, data: &Path) -> Result<Vault> {
+        Self::open_with_trash(root, data, None)
+    }
+
+    /// Uses a private folder in the test data directory for all moves to Trash.
+    pub fn open_for_test(root: &Path, data: &Path) -> Result<Vault> {
+        Self::open_with_trash(root, data, Some(trash::temporary(data)?))
+    }
+
+    pub(crate) fn open_with_trash(
+        root: &Path,
+        data: &Path,
+        trash: Option<trash::Mover>,
+    ) -> Result<Vault> {
         fs::create_dir_all(data)?;
         let vault = Vault {
+            #[cfg(test)]
+            trash: trash.unwrap_or(trash::temporary(data)?),
+            #[cfg(not(test))]
+            trash: trash.unwrap_or_else(|| Arc::new(trash::native)),
             data: data.to_owned(),
             purge_at: std::sync::atomic::AtomicI64::new(1),
             root: root.to_path_buf(),
@@ -783,8 +803,9 @@ impl Vault {
         Ok(id)
     }
 
-    pub(crate) fn do_delete(
+    fn do_delete(
         &self,
+        kind: trash::Destination<'_>,
         rel: &str,
         expect: Option<Hash>,
         group: Option<i64>,
@@ -808,6 +829,11 @@ impl Vault {
             writer: &who.writer,
             reason: who.reason.as_deref(),
         })?;
+        drop(cur.bytes);
+        if let trash::Destination::System(sidecar) = kind {
+            self.trash_file(rel, cur.hash, id, sidecar)?;
+            return Ok(id);
+        }
         self.with_stage(rel, id, |stage, staged, state| {
             let why = "the note changed during the delete";
             self.checked_meta(rel, cur.hash, why)?;
@@ -1351,6 +1377,7 @@ impl Vault {
                 return Ok(Outcome::Suggested(s));
             }
         }
+        drop(cur.bytes);
         if let Some((s, _)) = &sidecar {
             self.full(s)?;
             // Then they could not come back.
@@ -1367,7 +1394,13 @@ impl Vault {
         let mut side = None;
         if let Some((s, disk)) = &sidecar {
             self.keep(&disk.bytes)?;
-            match self.do_delete(s, Some(disk.hash), group, who) {
+            match self.do_delete(
+                trash::Destination::Highlights,
+                s,
+                Some(disk.hash),
+                group,
+                who,
+            ) {
                 Ok(id) => side = Some(id),
                 Err(e) => {
                     // With no record here, a start or the watch settles the history.
@@ -1382,17 +1415,20 @@ impl Vault {
                 }
             }
         }
-        let (id, failed) = match (self.do_delete(rel, Some(cur.hash), group, who), side) {
-            (Ok(id), _) => (id, None),
-            (Err(e), Some(side)) if self.exists_exact(rel)? => (side, Some(e)),
-            (Err(e), _) => return Err(e),
-        };
-        if failed.is_none() {
-            self.clear_suggestions_for(&[rel]);
-            if let Some((s, _)) = &sidecar {
-                self.clear_suggestions_for(&[s]);
+        let target = trash::Destination::System(sidecar.as_ref().map(|(path, _)| path.as_str()));
+        let (id, failed) = match (
+            self.do_delete(target, rel, Some(cur.hash), group, who),
+            side,
+            group,
+        ) {
+            (Ok(id), _, _) => (id, None),
+            (Err(e), Some(side), Some(g))
+                if self.history.group(g)?.len() == 1 && self.exists_exact(rel)? =>
+            {
+                (side, Some(e))
             }
-        }
+            (Err(e), _, _) => return Err(e),
+        };
         Ok(Outcome::Applied(Deleted { id, failed }))
     }
 
@@ -1684,6 +1720,9 @@ impl Vault {
             let h =
                 h.ok_or_else(|| Error::Bad(format!("change {} has no text to restore", r.id)))?;
             self.store.get(&h).map_err(|e| match e.kind() {
+                io::ErrorKind::NotFound if r.kind == Kind::Delete => {
+                    Error::NotFound("History has no copy. Check Trash or a backup.".into())
+                }
                 io::ErrorKind::NotFound => {
                     Error::NotFound(format!("the text of change {} is not in history", r.id))
                 }
@@ -1693,7 +1732,13 @@ impl Vault {
         let new = r.new.unwrap_or(Hash([0; 32]));
         match r.kind {
             Kind::Write => self.do_write(&r.path, new, &text(r.parent)?, false, group, who),
-            Kind::Create => self.do_delete(&r.path, Some(new), group, who),
+            Kind::Create => self.do_delete(
+                trash::Destination::System(None),
+                &r.path,
+                Some(new),
+                group,
+                who,
+            ),
             Kind::Delete => self.do_create(&r.path, &text(r.parent)?, group, who),
             Kind::Move => {
                 let to = r

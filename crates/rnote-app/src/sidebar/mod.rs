@@ -379,7 +379,7 @@ impl Sidebar {
         if !self.vault.update(cx, |v, cx| v.may_delete(path, cx)) {
             return;
         }
-        let (path, name) = (path.to_string(), tree::title(path).to_string());
+        let path = path.to_string();
         // The note the user is asked about: its hash is known before the prompt
         // shows, so a note put at its path meanwhile stays.
         let base = self.vault.read(cx).hash_of(&path);
@@ -396,9 +396,13 @@ impl Sidebar {
             let Ok(answer) = this.update_in(cx, |_, window, cx| {
                 window.prompt(
                     PromptLevel::Warning,
-                    &format!("Delete {name}?"),
-                    Some("History keeps a copy of text files under 10 MB."),
-                    &["Delete", "Cancel"],
+                    &format!("Move {} to Trash?", tree::file_name(&path)),
+                    Some(if rnote_pdf::is_pdf_path(&path) {
+                        "You can restore the file while it is in Trash. Finder restores only the PDF. Use rnote history to restore highlights too."
+                    } else {
+                        "You can restore the file while it is in Trash."
+                    }),
+                    &["Move to Trash", "Cancel"],
                     cx,
                 )
             }) else {
@@ -567,7 +571,7 @@ impl Sidebar {
                 } else {
                     let _ = &menu_path;
                     menu.menu("Rename", Box::new(TreeRename))
-                        .menu("Delete", Box::new(TreeDelete))
+                        .menu("Move to Trash...", Box::new(TreeDelete))
                 }
             });
         div()

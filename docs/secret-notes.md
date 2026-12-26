@@ -63,7 +63,10 @@ It clears the original from local history and search.
 Shared text stays in other notes.
 If the file changes or the target exists, check both before retrying.
 
-**Old copies in Git, sync and backups stay readable.**
+Locking a note, making a part secret or choosing to delete older versions when you change a password clears older copies from rnote history on this device.
+Copies in Trash, Git, sync and backups stay as they were.
+Anyone with an old plain copy can still read it.
+An old encrypted copy still opens with the old password.
 
 ## Lock one part of a note
 
@@ -139,6 +142,15 @@ Reads never reset the timer.
 **No** blocks all agents for this note until lock, or ten minutes if already locked.
 
 ## Restore a version
+
+You can move a locked secret note to Trash without a password.
+An agent cannot move it.
+To bring it back, open **Recent**, choose **Diff** for the delete and select **Undo delete**.
+This restores the encrypted file without unlocking it if history still has the bytes.
+History saves files up to 10 MiB.
+If the copy is missing, check [Trash](keys.md#move-a-file-to-trash) or a backup.
+
+To restore an earlier version of an existing note, use its password.
 
 Press Cmd+K and choose **Open Note History**.
 Select a version, choose **Restore** and enter its password.

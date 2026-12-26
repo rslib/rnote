@@ -75,7 +75,19 @@ impl Dirs {
     }
 
     fn command(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_rnote-engine"));
+        static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        let mut c = Command::new(EXE.get_or_init(|| {
+            let dir = Path::new(env!("CARGO_BIN_EXE_rnote-engine"))
+                .parent()
+                .unwrap();
+            let mut build = Command::new(env!("CARGO"));
+            build.args(["build", "-q", "--example", "rnote-test-engine"]);
+            if dir.ends_with("release") {
+                build.arg("--release");
+            }
+            assert!(build.status().unwrap().success());
+            dir.join("examples/rnote-test-engine")
+        }));
         c.env("RNOTE_DATA_DIR", self.data.path())
             .env("RNOTE_RUNTIME_DIR", self.run.path())
             .env("XDG_CONFIG_HOME", self.data.path().join("config"))
@@ -1569,6 +1581,10 @@ async fn rename_delete_and_rollback_update_or_clear_suggestions() {
     let (p3, s3) = next_suggestions(&mut sub).await;
     assert_eq!(p3, "Drafts/y.md");
     assert!(s3.is_empty());
+    assert_eq!(
+        std::fs::read(d.data.path().join("test-trash/y.md")).unwrap(),
+        b"one\n"
+    );
 
     // Rollback clears pending suggestions on the affected path and broadcasts empty.
     let base_r1 = call(

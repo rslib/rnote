@@ -53,8 +53,8 @@ These changes wait for you alone.
 
 - A change that the bot itself asks for.
 - A change with a second question that is for you or for another bot.
-- A rename or a delete, unless an `allow` covers it.
-  With `yield* allow("path:Finance/", "delete");` in the config and `allow` in its import, the bot decides about a delete there.
+- A rename or a move to Trash, unless an `allow` covers it.
+  With `yield* allow("path:Finance/", "delete");` in the config and `allow` in its import, the bot can approve a move to Trash there.
 - A change that waits because you type at that place.
 
 ## Let a bot change the rules
