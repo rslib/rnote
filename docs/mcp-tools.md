@@ -4,13 +4,41 @@ page-type: reference
 
 # Tools for agents
 
-Besides the note tools (`list`, `read`, `search`, `create`, `write`, `edit`, `rename`, `delete`, `backlinks`, `outlinks`, `nearby`, `tags`, `history`, `rollback`), the server has four tools that edit tasks and front matter without a whole-note write.
-Each one reads the note and writes it back against the hash it read, so a change made in between is a `conflict`.
-Each takes an optional `reason` for the history.
+The tools of `rnote-mcp`, once you [connect an agent to a vault](mcp.md).
+Each one also takes `vault`, which can be left out when the server runs with `--vault`.
+The rules of the vault apply to all of them, so a change can wait for the owner.
+
+## Note tools
 
 | Tool | What it does |
 |---|---|
-| `tasks_list` | Returns `{ notes, items }`: task notes and dated checkbox items. `status` and `assignee` filter the notes, ignoring case. `include_done: false` leaves out done and canceled notes and checked items. |
+| `list` | Lists notes with size and time, all of them or those of a `folder`. |
+| `read` | Returns the text and the `hash` of the note at `path`. |
+| `search` | Finds notes by `query`: words, `"a phrase"`, `-word` or `line:(a b)` for words on one line. `limit` is 50 by default. With more than 5,000 matches the results have no ranking. |
+| `create` | Makes a note at `path` with `text`. It fails when the path exists. |
+| `write` | Replaces the whole text. `base` is the hash from `read`, and an old one is a `conflict`. |
+| `edit` | Replaces `old`, which must occur once, with `new`. An old `base` still works when the changes do not overlap. |
+| `rename` | Moves a note `from` one path `to` another and updates each link to it. |
+| `delete` | Moves one file to [Trash](trash.md). `base` is optional. |
+| `backlinks`, `outlinks` | Return the links to a note, or the links out of it. |
+| `nearby` | Returns the notes within `depth` links of a note, 1 by default and 5 at most. |
+| `tags` | Returns all tags with their counts. |
+| `history` | Returns the changes, newest first, of one `path` or the whole vault. `limit` is 50 by default. |
+| `rollback` | Undoes one change of the history. |
+
+A `rename` and a `delete` wait for the owner unless a rule allows them.
+Each tool that changes a note takes an optional `reason` for the history.
+
+## Task and property tools
+
+Four tools read tasks and edit front matter without a whole-note write.
+`tasks_list` only reads.
+The other three read the note and write it back against the hash they read, so a change made in between is a `conflict`.
+They take an optional `reason` for the history, and write nothing when the note stays the same.
+
+| Tool | What it does |
+|---|---|
+| `tasks_list` | Returns `{ notes, items }`: task notes and dated checkbox items. `status` and `assignee` filter the notes, ignoring case, but not the items. `include_done: false` leaves out done and canceled notes and checked items. |
 | `task_set_status` | Sets `status` to `backlog`, `todo`, `in-progress`, `done` or `canceled`. It stamps `closed` for done and canceled and removes it for open tasks. If completing a repeating task moves a date forward, the task returns to `todo` and keeps its time and time zone. `today` (`YYYY-MM-DD`) defaults to the local date. YAML comments stay, except one on a removed `closed` line. |
 | `task_toggle_item` | Checks or unchecks one checkbox. Pass the `line` and `expected_text` that `tasks_list` returned, plus its `scheduled` and `deadline` when it has them. The tool refuses a stale item or a line inside front matter or a code fence. |
 | `note_set_property` | Sets one top-level front matter key to a string, number, bool, list or map, or removes it when `value` is left out or null. Setting `status` to a task status follows the rules of `task_set_status`. |
@@ -29,7 +57,7 @@ That bot has a key and answers with these tools.
 | Tool | What it does |
 |---|---|
 | `reviews_list` | Returns the changes that wait for this bot. Each has an `id`, `act`, `path`, `base`, the new `text`, the `agent`, its `reason` and the question in `why`. |
-| `review_answer` | Takes `id` and `accept`. With `true` the engine writes the change, and with `false` it drops it. |
+| `review_answer` | Takes `id` and `accept`. With `true` the engine writes the change, and with `false` it drops it. After a `conflict`, list the reviews again, because the change is another one now. |
 
 ## Paper tools
 
@@ -40,7 +68,7 @@ No reply holds the path of a PDF outside the vault.
 
 | Tool | What it does |
 |---|---|
-| `papers_search` | Returns `{ total, papers, problems }`. Each word of `query` must be in the key, title, authors, year, venue or DOI, ignoring case. `limit` is 20 by default and at most 100. `note` is the paper's note, when it has one. `problems` lists the entries that rnote cannot read, with their file and line. |
+| `papers_search` | Returns `{ total, papers, problems }`. Each word of `query` must be in the key, title, authors, year, venue or DOI, ignoring case. `limit` is 20 by default and at most 100. `note` is the paper's note, when it has one. `problems` lists at most 100 entries that rnote cannot read, with their file and line. |
 | `paper_cited_by` | Returns each citation of `key` in the notes, in the same form as `backlinks`. `backlinks` on the paper's own note also lists them. |
 
 An agent cites a paper in a note as `[@key]` or `[@key, p. 3]`.
@@ -59,7 +87,7 @@ For the node types, colors and layout advice, point the agent at [`skills/rboard
 | Tool | What it does |
 |---|---|
 | `board_read` | Returns `{ path, hash, version, nodes, edges, strokes, bounds }`. `bounds` is `[x0, y0, x1, y1]`, or `null` for an empty board. |
-| `board_add_nodes` | Adds the node objects in `nodes`. A node without `id` gets `node-1`, `node-2` and so on. A node without `w` and `h` gets a size for its type: 280 by 180 for `note`, `block` and `board`, 220 by 100 for `text`, `shape`, `link` and `file`, 400 by 260 for `group`. A node without `x` or `y` goes to the right of the existing nodes, or at 60, 60 on an empty board. An `id` that is in use is an error. `create: true` starts a new board when the file does not exist. Returns `{ path, hash, added_ids, node_count }`. |
+| `board_add_nodes` | Adds the node objects in `nodes`. A node without `id` gets `node-1`, `node-2` and so on. A node without `w` and `h` gets a size for its type: 280 by 180 for `note`, `block` and `board`, 220 by 100 for `text`, `shape`, `link` and `file`, 400 by 260 for `group`. A node without `x` goes to the right of the existing nodes, and one without `y` goes level with the top one. On an empty board each is 60. An `id` that is in use is an error. `create: true` starts a new board when the file does not exist. Returns `{ path, hash, added_ids, node_count }`. |
 | `board_add_edges` | Adds the edge objects in `edges`. Each needs `from` and `to`, and both must be nodes on the board, else the call fails and names the missing id. An edge without `id` gets `edge-1`, `edge-2` and so on. Returns `{ path, hash, added_ids, edge_count }`. |
 | `board_remove` | Removes the nodes, edges and strokes with these `ids`. A removed node also takes its edges, and its children lose their `parent`. An id that matches nothing is an error. Returns `{ path, hash, removed_nodes, removed_edges, removed_strokes }`. |
 | `board_layout` | Moves the nodes so none overlap and resizes each group to wrap its children. `mode` is `flow_lr` (default), `flow_td`, `grid`, `row` or `column`. `gap` is the space between nodes and defaults to 60. Returns `{ path, hash, bounds, node_count }`. |
@@ -117,12 +145,14 @@ Nothing changes until you press **Keep** in rnote.
 - A new suggestion takes the place of the agent's last one, after a wait of 3 seconds.
 - A vault holds at most 4 suggestions.
   An agent with a key can push out one from an agent without, which then has no `last_suggestion`.
-- A folder that your rules hide shows as `hidden`, with no name.
+- A folder that your rules hide has `hidden` in place of its `value`.
+- One read takes at most 64 names, and one suggestion at most 64 changes.
 
 ## Workspace control
 
 `workspace_control` sends a live UI command to app windows subscribed to the vault and returns `{ ok, delivered }`.
-`delivered` is the number of active subscribers that got the event.
+`delivered` is the number of subscribers that the engine sent it to.
+It can be 0, and it does not say that the command ran.
 The engine checks paths, split and focus directions, pane IDs and notice lengths before it sends the command.
 While you type a password, rnote refuses requests from agents and scripts that move the keyboard focus or change the window layout and shows a notice.
 `open_tab` also checks the `hide` rules, so an agent cannot open a hidden note in the UI.

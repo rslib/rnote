@@ -7,8 +7,10 @@ page-type: reference
 An extension is a file that exports a `function*` too.
 Make it take options to use it as a part of a config, such as `yield* journal({ dir: "log" })`.
 
+## Slots
+
 An extension can open a place of its own for others to add to, called a slot.
-The parts above are made with `slot` too.
+The [parts of a config](config.md) are made with `slot` too.
 
 ```ts
 // .rnote/lib/lint.ts
@@ -40,8 +42,14 @@ Write `lib/lint` in every script, because `./lib/lint` gives another copy too.
 A handler reads the slot with `get`, which works after the load.
 A second argument of `slot` is a function that makes one value of all of them, and an error in it stops the load.
 
+## Where scripts live
+
 The app loads extensions from `~/.config/rnote/extensions/`, `~/.config/rnote/config.ts`, `.rnote/extensions/` and `.rnote/config.ts` in that order.
-Each `extensions/` folder accepts single scripts (`.ts`, `.mts`, `.mjs`, `.js`) and plugin folders with an optional `manifest.json` (`id`, `name`, `version`, `entry`, `enabled`).
+Each `extensions/` folder accepts single scripts (`.ts`, `.mts`, `.mjs`, `.js`) and plugin folders with an optional `manifest.json`.
+Only its `entry` and `enabled` do something, and without an `entry` rnote takes `index.ts`, then `index.js`.
+A `.d.ts` or `.d.mts` file does not load.
+
+## Import a file
 
 A script can import its own files, so `import { colors } from "./theme"` takes `theme.ts`, or `theme/index.ts` when there is no such file.
 The same holds for `lib/theme` in a script of the vault.
@@ -49,9 +57,13 @@ Use `./theme/` to select the folder even when `theme.ts` exists.
 Match the case of each folder and file name, even on a disk that ignores case.
 Your own scripts cannot import from `lib/`, because it is a folder of the vault.
 
+## Types in your editor
+
 Your editor knows the types of `"rnote"` and `"effect"` with no install, because the app writes `rnote.d.ts`, `effect.d.ts` and `tsconfig.json` next to `config.ts`.
 It also writes a `.gitignore` for them there when there is none, so git shows only your own scripts.
 It makes these files again when they are gone, but it keeps your changes to `tsconfig.json` and `.gitignore`.
+
+## When scripts load again
 
 The app watches those folders and loads the scripts again when the text of one changes, also of a file that your own scripts import.
 Cmd+K, Reload extensions forces a full reload including imports.
@@ -65,7 +77,7 @@ After 3 crashes in 5 minutes it stays off until you run Cmd+K, Reload extensions
 
 ## A fence of your own
 
-A fence can also name a `block` of `.rnote/config.ts`, in a note or in a block node of a board.
+A fence can name a `block` of `.rnote/config.ts`, in a note or in a block node of a board.
 The function gets the fence's source and `{ notePath }`, and reads notes through the `Vault` service.
 It returns a string or one of `{ kind: "text", text }`, `{ kind: "list", items }`, `{ kind: "kv", items: [[key, value]] }` and `{ kind: "table", columns, rows, links }`.
 

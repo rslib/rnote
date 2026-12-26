@@ -31,4 +31,9 @@ The owner sees one request at a time from you, so wait for one note before you a
 If you get `denied`, the owner or a rule said no.
 The message says which one, so stop and tell the owner.
 Only `read` can request access.
-See [how to stop access](secret-access.md).
+
+## What's next
+
+- [Tools for agents](mcp-tools.md)
+- [What a secret note keeps private](secret-privacy.md)
+- [Set rules for the agents](rules.md)

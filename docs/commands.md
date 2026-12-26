@@ -21,6 +21,8 @@ export default config(function* () {
 });
 ```
 
+## Rules
+
 Each argument is a text of its own, and there is no shell, so `*`, `~`, `|` and `$HOME` mean nothing.
 
 | `cmd` | Rule |
@@ -32,16 +34,23 @@ Each argument is a text of its own, and there is no shell, so `*`, `~`, `|` and 
 | The environment | `HOME`, `USER`, `PATH`, the language and a few more, so a key in a variable of your shell is not there |
 | Longest run | 10 seconds in a load, a `command`, an `every` or an `onAction`, 2 seconds in all others, and 12 seconds for all commands of a load |
 | Most text | 1 MiB that it prints, and 64 KiB of arguments |
+| What you get | The text as UTF-8, with no line breaks at its end |
 | At the same time | 4, and the next one waits |
+
+## Commands in the setup
 
 A command stops when its script stops.
 A command that starts during setup stops when the load ends, even if you detach it.
 When you change a script, rnote uses the command results it kept from setup.
-It also remembers a setup command that was stopped and does not start it again.
+It also remembers a setup command that was stopped after it started, and does not start it again.
+A command that ran out of time because it had to wait gets one more try, and a new yes from you lets it run again.
 Your scripts and the vault's scripts each have 8 MiB for these results.
 If a result does not fit, new setup commands in that part fail with `TooMuch`.
 Use Cmd+K, Reload extensions to clear the results and run the commands again.
 
+## Errors
+
+A program path with a `/` that is not a full path, or an argument with a null byte, throws a `TypeError` before anything runs.
 A command that does not work gives a `CommandError` with a `reason`.
 
 ```ts
@@ -54,12 +63,14 @@ const branch = cmd("git", "branch", "--show-current").pipe(
 
 | `reason` | Why |
 |---|---|
-| `NotAllowed` | It waits for [your answer](#commands-of-a-vault-ask-too) |
+| `NotAllowed` | It waits for [your answer](#commands-of-a-vault-ask-too), or you said no or took your yes back |
 | `NotFound` | There is no such program, or it is in the vault |
-| `Failed` | The program ended with an error; `code` and `stderr` say which |
+| `Failed` | The program ended with an error; `stderr` has its last 4 KiB, and `code` is not there when a signal ended it |
 | `TimedOut` | It took too long or was stopped |
 | `TooMuch` | The output, arguments or saved setup results exceed the limit |
 | `NotText` | It printed something that is not text |
+
+## Before you write one
 
 Be careful with these three things.
 
@@ -74,7 +85,7 @@ Be careful with these three things.
 ## Commands of a vault ask too
 
 In a vault with no scripts, your own scripts run a [command](commands.md) with no question.
-This also holds for a vault from someone else, so read the three warnings there.
+This also holds for a vault from someone else, so read the [three warnings](#before-you-write-one) first.
 Once the scripts of the vault run, each `cmd` needs your answer first, also one of your own scripts.
 "Always allow this vault" does not count for commands.
 For this rule a script in the vault that your own `~/.config/rnote` links to is a script of the vault.

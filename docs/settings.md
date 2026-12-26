@@ -20,7 +20,7 @@ The settings do not change such a value, and a click goes to its line on the **C
 
 | Key in the settings | Action |
 |---|---|
-| `/` or Cmd+F | Search all pages |
+| `/` outside a text field, or Cmd+F | Search all pages |
 | Up and Down | Go to the row above or below |
 | Tab and Shift+Tab | Go to the next or the last control |
 | Space or Return | Use the control, or save the text of a field |
@@ -30,7 +30,7 @@ The settings do not change such a value, and a click goes to its line on the **C
 
 ## The Appearance page
 
-The **Appearance** page of [the settings](settings.md) writes this call for you.
+The **Appearance** page of [the settings](settings.md) writes the call of `theme()` for you.
 
 - The sample at the top shows a value while you move it.
   The file changes when you let go.
@@ -68,7 +68,7 @@ An agent can [suggest a theme](mcp-tools.md#settings-tools) for the open vault.
 A line over the note says so, and nothing changes yet.
 
 - **Look** opens the Appearance page and shows the theme in the sample only.
-- **Hold to compare** shows the theme of now in the sample while you press it.
+- **Hold to compare** shows the theme of now in the sample while you press it, also with Space or Return.
 - **Keep** writes the changes in `.rnote/config.ts` of the vault, and **Undo** takes them back.
 - **Discard** drops the suggestion.
   The line stays away for 10 minutes for that agent, but the page still shows its next one.

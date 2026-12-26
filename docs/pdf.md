@@ -6,7 +6,7 @@ page-type: reference
 
 A `.pdf` file opens as a tab that shows its pages in one column.
 `[[paper.pdf#page=3]]` in a note opens the PDF at page 3, and the Outline tab of the right panel lists the PDF's own outline, where a click on a row scrolls to its page.
-Only the pages near the current one render, so a long file stays fast.
+Only the pages near the current one render.
 
 | Key or click | Action |
 |---|---|
@@ -19,7 +19,7 @@ Only the pages near the current one render, so a long file stays fast.
 | Cmd+F | Open find in the PDF, at the top right of the pages |
 | Return in the find field | Go to the next match |
 | Shift+Return in the find field | Go to the previous match |
-| Escape | Close find and clear its marks |
+| Escape | Drop the selection or close the card of a highlight, else close find and clear its marks |
 | Click on Prev or Next | Show the previous or next page |
 | Click on Fit | Fit the widest page to the pane |
 | Click on Paper, Tint or Invert | Show the pages as printed, in dark tones that keep colors, or inverted |

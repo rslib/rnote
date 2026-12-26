@@ -16,6 +16,8 @@ yield* theme({
 });
 ```
 
+## Names
+
 | Name | What it is |
 |---|---|
 | `mode` | Light, dark or as the system. |
@@ -31,6 +33,8 @@ yield* theme({
 `base` is `rnote`, `Paper`, `Forest`, `Ocean` or `High contrast`.
 A font is the name of a font on this device, or `System` for the font of the system.
 
+## Sizes
+
 | Size | What it is | Limits | Default |
 |---|---|---|---|
 | `textSize` | The text size of notes, in px. Headings and the line width grow with it. | 14 to 22 | 17 |
@@ -41,8 +45,11 @@ A font is the name of a font on this device, or `System` for the font of the sys
 | `rowHeight` | The height of a sidebar row, in px. It grows when the text needs it. | 24 to 36 | 28 |
 | `radius` | How round corners are, in px. | 0 to 12 | 6 |
 
+## Colors
+
 A color is `#RRGGBB`.
-The first four are the main ones, and the others follow from them until you set them.
+The first four are the main ones.
+The next ones mix from them until you set them, except `error`, `agent`, the callouts and the colors of code, which have a fixed light and dark value.
 
 | Color | What it is |
 |---|---|
@@ -68,6 +75,8 @@ The first four are the main ones, and the others follow from them until you set 
 | `comment` | Comments in code. |
 | `number` | Numbers in code. |
 | `type` | Types in code. |
+
+## Which value wins
 
 The last call that sets a name wins, and a vault wins over your own `config.ts`.
 A `base` in a vault also drops the colors of your own `config.ts`.

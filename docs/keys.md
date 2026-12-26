@@ -4,10 +4,9 @@ page-type: reference
 
 # Keys in the app
 
-Every key and click that the rnote app binds, as of piece 2.
-The keys are the macOS ones.
+The keys and clicks of the rnote app, as they are on macOS.
 The list of commands in `crates/rnote-app/src/commands.rs` has their keys and their places in the menus.
-The other keys are in `on_key` and `handle_key` of `crates/rnote-app/src/editor/keys.rs`, `crates/rnote-app/src/finder/mod.rs` and `crates/rnote-app/src/pdf_view.rs`.
+Tables, whiteboards, PDFs and the settings have [pages of their own](#keys-in-other-places).
 
 ## From a terminal
 
@@ -20,7 +19,7 @@ rnote ctl notes open Daily/today.md --split right
 rnote ctl notes drawer toggle
 ```
 
-The subcommands are `open <path> [--split right|down]`, `close [path]`, `split <right|down>`, `focus <left|right|up|down>`, `sidebar`, `right-panel` and `drawer` (each `on`, `off` or `toggle`), `pane <id> [--split right|down]`, `reload`, `run <command>` and `notice <message...>`.
+The subcommands are `open <path> [--split right|down]`, `close [path]`, `split <right|down>`, `focus <left|right|up|down>`, `sidebar`, `right-panel` and `drawer` (each `on`, `off` or `toggle`, which is the default), `pane <id> [--split right|down]`, `reload`, `run <command>` and `notice <message...>`.
 To open a vault folder named `ctl`, run `rnote ./ctl`.
 
 ## Anywhere in the window
@@ -39,7 +38,7 @@ To open a vault folder named `ctl`, run `rnote ./ctl`.
 | Cmd+Option+T | Open today's daily note, made from the daily template when it is not there |
 | Cmd+Option+J | Apply the suggestion on the focused note after its card has shown the same change for half a second |
 | Cmd+Option+G | Open Graph View: the notes of the vault and their links, in a tab |
-| Cmd+N | Make a new note, `Untitled.md` |
+| Cmd+N | Make a new note in the root of the vault, `Untitled.md` or the first free name such as `Untitled 2.md` |
 | Cmd+K, New secret note | [Make a secret note](secret-notes.md) when enabled. Use Tab to move, Enter to submit and Escape to cancel. |
 | Cmd+Shift+N | Open the vault in a new window |
 | Cmd+O | Open a vault folder |
@@ -57,8 +56,8 @@ To open a vault folder named `ctl`, run `rnote ./ctl`.
 | Cmd+[ or the mouse back button | Show the note the pane showed before |
 | Cmd+] or the mouse forward button | Show the note the pane showed after |
 | Cmd+, or the cog at the foot of the sidebar | Open and close the [settings](settings.md) |
-| Cmd++ or Cmd+= | Make the text of notes 1 px bigger until you quit |
-| Cmd+- | Make the text of notes 1 px smaller until you quit |
+| Cmd++ or Cmd+= | Make the text of notes 1 px bigger until you quit, up to 48 px |
+| Cmd+- | Make the text of notes 1 px smaller until you quit, down to 9 px |
 | Cmd+0 | Give the text of notes its size from the settings again |
 | Cmd+M | Minimize the window |
 | Ctrl+Cmd+F | Enter or leave full screen |
@@ -73,6 +72,7 @@ It tells you when it cannot show a board change.
 
 Cmd+K also lists "Open pane: <title>" for each `pane` of the extensions, and "Toggle Bottom Panel" when an extension has a bottom panel.
 Cmd+K also lists "Toggle Vault Rail" to show or hide the slim vault rail on the left (it shows automatically when 2 or more vaults exist).
+No menu has these commands of Cmd+K: Insert Template, Encrypt note, Change note password, Import Canvas or Excalidraw, Refresh paper notes and Copy paper's PDF into the vault.
 
 Each pane keeps its own list for Cmd+[ and Cmd+], up to 50 notes back.
 A note whose tab closed opens again as a preview tab, and a note that no longer exists is skipped.
@@ -128,11 +128,11 @@ Heading, List and Quote change each line of the selection, but not code.
 | Up, Down | Move one line |
 | Cmd+Up, Cmd+Down | Move to the start or end of the note |
 | Shift with a move key | Extend the selection |
-| Backspace, Delete | Delete one character back or forward |
+| Backspace, Delete | Delete one character back or forward; Backspace in an empty pair such as `()` deletes both |
 | Option+Backspace, Option+Delete | Delete one word back or forward |
 | Cmd+Backspace | Delete to the start of the line |
 | Return | Start a new line, continue a list or quote, or accept an open popup |
-| Tab | Cycle an open popup, jump to the next table cell, indent a list, or insert four spaces |
+| Tab | Cycle an open popup, jump to the next table cell, indent a list by two spaces or selected lines by four, or insert four spaces |
 | Shift+Tab | Cycle an open popup backwards, jump to the previous table cell, or outdent a list |
 | Cmd+B | Toggle bold (`**`) |
 | Cmd+I | Toggle italic (`*`) |
@@ -159,13 +159,14 @@ Find ignores case unless the query has a capital letter.
 
 | Type | Opens |
 |---|---|
-| `/` at line start or after a space | Slash menu for headings, lists, code, tables, callouts, math, dividers, embeds, `/mermaid`, `/query` and `/typst` blocks, and each `slash` command of the extensions |
+| `/` at line start or after a space | Slash menu for headings, lists, quotes, code, tables, callouts, math, dividers, embeds, the date, `/secret`, `/mermaid`, `/query` and `/typst` blocks, and each `slash` command of the extensions |
 | `[[` | Note link picker (when notes match) |
-| `@` | Paper picker, after a space or an open bracket (when papers match) |
-| `#` | Tag picker (when tags match) |
-| `> [!` | Callout kind picker (`note`, `tip`, `warning`, `info`, `danger`) |
+| `@` | Paper picker, at line start or after a space, `(`, `[`, `;` or `-` (when papers match) |
+| `#` at line start or after a space | Tag picker (when tags match) |
+| `> [!` | Callout kind picker (`note`, `tip`, `important`, `warning`, `caution`) |
 
 While a popup is open, `Up`, `Down`, `Tab` and `Shift+Tab` move the pick, `Return` inserts it and `Escape` closes the popup.
+A callout can also use the names `info`, `hint`, `warn`, `danger` and `bug`.
 
 ### Custom blocks
 
@@ -182,7 +183,7 @@ Move the caret out of the fence to see the block again.
 | a `highlights` fence | The highlights of the PDF it names, or of the first PDF the note links, up to 24 rows | Click on a row opens the PDF at the highlight, Cmd+click in a split |
 | a `canvas` fence | The [plot that its script makes](canvas.md) | Runs the `onClick` of the mark, else puts the caret in the source |
 
-A diagram or query that does not parse shows a one-line error.
+A diagram that does not parse shows a one-line error, and so does a query whose `view:` or `board:` line is wrong.
 A query with no match shows "No matching notes".
 
 ## Mouse in a note
@@ -302,10 +303,12 @@ It lists the last 50 changes of the note, newest first.
 | Click | Action |
 |---|---|
 | Click on a change | Show its diff |
-| Click on Rollback | Undo that change, including link updates for a rename |
+| Click on Rollback | Undo that change. The button says "Rollback rename" for a rename, which also puts back the links, and "Rollback delete" for a deleted file. |
+| Click on Restore or Undo delete | Bring back a version of a [secret note](secret-notes.md#restore-a-version) |
 | Click on Open note | Open the note |
 
-Snapshots are fetched from the engine's snapshot store on demand when not already cached in the app.
+The app gets the text of a version when you select it.
+rnote refuses a rollback when the old text is gone, the file changed in a way that conflicts or a rule says no.
 
 ## Keys in other places
 

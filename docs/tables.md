@@ -14,17 +14,21 @@ sort: priority
 ```
 ````
 
+## The lines of a query
+
 | Line | Does |
 |---|---|
-| `prop:key=value`, `prop:key`, `tag:name`, `path:Folder/` or a word | Keeps the notes that match; a `-` in front keeps the others |
+| `prop:key=value`, `prop:key`, `tag:name`, `path:Folder/` or a word | Keeps the notes that match; a `-` in front keeps the others. The line can start with `filter:` or `where:`. |
 | `type:pdf` | Lists [files that are not notes](#files-in-a-table) |
-| `columns:` | The columns: `title`, `path`, `tags` or any property |
+| `columns:` | The columns: `title`, `path`, `tags` or any property; `title`, `status`, `priority` and `deadline` when left out |
 | `sort: key` or `sort: key desc` | The order, by title when left out |
-| `limit: 20` | The rows on a page, 50 when left out and 500 at most. A `view:` gets only that many rows, or 500 when left out. |
+| `limit: 20` | The rows on a page, 50 when left out, 1 at least and 500 at most. A `limit:` that is not a number does nothing. A `view:` gets only that many rows, or 500 when left out. |
 | `board: status` | Shows the rows as [cards in lanes](#a-board-of-a-query) in place of the table |
 | `view: name` | Draws the rows with a [function of `.rnote/lib`](canvas.md#draw-the-rows-of-a-query) in place of the table |
 
 Numbers sort by size, `status` and `priority` in task order, and empty cells go last.
+
+## Clicks
 
 | Click | Does |
 |---|---|
@@ -36,6 +40,8 @@ Numbers sort by size, `status` and `priority` in task order, and empty cells go 
 | "Show more" under the table | Shows the first page in place of the first 10 rows, until you edit the fence or close the note |
 | "Next" and "Previous" | Shows another page |
 | "Show less" | Shows only the first 10 rows again |
+
+## Edit a cell
 
 | Key in a cell | Does |
 |---|---|
@@ -54,6 +60,8 @@ rnote keeps the last property if removing it would turn the start of the note in
 rnote writes nothing and says so when the property changed since the table showed it.
 It also refuses a value that one line cannot hold, such as a map or a list item with a comma in it.
 A note that is open gets the edit in its editor, so Cmd+Z works there.
+
+## What a table reads
 
 A table in a board is read-only and shows only the first 10 rows, and a click on its row opens the note.
 A table reads all notes and files of the vault, and the first read of a large vault can take a few seconds.
@@ -117,7 +125,7 @@ board: stage = idea, draft, in review, published
 
 Put a name that has a comma in quotes.
 A note with a value that you did not name still shows, in a lane after the named ones.
-A board shows at most 20 lanes, so a property such as `deadline` can have too many values.
+A board shows at most 20 lanes, and more give an error, so a property such as `deadline` can have too many values.
 When a query has a `view:` line too, the view shows and not the board.
 On a whiteboard you can only click a card to open its note.
 
@@ -135,12 +143,12 @@ columns: preview, title, status, modified
 | Word | Lists |
 |---|---|
 | `type:note`, `type:pdf`, `type:image` or `type:board` | Files of that kind; commas join more than one |
-| `type:sealed` | Files whose name ends in `.enc`, such as a secret note; only the name shows |
+| `type:sealed` | Files whose name ends in `.enc`, such as a secret note; the text never shows, but the name, size and time do |
 | `type:file` | Every file that is not a note |
 | `type:any` | Notes and files |
 
 Hidden files never show.
-A file has the columns `type`, `size` and `modified`, which are read-only.
+A file has the columns `type`, `size` and `modified`, which are read-only, and so is `about`.
 The column `preview` draws a small picture of an image or of the first page of a PDF, but not in a board.
 A click on the picture, title or path opens the file.
 

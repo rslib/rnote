@@ -41,13 +41,10 @@ Existing notes open without this setting.
 Later notes can use separate passwords.
 The app saves after about three seconds and on lock.
 
-## Remember on this Mac
+## Open notes without typing the password
 
-[Save your main password](remember.md).
-
-## Use a password manager
-
-You can [set a command in config.ts](remember.md#get-the-main-password-from-a-command) to open notes with your main password.
+You can [save your main password on this computer](remember.md).
+Or you can [set a command in config.ts](remember.md#get-the-main-password-from-a-command) to open notes with your main password.
 rnote then leaves the saved Keychain or keyring entry unread.
 After a lock or an error, run the command again or type the password.
 Every program on your account can read a plain text password in your own config.
@@ -114,8 +111,9 @@ After a change on another device, pending edits use the opening password.
 ## Lock and open notes
 
 Select **Lock now**, **View > Lock Secret Notes** or **Lock secret notes** in Cmd+K, even with all secret tabs closed.
-All windows share passwords and one idle timer.
+All windows of a vault share passwords and one idle timer.
 Input resets it.
+The notes also lock when the Mac sleeps or its screen locks.
 Type the password and press Enter.
 A wrong try shows any hint.
 
@@ -149,3 +147,10 @@ If a save fails on lock or close, or outside edits conflict, the app saves an en
 3. Join numbered parts in order without extra spaces or line breaks.
 4. Compare with the original and copy your changes.
    Split large texts across secret notes.
+
+## What's next
+
+- [Open secret notes without typing the password](remember.md)
+- [Let an agent read one secret note](secret-access.md)
+- [What a secret note keeps private](secret-privacy.md)
+- [Get a deleted file back](trash.md)

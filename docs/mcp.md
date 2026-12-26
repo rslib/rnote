@@ -6,6 +6,7 @@ page-type: howto
 
 Give an AI agent, such as Claude Code, its own tools to read, search and edit the notes in a vault.
 The vault history shows each change with the agent's name.
+[Tools for agents](mcp-tools.md) lists what an agent can call.
 
 ```bash
 claude mcp add rnote -- ~/.cargo/bin/rnote-mcp --agent claude-code --vault ~/Notes
@@ -22,8 +23,8 @@ claude mcp add rnote -- ~/.cargo/bin/rnote-mcp --agent claude-code --vault ~/Not
    Give it `--vault` with the path of the vault and `--agent` with a short name for the agent.
    The command at the top of this page does it for Claude Code.
 2. Start the agent and ask it to list the notes.
-   The first call starts the engine, which indexes the vault.
-   A vault of 100,000 notes takes about a minute the first time and under a second after that.
+   `rnote-mcp` starts the engine when the agent connects, and the engine indexes the vault.
+   The first index of a large vault takes the longest, and later starts use it again.
 3. Ask the agent to rename or delete a note.
    The agent hears that the change waits, and a line over your page shows it with **Accept** and **Dismiss**.
    When you accept a `delete`, rnote moves one file to Trash.
@@ -33,11 +34,12 @@ claude mcp add rnote -- ~/.cargo/bin/rnote-mcp --agent claude-code --vault ~/Not
    A rule can hide a folder, let the agent rename in it or say what a note must be.
 5. Ask the agent for the history, then to roll back one of its changes.
    A rollback of a rename also puts back each link that the rename changed.
+   rnote refuses a rollback when the old text is gone, the note changed in a way that conflicts or a rule says no.
 
 ## Other ways to do it
 
 Another MCP client takes the same command and arguments.
-When you leave out `--agent`, `rnote-mcp` uses `RNOTE_AGENT`, then the name that the client gives itself.
+When you leave out `--agent`, `rnote-mcp` uses `RNOTE_AGENT`, then the name that the client gives itself, then `mcp`.
 A name that has a key works only with the key in `RNOTE_KEY`.
 `--vault` sets only a default and lets the agent name another registered vault in a call.
 When you leave out `--vault`, each tool call must name a vault.
@@ -55,5 +57,8 @@ When you leave out `--vault`, each tool call must name a vault.
 
 ## What's next
 
+- [Tools for agents](mcp-tools.md): each tool, what it takes and what it refuses.
+- [Set rules for the agents](rules.md): what they may see and change.
+- [Let an agent read one secret note](secret-access.md).
 - [The design](design/2026-12-12-rnote.md): how the engine, index and history work.
 - [The glossary](../GLOSSARY.md): the words the project uses.

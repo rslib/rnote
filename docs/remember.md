@@ -4,6 +4,10 @@ page-type: howto
 
 # Open secret notes without typing the password
 
+Save the main password on this computer, or [get it from a password manager](#get-the-main-password-from-a-command).
+
+## Save it on this computer
+
 After you [make a secret note](secret-notes.md#make-a-note), open **Settings > This vault > Secret notes**.
 Turn on **Remember on this Mac** for Keychain or **Remember on this computer** for the Linux keyring.
 Enter the main password if asked.
@@ -62,3 +66,8 @@ rnote asks before the first run, even if you allowed the same command for script
 Allow it only if you wrote it.
 If you refuse, type the password.
 A vault that sets only `lockAfter` keeps your own password source.
+
+## What's next
+
+- [Run programs with cmd](commands.md)
+- [What a secret note keeps private](secret-privacy.md)

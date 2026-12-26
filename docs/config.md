@@ -24,6 +24,8 @@ export default config(function* () {
 It is plain code, so an `if` or a `for` can choose what to add, and a part can come from an `import`.
 A part made in the `function*` without `yield*` is an error that names its line.
 
+## Parts
+
 | Part | Effect |
 |---|---|
 | `theme(values or fn)` | Sets the colors, the fonts and the sizes (see [The theme](theme.md)) |
@@ -31,12 +33,14 @@ A part made in the `function*` without `yield*` is an error that names its line.
 | `daily(fn)` | Picks the path and the template text of today's note |
 | `templates(dir)` | Sets the folder of the templates |
 | `attachments(dir or fn)` | Sets the folder of the attachments, for all notes or by note |
+| `encryption({ lockAfter, password })` | Turns on [secret notes](secret-notes.md#turn-on-secret-notes) and says where the [main password](remember.md#get-the-main-password-from-a-command) comes from |
+| `hide`, `allow`, `check` and `guard` | Set the [rules for agents](rules.md) |
 | `variable(name, fn)` | Gives the value of `{{name}}` in a template |
-| `command(name, fn)` | Cmd+K lists `name` and runs it |
+| `command(name, fn)` | Cmd+K lists `name` and runs it; it can [run a program](commands.md) |
 | `key(stroke, command)` | Binds a key to `ext:<name>` or a built-in such as `open-finder`, `new-note` or `reload-extensions` |
 | `slash(name, fn)` | Adds a command to the `/` menu that types what `fn` returns |
-| `block(name, fn)` | Draws the fences of that name |
-| `panel(id, spec)`, `pane(id, spec)`, `status(id, spec)` | Add a panel, a tab and an item of the status bar |
+| `block(name, fn)` | Draws the [fences of that name](extensions.md#a-fence-of-your-own) |
+| `panel(id, spec)`, `pane(id, spec)`, `status(id, spec)` | Add a panel, a tab and an item of the status bar, with [keys and clicks](extensions.md#keys-and-clicks-in-a-pane) of their own |
 | `on("note.saved", fn)` | Runs after a note saves |
 | `on("pdf.highlighted", fn)` | Runs after a new highlight |
 | `stamp(query, fn)` | Sets properties of a note after a save |
