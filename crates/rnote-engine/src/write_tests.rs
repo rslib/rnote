@@ -251,6 +251,746 @@ fn a_save_never_recreates_a_note_deleted_after_the_last_check() {
 }
 
 #[test]
+fn delete_moves_the_original_file_and_keeps_duplicate_names() {
+    let t = T::new(&[("sub/a.md", "first"), ("a.md", "second")]);
+    let trash = t._dir.path().join("data/test-trash");
+    let original = fs::metadata(t.path("sub/a.md")).unwrap();
+    t.v.delete("sub/a.md", None, &Who::app()).unwrap();
+    t.v.delete("a.md", None, &Who::app()).unwrap();
+    assert!(crate::fsutil::same_file(&original, &trash.join("a.md")));
+    assert_eq!(fs::read(trash.join("a.md")).unwrap(), b"first");
+    assert_eq!(fs::read(trash.join("a.md.1")).unwrap(), b"second");
+}
+
+#[test]
+fn trash_rechecks_the_result_and_preserves_both_syncs() {
+    let mut t = T::new(&[("a.md", "old"), ("a (recovered 1).md", "occupied")]);
+    let move_file = t.v.trash.clone();
+    t.v.trash = Arc::new(move |item| {
+        let path = item.path();
+        sync_note(&path);
+        let moved = move_file(item)?;
+        fs::write(path, "latest")?;
+        Ok(moved)
+    });
+    assert!(matches!(
+        t.v.delete("a.md", None, &Who::app()),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(t.text("a.md"), "latest");
+    assert_eq!(t.text("a (recovered 1).md"), "occupied");
+    assert_eq!(t.text("a (recovered 2).md"), "synced");
+    assert_eq!(
+        t.v.index.search(&t.v.root, "synced", 5).unwrap()[0].path,
+        "a (recovered 2).md"
+    );
+    assert_eq!(t.v.observe("a.md").unwrap(), None);
+    assert_eq!(t.v.observe("a (recovered 2).md").unwrap(), None);
+    assert!(t.v.history.pending().unwrap().is_empty());
+}
+
+#[test]
+fn trash_rejects_a_replacement_before_the_move_and_a_failed_restore_keeps_evidence() {
+    let mut t = T::new(&[("sub/a.md", "old")]);
+    t.v.trash = Arc::new(|item| {
+        sync_note(&item.path());
+        item.check()?;
+        panic!("a replacement passed the last check");
+    });
+    assert!(matches!(
+        t.v.delete("sub/a.md", None, &Who::app()),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(t.text("sub/a.md"), "synced");
+    let mut t = t.reopen();
+    let move_file = t.v.trash.clone();
+    t.v.trash = Arc::new(move |item| {
+        let path = item.path();
+        fs::write(&path, "new bytes")?;
+        let moved = move_file(item)?;
+        fs::rename(
+            path.parent().unwrap(),
+            path.parent().unwrap().with_file_name("moved"),
+        )?;
+        Ok(moved)
+    });
+    let e = t.v.delete("sub/a.md", None, &Who::app()).unwrap_err();
+    assert!(e.to_string().contains("Could not verify the move"), "{e}");
+    assert_eq!(t.records()[0].state, State::Kept);
+    assert_eq!(
+        fs::read(t._dir.path().join("data/test-trash/a.md")).unwrap(),
+        b"new bytes"
+    );
+}
+
+#[test]
+fn a_crash_between_highlights_and_pdf_keeps_the_group_recoverable() {
+    let side = ".a.pdf.highlights.json";
+    let mut t = T::new(&[("a.pdf", "%PDF"), (side, "highlights")]);
+    t.v.trash = Arc::new(|_| panic!("simulated crash"));
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.v.delete(
+            "a.pdf",
+            None,
+            &Who::app()
+        )))
+        .is_err()
+    );
+    let t = t.reopen();
+    assert_eq!(t.v.recover().unwrap().dropped.len(), 1);
+    let t = t.reopen();
+    assert_eq!(t.v.recover().unwrap(), crate::recover::Recovered::default());
+    assert_eq!(t.text("a.pdf"), "%PDF");
+    assert_eq!(t.text(side), "highlights");
+    let records = t.v.history.list(Some(side), 3).unwrap();
+    assert_eq!(records[0].kind, Kind::Create);
+    assert!(records[1].group.is_some());
+    assert_eq!(records[1].kind, Kind::Delete);
+    assert!(t.v.rollback(records[1].id, &Who::app()).is_err());
+    assert_eq!(t.text(side), "highlights");
+}
+
+#[test]
+fn trash_publishes_a_delete_before_a_new_file_at_the_same_path() {
+    let t = T::new(&[("a.md", "old")]);
+    let mut events = t.v.history.events();
+    AFTER_STAGE.set(Some(sync_note));
+    let gone = t.v.delete("a.md", None, &Who::app()).unwrap();
+    let records = t.records();
+    assert_eq!(records[1].id, gone.record);
+    assert_eq!(
+        (records[0].kind, records[0].writer.as_str()),
+        (Kind::Create, "outside")
+    );
+    assert_eq!(
+        t.v.index.search(&t.v.root, "synced", 5).unwrap()[0].path,
+        "a.md"
+    );
+    assert_eq!(t.v.observe("a.md").unwrap(), None);
+    assert_eq!(events.try_recv().unwrap(), gone.record);
+    assert_eq!(events.try_recv().unwrap(), records[0].id);
+    assert!(events.try_recv().is_err());
+    assert!(t.v.rollback(gone.record, &Who::app()).is_err());
+    assert_eq!(t.text("a.md"), "synced");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn trash_reaps_a_stuck_helper_and_checks_the_source_on_a_missing_reply() {
+    for script in ["exit 1", "exit 0", "echo broken", "exec sleep 60"] {
+        let mut t = T::new(&[("a.md", "old")]);
+        let pid = t._dir.path().join("pid");
+        let file = pid.clone();
+        t.v.trash = Arc::new(move |item| {
+            let mut helper = std::process::Command::new("/bin/sh");
+            helper
+                .args([
+                    "-c",
+                    &format!("echo $$ > \"$1\"; cat >/dev/null; {script}"),
+                    "test",
+                ])
+                .arg(&file);
+            crate::write::trash::run_helper(item, helper, Duration::from_millis(300))
+        });
+        let before = std::time::Instant::now();
+        let error =
+            t.v.delete("a.md", None, &Who::app())
+                .unwrap_err()
+                .to_string();
+        assert!(before.elapsed() < Duration::from_secs(5));
+        let child = fs::read_to_string(pid).unwrap().trim().parse().unwrap();
+        assert_eq!(
+            unsafe { libc::waitpid(child, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        assert!(
+            error.contains("Cannot move a.md to Trash. The file is still in the vault."),
+            "{error}"
+        );
+        assert_eq!(
+            error.contains("macOS did not answer in time"),
+            script.starts_with("exec")
+        );
+        assert_eq!(t.text("a.md"), "old");
+        assert!(t.records().iter().all(|r| r.kind != Kind::Delete));
+    }
+}
+
+#[test]
+fn trash_keeps_the_record_when_the_result_is_lost_or_substituted() {
+    for lost in [false, true] {
+        let mut t = T::new(&[("a.md", "old")]);
+        let move_file = t.v.trash.clone();
+        t.v.trash = Arc::new(move |item| {
+            let moved = move_file(item)?.unwrap();
+            if lost {
+                return Ok(None);
+            }
+            fs::rename(&moved.path, moved.path.with_extension("saved"))?;
+            fs::write(&moved.path, "other")?;
+            fs::write(item.path(), "latest")?;
+            Ok(Some(moved))
+        });
+        let e = t.v.delete("a.md", None, &Who::app()).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("Could not verify the move. Check the vault and Trash."),
+            "{e}"
+        );
+        assert!(!e.to_string().contains("test-trash"));
+        let rec = &t.records()[0];
+        assert_eq!((rec.kind, rec.state), (Kind::Delete, State::Kept));
+        assert!(t.v.rollback(rec.id, &Who::app()).is_err());
+        assert_eq!(t.v.index.file("a.md").unwrap().is_some(), !lost);
+        if !lost {
+            assert_eq!(t.text("a.md"), "latest");
+            assert_eq!(
+                fs::read(t._dir.path().join("data/test-trash/a.md")).unwrap(),
+                b"other"
+            );
+        }
+        let t = t.reopen();
+        assert_eq!(t.v.recover().unwrap(), crate::recover::Recovered::default());
+    }
+}
+
+#[test]
+fn trash_keeps_evidence_for_an_unusable_reply_or_a_failed_folder_sync() {
+    for moved in [false, true] {
+        let mut t = T::new(&[("a.md", "old")]);
+        if moved {
+            AFTER_STAGE.set(Some(|_| FAIL_SYNC.set(true)));
+        } else {
+            let move_file = t.v.trash.clone();
+            t.v.trash = Arc::new(move |item| {
+                let mut result = move_file(item)?.unwrap();
+                fs::rename(&result.path, item.path())?;
+                result.path = item.path();
+                Ok(Some(result))
+            });
+        }
+        let e = t.v.delete("a.md", None, &Who::app()).unwrap_err();
+        assert!(e.to_string().contains("Could not verify the move"), "{e}");
+        assert_eq!(t.records()[0].state, State::Kept);
+        assert_eq!(t.v.index.file("a.md").unwrap().is_none(), moved);
+        let copy = if moved {
+            t._dir.path().join("data/test-trash/a.md")
+        } else {
+            t.path("a.md")
+        };
+        assert_eq!(fs::read(copy).unwrap(), b"old");
+        assert_eq!(
+            t.reopen().v.recover().unwrap(),
+            crate::recover::Recovered::default()
+        );
+    }
+}
+
+#[test]
+fn a_staged_delete_is_cancelled_on_restart_even_if_the_name_is_taken() {
+    for occupied in [false, true] {
+        let t = T::new(&[("a.md", "old")]);
+        let id = t.pending(Kind::Delete, "a.md", None, Some(t.h("a.md")), None);
+        let stage = format!(".rnote-mv-{id}");
+        t.v.history.set_tmp(id, &stage).unwrap();
+        fs::rename(t.path("a.md"), t.path(&stage)).unwrap();
+        if occupied {
+            t.put("a.md", "new");
+        }
+        let t = t.reopen();
+        assert_eq!(t.v.recover().unwrap().dropped, [id]);
+        if occupied {
+            assert_eq!(t.text("a.md"), "new");
+            assert_eq!(t.text("a (recovered 1).md"), "old");
+        } else {
+            assert_eq!(t.text("a.md"), "old");
+        }
+        assert_eq!(
+            t.reopen().v.recover().unwrap(),
+            crate::recover::Recovered::default()
+        );
+    }
+}
+
+#[test]
+fn trash_refusal_preserves_the_approval_pdf_and_highlights() {
+    let side = ".a.pdf.highlights.json";
+    let mut t = T::new(&[("a.pdf", "%PDF"), (side, "highlights")]);
+    let s = suggested(t.v.delete_or_suggest("a.pdf", None, &agent()));
+    t.v.trash = Arc::new(|_| Err(std::io::ErrorKind::PermissionDenied.into()));
+    let e = t.v.accept_suggestion(s.id, &Who::app()).unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("Cannot move a.pdf to Trash. The file is still in the vault."),
+        "{e}"
+    );
+    assert_eq!(t.text("a.pdf"), "%PDF");
+    assert_eq!(t.text(side), "highlights");
+    assert!(t.v.lock_collab().get_suggestion(s.id).is_some());
+    assert!(t.v.history.pending().unwrap().is_empty());
+    assert!(t.v.index.file("a.pdf").unwrap().is_some());
+}
+
+#[test]
+fn putting_back_a_pdf_restores_only_its_last_highlights_once() {
+    let side = "sub/.a.PDF.highlights.json";
+    let pdf = "sub/a.PDF";
+    for kept in [false, true] {
+        for startup in [false, true] {
+            let mut t = T::new(&[(pdf, "%PDF"), (side, "first")]);
+            let old = t.v.delete(pdf, None, &Who::app()).unwrap().record;
+            t.v.rollback(old, &Who::app()).unwrap();
+            t.put(side, "latest");
+            t.v.observe(side).unwrap();
+            if kept {
+                let move_file = t.v.trash.clone();
+                t.v.trash = Arc::new(move |item| {
+                    move_file(item)?;
+                    Ok(None)
+                });
+            }
+            assert_eq!(t.v.delete(pdf, None, &Who::app()).is_err(), kept);
+            let gone = t.v.history.last_at(side).unwrap().unwrap();
+            t.put(pdf, "%PDF");
+            let t = if startup {
+                let t = t.reopen();
+                t.v.recover().unwrap();
+                t
+            } else {
+                t.v.observe(pdf).unwrap();
+                t
+            };
+            assert_eq!(t.text(side), "latest", "{startup} {kept}");
+            let error = t.v.rollback(gone.id, &Who::app()).unwrap_err();
+            assert!(
+                error.to_string().contains("highlights are already"),
+                "{error}"
+            );
+            fs::remove_file(t.path(side)).unwrap();
+            t.v.observe(side).unwrap();
+            t.v.observe(pdf).unwrap();
+            let t = t.reopen();
+            t.v.recover().unwrap();
+            assert!(!t.path(side).exists());
+        }
+    }
+}
+
+#[test]
+fn put_back_ignores_another_pdf_and_never_replaces_new_highlights() {
+    let side = ".a.pdf.highlights.json";
+    let t = T::new(&[("a.pdf", "%PDF"), (side, "before")]);
+    t.v.delete("a.pdf", None, &Who::app()).unwrap();
+    t.put("a.pdf", "different");
+    t.v.observe("a.pdf").unwrap();
+    assert!(!t.path(side).exists());
+    let t = t.reopen();
+    t.v.recover().unwrap();
+    assert!(!t.path(side).exists());
+    t.put(side, "new");
+    t.put("a.pdf", "%PDF");
+    t.v.observe("a.pdf").unwrap();
+    assert_eq!(t.text(side), "new");
+    t.v.observe(side).unwrap();
+    fs::remove_file(t.path(side)).unwrap();
+    let t = t.reopen();
+    t.v.recover().unwrap();
+    assert!(!t.path(side).exists());
+}
+
+#[test]
+fn a_newer_delete_without_highlights_prevents_an_old_put_back() {
+    let side = ".a.pdf.highlights.json";
+    let t = T::new(&[("a.pdf", "%PDF"), (side, "before")]);
+    t.v.delete("a.pdf", None, &Who::app()).unwrap();
+    t.put("a.pdf", "different");
+    t.v.delete("a.pdf", None, &Who::app()).unwrap();
+    t.put("a.pdf", "%PDF");
+    t.v.observe("a.pdf").unwrap();
+    let t = t.reopen();
+    t.v.recover().unwrap();
+    assert!(!t.path(side).exists());
+}
+
+#[test]
+fn a_changed_pdf_keeps_its_highlights_when_the_delete_is_cancelled() {
+    for moved in [false, true] {
+        let side = ".a.pdf.highlights.json";
+        let mut t = T::new(&[("a.pdf", "%PDF"), (side, "highlights")]);
+        let move_file = t.v.trash.clone();
+        t.v.trash = Arc::new(move |item| {
+            fs::write(item.path(), "changed")?;
+            if !moved {
+                item.check()?;
+            }
+            move_file(item)
+        });
+        assert!(matches!(
+            t.v.delete("a.pdf", None, &Who::app()),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(t.text("a.pdf"), "changed");
+        assert_eq!(t.text(side), "highlights");
+        assert!(
+            !t.records()
+                .iter()
+                .any(|r| r.path == "a.pdf" && r.kind == Kind::Delete)
+        );
+    }
+}
+
+#[test]
+fn a_missing_highlights_copy_does_not_stop_other_recovery() {
+    let side = ".a.pdf.highlights.json";
+    let mut t = T::new(&[("a.pdf", "%PDF"), (side, "lost")]);
+    t.v.trash = Arc::new(|_| panic!("simulated crash"));
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.v.delete(
+            "a.pdf",
+            None,
+            &Who::app()
+        )))
+        .is_err()
+    );
+    t.v.store.remove(&hash(b"lost")).unwrap();
+    let other = t.pending(Kind::Create, "other.md", None, None, Some(hash(b"ok")));
+    t.put("other.md", "ok");
+    let t = t.reopen();
+    assert_eq!(t.v.recover().unwrap().done, [other]);
+    assert_eq!(t.text("a.pdf"), "%PDF");
+    assert!(!t.path(side).exists());
+}
+
+#[test]
+fn a_lost_pdf_reply_restores_highlights_only_for_the_same_pdf() {
+    for moved in [false, true] {
+        let side = ".a.pdf.highlights.json";
+        let mut t = T::new(&[("a.pdf", "%PDF"), (side, "highlights")]);
+        let move_file = t.v.trash.clone();
+        t.v.trash = Arc::new(move |item| {
+            if moved {
+                move_file(item)?;
+            }
+            Ok(None)
+        });
+        let e = t.v.delete("a.pdf", None, &Who::app()).unwrap_err();
+        if moved {
+            assert!(e.to_string().contains("Could not verify the move"), "{e}");
+            assert!(!t.path(side).exists());
+            t.put("a.pdf", "%PDF");
+        } else {
+            assert!(
+                e.to_string().contains("The file is still in the vault."),
+                "{e}"
+            );
+            assert_eq!(t.text(side), "highlights");
+        }
+        let t = t.reopen();
+        t.v.recover().unwrap();
+        assert_eq!(t.text(side), "highlights");
+        t.put(side, "new highlights");
+        let t = t.reopen();
+        assert_eq!(t.v.recover().unwrap(), crate::recover::Recovered::default());
+        assert_eq!(t.text(side), "new highlights");
+    }
+}
+
+#[test]
+fn a_missing_kept_pdf_allows_rollback_of_its_highlights_alone() {
+    let side = ".a.pdf.highlights.json";
+    let mut t = T::new(&[("a.pdf", "%PDF"), (side, "highlights")]);
+    let move_file = t.v.trash.clone();
+    t.v.trash = Arc::new(move |item| {
+        move_file(item)?;
+        Ok(None)
+    });
+    t.v.delete("a.pdf", None, &Who::app()).unwrap_err();
+    let t = t.reopen();
+    t.v.recover().unwrap();
+    assert!(!t.path(side).exists());
+    let pdf = t.v.history.last_at("a.pdf").unwrap().unwrap();
+    let gone = t.v.history.last_at(side).unwrap().unwrap();
+    assert_eq!(pdf.state, State::Kept);
+    assert!(t.v.rollback(pdf.id, &Who::app()).is_err());
+    assert_eq!(t.v.rollback(gone.id, &Who::app()).unwrap().len(), 1);
+    assert_eq!(t.text(side), "highlights");
+    assert!(!t.path("a.pdf").exists());
+    assert_eq!(
+        fs::read(t._dir.path().join("data/test-trash/a.pdf")).unwrap(),
+        b"%PDF"
+    );
+    assert!(t.v.rollback(gone.id, &Who::app()).is_err());
+}
+
+#[test]
+fn trash_never_rolls_back_an_unverified_pdf_over_a_replacement() {
+    let side = ".a.pdf.highlights.json";
+    let mut t = T::new(&[("a.pdf", "%PDF"), (side, "highlights")]);
+    let move_file = t.v.trash.clone();
+    t.v.trash = Arc::new(move |item| {
+        move_file(item)?;
+        fs::write(item.path(), "new")?;
+        Ok(None)
+    });
+    let e = t.v.delete("a.pdf", None, &Who::app()).unwrap_err();
+    assert!(e.to_string().contains("Could not verify the move"), "{e}");
+    assert_eq!(t.text("a.pdf"), "new");
+    assert_eq!(t.records()[0].state, State::Kept);
+    let gone = t.records()[1].clone();
+    assert!(t.v.rollback(t.records()[0].id, &Who::app()).is_err());
+    assert!(t.v.rollback(gone.id, &agent()).is_err());
+    assert!(!t.path(side).exists());
+    assert_eq!(t.v.store.get(&gone.parent.unwrap()).unwrap(), b"highlights");
+    assert_eq!(t.v.rollback(gone.id, &Who::app()).unwrap().len(), 1);
+    assert_eq!(t.text(side), "highlights");
+    assert_eq!(t.text("a.pdf"), "new");
+}
+
+#[test]
+fn trash_and_rollback_are_independent_at_the_snapshot_limit() {
+    for extra in [0, 1] {
+        let t = T::new(&[]);
+        let bytes = vec![0xfe; crate::vault::LARGE_FILE as usize + extra];
+        fs::write(t.path("a.bin"), &bytes).unwrap();
+        let id = t.v.delete("a.bin", None, &Who::app()).unwrap().record;
+        let moved = t._dir.path().join("data/test-trash/a.bin");
+        assert_eq!(fs::read(&moved).unwrap(), bytes);
+        fs::remove_file(moved).unwrap();
+        let result = t.v.rollback(id, &Who::app());
+        if extra == 0 {
+            result.unwrap();
+            assert_eq!(fs::read(t.path("a.bin")).unwrap(), bytes);
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("History has no copy. Check Trash or a backup.")
+            );
+            assert!(!t.path("a.bin").exists());
+        }
+    }
+}
+
+#[test]
+fn trash_gets_a_rolled_back_create_and_put_back_blocks_rollback() {
+    let t = T::new(&[]);
+    let app = Who::app();
+    let created = t.v.create("a.md", b"new", &app).unwrap();
+    let ids = t.v.rollback(created.record, &app).unwrap();
+    let moved = t._dir.path().join("data/test-trash/a.md");
+    assert_eq!(fs::read(&moved).unwrap(), b"new");
+    fs::rename(moved, t.path("a.md")).unwrap();
+    assert!(t.v.rollback(ids[0], &app).is_err());
+    let outside = t.v.observe("a.md").unwrap().unwrap();
+    assert_eq!(
+        t.v.history.get(outside).unwrap().unwrap().kind,
+        Kind::Create
+    );
+    assert!(t.v.rollback(ids[0], &app).is_err());
+    assert_eq!(t.text("a.md"), "new");
+}
+
+#[test]
+fn a_kept_delete_does_not_block_undo_of_the_last_saved_text() {
+    let t = T::new(&[("a.md", "first")]);
+    let id =
+        t.v.write("a.md", t.h("a.md"), b"second", &Who::app())
+            .unwrap()
+            .record;
+    let kept = t.pending(Kind::Delete, "a.md", None, Some(t.h("a.md")), None);
+    t.v.history.set_state(kept, State::Kept).unwrap();
+    t.put("a.md", "different");
+    assert!(matches!(
+        t.v.rollback(id, &Who::app()),
+        Err(Error::Conflict(_))
+    ));
+    t.put("a.md", "second");
+    t.v.rollback(id, &Who::app()).unwrap();
+    assert_eq!(t.text("a.md"), "first");
+}
+
+#[test]
+fn a_direct_delete_cannot_send_the_hidden_highlights_to_trash() {
+    let side = ".a.pdf.highlights.json";
+    let t = T::new(&[(side, "highlights")]);
+    assert!(matches!(
+        t.v.delete(side, None, &Who::app()),
+        Err(Error::Denied(_))
+    ));
+    assert_eq!(t.text(side), "highlights");
+    assert!(!t._dir.path().join("data/test-trash").join(side).exists());
+}
+
+#[test]
+fn a_blocked_pdf_never_breaks_recovery_or_redirects_its_highlights() {
+    let side = ".a.pdf.highlights.json";
+    let mut t = T::new(&[("a.pdf", "%PDF"), (side, "highlights")]);
+    let move_file = t.v.trash.clone();
+    t.v.trash = Arc::new(move |item| {
+        move_file(item)?;
+        Ok(None)
+    });
+    t.v.delete("a.pdf", None, &Who::app()).unwrap_err();
+    t.put("other.pdf", "%PDF");
+    std::os::unix::fs::symlink(t.path("other.pdf"), t.path("a.pdf")).unwrap();
+    let t = t.reopen();
+    t.v.recover().unwrap();
+    assert!(!t.path(side).exists());
+    assert!(t.path("a.pdf").is_symlink());
+}
+
+#[test]
+fn a_refused_undo_of_a_restored_pdf_leaves_the_highlights_with_it() {
+    let side = ".a.pdf.highlights.json";
+    let mut t = T::new(&[("a.pdf", "%PDF"), (side, "highlights")]);
+    let gone = t.v.delete("a.pdf", None, &Who::app()).unwrap().record;
+    let restored = t.v.rollback(gone, &Who::app()).unwrap();
+    t.v.trash = Arc::new(|_| Err(std::io::ErrorKind::PermissionDenied.into()));
+    t.v.rollback(restored[0], &Who::app()).unwrap_err();
+    assert_eq!(t.text("a.pdf"), "%PDF");
+    assert_eq!(t.text(side), "highlights");
+}
+
+#[test]
+fn undo_of_a_restored_pdf_never_trashes_the_hidden_highlights() {
+    let side = ".a.pdf.highlights.json";
+    let t = T::new(&[("a.pdf", "%PDF"), (side, "highlights")]);
+    let gone = t.v.delete("a.pdf", None, &Who::app()).unwrap().record;
+    let restored = t.v.rollback(gone, &Who::app()).unwrap();
+    let again = t.v.rollback(restored[0], &Who::app()).unwrap();
+    assert!(!t.path("a.pdf").exists() && !t.path(side).exists());
+    let dir = t._dir.path().join("data/test-trash");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    assert_eq!(fs::read(dir.join("a.pdf.1")).unwrap(), b"%PDF");
+    t.v.rollback(again[0], &Who::app()).unwrap();
+    assert_eq!(t.text(side), "highlights");
+    assert_eq!(t.text("a.pdf"), "%PDF");
+}
+
+#[test]
+fn trash_is_not_retried_when_the_index_fails() {
+    let t = T::new(&[("a.md", "original")]);
+    let db = rusqlite::Connection::open(t._dir.path().join("data/index.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER stuck BEFORE DELETE ON files BEGIN SELECT RAISE(ABORT,'stuck'); END",
+    )
+    .unwrap();
+    let mut events = t.v.history.events();
+    let s = suggested(t.v.delete_or_suggest("a.md", None, &agent()));
+    t.v.accept_suggestion(s.id, &Who::app()).unwrap_err();
+    assert!(t.v.lock_collab().get_suggestion(s.id).is_none());
+    assert_eq!(t.records()[0].state, State::Done);
+    assert_eq!(events.try_recv().unwrap(), t.records()[0].id);
+    db.execute_batch("DROP TRIGGER stuck").unwrap();
+    assert_eq!(t.v.observe("a.md").unwrap(), None);
+    assert!(events.try_recv().is_err());
+    assert!(t.v.index.file("a.md").unwrap().is_none());
+    assert_eq!(
+        fs::read(t._dir.path().join("data/test-trash/a.md")).unwrap(),
+        b"original"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn trash_info_records_the_original_name_and_never_replaces_a_file() {
+    let mut t = T::new(&[("sub/a %#.md", "first"), ("a %#.md", "second")]);
+    let dir = t._dir.path().join("private");
+    let target = dir.clone();
+    t.v.trash = Arc::new(move |item| crate::write::trash::linux(item, &target, &item.path()));
+    t.v.delete("sub/a %#.md", None, &Who::app()).unwrap();
+    assert_eq!(fs::read(dir.join("files/a %#.md")).unwrap(), b"first");
+    let info = fs::read_to_string(dir.join("info/a %#.md.trashinfo")).unwrap();
+    assert!(
+        info.starts_with(&format!(
+            "[Trash Info]\nPath={}/sub/a%20%25%23.md\nDeletionDate=",
+            t.v.root.display()
+        )),
+        "{info}"
+    );
+    assert_eq!(
+        info.lines().last().unwrap().len(),
+        "DeletionDate=2000-01-01T00:00:00".len()
+    );
+    fs::write(dir.join("files/a %#.md.1"), "other").unwrap();
+    t.v.delete("a %#.md", None, &Who::app()).unwrap();
+    assert_eq!(fs::read(dir.join("files/a %#.md.1")).unwrap(), b"other");
+    assert!(!dir.join("info/a %#.md.1.trashinfo").exists());
+    assert_eq!(fs::read(dir.join("files/a %#.md.2")).unwrap(), b"second");
+    assert!(dir.join("info/a %#.md.2.trashinfo").is_file());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn trash_checks_the_volume_root_and_allows_normal_home_and_volume_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    for (home, top, mode, allowed) in [
+        (true, 0o755, 0o775, true),
+        (false, 0o755, 0o755, true),
+        (false, 0o777, 0o700, false),
+        (false, 0o1777, 0o755, true),
+        (false, 0o755, 0o775, false),
+    ] {
+        let mut t = T::new(&[("a.md", "first")]);
+        let disk = t._dir.path().join("volume");
+        let dir = disk.join("private");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&disk, fs::Permissions::from_mode(top)).unwrap();
+        for folder in [&dir, &dir.join("files"), &dir.join("info")] {
+            fs::create_dir_all(folder).unwrap();
+            fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let target = dir.clone();
+        t.v.trash = Arc::new(move |item| {
+            let path = if home {
+                item.path()
+            } else {
+                "vault/a.md".into()
+            };
+            crate::write::trash::linux(item, &target, &path)
+        });
+        assert_eq!(
+            t.v.delete("a.md", None, &Who::app()).is_ok(),
+            allowed,
+            "{home} {top:o} {mode:o}"
+        );
+        assert_eq!(t.path("a.md").exists(), !allowed);
+        assert_eq!(dir.join("files/a.md").exists(), allowed);
+        assert_eq!(dir.join("info/a.md.trashinfo").exists(), allowed);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn trash_refuses_a_shared_volume_folder_and_a_disk_without_exclusive_rename() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut t = T::new(&[("a.md", "first")]);
+    let dir = t._dir.path().join("private");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o775)).unwrap();
+    let target = dir.clone();
+    t.v.trash =
+        Arc::new(move |item| crate::write::trash::linux(item, &target, Path::new("vault/a.md")));
+    for fallback in [false, true] {
+        NO_EXCHANGE.set(fallback);
+        let e = t.v.delete("a.md", None, &Who::app()).unwrap_err();
+        assert!(
+            e.to_string().contains("The file is still in the vault."),
+            "{e}"
+        );
+        assert_eq!(t.text("a.md"), "first");
+        assert!(!dir.join("files/a.md").exists());
+        assert!(!dir.join("info/a.md.trashinfo").exists());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+#[test]
 fn a_sync_after_the_last_check_wins_over_a_delete() {
     for path in ["a.md", "a.md.enc"] {
         let t = T::new(&[(path, "old")]);
@@ -577,7 +1317,15 @@ fn an_interrupted_delete_does_not_restore_a_note_beside_a_new_one() {
     );
     t.put("a.md", "outside");
     let t = t.reopen();
-    assert_eq!(t.v.recover().unwrap().done.len(), 1);
+    let id = t.v.history.pending().unwrap()[0].id;
+    let report = t.v.recover().unwrap();
+    assert!(report.done.is_empty());
+    assert_eq!(report.kept, [id]);
+    assert_eq!(
+        fs::read(t._dir.path().join("data/test-trash/a.md")).unwrap(),
+        b"before"
+    );
+    assert_eq!(t.v.recover().unwrap(), crate::recover::Recovered::default());
     assert_eq!(t.text("a.md"), "outside");
     assert_eq!(fs::read_dir(&t.v.root).unwrap().count(), 1);
     assert_eq!(t.v.store.get(&hash(b"before")).unwrap(), b"before");
@@ -1668,7 +2416,7 @@ fn recovery_restores_a_move_when_the_destination_folder_disappears() {
 }
 
 #[test]
-fn a_link_at_a_deleted_name_does_not_turn_a_finished_delete_into_a_retry() {
+fn a_link_at_a_deleted_name_survives_recovery_of_the_staged_file() {
     let t = T::new(&[("a.md", "old")]);
     let id = t.pending(Kind::Delete, "a.md", None, Some(t.h("a.md")), None);
     let stage = format!(".rnote-mv-{id}");
@@ -1676,7 +2424,9 @@ fn a_link_at_a_deleted_name_does_not_turn_a_finished_delete_into_a_retry() {
     fs::rename(t.path("a.md"), t.path(&stage)).unwrap();
     std::os::unix::fs::symlink("a.md", t.path("a.md")).unwrap();
     let t = t.reopen();
-    assert_eq!(t.v.recover().unwrap().done, [id]);
+    assert_eq!(t.v.recover().unwrap().dropped, [id]);
+    assert_eq!(t.text("a (recovered 1).md"), "old");
+    assert_eq!(t.v.recover().unwrap(), crate::recover::Recovered::default());
     assert!(t.path("a.md").is_symlink());
     assert!(!t.path(&stage).exists());
 }
@@ -3281,6 +4031,15 @@ async fn sealed_history_keeps_armor_without_parsing_or_stamping() {
     v.rename("new.md.enc", "other.md.enc", &app).unwrap();
     assert_eq!(t.text("ref.md"), "[[other.md.enc]]");
     v.rename("other.md.enc", "new.md.enc", &app).unwrap();
+    let gone = v.delete("new.md.enc", None, &app).unwrap();
+    let encrypted = fs::read(t._dir.path().join("data/test-trash/new.md.enc")).unwrap();
+    assert_eq!(encrypted, b"new armor");
+    assert!(matches!(
+        v.rollback(gone.record, &agent()),
+        Err(Error::Denied(_))
+    ));
+    v.rollback(gone.record, &app).unwrap();
+    assert_eq!(fs::read(t.path("new.md.enc")).unwrap(), encrypted);
     v.delete("new.md.enc", None, &app).unwrap();
     assert!(!t.path("new.md.enc").exists());
 }
@@ -3757,6 +4516,9 @@ fn a_lock_purges_versions_from_before_an_undone_delete() {
     assert_eq!(t.text("a.md"), "age");
     t.v.seal_note("a.md", t.h("a.md"), ARMOR, &Who::app())
         .unwrap();
+    let trash = t._dir.path().join("data/test-trash");
+    assert_eq!(fs::read(trash.join("a.md")).unwrap(), b"age");
+    assert_eq!(fs::read_dir(&trash).unwrap().count(), 1);
     assert!(!t.v.store.has(&hash(b"age")) && !t.v.store.has(&hash(b"oldest")));
     assert!(t.v.history.list(Some("a.md"), 100).unwrap().is_empty());
 }

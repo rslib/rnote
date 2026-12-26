@@ -625,12 +625,14 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The notice line, and true for an error: the vault's error, else this window's
-    /// notice, else the vault's.
+    /// The notice line and whether it shows an error.
     pub fn notice(&self, cx: &App) -> Option<(String, bool)> {
         let vault = self.vault.read(cx);
         if let Some(e) = &vault.error {
             return Some((e.clone(), true));
+        }
+        if let Some(msg) = vault.moving.last() {
+            return Some((msg.to_string(), false));
         }
         let n = self.notice.as_ref().or(vault.notice.as_ref())?;
         Some((n.clone(), false))
@@ -2747,6 +2749,7 @@ impl Workspace {
         let missing: Vec<String> = records
             .as_deref()
             .and_then(|rows| state.selected(rows))
+            .filter(|r| r.kind != "delete" || r.state != "kept")
             .map(|r| {
                 let vault = self.vault.read(cx);
                 r.parent
@@ -2793,8 +2796,11 @@ impl Workspace {
             let pane = v.id;
             let ws = cx.weak_entity();
             let hash = picked.as_ref().and_then(|(r, _)| r.new.clone());
+            let deleted = picked
+                .as_ref()
+                .is_some_and(|(r, _)| r.kind == "delete" && r.state == "done");
             Rc::new(move |id, cx: &mut App| {
-                if rnote_core::is_sealed_path(&note) {
+                if rnote_core::is_sealed_path(&note) && !deleted {
                     ws.update(cx, |w, cx| {
                         if let Some(armor) = hash.as_ref().and_then(|h| vault.read(cx).text_of(h)) {
                             w.ask_restore(pane, &note, armor, cx)

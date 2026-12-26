@@ -7532,8 +7532,11 @@ name = "rnote-engine"
 version = "0.1.0"
 dependencies = [
  "biblatex",
+ "block2 0.6.2",
  "libc",
  "notify",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
  "rayon",
  "rnote-client",
  "rnote-core",

@@ -23,6 +23,8 @@ macro_rules! step {
     };
 }
 
+pub(crate) mod trash;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
@@ -171,13 +173,13 @@ pub(crate) struct Card<'a> {
     pub text: &'a str,
 }
 
-/// A delete that landed. `failed` says why the highlights of the PDF are still there.
 pub(crate) struct Deleted {
-    pub id: i64,
-    pub failed: Option<Error>,
+    id: i64,
+    highlights: Option<i64>,
 }
 
 pub struct Vault {
+    pub(crate) trash: trash::Mover,
     pub root: PathBuf,
     data: PathBuf,
     /// When to finish a purge that failed, in ms. 0 when none waits.
@@ -250,8 +252,25 @@ fn read_all(mut f: &fs::File) -> io::Result<Vec<u8>> {
 impl Vault {
     /// Opens a vault at `root` with its index, history and store under `data`.
     pub fn open(root: &Path, data: &Path) -> Result<Vault> {
+        Self::open_with_trash(root, data, None)
+    }
+
+    /// Uses a private folder in the test data directory for all moves to Trash.
+    pub fn open_for_test(root: &Path, data: &Path) -> Result<Vault> {
+        Self::open_with_trash(root, data, Some(trash::temporary(data)?))
+    }
+
+    pub(crate) fn open_with_trash(
+        root: &Path,
+        data: &Path,
+        trash: Option<trash::Mover>,
+    ) -> Result<Vault> {
         fs::create_dir_all(data)?;
         let vault = Vault {
+            #[cfg(test)]
+            trash: trash.unwrap_or(trash::temporary(data)?),
+            #[cfg(not(test))]
+            trash: trash.unwrap_or_else(|| Arc::new(trash::native)),
             data: data.to_owned(),
             purge_at: std::sync::atomic::AtomicI64::new(1),
             root: root.to_path_buf(),
@@ -783,40 +802,88 @@ impl Vault {
         Ok(id)
     }
 
-    pub(crate) fn do_delete(
-        &self,
-        rel: &str,
-        expect: Option<Hash>,
-        group: Option<i64>,
-        who: &Who,
-    ) -> Result<i64> {
-        self.full(rel)?;
-        let cur = self
-            .read_exact(rel)?
-            .ok_or_else(|| Error::NotFound(rel.to_string()))?;
-        if expect.is_some_and(|e| e != cur.hash) {
-            return Err(conflict(rel, "the note changed since it was read"));
-        }
-        self.snap(&cur.bytes)?;
-        let id = self.history.begin(&NewRecord {
+    fn begin_delete(&self, rel: &str, hash: Hash, group: Option<i64>, who: &Who) -> Result<i64> {
+        self.history.begin(&NewRecord {
             group,
             kind: Kind::Delete,
             path: rel,
             path2: None,
-            parent: Some(cur.hash),
+            parent: Some(hash),
             new: None,
             writer: &who.writer,
             reason: who.reason.as_deref(),
-        })?;
+        })
+    }
+
+    fn retire_highlights(&self, rel: &str, hash: Hash, id: i64) -> Result<()> {
         self.with_stage(rel, id, |stage, staged, state| {
             let why = "the note changed during the delete";
-            self.checked_meta(rel, cur.hash, why)?;
-            self.take_checked(rel, stage, state, None, cur.hash, why)?;
+            self.checked_meta(rel, hash, why)?;
+            self.take_checked(rel, stage, state, None, hash, why)?;
             Ok(fsutil::remove_synced(staged)?)
         })?;
         self.stamps.forget(rel);
-        self.finish(id, State::Done, || self.index.remove(&[rel.to_string()]))?;
-        Ok(id)
+        self.finish(id, State::Done, || self.index.remove(&[rel.to_string()]))
+    }
+
+    fn do_delete(
+        &self,
+        rel: &str,
+        cur: Disk,
+        sidecar: Option<(String, Disk)>,
+        group: Option<i64>,
+        who: &Who,
+    ) -> Result<Deleted> {
+        self.full(rel)?;
+        self.snap(&cur.bytes)?;
+        drop(cur.bytes);
+        // Both records must exist before the highlights can leave the vault.
+        let side = if let Some((s, disk)) = &sidecar {
+            self.keep(&disk.bytes)?;
+            Some(self.begin_delete(s, disk.hash, group, who)?)
+        } else {
+            None
+        };
+        let id = self.begin_delete(rel, cur.hash, group, who)?;
+        if let (Some((s, disk)), Some(side)) = (&sidecar, side)
+            && let Err(e) = self.retire_highlights(s, disk.hash, side)
+        {
+            if !self.exists_exact(s)? {
+                self.do_create(s, &disk.bytes, None, &Who::app())?;
+            }
+            self.history.drop_record(id)?;
+            return Err(e);
+        }
+        let name = sidecar.as_ref().map(|(s, _)| s.as_str());
+        self.trash_file(rel, cur.hash, id, name)?;
+        Ok(Deleted {
+            id,
+            highlights: side,
+        })
+    }
+
+    pub(crate) fn restore_highlights(&self, pdf: &Record, cancelled: bool) -> Result<()> {
+        let Some(group) = pdf.group else {
+            return Ok(());
+        };
+        if pdf.kind != Kind::Delete || !rnote_pdf::is_pdf_path(&pdf.path) {
+            return Ok(());
+        }
+        let Ok(file) = open_in_vault(&self.root, &pdf.path) else {
+            return Ok(());
+        };
+        let path = rnote_pdf::sidecar_path(&pdf.path);
+        if (fsutil::has_name(&file, name_of(&pdf.path).as_ref()) || self.exists_exact(&pdf.path)?)
+            && !self.exists_exact(&path)?
+            && let Some(side) = self.history.last_at(&path)?
+            && side.group == Some(group)
+            && side.kind == Kind::Delete
+            && side.state == State::Done
+            && (cancelled || Some(rnote_core::hash_reader(file, &mut [0; 8192])?) == pdf.parent)
+        {
+            self.undo(&side, None, &Who::app())?;
+        }
+        Ok(())
     }
 
     /// Moves the file `from` to `to` without replacing an existing destination.
@@ -1279,21 +1346,13 @@ impl Vault {
         Ok(done)
     }
 
-    /// Brings the highlights back when their PDF could not go with them.
     pub(crate) fn finish_delete(&self, done: Outcome<Deleted>) -> Result<Outcome> {
         Ok(match done {
             Outcome::Suggested(s) => Outcome::Suggested(s),
-            Outcome::Applied(Deleted { id, failed: None }) => Outcome::Applied(Change {
-                record: id,
+            Outcome::Applied(done) => Outcome::Applied(Change {
+                record: done.id,
                 hash: None,
             }),
-            Outcome::Applied(Deleted {
-                id,
-                failed: Some(e),
-            }) => {
-                self.rollback(id, &Who::app())?;
-                return Err(e);
-            }
         })
     }
 
@@ -1306,6 +1365,11 @@ impl Vault {
         answer: Answer<'_>,
     ) -> Result<Outcome<Deleted>> {
         self.reach(rel, who)?;
+        if rnote_pdf::is_highlights_sidecar(rel) {
+            return Err(Error::Denied(
+                "Move the PDF to Trash with its highlights.".into(),
+            ));
+        }
         let sidecar = rnote_pdf::is_pdf_path(rel).then(|| rnote_pdf::sidecar_path(rel));
         let sidecar = match sidecar {
             Some(s) => self.read_exact(&s)?.map(|disk| (s, disk)),
@@ -1363,37 +1427,9 @@ impl Vault {
             .is_some()
             .then(|| self.history.new_group())
             .transpose()?;
-        // The highlights go first, as history may not hold a large PDF to bring back.
-        let mut side = None;
-        if let Some((s, disk)) = &sidecar {
-            self.keep(&disk.bytes)?;
-            match self.do_delete(s, Some(disk.hash), group, who) {
-                Ok(id) => side = Some(id),
-                Err(e) => {
-                    // With no record here, a start or the watch settles the history.
-                    if !self.exists_exact(s)? {
-                        let full = self.full(s)?;
-                        let tmp = parent(&full).join(format!("{TMP_PREFIX}back"));
-                        let _ = fs::remove_file(&tmp);
-                        fsutil::write_new(&tmp, &disk.bytes)?;
-                        fsutil::rename_synced(&tmp, &full, true)?;
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        let (id, failed) = match (self.do_delete(rel, Some(cur.hash), group, who), side) {
-            (Ok(id), _) => (id, None),
-            (Err(e), Some(side)) if self.exists_exact(rel)? => (side, Some(e)),
-            (Err(e), _) => return Err(e),
-        };
-        if failed.is_none() {
-            self.clear_suggestions_for(&[rel]);
-            if let Some((s, _)) = &sidecar {
-                self.clear_suggestions_for(&[s]);
-            }
-        }
-        Ok(Outcome::Applied(Deleted { id, failed }))
+        Ok(Outcome::Applied(
+            self.do_delete(rel, cur, sidecar, group, who)?,
+        ))
     }
 
     /// Change records, newest first, for one path or the whole vault. An agent
@@ -1478,7 +1514,7 @@ impl Vault {
     }
 
     /// Undoes record `id` through the normal steps, so it never overwrites a newer text.
-    /// A record in a group (a rename) undoes the whole group, newest record first.
+    /// Only the owner can restore highlights alone when a PDF move is unverified.
     pub fn rollback(&self, id: i64, who: &Who) -> Result<Vec<i64>> {
         let out = self.judged(who, |j| {
             let _w = self.lock();
@@ -1490,7 +1526,25 @@ impl Vault {
                 .ok_or_else(|| Error::NotFound(format!("change {id}")))?;
             let group = rec.group;
             let recs = match group {
-                Some(g) => self.history.group(g)?,
+                Some(g) => {
+                    let mut rows = self.history.group(g)?;
+                    if who.agent_name().is_none()
+                        && rec.kind == Kind::Delete
+                        && rec.state == State::Done
+                        && let Some(pdf) = rnote_pdf::pdf_of_sidecar(&rec.path)
+                    {
+                        if self.exists_exact(&rec.path)? {
+                            return Err(conflict(
+                                &rec.path,
+                                "the highlights are already in the vault",
+                            ));
+                        }
+                        rows.retain(|r| {
+                            !(r.path == pdf && r.kind == Kind::Delete && r.state == State::Kept)
+                        });
+                    }
+                    rows
+                }
                 None => vec![rec],
             };
             if let Some(r) = recs.iter().find(|r| r.state != State::Done) {
@@ -1521,8 +1575,26 @@ impl Vault {
                 reason: Some(format!("rollback of change {id}")),
             };
             let mut out = Vec::new();
-            for r in recs.iter().rev() {
-                out.push(self.undo(r, group, &who)?);
+            if let [pdf, side] = recs.as_slice()
+                && pdf.kind == Kind::Create
+                && side.kind == Kind::Create
+                && rnote_pdf::pdf_of_sidecar(&side.path).as_deref() == Some(&pdf.path)
+            {
+                let cur = self.created_file(pdf)?;
+                let highlights = self.created_file(side)?;
+                let gone = self.do_delete(
+                    &pdf.path,
+                    cur,
+                    Some((side.path.clone(), highlights)),
+                    group,
+                    &who,
+                )?;
+                out.extend(gone.highlights);
+                out.push(gone.id);
+            } else {
+                for r in recs.iter().rev() {
+                    out.push(self.undo(r, group, &who)?);
+                }
             }
             let paths: Vec<&str> = recs
                 .iter()
@@ -1679,11 +1751,20 @@ impl Vault {
         Ok(())
     }
 
+    fn created_file(&self, r: &Record) -> Result<Disk> {
+        self.read_exact(&r.path)?
+            .filter(|disk| Some(disk.hash) == r.new)
+            .ok_or_else(|| conflict(&r.path, "the file changed since it was created"))
+    }
+
     fn undo(&self, r: &Record, group: Option<i64>, who: &Who) -> Result<i64> {
         let text = |h: Option<Hash>| -> Result<Vec<u8>> {
             let h =
                 h.ok_or_else(|| Error::Bad(format!("change {} has no text to restore", r.id)))?;
             self.store.get(&h).map_err(|e| match e.kind() {
+                io::ErrorKind::NotFound if r.kind == Kind::Delete => {
+                    Error::NotFound("History has no copy. Check Trash or a backup.".into())
+                }
                 io::ErrorKind::NotFound => {
                     Error::NotFound(format!("the text of change {} is not in history", r.id))
                 }
@@ -1693,7 +1774,17 @@ impl Vault {
         let new = r.new.unwrap_or(Hash([0; 32]));
         match r.kind {
             Kind::Write => self.do_write(&r.path, new, &text(r.parent)?, false, group, who),
-            Kind::Create => self.do_delete(&r.path, Some(new), group, who),
+            Kind::Create => {
+                let cur = self.created_file(r)?;
+                if rnote_pdf::is_highlights_sidecar(&r.path) {
+                    self.keep(&cur.bytes)?;
+                    let id = self.begin_delete(&r.path, cur.hash, group, who)?;
+                    self.retire_highlights(&r.path, cur.hash, id)?;
+                    Ok(id)
+                } else {
+                    Ok(self.do_delete(&r.path, cur, None, group, who)?.id)
+                }
+            }
             Kind::Delete => self.do_create(&r.path, &text(r.parent)?, group, who),
             Kind::Move => {
                 let to = r
@@ -1786,9 +1877,12 @@ impl Vault {
                     Kind::Create
                 };
                 self.index.apply(vec![Update::attachment(rel, meta)])?;
-                if rnote_pdf::is_pdf_path(rel) || rnote_core::is_bib_path(rel) {
-                    return self.record_bare(kind, rel).map(Some);
+                if rnote_pdf::is_pdf_path(rel) {
+                    self.recover_highlights(Some(rel))?;
+                } else if !rnote_core::is_bib_path(rel) {
+                    return Ok(None);
                 }
+                return self.record_bare(kind, rel).map(Some);
             }
             return Ok(None);
         }

@@ -202,6 +202,8 @@ pub enum Shown {
     Note(String),
 }
 
+pub(crate) const UNVERIFIED: &str = "Could not verify the move. Check the vault and Trash.";
+
 /// The text of a record that has no diff when a snapshot is unavailable.
 const NO_TEXT: &str = "No diff for this change. One of its versions is not in the snapshot store.";
 
@@ -224,9 +226,14 @@ impl ViewState {
 
     /// The diff of `r`, from the texts that `text` has by hash.
     pub fn show(&mut self, r: &ChangeRecord, text: impl Fn(&str) -> Option<SharedString>) -> Shown {
+        if r.kind == "delete" && r.state == "kept" {
+            return Shown::Note(UNVERIFIED.into());
+        }
         if rnote_core::is_sealed_path(&r.path) {
             return Shown::Note(
-                if r.new.is_some() {
+                if r.kind == "delete" && r.state == "done" && r.parent.is_some() {
+                    "Undo delete restores the encrypted file. It stays locked."
+                } else if r.new.is_some() {
                     "Restore this version with its password."
                 } else {
                     "This version is unavailable."
@@ -313,6 +320,7 @@ pub struct Page<'a> {
 fn link(id: (&'static str, usize), label: &'static str, act: Act) -> AnyElement {
     div()
         .id(id)
+        .debug_selector(move || label.into())
         .flex_none()
         .underline()
         .cursor_pointer()
@@ -427,6 +435,7 @@ fn list(page: &Page<'_>, records: &[ChangeRecord]) -> AnyElement {
         .children(records.iter().map(|r| {
             let (id, pick) = (r.id, page.pick.clone());
             let what = match &r.reason {
+                _ if r.kind == "delete" && r.state == "kept" => UNVERIFIED.into(),
                 Some(reason) => format!("{} \u{b7} {reason}", r.kind),
                 None => r.kind.clone(),
             };
@@ -482,9 +491,15 @@ fn detail(page: &Page<'_>) -> AnyElement {
     };
     let id = r.id;
     let rollback = page.rollback.clone();
-    let label = if rnote_core::is_sealed_path(page.note) {
+    let secret = rnote_core::is_sealed_path(page.note);
+    let deleted = r.kind == "delete" && r.parent.is_some();
+    let label = if secret && deleted {
+        "Undo delete"
+    } else if secret {
         "Restore"
-    } else if r.group.is_some() {
+    } else if r.group.is_some() && r.kind == "delete" {
+        "Rollback delete"
+    } else if r.group.is_some() && r.kind == "move" {
         "Rollback rename"
     } else {
         "Rollback"
@@ -512,7 +527,7 @@ fn detail(page: &Page<'_>) -> AnyElement {
         )
         .map(|d| {
             // The engine refuses to roll back a record that is not done.
-            if r.state == "done" && (!rnote_core::is_sealed_path(page.note) || r.new.is_some()) {
+            if r.state == "done" && (!secret || deleted || r.new.is_some()) {
                 let act: Act = Rc::new(move |cx| rollback(id, cx));
                 d.child(link(("history-rollback", page.pane), label, act))
             } else {
@@ -737,6 +752,19 @@ mod tests {
             time_ms: 0,
             state: "done".into(),
             seq: Some(id),
+        }
+    }
+
+    #[test]
+    fn a_kept_delete_shows_a_warning_without_reading_the_diff() {
+        for path in ["a.md", "a.md.enc"] {
+            let mut r = record(1, "delete", Some("a"), None);
+            r.state = "kept".into();
+            r.path = path.into();
+            assert_eq!(
+                ViewState::default().show(&r, |_| panic!("read a diff")),
+                Shown::Note("Could not verify the move. Check the vault and Trash.".into())
+            );
         }
     }
 

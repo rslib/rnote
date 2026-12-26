@@ -25,7 +25,7 @@ const RESCRIPT_TRIES: usize = 10;
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{message}")]
 pub struct EngineError {
-    /// Set when the engine answered with an error; none when it did not answer.
+    /// None when the connection failed after the request went out.
     pub kind: Option<ErrorKind>,
     pub message: String,
 }
@@ -34,7 +34,13 @@ impl From<CallError> for EngineError {
     fn from(e: CallError) -> Self {
         let kind = match &e {
             CallError::Engine(b) => Some(b.kind),
-            _ => None,
+            CallError::Unsent(e) => {
+                return EngineError {
+                    kind: Some(ErrorKind::Io),
+                    message: format!("The request was not sent. {e}"),
+                };
+            }
+            CallError::Io(_) => None,
         };
         EngineError {
             kind,
@@ -84,6 +90,10 @@ pub struct HistoryRow {
 pub struct Engine {
     rt: Runtime,
     client: Arc<Mutex<Option<Client>>>,
+    /// Each move holds a clone until its reply arrives.
+    moves: Arc<()>,
+    #[cfg(test)]
+    socket: Option<std::path::PathBuf>,
 }
 
 /// An event stream of one vault; dropping it stops the stream.
@@ -148,13 +158,17 @@ impl Engine {
         Ok(Engine {
             rt,
             client: Arc::new(Mutex::new(None)),
+            moves: Arc::new(()),
+            #[cfg(test)]
+            socket: None,
         })
     }
 
     /// An engine on the socket `sock`, which a test answers.
     #[cfg(test)]
     pub fn connected_to(sock: &std::path::Path) -> Engine {
-        let engine = Engine::new().unwrap();
+        let mut engine = Engine::new().unwrap();
+        engine.socket = Some(sock.to_owned());
         let client = engine.rt.block_on(Client::connect_to(sock)).unwrap();
         *engine.client.blocking_lock() = Some(client);
         engine
@@ -171,13 +185,43 @@ impl Engine {
     where
         T: DeserializeOwned + Send + 'static,
     {
-        let client = self.client.clone();
+        // Writes can wait on the same vault lock as a slow move.
+        let moving = matches!(
+            op,
+            Op::Delete { .. } | Op::Rollback { .. } | Op::AcceptSuggestion { .. }
+        )
+        .then(|| self.moves.clone());
+        let waits = matches!(
+            op,
+            Op::Write { .. }
+                | Op::Create { .. }
+                | Op::Rename { .. }
+                | Op::RejectSuggestion { .. }
+                | Op::SealNote { .. }
+                | Op::SealPart { .. }
+                | Op::PurgeVersions { .. }
+        );
+        let client = if moving.is_some() || (waits && Arc::strong_count(&self.moves) > 1) {
+            Arc::new(Mutex::new(None))
+        } else {
+            self.client.clone()
+        };
+        #[cfg(test)]
+        let socket = self.socket.clone();
         let vault = vault.map(str::to_string);
         let task = self.rt.spawn(async move {
+            let _moving = moving;
             let mut slot = client.lock().await;
             for attempt in 0..2 {
                 if slot.is_none() {
-                    *slot = Some(Client::connect_or_spawn().await.map_err(CallError::Io)?);
+                    #[cfg(test)]
+                    let connected = match &socket {
+                        Some(path) => Client::connect_to(path).await,
+                        None => Err(std::io::Error::other("missing test engine")),
+                    };
+                    #[cfg(not(test))]
+                    let connected = Client::connect_or_spawn().await;
+                    *slot = Some(connected.map_err(CallError::Unsent)?);
                 }
                 let Some(c) = slot.as_mut() else { break };
                 match c.call_as::<T>(vault.as_deref(), None, &op).await {
@@ -189,7 +233,9 @@ impl Engine {
                     other => return other,
                 }
             }
-            Err(CallError::Io(std::io::Error::other("no engine connection")))
+            Err(CallError::Unsent(std::io::Error::other(
+                "no engine connection",
+            )))
         });
         async move {
             task.await
@@ -305,4 +351,100 @@ pub fn stop_and_exit(engine: &Engine, code: i32, cx: &mut gpui_kit::App) {
         std::process::exit(code);
     })
     .detach();
+}
+
+#[cfg(test)]
+#[test]
+fn a_pending_trash_or_rollback_does_not_block_reads_on_the_main_connection() {
+    use std::io::{BufRead, Write};
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("socket");
+    let listener = UnixListener::bind(&path).unwrap();
+    let engine = Engine::connected_to(&path);
+    let (mut primary, _) = listener.accept().unwrap();
+    primary
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    listener.set_nonblocking(true).unwrap();
+    engine.rt.block_on(async {
+        let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+        for op in [
+            Op::Delete {
+                path: "a.md".into(),
+                base: None,
+                reason: None,
+            },
+            Op::Rollback { change: 1 },
+            Op::AcceptSuggestion { id: 2 },
+        ] {
+            let slow = engine.call::<serde_json::Value>(Some("first"), op);
+            let (_busy, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut waiting = Vec::new();
+            for op in [
+                Op::Write {
+                    path: "draft.md".into(),
+                    text: "typing".into(),
+                    base: "h0".into(),
+                    reason: None,
+                    lossy: false,
+                },
+                Op::Create {
+                    path: "new.md".into(),
+                    text: String::new(),
+                    reason: None,
+                },
+                Op::Rename {
+                    from: "c.md".into(),
+                    to: "d.md".into(),
+                    reason: None,
+                },
+                Op::RejectSuggestion { id: 3 },
+                Op::SealNote {
+                    path: "e.md".into(),
+                    base: "h0".into(),
+                    armor: String::new().into(),
+                },
+                Op::SealPart {
+                    path: "f.md".into(),
+                    base: "h0".into(),
+                    text: String::new().into(),
+                },
+                Op::PurgeVersions { notes: vec![] },
+            ] {
+                let call = engine.call::<serde_json::Value>(Some("first"), op);
+                let (socket, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+                    .await
+                    .expect("a change must leave the shared connection free")
+                    .unwrap();
+                waiting.push((call, socket));
+            }
+            let read = engine.call::<String>(
+                Some("second"),
+                Op::Read {
+                    path: "b.md".into(),
+                },
+            );
+            let mut line = String::new();
+            std::io::BufReader::new(&primary)
+                .read_line(&mut line)
+                .unwrap();
+            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["op"], "read");
+            assert_eq!(req["vault"], "second");
+            writeln!(
+                primary,
+                "{}",
+                serde_json::json!({"id": req["id"], "ok": "ready"})
+            )
+            .unwrap();
+            assert_eq!(read.await.unwrap(), "ready");
+            drop(waiting);
+            drop(slow);
+        }
+    });
 }

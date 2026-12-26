@@ -1,3 +1,7 @@
+use crate::workspace::wiring_tests::{Dir, dir_vault, wait};
+use std::io::{BufRead, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+
 use super::*;
 
 fn key(k: &str) -> PropStep {
@@ -395,9 +399,266 @@ fn a_delete_refused_for_a_changed_note_says_why() {
     };
     assert_eq!(
         delete_error("A.md", &e(Some(ErrorKind::Conflict))),
-        "A.md changed since you asked to delete it, so it was not deleted."
+        "A.md changed. Check it before you try again."
     );
-    assert_eq!(delete_error("A.md", &e(None)), "Cannot delete A.md: x");
+    assert_eq!(
+        delete_error("A.md", &e(None)),
+        "Could not verify the move. Check the vault and Trash."
+    );
+    let unsent = EngineError::from(rnote_client::CallError::Unsent(std::io::Error::other(
+        "offline",
+    )));
+    assert_eq!(
+        delete_error("A.md", &unsent),
+        "Cannot move A.md to Trash. The request was not sent. offline"
+    );
+    let refused = EngineError {
+        kind: Some(ErrorKind::Io),
+        message: "io: Cannot move A.md to Trash. The file is still in the vault. Permission denied"
+            .into(),
+    };
+    assert_eq!(
+        delete_error("sub/A.md", &refused),
+        "Cannot move A.md to Trash. The file is still in the vault. Permission denied"
+    );
+}
+
+#[test]
+fn a_hidden_highlight_delete_never_offers_an_undo_for_an_unresolved_pdf() {
+    let mut side = change(1, "delete", ".a.pdf.highlights.json", None);
+    side.writer = "agent:x".into();
+    side.group = Some(7);
+    assert!(recent_entry(&side, &[]).is_none());
+    side.kind = "write".into();
+    assert!(recent_entry(&side, &[]).is_some());
+}
+
+#[test]
+fn recent_offers_the_highlights_alone_when_the_pdf_delete_is_kept() {
+    for writer in ["app", "agent:x"] {
+        let mut side = change(1, "delete", ".a.pdf.highlights.json", None);
+        side.writer = writer.into();
+        side.group = Some(7);
+        let mut pdf = change(2, "delete", "a.pdf", None);
+        pdf.id = 2;
+        pdf.group = side.group;
+        pdf.writer = writer.into();
+        pdf.state = "kept".into();
+        let rows = [pdf, side];
+        let entries: Vec<_> = rows.iter().filter_map(|r| recent_entry(r, &rows)).collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, 1);
+        assert_eq!(entries[0].title, "a.pdf highlights");
+        assert_eq!(entries[0].group, None);
+        let mut restored = rows[1].clone();
+        restored.kind = "create".into();
+        restored.seq = Some(3);
+        assert!(recent_entry(&rows[1], &[rows[0].clone(), restored]).is_none());
+    }
+}
+
+#[gpui_kit::test]
+fn a_restore_removes_the_highlights_rollback_from_recent(cx: &mut gpui_kit::TestAppContext) {
+    let vault = crate::workspace::windows::setup(cx);
+    vault.update(cx, |v, cx| {
+        let path = ".a.pdf.highlights.json";
+        let mut side = change(1, "delete", path, None);
+        side.group = Some(7);
+        let mut pdf = change(2, "delete", "a.pdf", None);
+        pdf.group = side.group;
+        pdf.state = "kept".into();
+        v.recent.push(recent_entry(&side, &[pdf]).unwrap());
+        let mut restored = change(3, "create", path, None);
+        restored.id = 3;
+        restored.writer = "app".into();
+        v.on_change(restored, true, cx);
+        assert!(!v.recent.iter().any(|r| r.id == side.id));
+    });
+}
+
+fn slow_vault(cx: &mut gpui_kit::TestAppContext) -> (Dir, UnixListener, UnixStream) {
+    let d = dir_vault(&[("A.md", "one"), ("sub/A.md", "two")], cx);
+    let socket = d.root.join("sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let engine = Arc::new(Engine::connected_to(&socket));
+    let (main, _) = listener.accept().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    cx.executor().allow_parking();
+    d.vault.update(cx, |v, _| {
+        v.use_engine(engine);
+        sync(v);
+    });
+    (d, listener, main)
+}
+
+fn move_request(
+    d: &Dir,
+    listener: &UnixListener,
+    op: &str,
+    cx: &mut gpui_kit::TestAppContext,
+) -> (UnixStream, serde_json::Value) {
+    let mut connected = None;
+    wait(d, cx, "separate connection", |_| {
+        connected = listener.accept().ok();
+        connected.is_some()
+    });
+    let (stream, _) = connected.unwrap();
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(&stream)
+        .read_line(&mut line)
+        .unwrap();
+    let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(req["op"], op);
+    (stream, req["id"].clone())
+}
+
+#[gpui_kit::test]
+fn a_slow_rollback_shows_progress_then_returns_the_previous_notice(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (d, listener, _main) = slow_vault(cx);
+    d.vault.update(cx, |v, cx| {
+        v.notice = Some("History is unavailable.".into());
+        v.error = Some("Old error".into());
+        v.set_history("A.md", vec![change(1, "create", "A.md", None)]);
+        v.rollback(1, cx);
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    let notice = |cx: &mut gpui_kit::TestAppContext| d.ws.read_with(cx, |w, cx| w.notice(cx));
+    assert_eq!(
+        notice(cx),
+        Some(("Moving A.md to Trash...".to_string(), false))
+    );
+    let (mut stream, id) = move_request(&d, &listener, "rollback", cx);
+    writeln!(stream, "{}", serde_json::json!({"id": id, "ok": []})).unwrap();
+    wait(&d, cx, "the previous notice", |cx| {
+        notice(cx) == Some(("History is unavailable.".to_string(), false))
+    });
+}
+
+#[gpui_kit::test]
+fn two_slow_moves_of_the_same_name_keep_separate_notices(cx: &mut gpui_kit::TestAppContext) {
+    let (d, listener, _main) = slow_vault(cx);
+    d.vault.update(cx, |v, cx| {
+        v.delete_note("A.md", Some(text_hash("one")), cx);
+    });
+    let (first, _) = move_request(&d, &listener, "delete", cx);
+    d.vault.update(cx, |v, cx| {
+        v.delete_note("sub/A.md", Some(text_hash("two")), cx)
+    });
+    let (_second, _) = move_request(&d, &listener, "delete", cx);
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    drop(first);
+    wait(&d, cx, "one reply", |cx| {
+        d.vault.read_with(cx, |v, _| v.error.is_some())
+    });
+    d.vault.update(cx, |v, cx| {
+        v.error = None;
+        assert!(
+            !v.may_delete("A.md", cx),
+            "the lost reply can still have a pending record"
+        );
+    });
+    assert_eq!(
+        d.ws.read_with(cx, |w, cx| w.notice(cx)),
+        Some(("Moving A.md to Trash...".into(), false))
+    );
+}
+
+#[gpui_kit::test]
+fn a_slow_trash_call_shows_progress_and_a_kept_reply_ends_only_one_hold(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (d, listener, _main) = slow_vault(cx);
+    d.vault.update(cx, |v, cx| {
+        v.delete_note("A.md", Some(text_hash("one")), cx);
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(990));
+    assert!(d.ws.read_with(cx, |w, cx| w.notice(cx)).is_none());
+    cx.executor().advance_clock(Duration::from_millis(20));
+    cx.run_until_parked();
+    assert_eq!(
+        d.ws.read_with(cx, |w, cx| w.notice(cx).map(|n| n.0))
+            .as_deref(),
+        Some("Moving A.md to Trash...")
+    );
+    let (mut slow, id) = move_request(&d, &listener, "delete", cx);
+    d.vault.update(cx, |v, cx| {
+        let mut kept = change(1, "delete", "A.md", None);
+        kept.state = "kept".into();
+        v.on_change(kept, false, cx);
+        assert!(!v.holds_saves("A.md"));
+        v.holds.hold("A.md");
+    });
+    writeln!(slow, "{}", serde_json::json!({"id": id, "error":{"kind":"io","message":"io: Could not verify the move. Check the vault and Trash."}})).unwrap();
+    wait(&d, cx, "reply", |cx| {
+        d.vault.read_with(cx, |v, _| v.error.is_some())
+    });
+    d.vault.read_with(cx, |v, _| {
+        assert!(v.notice.is_none() && v.moving.is_empty());
+        assert!(v.holds_saves("A.md"));
+    });
+}
+
+#[gpui_kit::test]
+fn a_broken_delete_reply_cannot_end_the_next_hold(cx: &mut gpui_kit::TestAppContext) {
+    let (d, listener, _main) = slow_vault(cx);
+    d.vault.update(cx, |v, cx| {
+        v.delete_note("A.md", Some(text_hash("one")), cx);
+    });
+    let (socket, _) = move_request(&d, &listener, "delete", cx);
+    d.vault.update(cx, |v, cx| {
+        v.on_change(change(1, "delete", "A.md", None), true, cx);
+        assert!(!v.holds_saves("A.md"));
+        v.holds.hold("A.md");
+    });
+    drop(socket);
+    wait(&d, cx, "broken socket", |cx| {
+        d.vault.read_with(cx, |v, _| v.error.is_some())
+    });
+    assert!(d.vault.read_with(cx, |v, _| v.holds_saves("A.md")));
+}
+
+#[gpui_kit::test]
+fn a_lost_reply_of_a_rename_rollback_reads_the_history_before_the_next_move(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (d, listener, _main) = slow_vault(cx);
+    d.vault.update(cx, |v, cx| {
+        v.on_change(change(1, "move", "B.md", Some("A.md")), true, cx);
+        v.roll_back(1, |v, e, cx| v.fail(e.message, cx), cx);
+    });
+    drop(move_request(&d, &listener, "rollback", cx));
+    wait(&d, cx, "broken socket", |cx| {
+        d.vault.read_with(cx, |v, _| v.error.is_some())
+    });
+    assert!(d.vault.read_with(cx, |v, _| v.catching.is_some()));
+}
+
+#[gpui_kit::test]
+fn a_kept_delete_releases_saves_and_rereads_the_live_note(cx: &mut gpui_kit::TestAppContext) {
+    let vault = crate::workspace::windows::setup(cx);
+    vault.update(cx, |v, cx| {
+        for replay in [false, true] {
+            let mut r = change(if replay { 2 } else { 1 }, "delete", "A.md", None);
+            r.state = "kept".into();
+            v.holds.hold("A.md");
+            v.on_change(r.clone(), replay, cx);
+            assert!(!v.holds_saves("A.md"));
+            assert!(v.files.contains("A.md"));
+            assert!(v.notes.contains_key("A.md"));
+            assert_eq!(rereads(&[r], &["A.md".into()]), ["A.md"]);
+        }
+    });
 }
 
 #[gpui_kit::test]

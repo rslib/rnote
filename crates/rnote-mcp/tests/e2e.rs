@@ -13,7 +13,6 @@ use rnote_client::proto::{Event, Op, SettingsOutcome, UiAction};
 use rnote_client::trust::{BotKeys, CodeTrust};
 use serde_json::{Value, json};
 
-/// Builds `rnote-engine` next to `rnote-mcp`, where `rnote-mcp` looks for it.
 /// Once per run: a second build would relink it under a running test.
 fn engine_exe() -> PathBuf {
     static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -24,15 +23,24 @@ fn build_engine() -> PathBuf {
     let mcp = Path::new(env!("CARGO_BIN_EXE_rnote-mcp"));
     let dir = mcp.parent().unwrap();
     let mut build = std::process::Command::new(env!("CARGO"));
-    build.args(["build", "-q", "--workspace", "--bin", "rnote-engine"]);
+    build.args([
+        "build",
+        "-q",
+        "-p",
+        "rnote-engine",
+        "--example",
+        "rnote-test-engine",
+    ]);
     if dir.ends_with("release") {
         build.arg("--release");
     }
     assert!(
         build.status().unwrap().success(),
-        "building rnote-engine failed"
+        "building the test engine failed"
     );
-    dir.join("rnote-engine")
+    let exe = dir.join("examples/rnote-test-engine");
+    assert!(exe.is_file());
+    exe
 }
 
 /// Writes a config with `rules` that its owner allowed.
@@ -139,14 +147,11 @@ async fn an_agent_works_a_vault_over_mcp() {
     let mcp = ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap();
     let a = Agent { mcp };
 
-    let tools: Vec<String> = a
-        .mcp
-        .list_all_tools()
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|t| t.name.to_string())
-        .collect();
+    let tools = a.mcp.list_all_tools().await.unwrap();
+    let delete = tools.iter().find(|t| t.name == "delete").unwrap();
+    let description = delete.description.as_deref().unwrap();
+    assert!(description.contains("Trash") && !description.contains("History keeps"));
+    let tools: Vec<String> = tools.into_iter().map(|t| t.name.to_string()).collect();
     for t in [
         "list",
         "read",
@@ -327,9 +332,11 @@ async fn an_agent_works_a_vault_over_mcp() {
     assert!(names.contains(&"B.md".to_string()), "{names:?}");
 
     let c = a.ok("read", json!({ "path": "c.md" })).await;
+    let original = disk(&root, "c.md");
     a.ok("delete", json!({ "path": "c.md", "base": c["hash"] }))
         .await;
     assert!(!root.join("c.md").exists());
+    assert_eq!(disk(data.path(), "test-trash/c.md"), original);
     let hist = a.ok("history", json!({ "limit": 50 })).await;
     let writers: Vec<&Value> = hist
         .as_array()
@@ -464,6 +471,7 @@ async fn a_relative_vault_and_a_moved_vault_keep_working() {
         std::fs::create_dir_all(t.join(dir).join("notes")).unwrap();
         std::fs::write(t.join(dir).join("notes").join(note), "x\n").unwrap();
     }
+    std::fs::create_dir(&data).unwrap();
     let e1 = engine_at(&engine, &t.join("engine"), &data, &run).await;
 
     let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_rnote-mcp")).configure(|c| {
@@ -770,7 +778,7 @@ async fn a_bot_with_its_key_answers_for_the_owner() {
     let start = async |agent: &str, key: Option<&str>| {
         let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_rnote-mcp")).configure(|c| {
             c.args(["--agent", agent, "--vault", root.to_str().unwrap()])
-                .env("PATH", engine.parent().unwrap())
+                .env("RNOTE_ENGINE", &engine)
                 .env("RNOTE_DATA_DIR", data.path())
                 .env("RNOTE_RUNTIME_DIR", run.path())
                 .env("XDG_CONFIG_HOME", data.path().join("config"));

@@ -514,6 +514,19 @@ impl History {
         )
     }
 
+    pub(crate) fn pdf_deletes(&self, path: Option<&str>) -> Result<Vec<Record>> {
+        let op = if path.is_some() { "=" } else { "LIKE" };
+        // A later delete without highlights also supersedes an earlier pair.
+        self.query(
+            &format!(
+                "SELECT {COLS} FROM changes WHERE grp IS NOT NULL AND id IN (
+                 SELECT max(id) FROM changes WHERE path {op} ?1 AND kind = 'delete'
+                 AND state IN ('done', 'kept') GROUP BY path)"
+            ),
+            [path.unwrap_or("%.pdf")],
+        )
+    }
+
     pub fn group(&self, g: i64) -> Result<Vec<Record>> {
         self.query(
             &format!("SELECT {COLS} FROM changes WHERE grp = ?1 ORDER BY id"),
@@ -521,8 +534,7 @@ impl History {
         )
     }
 
-    /// The first final, not aborted record after `seq` that names one of `paths`,
-    /// outside group `except`.
+    /// Aborted changes and unverified deletes do not block rollback.
     pub fn touched_after(
         &self,
         paths: &[&str],
@@ -533,6 +545,7 @@ impl History {
             let hit = self.query(
                 &format!(
                     "SELECT {COLS} FROM changes WHERE seq > ?1 AND state != 'aborted'
+                     AND NOT (kind = 'delete' AND state = 'kept')
                      AND (path = ?2 OR path2 = ?2) AND (?3 IS NULL OR grp IS NOT ?3)
                      ORDER BY seq LIMIT 1"
                 ),

@@ -127,9 +127,13 @@ impl Vault {
                         self.place_staged(&staged, &r.path, 1, None)?;
                     }
                 }
-                Kind::Delete if Some(held) == parent && (at == At::Gone || stored()?) => {
-                    fsutil::remove_synced(&staged)?;
-                    return Ok(Outcome::Done);
+                Kind::Delete => {
+                    let to = self.restore_staged(&staged, &r.path)?;
+                    self.observe_locked(&to)?;
+                    if to != r.path {
+                        self.observe_locked(&r.path)?;
+                    }
+                    return Ok(Outcome::Drop);
                 }
                 Kind::Move if held == dst => {
                     retire()?;
@@ -235,7 +239,18 @@ impl Vault {
             })?;
         match outcome {
             Outcome::Done => self.history.set_state(r.id, State::Done)?,
-            Outcome::Drop => self.history.drop_record(r.id)?,
+            Outcome::Drop => {
+                if let Err(e) = self.restore_highlights(r, false) {
+                    if matches!(e, Error::Io(_)) {
+                        return Err(e);
+                    }
+                    eprintln!(
+                        "rnote-engine: cannot restore highlights for change {}: {e}",
+                        r.id
+                    );
+                }
+                self.history.drop_record(r.id)?;
+            }
             Outcome::Keep => {
                 // Save the third text, so the owner can restore any side.
                 match self.read_exact(&r.path) {
@@ -251,6 +266,18 @@ impl Vault {
             Outcome::Abort => self.history.set_state(r.id, State::Aborted)?,
         }
         Ok(outcome)
+    }
+
+    pub(crate) fn recover_highlights(&self, path: Option<&str>) -> Result<()> {
+        for pdf in self.history.pdf_deletes(path)? {
+            if let Err(e) = self.restore_highlights(&pdf, false) {
+                eprintln!(
+                    "rnote-engine: cannot restore highlights for change {}: {e}",
+                    pdf.id
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Runs once at start, before the file watch is handled and before the start passes.
@@ -291,6 +318,7 @@ impl Vault {
                 Outcome::Abort => rep.aborted.push(r.id),
             }
         }
+        self.recover_highlights(None)?;
         let replay = self.recover_renames()?;
         rep.relinked = replay.relinked;
         rep.rename_missing = replay.missing;

@@ -103,7 +103,7 @@ Format works on a note alone.
 | rnote | About rnote, Settings, Open Configuration, Services, Hide rnote, Hide Others, Show All, Quit rnote |
 | File, to make | New Note, New Secret Note, New Board, New from Template, Today's Note |
 | File, to open and close | New Window, Open Vault, Open Recent Vault, Close Tab, Close Window |
-| File, on the open file | Rename, Move To, Show in Finder, Delete |
+| File, on the open file | Rename, Move To, Show in Finder, Move to Trash... |
 | Edit | Undo, Redo, Cut, Copy, Paste, Paste as Plain Text, Select All, Find in Note, Find in All Notes |
 | Format | Bold, Italic, Strikethrough, Highlight, Code, Link, Heading, List, Task, Quote, Insert Table, Insert Block, Make Part Secret |
 | View | Show Sidebar, Show Right Panel, Show Markdown Source, Commands, Graph, Tasks, Note History, Back, Forward, Split Right, Split Down, Bigger Text, Smaller Text, Actual Size, Lock Secret Notes, Enter Full Screen |
@@ -113,9 +113,26 @@ Format works on a note alone.
 New from Template makes a note in the root of the vault.
 A new window shows the same vault, and never opens a secret note by itself.
 Move To takes a folder of the vault, and links to the note follow.
-Delete asks first.
-History keeps a copy of text files under 10 MB, but the Trash of macOS gets nothing.
 Heading, List and Quote change each line of the selection, but not code.
+
+## Move a file to Trash
+
+Choose **Move to Trash...** in **File** or right-click one file in the tree.
+Check the name and choose **Move to Trash**.
+If the disk refuses the move, the file stays in the vault.
+If rnote cannot verify the move, check both the vault and Trash before you try again.
+Sync can remove the file from your other devices too.
+
+On Mac, open Trash and choose **Put Back** if available, or drag the file back.
+In rnote, open **Recent**, choose **Diff** and roll back the delete.
+This works after you empty Trash only if history still has the file.
+History saves files up to and including 10 MiB and can discard older copies.
+Rollback leaves the copy in Trash alone and stops if a file already has that name.
+
+For a PDF, use **Put Back** in Finder or **Rollback delete** in rnote.
+When the original PDF returns, rnote restores its highlights if history still has them.
+It leaves existing highlights alone.
+For a [secret note](secret-notes.md#restore-a-version), **Undo delete** restores the encrypted file and leaves it locked.
 
 ## In a note
 
@@ -872,7 +889,7 @@ When a window cannot open, the first window that opens says so.
 | Space | Open the note, or open or close the folder |
 | Return | Rename the note |
 | Escape | Stop the rename |
-| Cmd+Backspace | Delete the note, after a question |
+| Cmd+Backspace | Move the selected file to Trash after you confirm |
 | Cmd+Z | Undo the last rename |
 | Click | Open the note as a preview tab, or open or close the folder |
 | Double click on a note | Open the note in a tab that stays |
@@ -915,7 +932,7 @@ It lists the last 50 changes of the note, newest first.
 | Click | Action |
 |---|---|
 | Click on a change | Show its diff |
-| Click on Rollback | Undo that change; a rename rolls back with its link updates |
+| Click on Rollback | Undo that change, including link updates for a rename |
 | Click on Open note | Open the note |
 
 Snapshots are fetched from the engine's snapshot store on demand when not already cached in the app.

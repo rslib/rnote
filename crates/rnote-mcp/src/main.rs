@@ -650,7 +650,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Delete a note. History keeps its text for rollback. It waits for the owner unless a rule allows it."
+        description = "Move one file to Trash. This waits for the owner unless a rule allows it. Rollback needs a copy in history."
     )]
     async fn delete(
         &self,

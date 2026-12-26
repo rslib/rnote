@@ -27,7 +27,7 @@ pub struct Entry {
     pub time_ms: i64,
     /// `write`, `create`, `delete` or `move`.
     pub kind: String,
-    /// The group of a rename: a rollback of any of its records undoes them all.
+    /// Changes that roll back together share a group.
     pub group: Option<i64>,
 }
 
@@ -45,10 +45,7 @@ impl Entry {
     }
 }
 
-/// The label of each row's Undo, or none. An agent's change has one. A group (a
-/// rename and its link rewrites) has one, since a rollback of any of its records
-/// undoes the whole group: on its move row, else on its newest row in `rows`, as
-/// the move may have dropped out of the list.
+/// Each agent group has one Undo on the move or, if absent, the newest row.
 pub fn undos(rows: &[Entry]) -> Vec<Option<&'static str>> {
     let carrier = |g: i64| {
         rows.iter()
@@ -60,7 +57,11 @@ pub fn undos(rows: &[Entry]) -> Vec<Option<&'static str>> {
         .map(|r| match r.group {
             _ if !r.is_agent() => None,
             None => Some("Undo"),
-            Some(g) => (carrier(g) == Some(r.id)).then_some("Undo rename"),
+            Some(g) => (carrier(g) == Some(r.id)).then_some(match r.kind.as_str() {
+                "delete" => "Undo delete",
+                "move" => "Undo rename",
+                _ => "Undo",
+            }),
         })
         .collect()
 }
@@ -85,7 +86,7 @@ pub fn who(writer: &str) -> String {
 
 /// The row of a change record; none for an aborted change.
 pub fn entry(r: &ChangeRecord) -> Option<Entry> {
-    if r.state == "aborted" {
+    if r.state == "aborted" || (r.kind == "delete" && r.state != "done") {
         return None;
     }
     let path = match (r.kind.as_str(), &r.path2) {
@@ -328,9 +329,26 @@ mod tests {
         rows.pop();
         assert_eq!(
             undos(&rows),
-            [Some("Undo rename"), None, Some("Undo"), None],
-            "the move fell out of the list: its newest row takes the Undo"
+            [Some("Undo"), None, Some("Undo"), None],
+            "the newest row takes the Undo when there is no visible move"
         );
+    }
+
+    #[test]
+    fn a_pdf_group_has_one_undo_delete_and_a_kept_delete_has_none() {
+        let mut r = rec(7, "delete", "agent:x", 5);
+        r.group = Some(2);
+        let mut side = r.clone();
+        side.id = 6;
+        assert_eq!(
+            undos(&[entry(&r).unwrap(), entry(&side).unwrap()]),
+            [Some("Undo delete"), None]
+        );
+        let mut restored = r.clone();
+        restored.kind = "create".into();
+        assert_eq!(undos(&[entry(&restored).unwrap()]), [Some("Undo")]);
+        r.state = "kept".into();
+        assert!(entry(&r).is_none());
     }
 
     #[test]

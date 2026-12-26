@@ -112,7 +112,7 @@ impl Workspace {
         } else {
             f.password_ready(false, cx) && !f.old.read(cx).value().is_empty()
         };
-        let warning = "If no note fails, rnote deletes old local versions of notes changed in full. Old copies in git, sync and backups still open with the old password. Keep it until all devices are up to date.";
+        let warning = "If no note fails, rnote deletes old local versions of notes changed in full. Old copies in Trash, git, sync and backups still open with the old password. Keep it until all devices are up to date.";
         let submit = if moving {
             "Move everything"
         } else {

@@ -3447,6 +3447,15 @@ pub(super) fn fake_engine(
     pdf: Option<PathBuf>,
     cx: &mut TestAppContext,
 ) -> Arc<AtomicUsize> {
+    serve_files(d, pdf, 0, cx)
+}
+
+fn serve_files(
+    d: &Dir,
+    pdf: Option<PathBuf>,
+    extra: usize,
+    cx: &mut TestAppContext,
+) -> Arc<AtomicUsize> {
     let refused = Arc::new(AtomicUsize::new(0));
     let count = refused.clone();
     use std::io::{BufRead, Write};
@@ -3454,8 +3463,7 @@ pub(super) fn fake_engine(
     let sock = dir.join("s");
     let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
     let root = d.root.clone();
-    std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
+    let serve = move |stream: std::os::unix::net::UnixStream| {
         let mut out = stream.try_clone().unwrap();
         for line in std::io::BufReader::new(stream).lines() {
             let Ok(line) = line else { return };
@@ -3493,6 +3501,14 @@ pub(super) fn fake_engine(
                 "purge_versions" => {
                     std::fs::write(root.join("purged.json"), req["notes"].to_string()).unwrap();
                     Ok(json!({"kept": []}))
+                }
+                "delete" if disk.as_ref().is_some_and(|t| text_hash(t) == arg("base")) => {
+                    std::fs::rename(&path, root.join("test-moved")).unwrap();
+                    Ok(json!({"record": 1}))
+                }
+                "rollback" if req["change"] == 1 => {
+                    std::fs::rename(root.join("test-moved"), root.join("Diary.md.enc")).unwrap();
+                    Ok(json!([2]))
                 }
                 "create" if disk.is_none() => written(arg("text")),
                 "write" | "seal_part"
@@ -3532,6 +3548,13 @@ pub(super) fn fake_engine(
             if out.write_all(reply.as_bytes()).is_err() {
                 return;
             }
+        }
+    };
+    std::thread::spawn(move || {
+        for _ in 0..=extra {
+            let (stream, _) = listener.accept().unwrap();
+            let serve = serve.clone();
+            std::thread::spawn(move || serve(stream));
         }
     });
     let engine = Arc::new(crate::engine::Engine::connected_to(&sock));
@@ -4616,6 +4639,102 @@ fn secret_typing_and_lock_send_only_armor_with_the_original_password(cx: &mut Te
     });
     assert!(rnote_seal::open(&written, &pass).is_ok_and(|t| *t == "Typed Body"));
     assert!(d.vault.read_with(cx, |v, _| v.carets.is_empty()));
+}
+
+#[gpui_kit::test]
+fn trash_prompts_with_the_file_name_and_cancel_leaves_it_alone(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("sub/A.md", "one"), ("doc.pdf", "pdf")], cx);
+    serve_files(&d, None, 1, cx);
+    d.vault.update(cx, |v, _| crate::vault::tests::sync(v));
+    std::fs::create_dir(d.root.join("sub")).unwrap();
+    std::fs::write(d.root.join("sub/A.md"), "one").unwrap();
+    let (sidebar, vcx) =
+        cx.add_window_view(|_, cx| Sidebar::new(d.vault.clone(), d.ws.clone(), cx));
+    redraw(vcx);
+    vcx.update(|window, cx| {
+        sidebar.update(cx, |s, cx| s.reveal("sub", window, cx));
+        window.dispatch_action(Box::new(crate::actions::TreeDelete), cx);
+    });
+    vcx.run_until_parked();
+    assert!(!vcx.has_pending_prompt());
+    vcx.update(|window, cx| sidebar.update(cx, |s, cx| s.ask_delete("unreadable.md", window, cx)));
+    wait(&d, vcx, "failed read", |cx| {
+        d.vault.read_with(cx, |v, _| {
+            v.error
+                .as_ref()
+                .is_some_and(|e| e.contains("unreadable.md"))
+        })
+    });
+    assert!(!vcx.has_pending_prompt());
+    for (path, name) in [("sub/A.md", "A.md"), ("doc.pdf", "doc.pdf")] {
+        vcx.update(|window, cx| sidebar.update(cx, |s, cx| s.ask_delete(path, window, cx)));
+        vcx.run_until_parked();
+        let (title, detail) = vcx.pending_prompt().unwrap();
+        assert_eq!(title, format!("Move {name} to Trash?"));
+        assert!(detail.contains("You can restore the file while it is in Trash."));
+        assert_eq!(
+            detail.contains("Use Finder or rnote to restore the PDF. rnote restores its highlights while history has them."),
+            path == "doc.pdf"
+        );
+        vcx.simulate_prompt_answer("Cancel");
+        vcx.run_until_parked();
+        assert!(!d.vault.read_with(vcx, |v, _| v.holds_saves(path)));
+    }
+    assert_eq!(std::fs::read(d.root.join("sub/A.md")).unwrap(), b"one");
+    vcx.update(|window, cx| sidebar.update(cx, |s, cx| s.ask_delete("sub/A.md", window, cx)));
+    vcx.run_until_parked();
+    vcx.simulate_prompt_answer("Move to Trash");
+    wait(&d, vcx, "move", |_| d.root.join("test-moved").exists());
+    assert!(d.vault.read_with(vcx, |v, _| v.holds_saves("sub/A.md")));
+    record(&d, "delete", "sub/A.md", "app", 1, vcx);
+    assert!(!d.vault.read_with(vcx, |v, _| v.holds_saves("sub/A.md")));
+}
+
+#[gpui_kit::test]
+fn a_restored_pdf_has_a_rollback_without_a_rename_label(cx: &mut TestAppContext) {
+    let d = dir_vault(&[], cx);
+    let path = "a.pdf";
+    let mut restored = crate::vault::tests::change(1, "create", path, None);
+    restored.group = Some(7);
+    d.vault
+        .update(cx, |v, _| v.set_history(path, vec![restored]));
+    d.ws.update(cx, |w, cx| w.open_history(path, Some(1), cx));
+    draw(d.w, cx);
+    let mut window = VisualTestContext::from_window(d.w.into(), cx);
+    assert!(window.debug_bounds("Rollback rename").is_none());
+    assert!(window.debug_bounds("Rollback").is_some());
+}
+
+#[gpui_kit::test]
+fn undo_delete_restores_a_secret_without_loading_a_snapshot_or_unlocking(cx: &mut TestAppContext) {
+    let path = "Diary.md.enc";
+    let d = dir_vault(&[], cx);
+    let armor = crate::secret::seal("private", &"password".into()).unwrap();
+    std::fs::write(d.root.join("test-moved"), &armor).unwrap();
+    serve_files(&d, None, 1, cx);
+    let hash = text_hash(&armor);
+    let mut gone = crate::vault::tests::change(1, "delete", path, None);
+    gone.parent = Some(hash.clone());
+    gone.writer = "app".into();
+    d.vault.update(cx, |v, _| {
+        crate::vault::tests::sync(v);
+        v.set_history(path, vec![gone.clone()]);
+    });
+    d.ws.update(cx, |w, cx| w.open_history(path, Some(1), cx));
+    draw(d.w, cx);
+    click_on("Undo delete", &d, cx);
+    wait(&d, cx, "encrypted rollback", |_| d.root.join(path).exists());
+    assert_eq!(std::fs::read_to_string(d.root.join(path)).unwrap(), armor);
+    assert!(!d.ws.read_with(cx, |w, _| w.is_unlocked(path)));
+    assert!(d.vault.read_with(cx, |v, _| v.text_of(&hash).is_none()));
+    gone.state = "kept".into();
+    d.vault.update(cx, |v, cx| {
+        v.set_history(path, vec![gone]);
+        cx.notify();
+    });
+    draw(d.w, cx);
+    let mut window = VisualTestContext::from_window(d.w.into(), cx);
+    assert!(window.debug_bounds("Undo delete").is_none());
 }
 
 #[gpui_kit::test]
