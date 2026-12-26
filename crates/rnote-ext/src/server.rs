@@ -10,7 +10,7 @@ use rnote_client::safe_fs::RNOTE_DIR;
 use rnote_client::script::{
     Call, CanvasAct, ConfigAnswer, ConfigChange, ConfigHashes, ExtError, ExtManifest, ExtUiCommand,
     FromScript, HttpRequest, HttpResponse, ScriptState, ToScript, WorkspaceAction, read_line,
-    validate_vault_path, validate_workspace_action, write_lines,
+    validate_vault_path, validate_workspace_action, write_line,
 };
 use rnote_client::trust::{CodeTrust, CommandTrust, TrustStore};
 use rnote_core::Hash;
@@ -33,6 +33,7 @@ use crate::storage::ExtStorage;
 use crate::vault::VaultBackend;
 use crate::watch::ExtWatcher;
 
+const WINDOW_QUEUE: usize = 64;
 const MAX_NOTICE_BYTES: usize = 1024;
 const MAX_INSERT_BYTES: usize = 256 * 1024;
 /// How long the first load waits for the watch of the files.
@@ -73,11 +74,24 @@ pub struct Server {
 }
 
 struct Window {
-    send: mpsc::UnboundedSender<FromScript>,
+    send: mpsc::Sender<FromScript>,
     note: Option<String>,
     state: Value,
     /// The commands that its user refused.
     refused: Vec<Hash>,
+}
+
+impl Window {
+    fn tell(&self, command: ExtUiCommand) -> Result<(), ExtError> {
+        self.send
+            .try_send(FromScript::Ui(command))
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => {
+                    ExtError::Host("the window queue is full. Try again later".into())
+                }
+                mpsc::error::TrySendError::Closed(_) => ExtError::Host("the window closed".into()),
+            })
+    }
 }
 
 /// Why the scripts are looked at again.
@@ -561,8 +575,8 @@ impl Shared {
     }
 
     async fn serve(self: Arc<Self>, stream: UnixStream) {
-        let (read, write) = stream.into_split();
-        let (send, lines) = mpsc::unbounded_channel();
+        let (read, mut write) = stream.into_split();
+        let (send, mut lines) = mpsc::channel(WINDOW_QUEUE);
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let window = Window {
             send: send.clone(),
@@ -575,7 +589,12 @@ impl Shared {
         // The calls of the window. They stop with it.
         let mut tasks = JoinSet::new();
         tasks.spawn(async move {
-            let _ = write_lines(write, lines).await;
+            let mut buf = Vec::new();
+            while let Some(line) = lines.recv().await {
+                if write_line(&mut write, &mut buf, &line).await.is_err() {
+                    break;
+                }
+            }
         });
         tasks.spawn(tell_states(self.state.subscribe(), send.clone()));
         let mut canvas = Canvas::new(self.clone(), id, send.clone());
@@ -589,10 +608,12 @@ impl Shared {
                     let (shared, send) = (self.clone(), send.clone());
                     tasks.spawn(WINDOW.scope(id, async move {
                         let result = shared.call(call).await;
-                        let _ = send.send(FromScript::Answer {
-                            id: call_id,
-                            result,
-                        });
+                        let _ = send
+                            .send(FromScript::Answer {
+                                id: call_id,
+                                result,
+                            })
+                            .await;
                     }));
                 }
                 Ok(Some(ToScript::ChangeConfig { id, change })) => {
@@ -600,7 +621,7 @@ impl Shared {
                     // A window that closes must not stop it halfway.
                     tokio::task::spawn_blocking(move || {
                         let result = shared.change_config(&change);
-                        let _ = send.send(FromScript::Answer { id, result });
+                        let _ = send.blocking_send(FromScript::Answer { id, result });
                     });
                 }
                 Ok(Some(ToScript::Window { note, state })) => {
@@ -612,8 +633,13 @@ impl Shared {
                     self.refuse().await;
                     if revoked {
                         self.commands.stop();
-                        for (_, other) in lock(&self.windows).iter().filter(|(of, _)| **of != id) {
-                            let _ = other.send.send(FromScript::Revoked);
+                        let others: Vec<_> = lock(&self.windows)
+                            .iter()
+                            .filter(|(of, _)| **of != id)
+                            .map(|(_, other)| other.send.clone())
+                            .collect();
+                        for other in others {
+                            let _ = other.send(FromScript::Revoked).await;
                         }
                     }
                     let _ = self.asks.send(Ask::Trust);
@@ -631,7 +657,7 @@ impl Shared {
                     }
                     self.commands_refused();
                 }
-                Ok(Some(ToScript::Canvas { run, act })) => canvas.act(run, act, &mut tasks),
+                Ok(Some(ToScript::Canvas { run, act })) => canvas.act(run, act, &mut tasks).await,
                 Ok(None) => break,
                 Err(e) => {
                     eprintln!("rnote-engine script: {e}");
@@ -682,7 +708,7 @@ impl Shared {
                 && !failed
             {
                 eprintln!("rnote-engine script: {e}");
-                self.tell_all(ExtUiCommand::Notice(e.to_string()));
+                let _ = self.tell_all(ExtUiCommand::Notice(e.to_string()));
             }
             failed = done.is_err();
             tokio::time::sleep(every.time).await;
@@ -692,7 +718,7 @@ impl Shared {
     async fn refresh_windows(self: Arc<Self>) {
         loop {
             self.stale.notified().await;
-            self.tell_all(ExtUiCommand::Refresh);
+            let _ = self.tell_all(ExtUiCommand::Refresh);
             tokio::time::sleep(REFRESH).await;
         }
     }
@@ -709,10 +735,12 @@ impl Shared {
         serde_json::to_value(answer).map_err(|e| ExtError::Output(e.to_string()))
     }
 
-    fn tell_all(&self, command: ExtUiCommand) {
+    fn tell_all(&self, command: ExtUiCommand) -> Result<(), ExtError> {
+        let mut result = Ok(());
         for window in lock(&self.windows).values() {
-            let _ = window.send.send(FromScript::Ui(command.clone()));
+            result = result.and(window.tell(command.clone()));
         }
+        result
     }
 
     async fn call(&self, call: Call) -> Result<Value, ExtError> {
@@ -732,7 +760,7 @@ impl Shared {
             if let Err(e) = &result
                 && !told
             {
-                self.tell_all(ExtUiCommand::Notice(e.to_string()));
+                let _ = self.tell_all(ExtUiCommand::Notice(e.to_string()));
             }
         }
         result
@@ -781,12 +809,12 @@ async fn run(rt: &ExtRuntime, call: Call) -> Result<Value, ExtError> {
 /// Tells the window what is loaded, now and after each change.
 async fn tell_states(
     mut states: watch::Receiver<Option<Box<ScriptState>>>,
-    send: mpsc::UnboundedSender<FromScript>,
+    send: mpsc::Sender<FromScript>,
 ) {
     loop {
         let state = states.borrow_and_update().clone();
         if let Some(state) = state
-            && send.send(FromScript::State(state)).is_err()
+            && send.send(FromScript::State(state)).await.is_err()
         {
             return;
         }
@@ -800,12 +828,12 @@ async fn tell_states(
 struct Canvas {
     shared: Arc<Shared>,
     window: u64,
-    send: mpsc::UnboundedSender<FromScript>,
+    send: mpsc::Sender<FromScript>,
     now: Option<(u64, CanvasRuntime)>,
 }
 
 impl Canvas {
-    fn new(shared: Arc<Shared>, window: u64, send: mpsc::UnboundedSender<FromScript>) -> Self {
+    fn new(shared: Arc<Shared>, window: u64, send: mpsc::Sender<FromScript>) -> Self {
         Self {
             shared,
             window,
@@ -814,7 +842,7 @@ impl Canvas {
         }
     }
 
-    fn act(&mut self, run: u64, act: CanvasAct, tasks: &mut JoinSet<()>) {
+    async fn act(&mut self, run: u64, act: CanvasAct, tasks: &mut JoinSet<()>) {
         if self.now.as_ref().is_some_and(|(now, _)| *now != run) || act == CanvasAct::End {
             self.now = None;
         }
@@ -826,12 +854,15 @@ impl Canvas {
                 Err(e) => {
                     let message = e.to_string();
                     let event = rnote_client::script::CanvasEvent::Error { block, message };
-                    let _ = self.send.send(FromScript::Canvas { run, event });
+                    let _ = self.send.send(FromScript::Canvas { run, event }).await;
                     return;
                 }
             },
             (None, CanvasAct::Draw { id, .. }) => {
-                let _ = self.send.send(FromScript::Drawing { id, drawing: None });
+                let _ = self
+                    .send
+                    .send(FromScript::Drawing { id, drawing: None })
+                    .await;
                 return;
             }
             (None, _) => return,
@@ -849,7 +880,7 @@ impl Canvas {
                 let send = self.send.clone();
                 tasks.spawn(async move {
                     let drawing = drawing.await;
-                    let _ = send.send(FromScript::Drawing { id, drawing });
+                    let _ = send.send(FromScript::Drawing { id, drawing }).await;
                 });
             }
             CanvasAct::End => {}
@@ -863,7 +894,7 @@ impl Canvas {
         let send = self.send.clone();
         tasks.spawn(async move {
             while let Some(event) = happened.recv().await {
-                if send.send(FromScript::Canvas { run, event }).is_err() {
+                if send.send(FromScript::Canvas { run, event }).await.is_err() {
                     return;
                 }
             }
@@ -900,10 +931,8 @@ impl Host {
     }
 
     fn tell(&self, window: u64, command: ExtUiCommand) -> Result<(), ExtError> {
-        let told = self.with_window(window, |w| {
-            let _ = w.send.send(FromScript::Ui(command));
-        })?;
-        told.ok_or_else(|| ExtError::Host("no window asked for this; use it in a handler".into()))
+        self.with_window(window, |w| w.tell(command))?
+            .ok_or_else(|| ExtError::Host("no window asked for this; use it in a handler".into()))?
     }
 }
 
@@ -975,8 +1004,7 @@ impl ExtHost for Host {
                 )));
             }
             if window == ALL_WINDOWS && self.window.is_none() {
-                self.shared()?.tell_all(ExtUiCommand::Notice(message));
-                return Ok(());
+                return self.shared()?.tell_all(ExtUiCommand::Notice(message));
             }
             self.tell(window, ExtUiCommand::Notice(message))
         })
@@ -1043,5 +1071,41 @@ mod tests {
         assert!(matches!(asked.try_recv(), Ok(Ask::Files)));
         shared.look(&Ask::Files).await;
         assert!(asked.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_full_window_queue_refuses_only_the_next_script_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(ServerConfig {
+            root: dir.path().into(),
+            global_dir: None,
+            code: CodeTrust::new(None),
+            network: None,
+            commands: CommandTrust::new(None),
+            home: None,
+            state_dir: None,
+            vault: Arc::new(crate::vault::EngineVault::new("test".into())),
+        });
+        let (send, mut lines) = mpsc::channel(WINDOW_QUEUE);
+        lock(&server.shared.windows).insert(
+            1,
+            Window {
+                send,
+                note: None,
+                state: Value::Null,
+                refused: vec![],
+            },
+        );
+        let host = server.shared.host(Some(1));
+        for _ in 0..WINDOW_QUEUE {
+            host.ui_notice(1, "first".into()).await.unwrap();
+        }
+        let why = host.ui_notice(1, "next".into()).await.unwrap_err();
+        assert!(why.to_string().contains("full"));
+        assert_eq!(
+            lines.try_recv().unwrap(),
+            FromScript::Ui(ExtUiCommand::Notice("first".into()))
+        );
+        host.ui_notice(1, "retry".into()).await.unwrap();
     }
 }

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::ops::Range;
 
 use comrak::nodes::{AstNode, NodeValue, Sourcepos};
@@ -125,11 +126,12 @@ pub fn parse(text: &str) -> Note {
     let root = parse_document(&arena, text, &options());
     let lines = LineStarts::new(text);
     let mut note = Note::default();
+    let mut tags = HashSet::new();
 
     for child in root.children() {
         let ast = child.data.borrow();
         match &ast.value {
-            NodeValue::FrontMatter(fm) => front_matter(fm, &mut note),
+            NodeValue::FrontMatter(fm) => front_matter(fm, &mut note, &mut tags),
             NodeValue::List(_) => {
                 for item in child.children() {
                     let range = lines.range(item.data.borrow().sourcepos, text);
@@ -180,7 +182,7 @@ pub fn parse(text: &str) -> Note {
             NodeValue::Text(t) if inside_link(node) => {
                 prev_space = t.ends_with(char::is_whitespace);
             }
-            NodeValue::Text(t) => inline_tags(t, &mut prev_space, &mut note.tags),
+            NodeValue::Text(t) => inline_tags(t, &mut prev_space, &mut note.tags, &mut tags),
             NodeValue::SoftBreak | NodeValue::LineBreak => prev_space = true,
             v if v.block() => prev_space = true,
             _ => {}
@@ -278,7 +280,7 @@ fn inside_link<'a>(node: &'a AstNode<'a>) -> bool {
 }
 
 /// Obsidian tags: `#` at the start of a block or after whitespace, then letters, digits, `_`, `-` or `/`, not only digits.
-fn inline_tags(t: &str, prev_space: &mut bool, out: &mut Vec<String>) {
+fn inline_tags(t: &str, prev_space: &mut bool, out: &mut Vec<String>, seen: &mut HashSet<String>) {
     let mut chars = t.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
         if c == '#' && *prev_space {
@@ -294,7 +296,7 @@ fn inline_tags(t: &str, prev_space: &mut bool, out: &mut Vec<String>) {
             }
             let tag = &t[start..end];
             if !tag.is_empty() && !tag.chars().all(|c| c.is_ascii_digit()) {
-                push_unique(out, tag);
+                push_unique(out, seen, tag);
             }
             *prev_space = false;
             continue;
@@ -303,9 +305,10 @@ fn inline_tags(t: &str, prev_space: &mut bool, out: &mut Vec<String>) {
     }
 }
 
-fn push_unique(out: &mut Vec<String>, s: &str) {
+fn push_unique(out: &mut Vec<String>, seen: &mut HashSet<String>, s: &str) {
     let s = s.trim().trim_start_matches('#');
-    if !s.is_empty() && !out.iter().any(|t| t == s) {
+    if !s.is_empty() && !seen.contains(s) {
+        seen.insert(s.to_string());
         out.push(s.to_string());
     }
 }
@@ -316,13 +319,106 @@ pub fn strip_front_matter(text: &str) -> &str {
     extract_front_matter(text).map_or(text, |(_, rest)| rest)
 }
 
+pub(crate) const INVALID_YAML: &str =
+    "Cannot read properties. Fix the YAML in the front matter first.";
+
+pub(crate) fn load_yaml(body: &str) -> Result<Vec<Yaml<'_>>, &'static str> {
+    const DEPTH: &str = "Cannot read properties. YAML nesting exceeds 64 levels.";
+    if body.len() > 256 * 1024 {
+        return Err("Cannot read properties. Front matter exceeds 256 KB.");
+    }
+    // Saphyr recurses before it hands the document to the loader.
+    let mut columns = Vec::new();
+    let mut flow = 0usize;
+    for line in body.split(['\r', '\n']) {
+        let mut rest = line.trim_start_matches([' ', '\t', '\u{feff}']);
+        if rest.is_empty() || rest.starts_with('#') {
+            continue;
+        }
+        if let Some(doc) = rest.strip_prefix("---") {
+            rest = doc.trim_start();
+        }
+        let indent = line.len() - rest.len();
+        while columns.last().is_some_and(|&col| col >= indent) {
+            columns.pop();
+        }
+        while let Some(next) = rest.strip_prefix(['-', '?', ':'])
+            && (next.is_empty() || next.starts_with([' ', '\t']))
+        {
+            columns.push(line.len() - rest.len());
+            if columns.len() > 64 {
+                return Err(DEPTH);
+            }
+            rest = next.trim_start_matches([' ', '\t']);
+        }
+        if rest.contains(':') {
+            columns.push(line.len() - rest.len());
+        }
+        if columns.len() > 64 {
+            return Err(DEPTH);
+        }
+        let mut quoted = None;
+        let mut bytes = rest.bytes();
+        while let Some(b) = bytes.next() {
+            if let Some(quote) = quoted {
+                if b == quote {
+                    quoted = None;
+                } else if quote == b'"' && b == b'\\' {
+                    bytes.next();
+                }
+                continue;
+            }
+            match b {
+                b'"' | b'\'' => quoted = Some(b),
+                b'[' | b'{' => flow += 1,
+                b']' | b'}' => flow = flow.saturating_sub(1),
+                _ => continue,
+            }
+            if flow > 64 {
+                return Err(DEPTH);
+            }
+        }
+    }
+    // A single anchor cannot contain itself. With several, each alias can double the result.
+    let anchors = body.matches('&').count();
+    if anchors > 0 {
+        let aliases = body.matches('*').count();
+        let copies = if anchors == 1 {
+            1 + aliases
+        } else {
+            1usize.checked_shl(aliases as u32).unwrap_or(usize::MAX)
+        };
+        if aliases > 0 && body.len().saturating_mul(copies) > 1024 * 1024 {
+            return Err("Cannot read properties. YAML alias expansion can exceed 1 MB.");
+        }
+    }
+    let docs = Yaml::load_from_str(body).map_err(|_| INVALID_YAML)?;
+    fn within_limit(node: &Yaml, depth: usize) -> bool {
+        match node {
+            Yaml::Sequence(items) => depth < 64 && items.iter().all(|v| within_limit(v, depth + 1)),
+            Yaml::Mapping(map) => {
+                depth < 64
+                    && map
+                        .iter()
+                        .all(|(k, v)| within_limit(k, depth + 1) && within_limit(v, depth + 1))
+            }
+            Yaml::Tagged(_, v) => within_limit(v, depth),
+            _ => true,
+        }
+    }
+    if !docs.iter().all(|doc| within_limit(doc, 0)) {
+        return Err(DEPTH);
+    }
+    Ok(docs)
+}
+
 /// Parses only the leading YAML front matter (`---` ... `---`) without parsing
 /// the Markdown body. Returns an empty vec when there is no valid front matter.
 pub fn parse_front_matter(text: &str) -> Vec<Property> {
     let Some((body, _)) = extract_front_matter(text) else {
         return Vec::new();
     };
-    let Ok(docs) = Yaml::load_from_str(body) else {
+    let Ok(docs) = load_yaml(body) else {
         return Vec::new();
     };
     let Some(doc) = docs.first() else {
@@ -419,36 +515,38 @@ fn yaml_prop_value(v: &Yaml) -> PropValue {
     }
 }
 
-fn front_matter(raw: &str, note: &mut Note) {
-    let body = raw.trim().trim_start_matches("---").trim_end_matches("---");
-    let Ok(docs) = Yaml::load_from_str(body) else {
+fn front_matter(raw: &str, note: &mut Note, tags: &mut HashSet<String>) {
+    let Some((body, _)) = extract_front_matter(raw) else {
+        return;
+    };
+    let Ok(docs) = load_yaml(body) else {
         return;
     };
     let Some(doc) = docs.first() else { return };
     note.properties = extract_properties(doc);
-    for (keys, out) in [
-        (["tags", "tag"], &mut note.tags),
-        (["aliases", "alias"], &mut note.aliases),
+    for (keys, out, seen) in [
+        (["tags", "tag"], &mut note.tags, tags),
+        (["aliases", "alias"], &mut note.aliases, &mut HashSet::new()),
     ] {
         for key in keys {
             if let Some(v) = doc.as_mapping_get(key) {
-                yaml_strings(v, out);
+                yaml_strings(v, out, seen);
             }
         }
     }
 }
 
-fn yaml_strings(v: &Yaml, out: &mut Vec<String>) {
+fn yaml_strings(v: &Yaml, out: &mut Vec<String>, seen: &mut HashSet<String>) {
     if let Some(seq) = v.as_vec() {
         for item in seq {
-            yaml_strings(item, out);
+            yaml_strings(item, out, seen);
         }
     } else if let Some(s) = v.as_str() {
         for part in s.split(',') {
-            push_unique(out, part);
+            push_unique(out, seen, part);
         }
     } else if let Some(i) = v.as_integer() {
-        push_unique(out, &i.to_string());
+        push_unique(out, seen, &i.to_string());
     }
 }
 

@@ -43,6 +43,7 @@ pub use parse::{
 pub use props::{
     PropNode, PropScalar, PropStep, add_map_entry, emit_yaml_map, parse_front_matter_tree,
     push_list_item, remove_prop_at, scalar_from_input, set_prop_at, set_props,
+    try_front_matter_tree,
 };
 pub use query_block::{
     CellEdit, CellRefusal, FileKind, Lane, LaneSpec, NewRow, PREVIEW_COLUMN, QueryFile,

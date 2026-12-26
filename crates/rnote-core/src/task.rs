@@ -471,8 +471,13 @@ pub fn set_front_matter_status(
         }
     };
     let load = crate::props::load_editable_map;
-    let entries =
-        load(fm_body).ok_or("Cannot change status. Fix the YAML in the front matter first.")?;
+    let entries = load(fm_body).map_err(|why| {
+        if why == crate::parse::INVALID_YAML {
+            "Cannot change status. Fix the YAML in the front matter first."
+        } else {
+            why
+        }
+    })?;
     let start = text.find('\n').ok_or(refusal)? + 1;
     let nl = if text[..start].ends_with("\r\n") {
         "\r\n"
@@ -501,7 +506,7 @@ pub fn set_front_matter_status(
     let fits_its_line = |key: &str| {
         let line = lines.iter().find(|l| kv_parts(l, key).is_some());
         line.is_none_or(|line| {
-            load(line).is_some_and(|own| {
+            load(line).is_ok_and(|own| {
                 matches!(own.as_slice(), [(_, PropNode::Scalar(_))]) && entries.contains(&own[0])
             })
         })
@@ -584,8 +589,8 @@ pub fn set_front_matter_status(
             .filter(|(key, _)| !is_edited(key))
             .collect::<Vec<_>>()
     };
-    let after = crate::parse::extract_front_matter(&out).and_then(|(body, _)| load(body));
-    let after = after.ok_or(refusal)?;
+    let after = crate::parse::extract_front_matter(&out).ok_or(refusal)?;
+    let after = load(after.0).map_err(|_| refusal)?;
     let stamp = load(&format!("closed: {today}")).unwrap_or_default();
     let is_stamped = after.iter().any(|(key, value)| {
         key.eq_ignore_ascii_case("closed") && stamp.first().is_some_and(|(_, v)| v == value)

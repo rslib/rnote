@@ -802,9 +802,32 @@ fn install_canvas<'js>(
 /// The function `tree(paths, values)`, which gives a function from a view to its boxes.
 pub(crate) fn make_tree<'js>(
     ctx: Ctx<'js>,
-    paths: Vec<String>,
-    values: Vec<f64>,
+    paths: Array<'js>,
+    values: Array<'js>,
 ) -> rquickjs::Result<Function<'js>> {
+    let paths = read_texts(&paths)?;
+    if values.len() > MAX_PLOT_NUMBERS {
+        return Err(Exception::throw_range(&ctx, "the tree has too many values"));
+    }
+    // Tree stores the full path of every parent as well as the leaf.
+    let sign = if paths.iter().any(|p| p.contains(';')) {
+        ';'
+    } else {
+        '/'
+    };
+    let mut bytes = 0;
+    for path in &paths {
+        for end in path.match_indices(sign).map(|(i, _)| i).chain([path.len()]) {
+            bytes += end + size_of::<rnote_core::plot::TreeBox>();
+            if bytes > MAX_PLOT_BYTES {
+                return Err(Exception::throw_range(&ctx, "the tree has too much text"));
+            }
+        }
+    }
+    let values = values
+        .iter::<f64>()
+        .take(paths.len())
+        .collect::<rquickjs::Result<Vec<_>>>()?;
     let tree = Tree::new(paths.iter().map(String::as_str).zip(values));
     Function::new(ctx, move |ctx: Ctx<'js>, from: f64, to: f64| {
         let boxes = Array::new(ctx.clone())?;

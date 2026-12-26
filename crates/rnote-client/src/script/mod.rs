@@ -11,7 +11,7 @@ pub mod theme;
 mod types;
 mod wire;
 
-pub use client::{Script, ScriptEvent, read_line, write_lines};
+pub use client::{Script, ScriptEvent, read_line, write_line, write_lines};
 pub use config_file::*;
 pub use rnote_core::{CustomBlockOutput, VaultConfig};
 pub use types::*;

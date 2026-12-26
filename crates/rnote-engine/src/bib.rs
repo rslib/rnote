@@ -1,11 +1,13 @@
 //! The papers of the vault's `.bib` files. rnote only reads these files.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use biblatex::{Bibliography, ChunksExt, Entry, Person, RawBibliography};
+use biblatex::{
+    Bibliography, ChunksExt, Entry, Field, Person, RawBibliography, RawChunk, RawEntry, Spanned,
+};
 use rnote_client::proto::{BibProblem, PaperRow, PapersReply};
 use rnote_core::Paper;
 
@@ -40,115 +42,227 @@ struct Cached {
     bib: Arc<BibFile>,
 }
 
-/// Reads a whole file at once, and entry by entry only when that fails, because the
-/// parser gives nothing for a file with one bad entry.
+const MAX_EXPANSION: usize = 1 << 20;
+const MAX_LINKS: usize = 32;
+// biblatex shifts the rest of the field on every merge of two adjacent chunks.
+const MAX_PARTS: usize = 4096;
+
 fn parse(text: &str) -> BibFile {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    match Bibliography::parse(text) {
-        Ok(bib) => BibFile {
-            entries: bib.iter().map(entry_of).collect(),
-            problems: Vec::new(),
-        },
-        Err(_) => parse_each(text),
+    let mut out = BibFile::default();
+    let mut raw = RawBibliography::parse(text).unwrap_or_else(|_| parse_each(text, &mut out));
+    let strings: HashMap<_, _> = raw
+        .abbreviations
+        .drain(..)
+        .map(|p| (p.key.v, p.value.v))
+        .collect();
+    let mut keys = HashMap::new();
+    let mut refs = Vec::new();
+    let mut standalone = Vec::new();
+    let mut remaining = MAX_EXPANSION;
+    let (mut line, mut at) = (1, 0);
+    raw.entries.retain_mut(|entry| {
+        line += text[at..entry.span.start].matches('\n').count();
+        at = entry.span.start;
+        let key = entry.v.key.v;
+        let mut budget = remaining;
+        let checked = check_entry(entry, &strings, &mut budget);
+        let paper = match checked {
+            Ok(paper) => paper,
+            Err(why) => {
+                out.problems.push((line, format!("{key}: {why}")));
+                return false;
+            }
+        };
+        let ids = paper.get_as::<Vec<String>>("ids").unwrap_or_default();
+        let mut links = paper.get_as::<Vec<String>>("\0xdata").unwrap_or_default();
+        if let Ok(key) = paper.get_as::<String>("\0crossref") {
+            links.push(key);
+        }
+        if keys.contains_key(key) || ids.iter().any(|id| keys.contains_key(id)) {
+            out.problems
+                .push((line, format!("{key} is in the file twice")));
+            return false;
+        }
+        let bytes = entry.span.len() + (remaining - budget);
+        remaining = budget;
+        keys.insert(key.to_string(), refs.len());
+        for id in ids {
+            keys.insert(id, refs.len());
+        }
+        standalone.push((line, entry_of(&paper)));
+        refs.push((bytes, links));
+        true
+    });
+    let mut costs = vec![None; refs.len()];
+    let mut papers = standalone.into_iter().enumerate();
+    let mut has_links = false;
+    let mut inherited = BIB_MAX as usize;
+    raw.entries.retain(|entry| {
+        let (i, (line, paper)) = papers.next().unwrap();
+        if let Some((bytes, _)) = link_cost(i, &keys, &refs, &mut costs, 0)
+            && let Some(left) = inherited.checked_sub(bytes)
+        {
+            inherited = left;
+            has_links |= bytes > 0;
+            out.entries.push(paper);
+        } else {
+            let key = entry.v.key.v;
+            out.problems.push((
+                line,
+                format!("{key}: crossref or xdata loop, depth over 32 or too much shared text"),
+            ));
+            return false;
+        }
+        true
+    });
+    if has_links {
+        match Bibliography::from_raw(raw) {
+            Ok(bib) => out.entries = bib.iter().map(entry_of).collect(),
+            Err(err) => out
+                .problems
+                .push((0, format!("Cannot inherit shared fields. {}", err.kind))),
+        }
     }
+    out.problems.sort_by_key(|p| p.0);
+    out
 }
 
-fn parse_each(text: &str) -> BibFile {
-    let mut out = BibFile::default();
-    let chunks = split(text);
-    // A broken `@string` is left out, or it would break each entry with its name in it.
-    let strings: Vec<StringDef> = chunks
-        .iter()
-        .filter(|c| c.kind.eq_ignore_ascii_case("string"))
-        .filter_map(|c| {
-            let raw = RawBibliography::parse(c.text).ok()?;
-            let names = raw.abbreviations.iter().map(|a| a.key.v.to_lowercase());
-            Some((names.collect(), c.text))
-        })
-        .collect();
-    let mut seen = HashSet::new();
-    let mut good = String::new();
-    let mut line = 1;
-    let mut counted = 0;
-    for c in &chunks {
-        line += text[counted..c.start].matches('\n').count();
-        counted = c.start;
-        if ["string", "comment", "preamble"]
-            .iter()
-            .any(|k| c.kind.eq_ignore_ascii_case(k))
-        {
-            if let Err(e) = RawBibliography::parse(c.text) {
-                out.problems.push((line, e.kind.to_string()));
-            }
-            continue;
-        }
-        let source = with_strings(c.text, &strings);
-        match Bibliography::parse(&source) {
-            Ok(bib) if bib.is_empty() => out.problems.push((line, "not a complete entry".into())),
-            Ok(bib) => {
-                if bib.iter().all(|e| !seen.contains(&e.key)) {
-                    good.push_str(c.text);
+fn parse_each<'a>(text: &'a str, out: &mut BibFile) -> RawBibliography<'a> {
+    let mut raw = RawBibliography {
+        entries: vec![],
+        abbreviations: vec![],
+        preamble: String::new(),
+    };
+    let (mut line, mut at) = (1, 0);
+    for c in split(text) {
+        line += text[at..c.start].matches('\n').count();
+        at = c.start;
+        match RawBibliography::parse(c.text) {
+            Ok(mut part) => {
+                for e in &mut part.entries {
+                    e.span.start += c.start;
+                    e.span.end += c.start;
                 }
-                for e in bib.iter() {
-                    if seen.insert(e.key.clone()) {
-                        out.entries.push(entry_of(e));
-                    } else {
-                        let msg = format!("{} is in the file twice", e.key);
-                        out.problems.push((line, msg));
-                    }
-                }
+                raw.entries.extend(part.entries);
+                raw.abbreviations.extend(part.abbreviations);
             }
             Err(e) => out.problems.push((line, e.kind.to_string())),
         }
     }
-    // An entry can take fields from another one, which only a parse of both can see.
-    let folded = good.to_ascii_lowercase();
-    if folded.contains("crossref") || folded.contains("xdata") {
-        let defs: String = strings.iter().map(|s| s.1).collect();
-        if let Ok(bib) = Bibliography::parse(&(defs + &good)) {
-            out.entries = bib.iter().map(entry_of).collect();
-        }
-    }
-    out
+    raw
 }
 
-/// The names that one `@string` defines, in lowercase, and its text.
-type StringDef<'a> = (Vec<String>, &'a str);
-
-/// `entry` after the `@string` definitions that it names, directly or through another one.
-fn with_strings(entry: &str, strings: &[StringDef]) -> String {
-    let words = |s: &str| -> HashSet<String> {
-        s.split(|c: char| c.is_whitespace() || "{}(),=#\"".contains(c))
-            .map(str::to_lowercase)
-            .collect()
-    };
-    let mut need = words(entry);
-    let mut used = vec![false; strings.len()];
-    loop {
-        let mut grew = false;
-        for (i, (names, def)) in strings.iter().enumerate() {
-            if !used[i] && names.iter().any(|n| need.contains(n)) {
-                used[i] = true;
-                grew = true;
-                need.extend(words(def));
+fn expand<'a>(
+    field: &Field<'a>,
+    strings: &HashMap<&str, Field<'a>>,
+    depth: usize,
+    budget: &mut usize,
+    out: &mut Field<'a>,
+) -> bool {
+    if depth > MAX_LINKS {
+        return false;
+    }
+    for chunk in field {
+        if let RawChunk::Abbreviation(name) = chunk.v
+            && let Some(value) = strings.get(name)
+        {
+            if !expand(value, strings, depth + 1, budget, out) {
+                return false;
             }
-        }
-        if !grew {
-            break;
+        } else {
+            if depth > 0 {
+                let bytes = match chunk.v {
+                    RawChunk::Normal(s) | RawChunk::Abbreviation(s) => s.len().max(1),
+                };
+                let Some(left) = budget.checked_sub(bytes) else {
+                    return false;
+                };
+                *budget = left;
+            }
+            if out.len() == MAX_PARTS {
+                return false;
+            }
+            out.push(chunk.clone());
         }
     }
-    let mut out = String::new();
-    for (i, (_, def)) in strings.iter().enumerate() {
-        if used[i] {
-            out.push_str(def);
-            out.push('\n');
+    true
+}
+
+fn check_entry<'a>(
+    entry: &mut Spanned<RawEntry<'a>>,
+    strings: &HashMap<&str, Field<'a>>,
+    budget: &mut usize,
+) -> std::result::Result<Entry, String> {
+    for pair in &mut entry.v.fields {
+        if pair.value.v.len() > MAX_PARTS {
+            return Err("more than 4096 parts in one field".into());
+        }
+        if pair
+            .value
+            .v
+            .iter()
+            .any(|c| matches!(c.v, RawChunk::Abbreviation(_)))
+        {
+            let mut chunks = Vec::new();
+            if !expand(&pair.value.v, strings, 0, budget, &mut chunks) {
+                return Err(
+                    "@string loop or expansion beyond 32 levels, 4096 parts or 1 MB".into(),
+                );
+            }
+            pair.value.v = chunks;
         }
     }
-    out + entry
+    // Decode the exact keys as biblatex does, without following them yet.
+    let mut probe = entry.clone();
+    for pair in &mut probe.v.fields {
+        if pair.key.v.eq_ignore_ascii_case("crossref") {
+            pair.key.v = "\0crossref";
+        } else if pair.key.v.eq_ignore_ascii_case("xdata") {
+            pair.key.v = "\0xdata";
+        }
+    }
+    let bib = Bibliography::from_raw(RawBibliography {
+        entries: vec![probe],
+        abbreviations: vec![],
+        preamble: String::new(),
+    })
+    .map_err(|e| e.kind.to_string())?;
+    bib.into_iter()
+        .next()
+        .ok_or_else(|| "not a complete entry".into())
+}
+
+fn link_cost(
+    i: usize,
+    keys: &HashMap<String, usize>,
+    refs: &[(usize, Vec<String>)],
+    costs: &mut [Option<(usize, usize)>],
+    depth: usize,
+) -> Option<(usize, usize)> {
+    if depth > MAX_LINKS {
+        return None;
+    }
+    if let Some((bytes, height)) = costs[i] {
+        return (height + depth <= MAX_LINKS).then_some((bytes, height));
+    }
+    let mut bytes = 0;
+    let mut height = 0;
+    for name in &refs[i].1 {
+        if let Some(&j) = keys.get(name) {
+            let (size, levels) = link_cost(j, keys, refs, costs, depth + 1)?;
+            bytes += size + refs[j].0;
+            if bytes > MAX_EXPANSION {
+                return None;
+            }
+            height = height.max(levels + 1);
+        }
+    }
+    costs[i] = Some((bytes, height));
+    costs[i]
 }
 
 struct Chunk<'a> {
-    kind: &'a str,
     start: usize,
     text: &'a str,
 }
@@ -174,16 +288,15 @@ fn split(text: &str) -> Vec<Chunk<'_>> {
         // Text in a field, such as `{A} @cite{x}`, has no comma after the key.
         let end = body.find([',', '{', '}', '=', '\n']);
         if word > 0 && (starts_line || end.is_some_and(|i| body[i..].starts_with(','))) {
-            heads.push((at, &rest[..word]));
+            heads.push(at);
         }
     }
     heads
         .iter()
         .enumerate()
-        .map(|(i, &(start, kind))| Chunk {
-            kind,
+        .map(|(i, &start)| Chunk {
             start,
-            text: &text[start..heads.get(i + 1).map_or(text.len(), |h| h.0)],
+            text: &text[start..heads.get(i + 1).copied().unwrap_or(text.len())],
         })
         .collect()
 }
@@ -435,6 +548,53 @@ mod tests {
 
     fn keys(b: &BibFile) -> Vec<&str> {
         b.entries.iter().map(|e| e.paper.key.as_str()).collect()
+    }
+
+    #[test]
+    fn a_bad_inherited_date_keeps_the_other_papers() {
+        let b = parse(
+            "@book{parent, year={invalid}}\n@book{child, crossref={parent}}\n@book{ok, title={Good}}",
+        );
+        assert!(keys(&b).contains(&"ok"));
+        assert!(!b.problems.is_empty());
+    }
+
+    #[test]
+    fn shared_fields_count_the_bytes_of_each_copy() {
+        let text = format!(
+            "@xdata{{big, year={{2024}}, note={{{}}}}}\n@book{{lost, xdata={{big,big,big}}}}\n@book{{ok, xdata={{big}}}}",
+            "x".repeat(400000)
+        );
+        let b = parse(&text);
+        assert_eq!(keys(&b), ["big", "ok"]);
+        assert_eq!(b.problems[0].0, 2);
+        assert_eq!(b.entries[1].paper.year, "2024");
+    }
+
+    #[test]
+    fn unsafe_references_name_the_skipped_papers_and_keep_the_others() {
+        let mut strings = String::from("@string{s0 = {0123456789}}\n");
+        for i in 1..=17 {
+            let prev = i - 1;
+            strings.push_str(&format!("@string{{s{i} = s{prev} # s{prev}}}\n"));
+        }
+        for bad in [
+            format!("{strings}@book{{lost, title=s17}}"),
+            "@string{a = b, b = a}\n@book{lost, title=a}".into(),
+            "@book{lost, crossref={lost}}".into(),
+            "@book{lost, xdata={other}}\n@xdata{other, crossref={lost}}".into(),
+            "@string{k = {lo} # {st}}\n@book{lost, CrossRef=k}".into(),
+            "@book{lost, ids={alt}, xdata={ok,alt}}".into(),
+        ] {
+            for extra in ["", "@book{cut, title = }\n"] {
+                let b = parse(&format!("{extra}{bad}\n@book{{ok, title={{Book}}}}"));
+                assert_eq!(keys(&b), ["ok"], "{bad}");
+                assert!(
+                    b.problems.iter().any(|(_, why)| why.contains("lost")),
+                    "{bad}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -962,3 +962,13 @@ fn password_sources_are_never_plain_or_written_by_settings() {
         assert_eq!(why, "Only you can set the main password in config.ts.");
     }
 }
+
+#[test]
+fn five_thousand_calls_keep_their_lines_and_finish_in_seconds() {
+    let src = with(&"yield* theme({ base: 'Forest' });\r\n".repeat(5000));
+    let start = std::time::Instant::now();
+    let config = read(&src);
+    assert_eq!(config.calls.len(), 5000);
+    assert_eq!(config.calls[4999].line, 5003);
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+}

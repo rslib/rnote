@@ -57,23 +57,31 @@ fn file_named<'a>(files: &'a Paths, path: &str) -> Option<&'a str> {
 
 /// One line for all `problems`, a part per `.bib` file.
 fn problem_notice(problems: &[BibProblem]) -> String {
-    let mut files: Vec<(&str, usize, &BibProblem)> = Vec::new();
+    let mut files = Vec::new();
+    let mut grouped = HashMap::new();
     for p in problems {
-        match files.iter_mut().find(|f| f.0 == p.bib) {
-            Some(f) => f.1 += 1,
-            None => files.push((&p.bib, 1, p)),
-        }
+        let (count, messages) = grouped.entry(&p.bib).or_insert_with(|| {
+            files.push(&p.bib);
+            (0, HashMap::new())
+        });
+        *count += 1;
+        messages.entry(&p.message).or_insert(p.line);
     }
     let parts: Vec<String> = files
         .into_iter()
-        .map(|(bib, n, first)| {
+        .map(|bib| {
+            let (n, messages) = grouped.remove(bib).unwrap();
             let what = if n == 1 { "entry was" } else { "entries were" };
-            // Line 0 is a problem of the whole file or of two files.
-            let line = match first.line {
-                0 => String::new(),
-                line => format!("line {line}: "),
-            };
-            format!("{bib}: {n} {what} skipped ({line}{})", first.message)
+            let mut messages: Vec<_> = messages.into_iter().collect();
+            messages.sort_by_key(|&(message, line)| (line, message));
+            let details: Vec<_> = messages
+                .into_iter()
+                .map(|(message, line)| match line {
+                    0 => message.clone(),
+                    _ => format!("line {line}: {message}"),
+                })
+                .collect();
+            format!("{bib}: {n} {what} skipped ({})", details.join(", "))
         })
         .collect();
     parts.join("; ")

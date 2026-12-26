@@ -297,6 +297,15 @@ fn search_negatives_lines_and_unicode_paths() {
 }
 
 #[test]
+fn a_note_with_unreadable_properties_and_its_neighbor_stay_searchable() {
+    let text = format!("---\na:\n  {}x\n---\nfindme", "- ".repeat(10000));
+    let f = Fixture::new(&[("bad.md", &text), ("good.md", "neighbor")]);
+    assert_eq!(f.search("findme"), ["bad.md"]);
+    assert_eq!(f.search("neighbor"), ["good.md"]);
+    assert_eq!(fs::read_to_string(f.root().join("bad.md")).unwrap(), text);
+}
+
+#[test]
 fn search_front_matter_properties() {
     let f = vault();
     f.write(

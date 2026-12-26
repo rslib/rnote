@@ -283,6 +283,8 @@ pub fn is_flat_list(items: &[PropNode]) -> bool {
 pub enum PropsHead {
     /// No front matter to show: a plain note stays clean.
     Hidden,
+    /// The editor keeps the raw YAML visible for repair.
+    Error(&'static str),
     Strip(PropsStrip),
     /// The raw YAML is in the editor; the link folds it back into the strip.
     Folded(TitleAction),
@@ -372,6 +374,13 @@ pub fn head(
             .when_some(
                 match &props {
                     PropsHead::Hidden => None,
+                    PropsHead::Error(reason) => Some(
+                        div()
+                            .mb(px(TITLE_GAP))
+                            .text_color(fill(p.text))
+                            .child(*reason)
+                            .into_any_element(),
+                    ),
                     PropsHead::Strip(strip) => Some(properties_strip(strip, p)),
                     PropsHead::Folded(fold) => Some(properties_link(fold.clone(), p)),
                 },

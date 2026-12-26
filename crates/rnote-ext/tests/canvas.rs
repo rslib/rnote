@@ -1142,6 +1142,16 @@ async fn shapes_that_go_around_the_checks_of_the_script_are_an_error() {
 }
 
 #[tokio::test]
+async fn tree_stops_reading_at_the_plot_limit() {
+    let mut c = canvas(&[]);
+    let source = "const paths = Array(8).fill('x'.repeat(1e6));
+        Object.defineProperty(paths, 7, { get() { throw Error('read past limit') } });
+        globalThis.__rnote_native.tree(paths, Array(8).fill(1));";
+    let why = c.error_of(source).await;
+    assert!(why.contains("too much text"), "{why}");
+}
+
+#[tokio::test]
 async fn one_long_text_many_times_is_an_error() {
     let mut c = canvas(&[]);
     let source = "const x = { names: new Array(20).fill('x'.repeat(1e6)), index: new Uint32Array(1) };
