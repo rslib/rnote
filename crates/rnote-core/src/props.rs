@@ -316,6 +316,7 @@ enum OpenFrontMatter<'a> {
 }
 
 struct FrontMatterDoc<'a> {
+    original: &'a str,
     has_bom: bool,
     nl: &'static str,
     closing_nl: &'static str,
@@ -344,6 +345,7 @@ impl<'a> FrontMatterDoc<'a> {
             nl
         };
         OpenFrontMatter::Editable(Self {
+            original: text,
             has_bom,
             nl,
             closing_nl,
@@ -353,28 +355,38 @@ impl<'a> FrontMatterDoc<'a> {
         })
     }
 
-    fn render_full(self) -> String {
-        let bom = if self.has_bom { "\u{feff}" } else { "" };
-        if self.entries.is_empty() {
-            return format!("{bom}{}", self.rest);
-        }
-        let yaml = emit_yaml_map_nl(&self.entries, self.nl);
-        format!(
-            "{bom}---{}{yaml}---{}{}",
-            self.nl, self.closing_nl, self.rest
-        )
-    }
-
-    /// Re-emits only `root_key` and splices it into `self.body`, keeping all
-    /// unrelated top-level keys, comments, anchors, quotes, and numbers verbatim.
-    /// A comment on the first line of `root_key` stays too.
     fn render_spliced(self, root_key: &str) -> String {
         let bom = if self.has_bom { "\u{feff}" } else { "" };
         if self.entries.is_empty() {
             return format!("{bom}{}", self.rest);
         }
+        let valid = |body: &String| {
+            load_editable_map(body).is_some_and(|after| {
+                after.len() == self.entries.len()
+                    && after
+                        .iter()
+                        .zip(&self.entries)
+                        .all(|((key, value), (want, node))| {
+                            key == want && (key == root_key || value == node)
+                        })
+            })
+        };
+        let body = self
+            .splice(root_key)
+            .filter(valid)
+            .or_else(|| Some(emit_yaml_map_nl(&self.entries, self.nl)).filter(valid));
+        let Some(body) = body else {
+            return self.original.to_string();
+        };
+        format!(
+            "{bom}---{}{body}---{}{}",
+            self.nl, self.closing_nl, self.rest
+        )
+    }
+
+    fn splice(&self, root_key: &str) -> Option<String> {
         if self.body.trim_start().starts_with('{') {
-            return self.render_full();
+            return None;
         }
         let spans = top_level_entry_spans(self.body);
         let found = spans.iter().find(|(k, _)| k == root_key);
@@ -408,16 +420,9 @@ impl<'a> FrontMatterDoc<'a> {
                 out.push_str(&emitted);
                 out
             }
-            (None, None) => return self.render_full(),
+            (None, None) => return None,
         };
-
-        if Yaml::load_from_str(&new_body).is_err() {
-            return self.render_full();
-        }
-        format!(
-            "{bom}---{}{new_body}---{}{}",
-            self.nl, self.closing_nl, self.rest
-        )
+        Some(new_body)
     }
 }
 
@@ -865,6 +870,84 @@ fn quote_yaml_str(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_edit_that_cannot_keep_both_keys_leaves_the_note_alone() {
+        let note = "---\n{1: a, '1': b}\n---\nBody\n";
+        assert_eq!(parse_front_matter_tree(note).len(), 2);
+        assert_eq!(
+            set_prop_at(note, &[PropStep::Key("z".into())], p_num("1")),
+            note
+        );
+        assert!(set_props(note, vec![("z".into(), Some(p_num("1")))]).is_err());
+    }
+
+    #[test]
+    fn random_property_edits_keep_every_other_entry() {
+        let mut seed = 17_u64;
+        let mut pick = |count: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as usize % count
+        };
+        let keys = ["project", "雪", "a:b", "it's", "a\"b", "a # b"];
+        for _ in 0..64 {
+            let key = keys[pick(keys.len())];
+            let path = [PropStep::Key(key.into())];
+            let nl = ["\n", "\r\n"][pick(2)];
+            let other = format!("{key}:code");
+            let raw = if key.contains(" #") || pick(2) == 0 {
+                quote_yaml_str(&other)
+            } else {
+                other
+            };
+            let base = format!(
+                "{raw}: 42 # keep\ncopy: &a [1, 2]\nalias: *a\nblock: |\n  first\n  second\n"
+            );
+            let value = p_text("Atlas");
+            for (old, new) in [
+                ("", Some(value.clone())),
+                ("old", None),
+                (
+                    "[one]",
+                    Some(PropNode::List(vec![p_text("one"), value.clone()])),
+                ),
+                (
+                    "{a: 1}",
+                    Some(PropNode::Map(vec![
+                        ("a".into(), p_num("1")),
+                        ("b".into(), value.clone()),
+                    ])),
+                ),
+            ] {
+                let line = if old.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}: {old}\n", quote_yaml_str(key))
+                };
+                let note = format!("---\n{base}{line}---\nBody\n").replace('\n', nl);
+                let mut want = parse_front_matter_tree(&note);
+                assert_eq!(want.len(), 4 + usize::from(!old.is_empty()), "{note}");
+                want.retain(|(k, _)| k != key);
+                if let Some(v) = new.clone() {
+                    want.push((key.into(), v));
+                }
+                let check = |edited: String| {
+                    assert_eq!(parse_front_matter_tree(&edited), want, "{note} -> {edited}");
+                    assert!(edited.ends_with(&format!("---{nl}Body{nl}")));
+                };
+                match old {
+                    "" => {
+                        check(set_prop_at(&note, &path, value.clone()));
+                        check(add_map_entry(&note, &[], key, value.clone()));
+                    }
+                    "old" => check(remove_prop_at(&note, &path).unwrap()),
+                    "[one]" => check(push_list_item(&note, &path, value.clone())),
+                    _ => check(add_map_entry(&note, &path, "b", value.clone())),
+                }
+                check(set_props(&note, vec![(key.into(), new)]).unwrap());
+            }
+        }
+    }
 
     #[test]
     fn set_props_touches_only_what_changes() {

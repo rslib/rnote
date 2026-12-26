@@ -441,14 +441,11 @@ fn parse_ui_action(a: WorkspaceControlArgs) -> Result<UiAction, String> {
             split: a.split,
         }),
         "reload_extensions" => Ok(UiAction::ReloadExtensions { by_agent: true }),
-        "run_command" => Ok(UiAction::RunCommand {
-            name: need(a.name, "name")?,
-        }),
         "notice" => Ok(UiAction::Notice {
             message: need(a.message, "message")?,
         }),
         other => Err(bad(format!(
-            "unknown action {other:?}; use open_tab, close_tab, split, focus_pane, toggle_sidebar, toggle_right_panel, toggle_bottom_panel, open_pane, reload_extensions, run_command or notice"
+            "unknown action {other:?}; use open_tab, close_tab, split, focus_pane, toggle_sidebar, toggle_right_panel, toggle_bottom_panel, open_pane, reload_extensions or notice"
         ))),
     }
 }
@@ -1324,7 +1321,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Send a live UI command to subscribed app windows on the vault. action is open_tab, close_tab, split, focus_pane, toggle_sidebar, toggle_right_panel, toggle_bottom_panel, open_pane, reload_extensions, run_command or notice. Returns {ok, delivered}."
+        description = "Send a live UI command to subscribed app windows on the vault. action is open_tab, close_tab, split, focus_pane, toggle_sidebar, toggle_right_panel, toggle_bottom_panel, open_pane, reload_extensions or notice. Returns {ok, delivered}."
     )]
     async fn workspace_control(
         &self,

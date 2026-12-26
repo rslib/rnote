@@ -168,18 +168,17 @@ Nothing changes until you press **Keep** in rnote.
 
 `workspace_control` sends a live UI command to app windows subscribed to the vault and returns `{ ok, delivered }`.
 `delivered` is the number of active subscribers that got the event.
-The engine validates paths, split/focus directions, pane IDs, command names and notice lengths before broadcasting.
+The engine validates paths, split/focus directions, pane IDs and notice lengths before broadcasting.
 `open_tab` also checks the `hide` rules, so an agent cannot open a hidden note in the UI.
 
 | Argument | What it does |
 |---|---|
-| `action` | `open_tab`, `close_tab`, `split`, `focus_pane`, `toggle_sidebar`, `toggle_right_panel`, `toggle_bottom_panel`, `open_pane`, `reload_extensions`, `run_command` or `notice`. |
+| `action` | `open_tab`, `close_tab`, `split`, `focus_pane`, `toggle_sidebar`, `toggle_right_panel`, `toggle_bottom_panel`, `open_pane`, `reload_extensions` or `notice`. |
 | `path` | Vault-relative path for `open_tab` (required) or `close_tab` (optional). Rejects absolute, traversal, backslash and NUL paths. |
 | `split` | Optional split direction (`right` or `down`) for `open_tab` or `open_pane`. |
 | `direction` | Required direction for `split` (`right` or `down`) or `focus_pane` (`left`, `right`, `up` or `down`). |
 | `open` | Optional boolean for `toggle_sidebar`, `toggle_right_panel` and `toggle_bottom_panel`; omit to toggle. |
 | `id` | Required pane ID for `open_pane` (1 to 128 ASCII letters, digits, `-` or `_`). |
-| `name` | Required command name for `run_command` (1 to 128 characters, no control characters). |
 | `message` | Required text for `notice` (1 to 1024 bytes, no NUL bytes). |
 
 ## Other ways to do it

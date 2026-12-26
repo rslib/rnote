@@ -546,6 +546,7 @@ impl Side {
 struct Bands {
     names: Vec<String>,
     at: HashMap<String, u32>,
+    numbers: HashMap<(u64, bool), u32>,
 }
 
 impl Bands {
@@ -555,6 +556,20 @@ impl Bands {
             self.names.push(name.into());
         }
     }
+
+    fn add_number(&mut self, value: f64, time: bool) {
+        self.numbers
+            .entry(band_key(value, time))
+            .or_insert_with(|| {
+                let slot = self.names.len() as u32;
+                self.names.push(label(value, time));
+                slot
+            });
+    }
+}
+
+fn band_key(value: f64, time: bool) -> (u64, bool) {
+    (if value == 0.0 { 0 } else { value.to_bits() }, time)
 }
 
 fn is_band(plot: &Plot, side: Side, set: &AxisSettings) -> Result<bool, String> {
@@ -586,19 +601,18 @@ fn bands(plot: &Plot, side: Side, set: &AxisSettings) -> Bands {
             values.extend((0..c.len()).filter_map(|i| Some((c.num(i)?, time))));
         }
         values.sort_by(|a, b| a.0.total_cmp(&b.0));
-        values.dedup_by(|a, b| a.0 == b.0);
-        values
-            .iter()
-            .for_each(|(v, time)| out.add(&label(*v, *time)));
+        for (value, time) in values {
+            out.add_number(value, time);
+        }
         return out;
     }
     for c in columns {
         match c {
             Column::Text { names, .. } => names.iter().for_each(|n| out.add(n)),
-            Column::Num { .. } => {
+            Column::Num { time, .. } => {
                 (0..c.len())
-                    .filter_map(|i| c.text(i))
-                    .for_each(|n| out.add(&n));
+                    .filter_map(|i| c.num(i))
+                    .for_each(|v| out.add_number(v, *time));
             }
         }
     }
@@ -614,8 +628,13 @@ fn slots(c: &Column, bands: &Bands) -> Vec<u32> {
             let place = |i: &u32| at.get(*i as usize).copied().unwrap_or(NONE);
             index.iter().map(place).collect()
         }
-        Column::Num { .. } => (0..c.len())
-            .map(|i| c.text(i).map_or(NONE, |n| find(&n)))
+        Column::Num { time, .. } => (0..c.len())
+            .map(|i| {
+                c.num(i)
+                    .and_then(|v| bands.numbers.get(&band_key(v, *time)))
+                    .copied()
+                    .unwrap_or(NONE)
+            })
             .collect(),
     }
 }
@@ -1978,6 +1997,49 @@ mod tests {
             fill: text(&["a", "b", "a", "b"]),
             ..Mark::new(MarkKind::Bar, 4)
         }
+    }
+
+    #[test]
+    fn bars_share_a_position_only_for_the_same_value_and_type() {
+        for (time, a, b) in [(false, 1.0000001, 1.0000002), (true, 10.0, 20.0)] {
+            assert_eq!(label(a, time), label(b, time));
+            let mark = Mark {
+                x: Some(Column::Num {
+                    values: vec![b, a, b],
+                    time,
+                }),
+                y: num(&[2.0, 3.0, 1.0]),
+                ..Mark::new(MarkKind::Bar, 3)
+            };
+            let bars = rects(&scene(mark, BARE));
+            assert!(bars[1][0] < bars[0][0]);
+            assert_eq!(bars[0][0], bars[2][0]);
+            assert_eq!(bars[1][1], bars[2][1]);
+        }
+        let mut plot = Plot {
+            marks: vec![],
+            settings: serde_json::from_str(BARE).unwrap(),
+        };
+        for x in [
+            num(&[1.0, 0.0, -0.0]),
+            Some(Column::Num {
+                values: vec![1.0],
+                time: true,
+            }),
+            text(&["1", "1970-01-01"]),
+        ] {
+            let rows = x.as_ref().unwrap().len();
+            plot.marks.push(Mark {
+                x,
+                y: num(&vec![1.0; rows]),
+                ..Mark::new(MarkKind::Bar, rows)
+            });
+        }
+        let bars = rects(&layout_plot(&plot, 600.0, None, &look()).unwrap());
+        assert_eq!(bars[1][0], bars[2][0]);
+        assert_ne!(bars[0][0], bars[4][0]);
+        assert_ne!(bars[3][0], bars[5][0]);
+        assert_ne!(bars[0][0], bars[3][0]);
     }
 
     #[test]
