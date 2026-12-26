@@ -5,13 +5,32 @@ use crate::workspace::secret::convert::{
 };
 
 /// Leaves out each clear note that has no secret part.
-pub(super) fn with_secrets(root: &std::path::Path, mut paths: Vec<String>) -> Vec<String> {
-    paths.retain(|p| {
-        rnote_core::is_sealed_path(p)
-            || std::fs::read_to_string(root.join(p))
-                .map_or(true, |text| !rnote_core::secret_parts(&text).is_empty())
-    });
-    paths
+pub(super) fn with_secrets(
+    root: &std::path::Path,
+    paths: Vec<String>,
+) -> Result<Vec<String>, &'static str> {
+    use rnote_client::safe_fs::{MAX_SEALED, MAX_TEXT, open_in_vault};
+    let mut found = Vec::new();
+    for path in paths {
+        if rnote_core::is_sealed_path(&path) {
+            if open_in_vault(root, &path)
+                .and_then(|f| f.metadata())
+                .is_ok_and(|m| m.len() > MAX_SEALED)
+            {
+                return Err("A secret note is too large. Move it out of the vault and try again.");
+            }
+        } else {
+            match vault_files::read_in_vault(root, &path, MAX_TEXT) {
+                Ok(text) if rnote_core::secret_parts(&text).is_empty() => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
+                    return Err("A note is too large. Move it out of the vault and try again.");
+                }
+                _ => {}
+            }
+        }
+        found.push(path);
+    }
+    Ok(found)
 }
 
 #[derive(Default)]
@@ -282,6 +301,18 @@ impl Workspace {
                 }
                 let save = vault.update(cx, |v, cx| v.save_before_lock(None, cx));
                 save.await?;
+                let paths = vault.read_with(cx, |v, _| {
+                    v.files
+                        .iter()
+                        .filter(|p| rnote_core::is_sealed_path(p) || is_note_path(p))
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                });
+                let folder = root.clone();
+                let paths = cx
+                    .background_executor()
+                    .spawn(async move { with_secrets(&folder, paths) })
+                    .await?;
                 if !this.read_with(cx, |w, _| active(w)).unwrap_or(false) {
                     return Err(closed);
                 }
@@ -310,23 +341,13 @@ impl Workspace {
                 if lifetime.upgrade().is_none() {
                     return Err(closed);
                 }
-                let paths = vault.update(cx, |v, cx| {
+                vault.update(cx, |v, cx| {
                     v.secrets.main = Some(main.clone());
                     if hint_failed {
                         v.set_notice("Could not save the hint.".into(), cx);
                     }
                     cx.refresh_windows();
-                    v.files
-                        .iter()
-                        .filter(|p| rnote_core::is_sealed_path(p) || is_note_path(p))
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>()
                 });
-                let folder = root.clone();
-                let paths = cx
-                    .background_executor()
-                    .spawn(async move { with_secrets(&folder, paths) })
-                    .await;
                 let mut changed = Vec::new();
                 let mut can_purge = true;
                 this.update(cx, |w, cx| {

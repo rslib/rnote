@@ -532,6 +532,40 @@ fn submit_change(
 }
 
 #[gpui_kit::test]
+fn an_oversized_note_stops_the_password_change_before_install(cx: &mut gpui_kit::TestAppContext) {
+    use crate::workspace::windows::draw;
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine};
+    let d = dir_vault(&[("big.md", "")], cx);
+    std::fs::File::create(d.root.join("big.md"))
+        .unwrap()
+        .set_len((64 << 20) + 1)
+        .unwrap();
+    let old = MainPassword::setup(&d.root, "old".into()).unwrap();
+    fake_engine(&d, None, cx);
+    d.vault.update(cx, |v, _| {
+        (v.fresh, v.live) = (true, true);
+        v.config.lock_after_ms = Some(300000);
+        v.notes.clear();
+    });
+    d.ws.update(cx, |w, cx| w.change_main(cx));
+    draw(d.w, cx);
+    submit_change(&d, "old", "cedar-orbit-biscuit-meadow", cx);
+    assert!(old.current(&d.root).is_some());
+    let error =
+        d.ws.read_with(cx, |w, _| w.secrets.form.as_ref().unwrap().error);
+    assert!(error.unwrap().contains("too large"));
+    std::fs::File::create(d.root.join("sealed.md.enc"))
+        .unwrap()
+        .set_len((24 << 20) + 1)
+        .unwrap();
+    assert!(
+        rotate::with_secrets(&d.root, vec!["sealed.md.enc".into()])
+            .unwrap_err()
+            .contains("too large")
+    );
+}
+
+#[gpui_kit::test]
 fn change_main_purges_once_beside_a_note_with_its_own_password(cx: &mut gpui_kit::TestAppContext) {
     use crate::workspace::windows::draw;
     use crate::workspace::wiring_tests::{dir_vault, fake_engine};
@@ -1042,7 +1076,7 @@ fn a_change_counts_only_notes_with_something_secret() {
     std::fs::write(d.path().join("part.md"), format!("```secret\n{armor}```")).unwrap();
     let all = ["plain.md", "part.md", "whole.md.enc", "gone.md"].map(String::from);
     assert_eq!(
-        rotate::with_secrets(d.path(), all.to_vec()),
+        rotate::with_secrets(d.path(), all.to_vec()).unwrap(),
         ["part.md", "whole.md.enc", "gone.md"]
     );
 }

@@ -1,4 +1,4 @@
-//! Reads and writes of small files in `.rnote` and the config folder that follow no link.
+//! Limited reads and operations that follow no link in the vault and config folder.
 
 use std::ffi::CString;
 use std::fs::{self, File};
@@ -7,6 +7,29 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::script::ExtError;
+
+/// The largest sealed file that is read. A bigger `.enc` file is not a note.
+pub const MAX_SEALED: u64 = 24 << 20;
+
+pub const MAX_TEXT: u64 = 64 << 20;
+
+pub fn read_limit(rel: &str) -> u64 {
+    if rnote_core::is_sealed_path(rel) {
+        MAX_SEALED
+    } else {
+        MAX_TEXT
+    }
+}
+
+pub fn read_limited(file: &fs::File, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    let size = file.metadata()?.len();
+    if size > limit {
+        return Ok(None);
+    }
+    let mut bytes = Vec::with_capacity(size as usize + 1);
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= limit).then_some(bytes))
+}
 
 pub const RNOTE_DIR: &str = ".rnote";
 /// The folder for the saved values of scripts.

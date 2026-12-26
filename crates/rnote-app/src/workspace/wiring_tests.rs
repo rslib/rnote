@@ -2799,6 +2799,51 @@ fn a_highlight_change_that_cannot_be_written_says_so(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn an_oversized_board_stops_before_import(cx: &mut TestAppContext) {
+    let d = dir_vault(&[], cx);
+    let file = d.root.join("big.canvas");
+    std::fs::File::create(&file)
+        .unwrap()
+        .set_len((64 << 20) + 1)
+        .unwrap();
+    d.ws.update(cx, |w, cx| w.import_board(file, cx));
+    wait(&d, cx, "board import", |cx| notice(&d, cx).is_some());
+    let msg = notice(&d, cx).unwrap();
+    assert!(msg.contains("too large"), "{msg}");
+}
+
+#[gpui_kit::test]
+fn an_oversized_sidecar_is_neither_shown_nor_overwritten(cx: &mut TestAppContext) {
+    let d = pdf_vault(cx);
+    let text = format!(
+        "{}{}",
+        doc_highlight("large"),
+        " ".repeat(SIDECAR_MAX_BYTES)
+    );
+    std::fs::write(d.root.join(DOC_SIDE), &text).unwrap();
+    save_changed(&d, cx);
+    let msg = notice(&d, cx).unwrap();
+    assert!(msg.contains("is too large"), "{msg}");
+    assert!(comments(&pdf_view(&d, cx), cx).is_empty());
+    assert_eq!(
+        std::fs::read_to_string(d.root.join(DOC_SIDE)).unwrap(),
+        text
+    );
+}
+
+#[gpui_kit::test]
+fn an_unreadable_sidecar_stays_unread(cx: &mut TestAppContext) {
+    let d = noted_pdf_vault(cx);
+    d.vault.update(cx, |v, _| {
+        v.notes
+            .insert(DOC_SIDE.into(), NoteBody::Unreadable("error".into()));
+    });
+    d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+    draw(d.w, cx);
+    assert!(comments(&pdf_view(&d, cx), cx).is_empty());
+}
+
+#[gpui_kit::test]
 fn a_sidecar_that_does_not_read_whole_is_not_written_over(cx: &mut TestAppContext) {
     let d = pdf_vault(cx);
     let newer = r#"{"version":2,"highlights":[]}"#;

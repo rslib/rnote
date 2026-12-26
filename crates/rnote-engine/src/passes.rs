@@ -15,6 +15,10 @@ use crate::write::Vault;
 /// The read buffer of each hash pass worker, reused for every file it hashes.
 const HASH_BUF: usize = 64 * 1024;
 
+pub(crate) fn hash_file(file: impl std::io::Read) -> std::io::Result<rnote_core::Hash> {
+    rnote_core::hash_reader(file, &mut [0; HASH_BUF])
+}
+
 /// Files parsed per index transaction on a first open.
 const COLD_CHUNK: usize = 2048;
 

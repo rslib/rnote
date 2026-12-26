@@ -43,6 +43,7 @@ use crate::collab::CollabState;
 use crate::fsutil::{self, open_in_vault, sync_dir};
 use crate::history::{History, Kind, NewRecord, Record, State, Writer};
 use crate::index::{Index, Update};
+use crate::passes::hash_file;
 use crate::rules::{Judged, RuleSet, Rules, Ruling};
 use crate::stamp::Stamps;
 use crate::store::Store;
@@ -336,6 +337,9 @@ impl Vault {
         };
         let limit = vault::read_limit(rel);
         let bytes = vault::read_limited(&f, limit)?.ok_or_else(|| {
+            if vault::is_sealed(rel) {
+                return Error::Bad("rnote cannot open this file.".into());
+            }
             Error::Bad(format!(
                 "Cannot open {rel} as text. The file exceeds {} MiB.",
                 limit >> 20
@@ -357,7 +361,7 @@ impl Vault {
             return Ok((rnote_core::hash(&bytes), Some(bytes)));
         }
         file.rewind()?;
-        Ok((rnote_core::hash_reader(file, &mut [0; 8192])?, None))
+        Ok((hash_file(file)?, None))
     }
 
     pub(crate) fn hash_exact(&self, rel: &str) -> Result<Option<Hash>> {
@@ -365,10 +369,7 @@ impl Vault {
         if name_of(rel).starts_with(MOVE_PREFIX) {
             crate::write_tests::STAGE_HASHES.set(crate::write_tests::STAGE_HASHES.get() + 1);
         }
-        Ok(self
-            .open_exact(rel)?
-            .map(|f| rnote_core::hash_reader(f, &mut [0; 8192]))
-            .transpose()?)
+        Ok(self.open_exact(rel)?.map(hash_file).transpose()?)
     }
 
     /// True when the folder holds an entry named exactly like the last segment of `rel`.
@@ -643,7 +644,7 @@ impl Vault {
         }
         let seen = f.metadata()?;
         if (!fsutil::has_name(&f, name_of(rel).as_ref()) && !self.exists_exact(rel)?)
-            || rnote_core::hash_reader(&f, &mut [0; 8192])? != expect
+            || hash_file(&f)? != expect
         {
             return Err(conflict(rel, why));
         }
@@ -952,7 +953,7 @@ impl Vault {
             && side.group == Some(group)
             && side.kind == Kind::Delete
             && side.state == State::Done
-            && (cancelled || Some(rnote_core::hash_reader(file, &mut [0; 8192])?) == pdf.parent)
+            && (cancelled || Some(hash_file(file)?) == pdf.parent)
         {
             self.undo(&side, None, &Who::app())?;
         }
@@ -1694,8 +1695,9 @@ impl Vault {
         if let Ok(bytes) = self.store.get(&hash) {
             return Ok(Some(bytes));
         }
-        match self.read_exact(rel)? {
-            Some(disk) if disk.hash == hash => Ok(Some(disk.bytes)),
+        match self.read_for_change(rel, vault::read_limit(rel)) {
+            Ok((current, bytes)) if current == hash => Ok(bytes),
+            Err(e) if !matches!(e, Error::NotFound(_)) => Err(e),
             _ => Err(Error::NotFound(format!(
                 "a text of {rel} is not in history"
             ))),

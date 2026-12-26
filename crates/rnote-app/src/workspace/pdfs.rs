@@ -402,12 +402,14 @@ impl Workspace {
         }
         let vault = self.vault.read(cx);
         let disk = match vault.notes.get(&side) {
-            Some(NoteBody::Text(text, hash)) => Sidecar {
+            Some(NoteBody::Text(text, hash)) if text.len() <= SIDECAR_MAX_BYTES => Sidecar {
                 text: text.clone(),
                 hash: Some(hash.clone()),
             },
             Some(NoteBody::Lossy(text)) => Sidecar::from_text(text.to_string()),
-            Some(NoteBody::Sealed(..)) => return,
+            Some(NoteBody::Text(..) | NoteBody::Sealed(..) | NoteBody::Unreadable(_)) => {
+                return;
+            }
             Some(NoteBody::Gone) => Sidecar::default(),
             body => {
                 if self.pdfs[key].given.is_some() {
@@ -423,7 +425,9 @@ impl Workspace {
                 if !exists {
                     Sidecar::default()
                 } else {
-                    let Ok(text) = vault_files::read_in_vault(&root, &side) else {
+                    let Ok(text) =
+                        vault_files::read_in_vault(&root, &side, SIDECAR_MAX_BYTES as u64)
+                    else {
                         return;
                     };
                     Sidecar::from_text(text)
@@ -470,7 +474,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if disk.hash.is_none()
-            && let Ok(text) = vault_files::read_in_vault(&self.vault_root(cx), side)
+            && let Ok(text) =
+                vault_files::read_in_vault(&self.vault_root(cx), side, SIDECAR_MAX_BYTES as u64)
         {
             self.vault
                 .update(cx, |v, _| v.took_save(side, text.clone()));
@@ -516,10 +521,17 @@ impl Workspace {
         }
         let Some(given) = entry.given.clone() else {
             view.update(cx, |v, cx| v.set_highlights(Vec::new(), cx));
-            self.set_notice(
-                format!("{side} has not loaded. The change was not saved."),
-                cx,
-            );
+            let size = self
+                .vault_root(cx)
+                .join(side)
+                .metadata()
+                .map_or(0, |m| m.len());
+            let why = if size > SIDECAR_MAX_BYTES as u64 {
+                "is too large"
+            } else {
+                "has not loaded"
+            };
+            self.set_notice(format!("{side} {why}. The change was not saved."), cx);
             return;
         };
         let list = Sidecar::from_text(content.clone());

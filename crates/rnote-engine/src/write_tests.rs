@@ -4842,8 +4842,13 @@ fn oversized_files_refuse_reads_but_agents_can_rename_and_delete_them() {
             assert!(matches!(t.v.read(path, &who), Err(Error::Bad(why)) if why.contains("64 MiB")));
         }
         let to = format!("moved-{path}");
-        t.v.rename(path, &to, &agent()).unwrap();
+        let moved = t.v.rename(path, &to, &agent()).unwrap();
         assert_eq!(fs::metadata(t.path(&to)).unwrap().len(), size);
+        if path == "large.md" {
+            t.v.rollback(moved.record, &agent()).unwrap();
+            assert_eq!(fs::metadata(t.path(path)).unwrap().len(), size);
+            t.v.rename(path, &to, &agent()).unwrap();
+        }
         assert!(matches!(
             t.v.delete(&to, Some(hash(b"stale")), &agent()),
             Err(Error::Conflict(_))
@@ -4868,7 +4873,9 @@ fn a_huge_sealed_file_is_listed_and_never_read() {
     assert_eq!(t.v.observe(path).unwrap(), None);
     let row = t.v.index.file(path).unwrap().unwrap();
     assert_eq!(row.hash, rnote_core::Hash([0; 32]));
-    assert!(matches!(t.v.read(path, &Who::app()), Err(Error::Bad(_))));
+    assert!(
+        matches!(t.v.read(path, &Who::app()), Err(Error::Bad(reason)) if reason == "rnote cannot open this file.")
+    );
     huge.set_len(5).unwrap();
     assert!(t.v.observe(path).unwrap().is_some());
     huge.set_len(crate::vault::MAX_SEALED + 1).unwrap();

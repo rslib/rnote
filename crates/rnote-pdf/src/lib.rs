@@ -596,6 +596,25 @@ fn outline_page(doc: &PdfDocument, item: &PdfObject) -> Option<usize> {
         }
         action.get_dict("D").ok()?
     })?;
+    // MuPDF converts URI targets to text, which changes raw names in a Dests dictionary.
+    let dest = if dest.is_name().ok()?
+        && let Some(places) = doc
+            .trailer()
+            .ok()?
+            .get_dict("Root")
+            .ok()??
+            .get_dict("Dests")
+            .ok()?
+    {
+        let place = places.get_dict(dest).ok()??;
+        if place.is_dict().ok()? {
+            place.get_dict("D").ok()??
+        } else {
+            place
+        }
+    } else {
+        dest
+    };
     let page = if dest.is_array().ok()? {
         let page = dest.get_array(0).ok()??;
         if page.is_int().ok()? {
@@ -605,11 +624,19 @@ fn outline_page(doc: &PdfDocument, item: &PdfObject) -> Option<usize> {
         }
     } else {
         let name = if dest.is_name().ok()? {
-            String::from_utf8(dest.as_name().ok()?).ok()?
+            dest.as_name().ok()?
         } else {
-            dest.as_string().ok()?
+            dest.as_string().ok()?.into_bytes()
         };
-        let escaped = name.replace('%', "%25").replace('&', "%26");
+        let mut escaped = String::new();
+        for byte in name {
+            if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+                escaped.push(char::from(byte));
+            } else {
+                use std::fmt::Write as _;
+                write!(escaped, "%{byte:02X}").ok()?;
+            }
+        }
         doc.resolve_link(&format!("#nameddest={escaped}"))
             .ok()??
             .loc
@@ -622,7 +649,7 @@ fn outline_page(doc: &PdfDocument, item: &PdfObject) -> Option<usize> {
 
 fn read_outline(doc: &Document, page_count: usize) -> Vec<OutlineEntry> {
     const MAX_LEVELS: usize = 64;
-    const MAX_ENTRIES: usize = 4096;
+    const MAX_ENTRIES: usize = 20_000;
     let mut out = Vec::new();
     let Ok(pdf) = PdfDocument::try_from(doc.clone()) else {
         return out;
@@ -637,6 +664,9 @@ fn read_outline(doc: &Document, page_count: usize) -> Vec<OutlineEntry> {
     }
     let mut seen = std::collections::HashSet::new();
     while let Some((item, depth)) = pending.pop() {
+        if !item.is_dict().unwrap_or(false) {
+            continue;
+        }
         if let Ok(id) = item.as_indirect()
             && id > 0
             && !seen.insert(id)
@@ -1151,8 +1181,42 @@ mod tests {
     }
 
     #[test]
-    fn outline_stops_at_4096_entries() {
-        let mut items: Vec<_> = (7..4103)
+    fn outline_skips_non_dictionary_entries_and_reads_utf16() {
+        let pdf = build_pdf_with_outline(
+            &[TestPageSpec {
+                text: "a",
+                rotate: None,
+            }],
+            &["/Title <FEFF004100DF> /First 42 /Next null".into()],
+        );
+        let entries = meta_from_bytes(&pdf).unwrap().outline;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].title, "A\u{df}");
+    }
+
+    #[test]
+    fn outline_resolves_named_places_as_bytes_not_query_parameters() {
+        let pdf = build_pdf_with_outline(
+            &[TestPageSpec {
+                text: "a",
+                rotate: None,
+            }],
+            &[
+                "/Title (Place) /Dest (named) /Next 8 0 R".into(),
+                "/Title (Place) /Dest (page=2) /Next 9 0 R".into(),
+                "/Title (Place) /Dest /raw#FF".into(),
+            ],
+        );
+        let entries = meta_from_bytes(&pdf).unwrap().outline;
+        assert_eq!(
+            entries.iter().map(|e| e.page).collect::<Vec<_>>(),
+            [Some(1); 3]
+        );
+    }
+
+    #[test]
+    fn outline_stops_at_20000_entries() {
+        let mut items: Vec<_> = (7..20007)
             .map(|id| format!("/Title (Item) /Next {} 0 R", id + 1))
             .collect();
         items.push("/Title (Last)".into());
@@ -1163,7 +1227,7 @@ mod tests {
             }],
             &items,
         );
-        assert_eq!(meta_from_bytes(&pdf).unwrap().outline.len(), 4096);
+        assert_eq!(meta_from_bytes(&pdf).unwrap().outline.len(), 20000);
     }
 
     fn build_pdf_with_outline(pages: &[TestPageSpec<'_>], items: &[String]) -> Vec<u8> {
@@ -1192,7 +1256,10 @@ mod tests {
             push_obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
         } else {
             assert_eq!(page_count, 1);
-            push_obj(1, "<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R >>");
+            push_obj(
+                1,
+                "<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R /Dests << /named [4 0 R /Fit] /page#3D2 [4 0 R /Fit] /raw#FF [4 0 R /Fit] >> >>",
+            );
             push_obj(6, "<< /Type /Outlines /First 7 0 R >>");
             for (index, item) in items.iter().enumerate() {
                 push_obj(7 + index, &format!("<< {item} >>"));

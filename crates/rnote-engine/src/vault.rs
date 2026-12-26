@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
@@ -74,24 +74,8 @@ pub fn has_text_history(rel: &str) -> bool {
     is_text(rel) || is_sealed(rel)
 }
 
-/// The largest sealed file that is read. A bigger `.enc` file is not a note.
-pub const MAX_SEALED: u64 = 24 << 20;
-
-const MAX_TEXT: u64 = 64 << 20;
-
-pub(crate) fn read_limit(rel: &str) -> u64 {
-    if is_sealed(rel) { MAX_SEALED } else { MAX_TEXT }
-}
-
-pub(crate) fn read_limited(file: &fs::File, limit: u64) -> io::Result<Option<Vec<u8>>> {
-    let size = file.metadata()?.len();
-    if size > limit {
-        return Ok(None);
-    }
-    let mut bytes = Vec::with_capacity(size as usize + 1);
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    Ok((bytes.len() as u64 <= limit).then_some(bytes))
-}
+pub use rnote_client::safe_fs::MAX_SEALED;
+pub(crate) use rnote_client::safe_fs::{read_limit, read_limited};
 
 /// True when the index and the history read the bytes of `rel`.
 pub fn reads_bytes(rel: &str, size: u64) -> bool {
