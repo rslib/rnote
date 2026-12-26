@@ -11,7 +11,72 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 
-use super::{Failure, Outcome, Reason};
+use crate::script::CommandAsk;
+use crate::trust::CommandTrust;
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
+
+pub const MAX_ARGS: usize = 64 * 1024;
+pub const PASSWORD_TIME: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Reason {
+    NotAllowed,
+    NotFound,
+    Failed,
+    TimedOut,
+    TooMuch,
+    NotText,
+}
+
+/// What a script gets as `CommandError`. `message` goes to the log and to agents, so it has no
+/// argument and no output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Failure {
+    pub reason: Reason,
+    pub message: String,
+    /// `None` when the program did not end by itself.
+    pub code: Option<i32>,
+    pub stderr: String,
+}
+
+impl Failure {
+    pub fn new(reason: Reason, message: String) -> Self {
+        Self {
+            reason,
+            message,
+            code: None,
+            stderr: String::new(),
+        }
+    }
+
+    pub fn too_late(program: &str) -> Self {
+        Self::new(Reason::TimedOut, format!("{program} took too long"))
+    }
+}
+
+pub type Outcome = Result<String, Failure>;
+
+pub fn check(program: &str, args: &[String]) -> Result<(), Failure> {
+    let bad = |reason, why: &str| Err(Failure::new(reason, why.into()));
+    let texts = || std::iter::once(program).chain(args.iter().map(String::as_str));
+    if program.is_empty() || texts().any(|text| text.contains('\0')) {
+        return bad(
+            Reason::NotFound,
+            "cmd needs a program, and no text of it may have a null byte",
+        );
+    }
+    if program.contains('/') && !program.starts_with('/') {
+        return bad(
+            Reason::NotFound,
+            "cmd needs the name of a program or its full path",
+        );
+    }
+    if texts().map(|text| text.len() + 1).sum::<usize>() > MAX_ARGS {
+        return bad(Reason::TooMuch, "the arguments of cmd are over 64 KiB");
+    }
+    Ok(())
+}
 
 /// As many as Linux follows for one path.
 const MAX_LINKS: usize = 40;
@@ -47,7 +112,7 @@ const VARIABLES: [&str; 13] = [
 ];
 
 /// The folders of `PATH`, without those that the vault can write to.
-pub(super) fn search_dirs(home: Option<&Path>, vault: &Path) -> Vec<PathBuf> {
+fn search_dirs(home: Option<&Path>, vault: &Path) -> Vec<PathBuf> {
     let dirs = DIRS.iter().filter_map(|dir| match dir.strip_prefix("~/") {
         Some(rel) => home.map(|home| home.join(rel)),
         None => Some(PathBuf::from(dir)),
@@ -57,7 +122,7 @@ pub(super) fn search_dirs(home: Option<&Path>, vault: &Path) -> Vec<PathBuf> {
 
 /// If neither `path` nor a link on the way to it is in the vault. Such a link could lead to
 /// another place later. False too for a path that is not there.
-pub(super) fn is_outside(path: &Path, vault: &Path) -> bool {
+pub fn is_outside(path: &Path, vault: &Path) -> bool {
     // macOS has a second path for each folder, so this compares the folders and not their names.
     let id = |meta: &Metadata| (meta.dev(), meta.ino());
     let parts = |path: &Path| -> Vec<OsString> {
@@ -96,7 +161,7 @@ fn is_program(path: &Path) -> bool {
 
 /// The full path of `program`. One with a `/` is already full. A program in the vault does not
 /// count, because a script could change it after the answer of the user.
-pub(super) fn find(program: &str, dirs: &[PathBuf], vault: &Path) -> Option<PathBuf> {
+fn find(program: &str, dirs: &[PathBuf], vault: &Path) -> Option<PathBuf> {
     let is_good = |path: &PathBuf| is_program(path) && is_outside(path, vault);
     if program.contains('/') {
         return Some(PathBuf::from(program)).filter(is_good);
@@ -105,11 +170,12 @@ pub(super) fn find(program: &str, dirs: &[PathBuf], vault: &Path) -> Option<Path
 }
 
 /// Starts `program` as the leader of a new process group.
-pub(super) fn start(
+pub fn start(
     program: &str,
     args: &[String],
     folder: &str,
     dirs: &[PathBuf],
+    private: bool,
 ) -> io::Result<Child> {
     let known = VARIABLES
         .iter()
@@ -125,14 +191,18 @@ pub(super) fn start(
         )
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(if private {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
         .process_group(0)
         .kill_on_drop(true)
         .spawn()
 }
 
 /// Kills all processes of the groups.
-pub(super) fn kill_groups(pids: impl IntoIterator<Item = u32>) {
+pub fn kill_groups(pids: impl IntoIterator<Item = u32>) {
     let pids = pids.into_iter().filter_map(|pid| i32::try_from(pid).ok());
     let mut pids: Vec<i32> = pids.filter(|pid| *pid > 1).collect();
     // On macOS a process that starts during the kill stays alive, so it goes on until the
@@ -165,9 +235,10 @@ async fn wait_for_end(pid: u32) {
 
 /// Waits for the end of `child` and gives what it printed. `ended` runs once the leader ended,
 /// to end the rest of its group.
-pub(super) async fn output(name: &str, child: &mut Child, ended: impl FnOnce()) -> Outcome {
+pub async fn output(name: &str, child: &mut Child, ended: impl FnOnce(), private: bool) -> Outcome {
     let (out, err) = (child.stdout.take(), child.stderr.take());
-    let (mut text, mut last) = (Vec::new(), Vec::new());
+    let mut text = Zeroizing::new(Vec::with_capacity(if private { MAX_OUTPUT + 1 } else { 0 }));
+    let mut last = Vec::new();
     let fail = |reason, message: &str| Err(Failure::new(reason, format!("{name} {message}")));
     let read =
         async { tokio::try_join!(read_all(out, &mut text), read_last(err, &mut last)).map(|_| ()) };
@@ -205,12 +276,15 @@ pub(super) async fn output(name: &str, child: &mut Child, ended: impl FnOnce()) 
             ..Failure::new(Reason::Failed, why)
         });
     }
-    match String::from_utf8(text) {
+    match String::from_utf8(std::mem::take(&mut *text)) {
         Ok(mut text) => {
             text.truncate(text.trim_end_matches(['\r', '\n']).len());
             Ok(text)
         }
-        Err(_) => fail(Reason::NotText, "printed something that is not text"),
+        Err(e) => {
+            e.into_bytes().zeroize();
+            fail(Reason::NotText, "printed something that is not text")
+        }
     }
 }
 
@@ -240,6 +314,125 @@ async fn read_last(
         last.drain(..last.len().saturating_sub(MAX_STDERR));
     }
     Ok(())
+}
+
+/// The search path, program and working folder used for both kinds of answer.
+pub fn resolve(
+    root: &Path,
+    home: Option<&Path>,
+    name: &str,
+    in_home: bool,
+) -> Result<(Vec<PathBuf>, String, String), Failure> {
+    let look = || {
+        let home = home.and_then(|home| home.canonicalize().ok());
+        let root = root.canonicalize().ok()?;
+        let dirs = search_dirs(home.as_deref(), &root);
+        let program = find(name, &dirs, &root)?;
+        let folder = if in_home { home? } else { root };
+        let text = |path: PathBuf| path.into_os_string().into_string().ok();
+        Some((dirs, text(program)?, text(folder)?))
+    };
+    look().ok_or_else(|| Failure::new(Reason::NotFound, format!("{name} was not found")))
+}
+
+/// The exact command to show before an unlock.
+pub fn password_command(
+    root: &Path,
+    home: &Path,
+    program: &str,
+    args: &[String],
+) -> Result<CommandAsk, Reason> {
+    check(program, args).map_err(|e| e.reason)?;
+    let (_, program, folder) = resolve(root, Some(home), program, true).map_err(|e| e.reason)?;
+    Ok(CommandAsk {
+        program,
+        folder,
+        args: args.to_vec(),
+        by_user: true,
+    })
+}
+
+struct Group(Option<u32>);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        kill_groups(self.0.take());
+    }
+}
+
+/// Runs an approved command off the window thread. A cancelled attempt kills the group.
+pub async fn run_password(
+    root: &Path,
+    trust: &CommandTrust,
+    ask: &CommandAsk,
+) -> Result<Zeroizing<String>, Reason> {
+    check(&ask.program, &ask.args).map_err(|e| e.reason)?;
+    let (dirs, program, folder) =
+        resolve(root, Some(Path::new(&ask.folder)), &ask.program, true).map_err(|e| e.reason)?;
+    if folder != ask.folder || program != ask.program || !trust.allows(root, &ask.password_key()) {
+        return Err(Reason::NotAllowed);
+    }
+    let mut child =
+        start(&program, &ask.args, &folder, &dirs, true).map_err(|_| Reason::NotFound)?;
+    let mut group = Group(child.id());
+    let done = output(&program, &mut child, || kill_groups(group.0.take()), true);
+    tokio::time::timeout(PASSWORD_TIME, done)
+        .await
+        .map_err(|_| Reason::TimedOut)?
+        .map(Zeroizing::new)
+        .map_err(|e| e.reason)
+}
+
+/// The one private pipe that carries the user's password to the app.
+pub async fn own_password(
+    root: &Path,
+    cancelled: tokio::sync::oneshot::Receiver<()>,
+) -> Result<Zeroizing<String>, Reason> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum Reply {
+        Password(Zeroizing<String>),
+        Error(Reason),
+    }
+    let mut child = Command::new(crate::client::engine_exe())
+        .arg("password")
+        .arg(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| Reason::NotFound)?;
+    let keep = child.stdin.take();
+    let out = child.stdout.take().ok_or(Reason::Failed)?;
+    let limit = MAX_OUTPUT * 6 + 64;
+    let mut line = Zeroizing::new(Vec::with_capacity(limit + 1));
+    let read = async {
+        let n = out
+            .take(limit as u64 + 1)
+            .read_to_end(&mut line)
+            .await
+            .map_err(|_| Reason::Failed)?;
+        if n > limit {
+            return Err(Reason::TooMuch);
+        }
+        if !line.ends_with(b"\n") || !child.wait().await.is_ok_and(|s| s.success()) {
+            return Err(Reason::Failed);
+        }
+        match serde_json::from_slice(&line).map_err(|_| Reason::Failed)? {
+            Reply::Password(text) if text.len() <= MAX_OUTPUT => Ok(text),
+            Reply::Password(_) => Err(Reason::TooMuch),
+            Reply::Error(reason) => Err(reason),
+        }
+    };
+    let result = tokio::select! {
+        _ = cancelled => Err(Reason::NotAllowed),
+        result = tokio::time::timeout(PASSWORD_TIME, read) => result.unwrap_or(Err(Reason::TimedOut)),
+    };
+    drop(keep);
+    if tokio::time::timeout(DRAIN, child.wait()).await.is_err() {
+        let _ = child.kill().await;
+    }
+    result
 }
 
 #[cfg(test)]

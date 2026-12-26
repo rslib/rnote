@@ -21,6 +21,30 @@ pub(super) struct Password {
 impl SettingsView {
     pub(super) fn remember_rows(&self, remember: &Remember, rows: &mut Vec<Row>) {
         let (on, enabled, why) = remember.switch();
+        if let Some(source) = &self.facts.config.password {
+            use rnote_core::config::PasswordSource;
+            let help = match source {
+                PasswordSource::Command { .. } | PasswordSource::Vault { .. } => {
+                    "Not needed. A command gives the password."
+                }
+                _ => "Not needed. config.ts gives the password.",
+            };
+            let why = why.filter(|_| on);
+            let help = why.map_or_else(|| help.to_owned(), |why| format!("{help} {why}"));
+            // An entry that is there from before can still go.
+            let act = if on && enabled {
+                Act::Remember(false)
+            } else {
+                Act::Disabled
+            };
+            rows.push(Row::new(
+                "remember",
+                LABEL,
+                help,
+                Control::Switch { on, act },
+            ));
+            return;
+        }
         let help = why.map_or_else(|| HELP.to_owned(), |why| format!("{HELP} {why}"));
         let act = if enabled {
             Act::Remember(!on)
@@ -51,6 +75,9 @@ impl SettingsView {
     ) {
         let Some(open) = &self.open else { return };
         let vault = open.vault.clone();
+        if on && vault.read(cx).config.password.is_some() {
+            return;
+        }
         self.toast = None;
         if !on {
             self.password = None;
@@ -68,7 +95,8 @@ impl SettingsView {
         cx.spawn_in(window, async move |this, cx| {
             let available = store::available(cx).await;
             this.update_in(cx, |this, window, cx| {
-                if this.closed
+                if vault.read(cx).config.password.is_some()
+                    || this.closed
                     || this.scope != ConfigScope::Vault
                     || this.page != Page::Secret
                     || lifetime.upgrade().is_none()
@@ -125,7 +153,8 @@ impl SettingsView {
         cx.spawn_in(window, async move |this, cx| {
             let checked = job.await;
             this.update_in(cx, |this, window, cx| {
-                if this.closed
+                if vault.read(cx).config.password.is_some()
+                    || this.closed
                     || this
                         .password
                         .as_ref()

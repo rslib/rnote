@@ -13,6 +13,7 @@ enum Answer {
 
 impl Remember {
     pub(crate) fn cancel_read(&self) {
+        self.stop_source();
         self.run
             .generation
             .set(self.run.generation.get().wrapping_add(1));
@@ -35,6 +36,9 @@ impl Remember {
 
 impl Vault {
     pub(crate) fn read_password(&mut self, cx: &mut Context<Self>) {
+        if self.config.password.is_some() {
+            return;
+        }
         let Some(records) = self.remember.records.clone() else {
             return;
         };
@@ -51,6 +55,7 @@ impl Vault {
                 return;
             }
             this.update(cx, |v, cx| match result {
+                _ if v.config.password.is_some() => (),
                 Ok(Answer::Open(main)) => v.use_remembered(main, cx),
                 Ok(Answer::Ask) => v.set_notice(ASK.into(), cx),
                 Ok(Answer::Forget(work)) => v.queue_password(work, cx),

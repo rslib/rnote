@@ -6,7 +6,7 @@ use std::slice;
 use rnote_client::safe_fs::{RNOTE_DIR, open_rnote_dir_nofollow};
 use rnote_client::script::{
     CONFIG_CHANGED, ConfigChange, ConfigScope, EXT_CONFIG_FILE, ExtError, check_config_base,
-    check_config_size, no_config_write, write_config, write_global_config,
+    check_config_size, no_config_write, write_config,
 };
 use rnote_client::trust::Since;
 use rnote_core::Hash;
@@ -25,7 +25,10 @@ pub(crate) fn change_config(config: &ServerConfig, change: &ConfigChange) -> Res
     check_config_size(&change.text)?;
     match change.scope {
         ConfigScope::Vault => change_vault(config, change, Before::read(config)?)?,
-        ConfigScope::Global => change_global(config, change)?,
+        // Its text can hold a password, so the app writes it and it never comes over the socket.
+        ConfigScope::Global => {
+            return Err("rnote cannot change your own config.ts from here.".into());
+        }
     }
     Ok(rnote_core::hash(change.text.as_bytes()))
 }
@@ -88,14 +91,6 @@ fn change_vault(
     write_config(&dir, EXT_CONFIG_FILE, change)
 }
 
-fn change_global(config: &ServerConfig, change: &ConfigChange) -> Result<(), String> {
-    let Some(folder) = &config.global_dir else {
-        return Err("There is no config folder for your own config.ts.".into());
-    };
-    compile(&change.text)?;
-    write_global_config(folder, change)
-}
-
 /// Finds each import, as the check is only about the text of the config.
 struct AnyModule;
 
@@ -123,7 +118,7 @@ impl Loader for AnyModule {
 }
 
 /// Compiles `text` and runs nothing of it.
-fn compile(text: &str) -> Result<(), String> {
+pub(crate) fn compile(text: &str) -> Result<(), String> {
     let failed = |e: rquickjs::Error| format!("rnote cannot check config.ts: {e}.");
     let runtime = Runtime::new().map_err(failed)?;
     runtime.set_memory_limit(JS_MEMORY_LIMIT);
@@ -235,13 +230,6 @@ mod tests {
             base: base.map(|text| rnote_core::hash(text.as_bytes())),
             is_new: base.is_none(),
             text: text.into(),
-        }
-    }
-
-    fn global(base: Option<&str>, text: &str) -> ConfigChange {
-        ConfigChange {
-            scope: ConfigScope::Global,
-            ..vault(base, text)
         }
     }
 
@@ -418,30 +406,14 @@ mod tests {
     }
 
     #[test]
-    fn the_own_config_can_be_a_link_and_keeps_its_mode() {
+    fn the_own_config_is_not_written_here() {
         let p = Place::new(&[]);
-        let mine = p.dir.path().join("mine/config.ts");
-        change_config(&p.config, &global(None, OLD)).unwrap();
-        assert_eq!(fs::read_to_string(&mine).unwrap(), OLD);
-        assert_eq!(
-            change_config(&p.config, &global(None, NEW)),
-            Err(CONFIG_CHANGED.into())
-        );
-
-        let target = p.dir.path().join("dotfiles.ts");
-        fs::rename(&mine, &target).unwrap();
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
-        symlink("../dotfiles.ts", &mine).unwrap();
-        change_config(&p.config, &global(Some(OLD), NEW)).unwrap();
-        assert!(fs::symlink_metadata(&mine).unwrap().is_symlink());
-        assert_eq!(fs::read_to_string(&target).unwrap(), NEW);
-        let mode = fs::metadata(&target).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o640);
-
-        fs::remove_file(&target).unwrap();
-        let why = change_config(&p.config, &global(None, NEW)).unwrap_err();
-        assert_eq!(why, "Your config.ts is a link to a file that is not there.");
-        assert!(!p.dir.path().join("code.json").exists());
+        let change = ConfigChange {
+            scope: ConfigScope::Global,
+            ..vault(None, NEW)
+        };
+        assert!(change_config(&p.config, &change).is_err());
+        assert!(!p.dir.path().join("mine").exists());
     }
 
     #[test]

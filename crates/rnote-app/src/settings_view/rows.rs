@@ -355,9 +355,36 @@ impl SettingsView {
                 }
             }
             Page::Secret => {
-                self.add_group(page, "", settings(""), out);
-                let mut rows = Vec::new();
-                if self.open.is_some() && self.facts.config.lock_after_ms.is_some() {
+                use rnote_core::config::PasswordSource;
+                let mut rows = settings("");
+                let source = self.facts.config.password.as_ref().filter(|source| {
+                    self.scope == ConfigScope::Vault
+                        || !matches!(source, PasswordSource::Vault { .. })
+                });
+                if source.is_none() {
+                    self.add_group(page, "", std::mem::take(&mut rows), out);
+                }
+                if let Some(source) = source {
+                    let scope = match source {
+                        PasswordSource::Vault { .. } => ConfigScope::Vault,
+                        _ => ConfigScope::Global,
+                    };
+                    let help = match source {
+                        PasswordSource::Command { .. } | PasswordSource::Vault { .. } => {
+                            format!(
+                                "Comes from {}, set in config.ts",
+                                crate::vault::remember::source_name(source)
+                            )
+                        }
+                        _ => "Comes from config.ts".into(),
+                    };
+                    rows.push(Row::new(
+                        rnote_client::script::settings::PASSWORD,
+                        "Main password",
+                        help,
+                        Control::Button("Open config.ts".into(), Act::Code(scope, None)),
+                    ));
+                } else if self.open.is_some() && self.facts.config.lock_after_ms.is_some() {
                     let password = Row::new(
                         "password",
                         "Password",
@@ -371,7 +398,12 @@ impl SettingsView {
                 {
                     self.remember_rows(&open.vault.read(cx).remember, &mut rows);
                 }
-                self.add_group(page, "Main password", rows, out);
+                let title = if source.is_some() {
+                    ""
+                } else {
+                    "Main password"
+                };
+                self.add_group(page, title, rows, out);
             }
             Page::Agents => {
                 if self.open.is_some() {

@@ -28,12 +28,16 @@ const LIB_PREFIX: &str = "lib/";
 
 /// The files that the user's own scripts import, as the last load saw them.
 #[derive(Default)]
-pub(crate) struct OwnFiles(Mutex<BTreeMap<(PathBuf, PathBuf), Option<Hash>>>);
+pub(crate) struct OwnFiles {
+    files: Mutex<BTreeMap<(PathBuf, PathBuf), Option<Hash>>>,
+    /// A text of them can hold a password.
+    private: AtomicBool,
+}
 
 impl OwnFiles {
     /// The import `rel` took `found`. The better names for it can come later.
     pub(super) fn look(&self, dir: &Path, rel: &str, found: Option<&Path>) {
-        let mut files = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
         for name in module_candidates(rel).unwrap_or_default() {
             if found == Some(name.as_path()) {
                 // A file that loads once is found again by each import.
@@ -44,15 +48,29 @@ impl OwnFiles {
         }
     }
 
+    /// The user's own script `text` runs in this load.
+    pub(super) fn runs(&self, text: &str) {
+        let text = text.to_lowercase();
+        // The first word finds a password that has a typo in its name.
+        if text.contains("encryption") || text.contains("password") {
+            self.private.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn is_private(&self) -> bool {
+        self.private.load(Ordering::Relaxed)
+    }
+
     pub(super) fn read(&self, dir: &Path, rel: &Path, text: &str) {
-        let mut files = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.runs(text);
+        let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
         let text = rnote_core::hash(text.as_bytes());
         files.insert((dir.into(), rel.into()), Some(text));
     }
 
     /// True when a load now would read something else.
     pub(crate) fn changed(&self) -> bool {
-        let files = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let files = self.files.lock().unwrap_or_else(|e| e.into_inner()).clone();
         files.iter().any(|((dir, rel), old)| {
             let file = open_first(dir, &rel.to_string_lossy(), vec![rel.clone()]).ok();
             let text = file.and_then(|(rel, file)| read_module_handle(file, &rel).ok());

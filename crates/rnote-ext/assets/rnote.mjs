@@ -135,6 +135,9 @@ const commandsOf = (native) => ({
     }),
 });
 
+const passwordOnly = globalThis.__rnote_native?.passwordOnly === true;
+const plainCommands = new WeakMap();
+
 /** Runs a program with no shell and gives what it prints. */
 export function cmd(program, ...args) {
   ensureName("cmd", program);
@@ -146,11 +149,13 @@ export function cmd(program, ...args) {
   if (program.includes("/") && !program.startsWith("/")) {
     throw new TypeError(`cmd takes the name of a program or its full path, not ${JSON.stringify(program)}`);
   }
-  return Effect.flatMap(Effect.serviceOption(Commands), (commands) =>
+  const effect = Effect.flatMap(Effect.serviceOption(Commands), (commands) =>
     Option.isSome(commands)
       ? commands.value.run(program, ...args)
       : Effect.die(new Error("cmd does not work in a rule, a theme or a canvas block")),
   );
+  plainCommands.set(effect, { program, args });
+  return effect;
 }
 
 const uiOf = (native, window) => ({
@@ -541,7 +546,7 @@ export const on = (event, run) => listeners.add(named("on", event, run));
 
 export function encryption(options = {}) {
   ensureSpecObject("encryption", options);
-  const { lockAfter = "5 minutes" } = ensureValues("encryption", options, ["lockAfter"]);
+  const { lockAfter = "5 minutes", password } = ensureValues("encryption", options, ["lockAfter", "password"]);
   let ms;
   try {
     ms = Duration.toMillis(Duration.fromInputUnsafe(lockAfter));
@@ -549,7 +554,25 @@ export function encryption(options = {}) {
   if (Array.isArray(options) || !(ms >= 60_000 && ms <= Number.MAX_SAFE_INTEGER)) {
     throw new TypeError('encryption.lockAfter needs a time of 1 minute or more, such as "5 minutes"');
   }
-  return lockTimes.add(Math.round(ms));
+  const add = lockTimes.add(Math.round(ms));
+  if (password === undefined) return add;
+  const command = plainCommands.get(password);
+  const text = typeof password === "string";
+  if (!text && !Effect.isEffect(password)) {
+    throw new TypeError("encryption.password needs text or an Effect that gives text");
+  }
+  return Effect.flatMap(Registry, (reg) => {
+    if (!reg.global && !command) {
+      throw new TypeError("encryption.password in a vault needs a plain cmd(...)");
+    }
+    if (passwordOnly) reg.source = password;
+    reg.password = !reg.global
+      ? { ...command, kind: "vault" }
+      : command
+        ? { kind: "command", program: command.program }
+        : { kind: text ? "text" : "effect" };
+    return add;
+  });
 }
 
 const MIN_EVERY_MS = 1000;
@@ -773,6 +796,7 @@ function buildManifest() {
       stamps: readActive(stamps).map((s) => s.query),
     },
     settings: {
+      password: activeRegistry.password,
       lockAfterMs: readActive(lockTimes).at(-1),
       dailyDir: day.dir,
       dailyFormat: day.format,
@@ -819,7 +843,8 @@ const hostApi = {
   beginStaging() {
     stagingRegistry = createRegistry();
   },
-  /** `global` is true for a script of the user, false for one of the vault. */
+  /** `global` is true for a script of the user, false for one of the vault. Gives what is known
+   * about the main password so far. */
   async stageModule(setup, file, global) {
     if (!(setup instanceof GeneratorFunction)) {
       throw new TypeError(`${file} must export one function*, such as: ${CONFIG_FORM}`);
@@ -836,15 +861,27 @@ const hostApi = {
       const lost = [...reg.unused].map((part) => `${part.title} (${part.at})`).join(", ");
       throw new Error(`not added: ${lost}. Write yield* before each`);
     }
+    return reg.password;
   },
   async commitStaging() {
     stagingRegistry.done = true;
     for (const read of made) read(stagingRegistry);
     made = null;
-    await restoreStates();
+    if (!passwordOnly) await restoreStates();
     activeRegistry = stagingRegistry;
     stagingRegistry = null;
     return buildManifest();
+  },
+  async password() {
+    const source = activeRegistry.source;
+    if (typeof source === "string") return { password: source };
+    if (!passwordOnly || !source) return { error: "Failed" };
+    try {
+      const password = await Effect.runPromise(source.pipe(Effect.provideContext(withRegistry(activeRegistry))));
+      return typeof password === "string" ? { password } : { error: "Failed" };
+    } catch (err) {
+      return { error: err instanceof CommandError ? err.reason : "Failed" };
+    }
   },
   runBlock(name, source, notePath, timeoutMs) {
     const handler = readActive(blocks).get(String(name).toLowerCase())?.run;

@@ -141,6 +141,7 @@ impl Workspace {
 impl Vault {
     pub(crate) fn can_lock(&self, cx: &App) -> bool {
         self.remember.on()
+            || self.remember.source_pending()
             || self.secrets.has_password()
             || self.windows().any(|w| w.read(cx).has_secrets())
     }

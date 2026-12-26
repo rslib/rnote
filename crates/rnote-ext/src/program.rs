@@ -80,3 +80,83 @@ async fn run(root: PathBuf, vault: String, socket: PathBuf) -> io::Result<()> {
     server.end();
     ended
 }
+
+/// Why the text of a config does not compile.
+pub fn config_problem(text: &str) -> Option<String> {
+    crate::change::compile(text).err()
+}
+
+/// Checks the config on stdin and prints its problem. The text can hold a password, so it does
+/// not go over the script socket.
+pub fn check_config() -> ! {
+    let mut text = String::new();
+    let limit = rnote_client::script::MAX_MODULE_BYTES as u64;
+    if io::stdin().take(limit).read_to_string(&mut text).is_err() {
+        std::process::exit(1);
+    }
+    let _ = write!(
+        io::stdout(),
+        "{}",
+        config_problem(&text).unwrap_or_default()
+    );
+    std::process::exit(0);
+}
+
+/// Runs only the user's scripts. Closing stdin ends the whole attempt, even during a JS loop.
+pub fn password(mut args: impl Iterator<Item = OsString>) -> ! {
+    use crate::command::{Commands, PASSWORD_TIME};
+    use serde_json::json;
+    let (Some(root), None) = (args.next(), args.next()) else {
+        std::process::exit(2);
+    };
+    std::panic::set_hook(Box::new(|_| {}));
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+    let mut commands = Commands::new(root.into(), home, CommandTrust::default());
+    commands.password_only = true;
+    let commands = Arc::new(commands);
+    let ending = commands.clone();
+    std::thread::spawn(move || {
+        let _ = io::stdin().read(&mut [0]);
+        ending.end();
+        std::process::exit(0);
+    });
+    let (send, receive) = std::sync::mpsc::channel();
+    let running = commands.clone();
+    std::thread::spawn(move || {
+        let get = async {
+            let mut modules = Vec::new();
+            crate::discover::discover_global_dir(&default_config_dir()?, &mut modules).ok()?;
+            let rt = crate::ExtRuntime::with_commands(Arc::new(crate::NoopHost), Some(running))
+                .await
+                .ok()?;
+            rt.reload_modules(&modules).await.ok()?;
+            rt.password().await.ok()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        let answer = rt.ok().and_then(|rt| rt.block_on(get));
+        let _ = send.send(answer);
+    });
+    let answer = receive.recv_timeout(PASSWORD_TIME);
+    commands.end();
+    let line = match answer {
+        Ok(Some(mut answer)) if answer["password"].is_string() => {
+            json!({"password":answer["password"].take()})
+        }
+        Ok(Some(answer)) => {
+            let reason =
+                serde_json::from_value::<rnote_client::command::Reason>(answer["error"].clone())
+                    .unwrap_or(rnote_client::command::Reason::Failed);
+            json!({"error":reason})
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => json!({"error":"TimedOut"}),
+        _ => json!({"error":"Failed"}),
+    };
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+    std::process::exit(0);
+}

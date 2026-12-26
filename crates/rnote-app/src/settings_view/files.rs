@@ -151,8 +151,6 @@ impl SettingsView {
         let old = old.map(|files| (files.vault.clone(), files.global.clone()));
         let (old_vault, old_global) = old.unzip();
         let read = cx.background_executor().spawn(async move {
-            let link = |dir: &PathBuf| dir.join("config.ts").is_symlink();
-            let linked = own_dir.as_ref().is_some_and(link);
             let global = own_dir.map_or(Ok(None), |dir| read_global_config(&dir));
             let (config, always, network) = match vault {
                 Some((root, code, network)) => (
@@ -162,21 +160,20 @@ impl SettingsView {
                 ),
                 None => (Ok(None), false, false),
             };
-            let files = Files {
+            Files {
                 vault: ConfigText::renew(old_vault, config),
                 global: ConfigText::renew(old_global, global),
                 always,
                 network,
-            };
-            (files, linked)
+            }
         });
         cx.spawn_in(window, async move |this, cx| {
-            let (files, linked) = read.await;
+            let files = read.await;
             this.update_in(cx, |this, window, cx| {
                 this.reading = false;
                 let old = writes != this.writes;
                 if !old {
-                    this.take_files(files, linked, facts, window, cx);
+                    this.take_files(files, facts, window, cx);
                 }
                 let again = this.read_again.take();
                 if old || again.is_some() {
@@ -192,7 +189,6 @@ impl SettingsView {
     fn take_files(
         &mut self,
         files: Files,
-        linked: bool,
         facts: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -216,9 +212,6 @@ impl SettingsView {
             self.forget_undo(scope);
         }
         self.show(window, cx);
-        if global && linked {
-            cx.defer(crate::shell::reload_scripts);
-        }
     }
 
     /// Starts the write of the first edit, unless one is on its way.
@@ -309,6 +302,20 @@ impl SettingsView {
             Some(open.workspace.read(cx).script())
         });
         match (script, &self.own_dir) {
+            (_, Some(dir)) if change.scope == ConfigScope::Global => {
+                let dir = dir.clone();
+                let write = async move {
+                    #[cfg(test)]
+                    rnote_ext::program::config_problem(&change.text).map_or(Ok(()), Err)?;
+                    #[cfg(not(test))]
+                    rnote_client::script::check_own_config(&change.text)?;
+                    write_global_config(&dir, &change)
+                };
+                Box::pin(cx.background_executor().spawn(write))
+            }
+            (_, None) if change.scope == ConfigScope::Global => {
+                Box::pin(async { Err("There is no config folder.".into()) })
+            }
             (Some(Ok(script)), _) => {
                 let answer = script.change_config(change);
                 Box::pin(async move {
@@ -318,11 +325,6 @@ impl SettingsView {
                         Err(e) => Err(format!("rnote cannot write config.ts: {e}.")),
                     }
                 })
-            }
-            (_, Some(dir)) if change.scope == ConfigScope::Global => {
-                let dir = dir.clone();
-                let write = async move { write_global_config(&dir, &change) };
-                Box::pin(cx.background_executor().spawn(write))
             }
             (Some(Err(why)), _) => Box::pin(async move { Err(why) }),
             (None, _) => Box::pin(async { Err("There is no config folder.".into()) }),

@@ -16,12 +16,14 @@ const MAX_COMMANDS: usize = 200;
 pub enum CommandKind {
     /// A script runs it with `cmd`.
     Script,
+    Password,
 }
 
 impl CommandKind {
     fn name(self) -> &'static str {
         match self {
             Self::Script => "cmd",
+            Self::Password => "password",
         }
     }
 }
@@ -158,5 +160,56 @@ mod tests {
         assert!(!trust.allows(dir.path(), &command));
         assert!(trust.allow(dir.path(), &command).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "not json");
+    }
+
+    #[tokio::test]
+    async fn a_password_needs_its_own_answer_for_the_home_folder() {
+        use crate::command::{Reason, password_command, run_password};
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let vault = home.join("vault");
+        std::fs::create_dir(&vault).unwrap();
+        let file = home.join("trusted-commands.json");
+        let trust = CommandTrust::new(Some(file.clone()));
+        assert_eq!(crate::command::PASSWORD_TIME.as_secs(), 60);
+        let ask = password_command(&vault, &home, "/bin/sh", &["-c".into(), "pwd".into()]).unwrap();
+        assert_eq!(ask.folder, home.to_str().unwrap());
+        trust.allow(&vault, &ask.key()).unwrap();
+        assert!(matches!(
+            run_password(&vault, &trust, &ask).await,
+            Err(Reason::NotAllowed)
+        ));
+        trust.allow(&vault, &ask.password_key()).unwrap();
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("pwd"));
+        let trust = CommandTrust::new(Some(file));
+        assert!(
+            run_password(&vault, &trust, &ask)
+                .await
+                .is_ok_and(|text| *text == ask.folder)
+        );
+        let mut changed = ask.clone();
+        changed.args.push("more".into());
+        assert!(matches!(
+            run_password(&vault, &trust, &changed).await,
+            Err(Reason::NotAllowed)
+        ));
+        assert!(password_command(&vault, &home, "../op", &[]).is_err());
+        trust.revoke(&vault).unwrap();
+        assert!(matches!(
+            run_password(&vault, &trust, &ask).await,
+            Err(Reason::NotAllowed)
+        ));
+        let binary = password_command(
+            &vault,
+            &home,
+            "/bin/sh",
+            &["-c".into(), r"printf '\377'".into()],
+        )
+        .unwrap();
+        trust.allow(&vault, &binary.password_key()).unwrap();
+        assert!(matches!(
+            run_password(&vault, &trust, &binary).await,
+            Err(Reason::NotText)
+        ));
     }
 }

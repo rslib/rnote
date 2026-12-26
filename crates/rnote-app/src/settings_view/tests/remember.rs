@@ -76,3 +76,70 @@ fn remember_switch_is_local_and_never_reads(cx: &mut TestAppContext) {
     );
     assert_eq!(fake.0.borrow().reads, 0);
 }
+
+#[gpui_kit::test]
+fn configured_password_names_its_program_and_disables_saving(cx: &mut TestAppContext) {
+    let fake = Fake::default();
+    cx.update(|cx| cx.set_global(fake.clone()));
+    let (d, view) = open(
+        "",
+        "  yield* encryption({password: cmd('op','read','path')});\n",
+        cx,
+    );
+    click(d.w, "nav-Secret notes", cx);
+    assert_eq!(says(&view, "encryption.password", cx), "Open config.ts");
+    assert!(
+        row(&view, "encryption.password", cx, |r| r.help.as_str()
+            == "Comes from op, set in config.ts")
+        .unwrap()
+    );
+    assert!(
+        row(&view, "remember", cx, |r| r.help.as_str()
+            == "Not needed. A command gives the password.")
+        .unwrap()
+    );
+    click(d.w, "control-remember", cx);
+    assert!(!shows(d.w, "control-remember-input", cx));
+    assert_eq!(fake.0.borrow().reads, 0);
+    assert_eq!(fake.0.borrow().writes, 0);
+}
+
+#[gpui_kit::test]
+fn a_saved_password_can_go_when_the_config_gives_one(cx: &mut TestAppContext) {
+    let fake = Fake::default();
+    cx.update(|cx| cx.set_global(fake.clone()));
+    let (d, view) = open("  yield* encryption()\n", "", cx);
+    MainPassword::setup(&d.root, "first".into()).unwrap();
+    click(d.w, "nav-Secret notes", cx);
+    cx.executor().advance_clock(READ_EVERY);
+    draw(d.w, cx);
+    click(d.w, "control-remember", cx);
+    VisualTestContext::from_window(d.w.into(), cx).simulate_input("first");
+    keys(d.w, "enter", cx);
+    draw(d.w, cx);
+    assert_eq!(says(&view, "remember", cx), "on");
+    let source = "  yield* encryption({ password: cmd('op') })\n";
+    write_config(&d.root.join(".rnote"), source);
+    wait(&d, cx, "the password of the config", |cx| {
+        d.ws.read_with(cx, |w, cx| w.script_facts(cx).config.password.is_some())
+    });
+    cx.executor().advance_clock(READ_EVERY);
+    draw(d.w, cx);
+    assert_eq!(says(&view, "encryption.password", cx), "Open config.ts");
+    assert_eq!(says(&view, "remember", cx), "on");
+    fake.0.borrow_mut().fail_delete = true;
+    click(d.w, "control-remember", cx);
+    assert!(row(&view, "remember", cx, |r| r.help.contains("Try again.")).unwrap());
+    fake.0.borrow_mut().fail_delete = false;
+    click(d.w, "control-remember", cx);
+    assert_eq!(says(&view, "remember", cx), "off");
+    click(d.w, "control-remember", cx);
+    assert_eq!(says(&view, "remember", cx), "off");
+    assert!(!shows(d.w, "control-remember-input", cx));
+    assert_eq!((fake.0.borrow().reads, fake.0.borrow().writes), (0, 1));
+    d.w.update(cx, |_, window, cx| {
+        view.update(cx, |v, cx| v.set_scope(ConfigScope::Global, window, cx))
+    })
+    .unwrap();
+    assert_eq!(says(&view, "encryption.password", cx), "no row");
+}

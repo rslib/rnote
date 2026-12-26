@@ -86,7 +86,7 @@ use props::{PropEdit, PropTree, TitleRename};
 use rnote_client::script::theme::ThemeValues;
 use rnote_client::script::{
     CommandAsk, ConfigHashes, ExtError, ExtManifest, ExtUiCommand, KeyBindingSpec, Script,
-    WorkspaceAction, validate_vault_path,
+    ToScript, WorkspaceAction, validate_vault_path,
 };
 use rnote_client::trust::{CodeTrust, CommandTrust, TrustStore};
 use rnote_core::{TemplateContext, VaultConfig};
@@ -889,7 +889,8 @@ impl Workspace {
             UiAction::ToggleBottomPanel { open } => WorkspaceAction::ToggleBottomPanel { open },
             UiAction::OpenPane { id, split } => WorkspaceAction::OpenPane { id, split },
             UiAction::ReloadExtensions { by_agent } => {
-                return self.load_scripts(!by_agent, !by_agent, cx);
+                let what = ToScript::Reload { fresh: !by_agent };
+                return self.load_scripts(what, !by_agent, cx);
             }
             UiAction::RunCommand { name } => {
                 return if name.is_empty()

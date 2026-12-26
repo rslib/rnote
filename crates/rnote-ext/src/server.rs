@@ -614,6 +614,9 @@ impl Shared {
                 Ok(Some(ToScript::Reload { fresh })) => {
                     let _ = self.asks.send(Ask::Reload { fresh });
                 }
+                Ok(Some(ToScript::ConfigWritten)) => {
+                    let _ = self.asks.send(Ask::Written);
+                }
                 Ok(Some(ToScript::CommandAllowed(key))) => self.command_allowed(key).await,
                 Ok(Some(ToScript::CommandsRefused(refused))) => {
                     if let Some(window) = lock(&self.windows).get_mut(&id) {

@@ -870,7 +870,12 @@ impl<'a> File<'a> {
         };
         let mut fields = Vec::new();
         let mut add = |path: String, prop: &Prop| {
-            let (line, value) = (self.line(prop.first), prop.node.value());
+            let line = self.line(prop.first);
+            let value = if setting == Setting::Encryption && path == "password" {
+                None
+            } else {
+                prop.node.value()
+            };
             fields.push(Field { path, line, value });
         };
         for prop in props {

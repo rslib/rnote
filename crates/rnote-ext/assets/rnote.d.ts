@@ -444,7 +444,7 @@ declare module "rnote" {
     dir: string | Handler<[notePath: string], string | null | void>,
   ): Part;
   /** Secret notes, which only a password opens. */
-  export function encryption(options?: { lockAfter?: Duration.Input }): Part;
+  export function encryption(options?: { lockAfter?: Duration.Input; password?: string | Effect.Effect<string, unknown, CommandsService> }): Part;
   /** Draws the code blocks with this name in a note. */
   export function block(
     name: string,

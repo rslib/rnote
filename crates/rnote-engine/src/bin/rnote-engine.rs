@@ -8,6 +8,8 @@ fn main() {
     let mut args = std::env::args_os().skip(1);
     match args.next() {
         None => {}
+        Some(role) if role == "check-config" => rnote_ext::program::check_config(),
+        Some(role) if role == "password" => rnote_ext::program::password(args),
         Some(role) if role == "script" => rnote_ext::program::main(args),
         Some(_) => {
             eprintln!("usage: rnote-engine");

@@ -266,6 +266,13 @@ pub fn read(src: &str) -> Config {
 /// The text of `src` with `value` at `path`, such as `theme.light.page` or `templates`.
 pub fn set(src: &str, path: &str, value: &Value) -> Result<String, Refused> {
     let path = Path::parse(path)?;
+    if path.text == super::settings::PASSWORD
+        || path.setting == Setting::Encryption
+            && path.fields.is_empty()
+            && value.get("password").is_some()
+    {
+        return refuse("Only you can set the main password in config.ts.");
+    }
     let value = exact(value)?;
     let file = File::read(src)?;
     let out = apply(src, file.set(&path, &value)?);

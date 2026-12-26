@@ -1,7 +1,10 @@
 //! What `cmd` of a script does: the answer of the user, the limits, the results that a load
 //! keeps and the end of what runs.
 
-mod run;
+#[cfg(test)]
+use rnote_client::command::MAX_ARGS;
+use rnote_client::command::{self as run, Outcome, Reason};
+pub(crate) use rnote_client::command::{Failure, PASSWORD_TIME};
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -11,14 +14,13 @@ use std::time::Duration;
 use rnote_client::script::CommandAsk;
 use rnote_client::trust::CommandTrust;
 use rnote_core::Hash;
-use serde::Serialize;
+
 use tokio::process::Child;
 use tokio::sync::{Semaphore, watch};
 use tokio::time::Instant;
 
 /// The time of one command, its wait for a free place included.
 pub(crate) const COMMAND_TIME: Duration = Duration::from_secs(10);
-const MAX_ARGS: usize = 64 * 1024;
 const MAX_AT_ONCE: usize = 4;
 /// A kill takes up to 0.1 seconds on macOS.
 const SETTLE_TIME: Duration = Duration::from_secs(1);
@@ -29,51 +31,12 @@ const MAX_REFUSED: usize = 3;
 const MAX_KEPT: usize = 8 * 1024 * 1024;
 const MAX_LOGGED: usize = 200;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub(crate) enum Reason {
-    NotAllowed,
-    NotFound,
-    Failed,
-    TimedOut,
-    TooMuch,
-    NotText,
+fn full() -> Failure {
+    Failure::new(
+        Reason::TooMuch,
+        "the results of load commands exceed 8 MiB, use Reload extensions after a change".into(),
+    )
 }
-
-/// What a script gets as `CommandError`. `message` goes to the log and to agents, so it has no
-/// argument and no output.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct Failure {
-    reason: Reason,
-    message: String,
-    /// `None` when the program did not end by itself.
-    code: Option<i32>,
-    stderr: String,
-}
-
-impl Failure {
-    pub(crate) fn new(reason: Reason, message: String) -> Self {
-        Self {
-            reason,
-            message,
-            code: None,
-            stderr: String::new(),
-        }
-    }
-
-    fn full() -> Self {
-        Self::new(
-            Reason::TooMuch,
-            "the results of load commands exceed 8 MiB, use Reload extensions after a change"
-                .into(),
-        )
-    }
-
-    pub(crate) fn too_late(program: &str) -> Self {
-        Self::new(Reason::TimedOut, format!("{program} took too long"))
-    }
-}
-
-pub(crate) type Outcome = Result<String, Failure>;
 
 /// The two parts of a load. Neither reads what the other one got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,36 +57,9 @@ pub(crate) struct Request {
     pub time: Duration,
 }
 
-impl Request {
-    fn check(&self) -> Result<(), Failure> {
-        let bad = |reason, why: &str| Err(Failure::new(reason, why.into()));
-        let program = &self.program;
-        if program.is_empty() || self.texts().any(|text| text.contains('\0')) {
-            return bad(
-                Reason::NotFound,
-                "cmd needs a program, and no text of it may have a null byte",
-            );
-        }
-        if program.contains('/') && !program.starts_with('/') {
-            return bad(
-                Reason::NotFound,
-                "cmd needs the name of a program or its full path",
-            );
-        }
-        if self.texts().map(|text| text.len() + 1).sum::<usize>() > MAX_ARGS {
-            return bad(Reason::TooMuch, "the arguments of cmd are over 64 KiB");
-        }
-        Ok(())
-    }
-
-    fn texts(&self) -> impl Iterator<Item = &str> {
-        let args = self.args.iter().map(String::as_str);
-        std::iter::once(self.program.as_str()).chain(args)
-    }
-}
-
 /// The commands of one vault. All its loads and runtimes share it.
 pub(crate) struct Commands {
+    pub(crate) password_only: bool,
     root: PathBuf,
     home: Option<PathBuf>,
     answers: CommandTrust,
@@ -300,6 +236,7 @@ impl Commands {
     /// With no `home` a command of a load fails.
     pub(crate) fn new(root: PathBuf, home: Option<PathBuf>, answers: CommandTrust) -> Self {
         Self {
+            password_only: false,
             root,
             home,
             answers,
@@ -342,6 +279,9 @@ impl Commands {
             }
             done = self.go(&ask, &mut found) => (done, End::Whole),
         };
+        if self.password_only {
+            return done;
+        }
         if let (Some(part), Some(found)) = (ask.load, &found) {
             let is_late = matches!(&done, Err(e) if e.reason == Reason::TimedOut);
             let is_old = is_late && lock(&self.kept).yeses != yeses;
@@ -369,7 +309,7 @@ impl Commands {
 
     async fn go(&self, ask: &Request, found: &mut Option<Found>) -> Outcome {
         let end = Instant::now() + ask.time;
-        ask.check()?;
+        run::check(&ask.program, &ask.args)?;
         let command = self.find(ask).await?;
         let command = found.insert(command);
         if ask.mixed && !self.may_run(command.key).await {
@@ -382,7 +322,7 @@ impl Commands {
                 return done.clone();
             }
             if results.size == MAX_KEPT {
-                return Err(Failure::full());
+                return Err(full());
             }
         }
         let late = || Failure::too_late(&ask.program);
@@ -404,28 +344,24 @@ impl Commands {
         command.started = true;
         let (commands, id) = (group.commands, group.id);
         let ended = || Group::kill(commands, id);
-        let done = run::output(&ask.program, &mut group.child, ended);
+        let done = run::output(&ask.program, &mut group.child, ended, self.password_only);
         tokio::time::timeout_at(end, done)
             .await
             .unwrap_or_else(|_| Err(late()))
     }
 
     async fn find(&self, ask: &Request) -> Result<Found, Failure> {
-        let (name, in_load) = (ask.program.clone(), ask.load.is_some());
+        let (name, in_load) = (
+            ask.program.clone(),
+            self.password_only || ask.load.is_some(),
+        );
         let (home, root) = (self.home.clone(), self.root.clone());
         let looked = tokio::task::spawn_blocking(move || {
-            let home = home.and_then(|home| home.canonicalize().ok());
-            let root = root.canonicalize().ok()?;
-            let dirs = run::search_dirs(home.as_deref(), &root);
-            let program = run::find(&name, &dirs, &root)?;
-            let folder = if in_load { home? } else { root };
-            let text = |path: PathBuf| path.into_os_string().into_string().ok();
-            Some((dirs, text(program)?, text(folder)?))
+            run::resolve(&root, home.as_deref(), &name, in_load)
         });
-        let (dirs, program, folder) = looked.await.ok().flatten().ok_or_else(|| {
-            let why = format!("{} was not found", ask.program);
-            Failure::new(Reason::NotFound, why)
-        })?;
+        let (dirs, program, folder) = looked
+            .await
+            .map_err(|_| Failure::new(Reason::NotFound, "The search failed".into()))??;
         let ask = CommandAsk {
             program,
             args: ask.args.clone(),
@@ -461,7 +397,7 @@ impl Commands {
             folder,
             ..
         } = &command.ask;
-        let child = run::start(program, args, folder, &command.dirs)
+        let child = run::start(program, args, folder, &command.dirs, self.password_only)
             .ok()
             .and_then(|child| Some((child.id()?, child)));
         let Some((pid, child)) = child else {
@@ -589,7 +525,7 @@ impl Commands {
         if results.size + size > MAX_KEPT {
             // Retrying a writer on each file change can load the scripts forever.
             results.size = MAX_KEPT;
-            *done = Err(Failure::full());
+            *done = Err(full());
         } else {
             results.size += size;
             results.of.insert(key, done.clone());

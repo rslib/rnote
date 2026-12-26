@@ -668,6 +668,37 @@ Be careful with these three things.
 - When a vault has scripts, they can see what your own scripts read with `cmd`.
   Do not read a password there.
 
+### Get the main password from a command
+
+Set up your [main password](secret-notes.md#make-a-note) first.
+In `~/.config/rnote/config.ts`, pass the command itself to `encryption`.
+Only the outer call needs `yield*`.
+
+```ts
+import { cmd, config, encryption } from "rnote"
+
+export default config(function* () {
+  yield* encryption({ password: cmd("op", "read", "op://Private/rnote/password") })
+})
+```
+
+Select a secret note or press Return in the empty field.
+rnote runs the command in your home folder and waits up to 60 seconds.
+It checks the result against the existing main password.
+It never sets or changes that password.
+After a lock or a failed try, select **Run op again** or type the password.
+
+Your own config also accepts an Effect that gives text.
+It can use commands, but cannot read notes, saved state or the network through rnote.
+Every program on your account can read a plain text password in your config.
+When your own scripts have the word "encryption" or "password", an error in them shows only its file and line.
+
+In `.rnote/config.ts`, only a plain `cmd(...)` works.
+rnote asks before the first run, even if you allowed the same command for scripts.
+Allow it only if you wrote it.
+If you refuse, type the password.
+A vault that sets only `lockAfter` keeps your own password source.
+
 ### Extensions
 
 An extension is a file that exports a `function*` too.

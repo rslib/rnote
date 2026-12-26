@@ -933,3 +933,20 @@ fn a_pasted_call_is_read_from_lines_and_from_a_whole_config() {
         assert_eq!(read_pasted(none, "theme"), None, "{none}");
     }
 }
+
+#[test]
+fn password_sources_are_never_plain_or_written_by_settings() {
+    let src = with("  yield* encryption({ password: 'private-value' });\n");
+    assert!(matches!(
+        read(&src).get("encryption.password"),
+        Current::Code { .. }
+    ));
+    assert!(!format!("{:?}", read(&src)).contains("private-value"));
+    for (path, value) in [
+        ("encryption.password", json!("private-value")),
+        ("encryption", json!({"password":"private-value"})),
+    ] {
+        let why = set(STARTER, path, &value).unwrap_err().0;
+        assert_eq!(why, "Only you can set the main password in config.ts.");
+    }
+}

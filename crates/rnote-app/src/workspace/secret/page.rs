@@ -8,6 +8,7 @@ use super::*;
 use crate::secret::valid_hint;
 use crate::style::TITLE_LINE;
 use gpui_kit::{Div, FontWeight};
+use rnote_core::config::PasswordSource;
 
 pub(super) struct Form {
     pub(super) setup: bool,
@@ -247,6 +248,23 @@ impl Workspace {
         };
         let note = history_view::note_path_of(&key.1);
         let restoring = note.is_some();
+        let vault = self.vault.read(cx);
+        let source = vault
+            .config
+            .password
+            .as_ref()
+            .filter(|_| !restoring && vault.secrets.main.is_none())
+            .filter(|_| !matches!(v.body, Some(NoteBody::Gone)));
+        let failed = source.and_then(|_| vault.remember.source_failure());
+        let (error, clue) = match (&prompt.state, &failed) {
+            (PromptState::Locked, Some((why, hint))) => (Some(why.as_str()), hint.clone()),
+            _ => (error, clue),
+        };
+        let waits = source
+            .filter(|source| !matches!(source, PasswordSource::Text))
+            .filter(|_| !busy && vault.remember.source_running());
+        let retry = source
+            .filter(|_| !busy && !vault.remember.can_source() && !vault.remember.source_pending());
         let subtitle = if restoring {
             "Enter the password for this version."
         } else if matches!(prompt.state, PromptState::MainRejected) {
@@ -257,15 +275,27 @@ impl Workspace {
             "This note is locked."
         };
         let me = cx.weak_entity();
+        let again = (me.clone(), key.clone());
         let body = v_flex()
             .w_full()
-            .max_w(px(292.))
+            .max_w(px(308.))
             .flex_none()
-            .child(title(
-                sidebar::tree::title(note.unwrap_or(&key.1)).into(),
-                cx.global::<Look>(),
-            ))
-            .child(sub(subtitle, p))
+            .when(source.is_some(), |d| {
+                d.child(
+                    div()
+                        .text_size(px(p.sizes.ui(16.)))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .mb(px(12.))
+                        .child(format!("{} is locked", sidebar::tree::title(&key.1))),
+                )
+            })
+            .when(source.is_none(), |d| {
+                d.child(title(
+                    sidebar::tree::title(note.unwrap_or(&key.1)).into(),
+                    cx.global::<Look>(),
+                ))
+                .child(sub(subtitle, p))
+            })
             .child(field(&input, true, None, p, window, cx))
             .when_some(error, |d, msg| {
                 d.child(
@@ -273,7 +303,17 @@ impl Workspace {
                         .mt(px(7.))
                         .text_size(px(p.sizes.ui(12.)))
                         .text_color(fill(p.error))
-                        .child(msg),
+                        .child(msg.to_owned()),
+                )
+            })
+            .when_some(waits, |d, source| {
+                let name = crate::vault::remember::source_name(source);
+                d.child(
+                    div()
+                        .mt(px(7.))
+                        .text_size(px(p.sizes.ui(12.)))
+                        .text_color(fill(p.muted))
+                        .child(format!("Waiting for {name}...")),
                 )
             })
             .when_some(clue, |d, h| {
@@ -285,24 +325,51 @@ impl Workspace {
                         .child(format!("Hint: {h}")),
                 )
             })
-            .child(h_flex().mt(px(18.)).child(button(
-                if busy {
-                    "Opening..."
-                } else if restoring {
-                    "Restore"
-                } else {
-                    "Unlock"
-                },
-                p,
-                !busy,
-                move |win, cx| {
-                    let pass = input.read(cx).value().to_string();
-                    me.update(cx, |w, cx| {
-                        w.unlock(key.clone(), pass.into(), false, win, cx)
-                    })
-                    .ok();
-                },
-            )));
+            .child(
+                h_flex()
+                    .mt(px(18.))
+                    .child(button(
+                        if busy {
+                            "Opening..."
+                        } else if restoring {
+                            "Restore"
+                        } else {
+                            "Unlock"
+                        },
+                        p,
+                        !busy,
+                        move |win, cx| {
+                            let pass = input.read(cx).value().to_string();
+                            me.update(cx, |w, cx| {
+                                w.unlock(key.clone(), pass.into(), false, win, cx)
+                            })
+                            .ok();
+                        },
+                    ))
+                    .when_some(retry, |d, source| {
+                        let label = match source {
+                            PasswordSource::Command { .. } | PasswordSource::Vault { .. } => {
+                                format!("Run {} again", crate::vault::remember::source_name(source))
+                            }
+                            _ => "Use the password of config.ts".into(),
+                        };
+                        d.flex_wrap().gap(px(16.)).child(
+                            action("password-retry", p, label, move |window, cx| {
+                                let (me, key) = &again;
+                                me.update(cx, |w, cx| {
+                                    if let Some(prompt) = w.secrets.prompts.get_mut(key) {
+                                        prompt.state = PromptState::Locked;
+                                        let input = prompt.input.clone();
+                                        input.update(cx, |i, cx| i.set_value("", window, cx));
+                                    }
+                                    w.retry_password(cx);
+                                })
+                                .ok();
+                            })
+                            .debug_selector(|| "password-retry".into()),
+                        )
+                    }),
+            );
         column(v.id, true, p, cx).child(body).into_any_element()
     }
 

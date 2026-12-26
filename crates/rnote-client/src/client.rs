@@ -60,7 +60,7 @@ struct Req<'a> {
 }
 
 /// The engine binary: `RNOTE_ENGINE`, else `rnote-engine` next to this program, else on `PATH`.
-fn engine_exe() -> PathBuf {
+pub(crate) fn engine_exe() -> PathBuf {
     if let Some(p) = std::env::var_os("RNOTE_ENGINE") {
         return p.into();
     }

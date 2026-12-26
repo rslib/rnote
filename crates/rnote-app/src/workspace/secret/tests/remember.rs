@@ -768,3 +768,255 @@ fn the_main_password_typed_for_a_restore_ends_a_lock_now(cx: &mut TestAppContext
     cx.run_until_parked();
     assert!(!d.marked());
 }
+
+#[gpui_kit::test]
+fn configured_password_precedes_the_keychain_and_only_opens(cx: &mut TestAppContext) {
+    let d = Desk::new(cx);
+    let source = rnote_core::config::PasswordSource::Vault {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), "printf fir; printf st".into()],
+    };
+    d.vault.update(cx, |v, _| v.config.password = Some(source));
+    let check = d.dir.path().join(".rnote/secret-check.age");
+    let before = std::fs::read(&check).unwrap();
+    draw(d.win, cx);
+    d.read(cx);
+    assert_eq!(d.fake.0.borrow().reads, 0);
+    assert!(!d.opened(cx));
+    assert!(
+        d.vault
+            .read_with(cx, |v, _| v.remember.source_ask().is_some())
+    );
+    assert_eq!(std::fs::read(check).unwrap(), before);
+    assert_eq!(d.fake.0.borrow().deletes, 0);
+}
+
+#[gpui_kit::test]
+fn configured_password_waits_for_a_check_and_a_yes_and_needs_a_click_after_lock(
+    cx: &mut TestAppContext,
+) {
+    let d = Desk::new(cx);
+    let file = d.dir.path().join(".rnote/secret-check.age");
+    let check = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    d.vault.update(cx, |v, _| {
+        v.config.password = Some(rnote_core::config::PasswordSource::Vault {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "printf fir; printf st".into()],
+        })
+    });
+    let ask = |cx: &TestAppContext| d.vault.read_with(cx, |v, _| v.remember.source_ask());
+    d.read(cx);
+    assert!(ask(cx).is_none() && !file.exists());
+    std::fs::write(&file, &check).unwrap();
+    d.read(cx);
+    let shown = ask(cx).expect("ask only on opening");
+    unlock(d.win, &d.ws, "", cx);
+    assert_eq!(ask(cx).as_ref(), Some(&shown), "Return leaves the question");
+    d.ws.update(cx, |w, cx| w.answer_password(&shown, true, cx));
+    unlock(d.win, &d.ws, "", cx);
+    let runs = d.vault.read_with(cx, |v, _| v.remember.source_running());
+    assert!(runs, "Return leaves the command");
+    draw(d.win, cx);
+    draw(d.win, cx);
+    assert!(d.opened(cx));
+    d.ws.update(cx, |w, cx| w.lock_windows(cx));
+    d.read(cx);
+    assert!(!d.opened(cx) && ask(cx).is_none());
+    d.ws.update(cx, |w, cx| w.retry_password(cx));
+    draw(d.win, cx);
+    draw(d.win, cx);
+    assert!(d.opened(cx));
+    assert_eq!(d.fake.0.borrow().reads, 0);
+    assert_eq!(std::fs::read(file).unwrap(), check);
+}
+
+#[gpui_kit::test]
+fn configured_password_card_guards_clicks_and_refusal_waits_for_retry(cx: &mut TestAppContext) {
+    let d = Desk::new(cx);
+    d.vault.update(cx, |v, _| {
+        v.config.password = Some(rnote_core::config::PasswordSource::Vault {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "echo hidden >&2; exit 1".into()],
+        })
+    });
+    d.read(cx);
+    let press = |id, cx: &mut TestAppContext| {
+        crate::workspace::wiring_tests::press(
+            id,
+            &mut gpui_kit::VisualTestContext::from_window(d.win.into(), cx),
+        );
+        draw(d.win, cx);
+    };
+    let asks = |cx: &TestAppContext| {
+        d.vault
+            .read_with(cx, |v, _| v.remember.source_ask().is_some())
+    };
+    crate::secret::set_hint(d.dir.path(), None, "a clue").unwrap();
+    assert!(asks(cx), "first ask");
+    press("command-allow", cx);
+    assert!(asks(cx));
+    cx.executor().advance_clock(Duration::from_millis(600));
+    press("command-refuse", cx);
+    d.read(cx);
+    assert!(!asks(cx) && !d.opened(cx));
+    press("password-retry", cx);
+    assert!(asks(cx));
+    cx.executor().advance_clock(Duration::from_millis(600));
+    press("command-allow", cx);
+    d.read(cx);
+    let failure = d.vault.read_with(cx, |v, _| v.remember.source_failure());
+    assert_eq!(
+        failure,
+        Some((
+            "sh did not give a password. It ended with an error.".into(),
+            Some("a clue".into())
+        ))
+    );
+    assert_eq!(d.fake.0.borrow().reads, 0);
+    let config = d.vault.read_with(cx, |v, _| v.config.clone());
+    d.vault.update(cx, |v, cx| {
+        v.set_config(Default::default(), cx);
+        v.set_config(config.clone(), cx);
+    });
+    assert!(
+        d.vault
+            .read_with(cx, |v, _| v.remember.source_failure().is_some()),
+        "the same source of a vault that opens again does not run by itself"
+    );
+    let locked = |cx: &TestAppContext| {
+        d.ws.read_with(cx, |w, _| {
+            let key = (w.layout.focused, NOTE.to_owned());
+            matches!(w.secrets.prompts[&key].state, PromptState::Locked)
+        })
+    };
+    let typed = d.ws.read_with(cx, |w, _| {
+        let key = (w.layout.focused, NOTE.to_owned());
+        w.secrets.prompts[&key].input.clone()
+    });
+    d.win
+        .update(cx, |_, window, cx| {
+            typed.update(cx, |i, cx| i.set_value("wrong", window, cx))
+        })
+        .unwrap();
+    unlock(d.win, &d.ws, "wrong", cx);
+    draw(d.win, cx);
+    assert!(!locked(cx));
+    press("password-retry", cx);
+    assert!(locked(cx), "the page tells about the new try");
+    assert!(
+        typed.read_with(cx, |i, _| i.value().is_empty()),
+        "a typed text keeps the note from opening"
+    );
+    d.vault.update(cx, |v, cx| {
+        let mut config = config.clone();
+        config.password = Some(rnote_core::config::PasswordSource::Text);
+        v.set_config(config, cx);
+    });
+    assert!(d.vault.read_with(cx, |v, _| v.remember.can_source()));
+    unlock(d.win, &d.ws, "first", cx);
+    draw(d.win, cx);
+    assert!(d.opened(cx));
+}
+
+#[gpui_kit::test]
+fn configured_password_discards_stale_answers(cx: &mut TestAppContext) {
+    for cause in ["locked", "typed", "left", "changed"] {
+        let d = Desk::new(cx);
+        d.vault.update(cx, |v, _| {
+            v.config.password = Some(rnote_core::config::PasswordSource::Vault {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "printf fir; printf st".into()],
+            })
+        });
+        d.read(cx);
+        let ask = d
+            .vault
+            .read_with(cx, |v, _| v.remember.source_ask().expect(cause));
+        let _other = (cause == "left").then(|| window_at(d.dir.path().to_str().unwrap(), cx));
+        if cause == "changed" {
+            MainPassword::setup(d.dir.path(), "other".into()).unwrap();
+        }
+        d.ws.update(cx, |w, cx| {
+            w.answer_password(&ask, true, cx);
+            match cause {
+                "locked" => w.lock_windows(cx),
+                "left" => {
+                    w.vault.update(cx, |v, _| v.leave(w.id));
+                }
+                _ => (),
+            }
+        });
+        if cause == "typed" {
+            unlock(d.win, &d.ws, "wrong", cx);
+        }
+        draw(d.win, cx);
+        draw(d.win, cx);
+        assert!(!d.opened(cx), "{cause}");
+        assert!(
+            d.vault.read_with(cx, |v, _| v.secrets.main().is_none()
+                && !v.remember.source_pending()),
+            "{cause}"
+        );
+        if cause == "changed" {
+            assert!(d.vault.read_with(cx, |v, _| {
+                v.remember
+                    .source_failure()
+                    .is_some_and(|(why, _)| why.ends_with("The check changed."))
+            }));
+        }
+        assert_eq!(d.fake.0.borrow().reads, 0);
+    }
+}
+
+#[gpui_kit::test]
+fn configured_password_ignores_draws_and_agents_then_waits_for_the_initial_load(
+    cx: &mut TestAppContext,
+) {
+    let d = Desk::new(cx);
+    d.vault.update(cx, |v, cx| v.save_password(None, cx));
+    draw(d.win, cx);
+    assert!(!d.vault.read_with(cx, |v, _| v.can_open_alone()));
+    d.ws.update(cx, |w, _| {
+        w.ext.link = Some(gpui_kit::Task::ready(()));
+        w.ext.ready.send_replace(false);
+    });
+    ask(&d.vault, 1, cx);
+    draw(d.win, cx);
+    d.read(cx);
+    unlock(d.win, &d.ws, "", cx);
+    assert_eq!(d.fake.0.borrow().reads, 0);
+    d.vault.update(cx, |v, cx| {
+        let mut config = v.config.clone();
+        config.password = Some(rnote_core::config::PasswordSource::Text);
+        v.set_config(config, cx);
+    });
+    draw(d.win, cx);
+    assert!(d.vault.read_with(cx, |v, _| v.remember.can_source()));
+    d.ws.update(cx, |w, _| {
+        w.ext.ready.send_replace(true);
+    });
+    draw(d.win, cx);
+    assert!(
+        d.vault
+            .read_with(cx, |v, _| v.remember.source_failure().is_some())
+    );
+    assert_eq!(d.fake.0.borrow().reads, 0);
+}
+
+#[gpui_kit::test]
+fn a_note_that_is_left_before_the_scripts_load_does_not_open(cx: &mut TestAppContext) {
+    let d = Desk::new(cx);
+    d.ws.update(cx, |w, _| {
+        w.ext.link = Some(gpui_kit::Task::ready(()));
+        w.ext.ready.send_replace(false);
+    });
+    d.read(cx);
+    d.ws.update(cx, |w, cx| w.preview_note("plain.md", cx));
+    draw(d.win, cx);
+    d.ws.update(cx, |w, _| {
+        w.ext.ready.send_replace(true);
+    });
+    draw(d.win, cx);
+    assert_eq!(d.fake.0.borrow().reads, 0);
+}

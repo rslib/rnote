@@ -912,6 +912,7 @@ impl Vault {
     /// Window `id` no longer shows the vault. Gives the new main window when the
     /// main window left and another stays.
     pub fn leave(&mut self, id: EntityId) -> Option<WeakEntity<Workspace>> {
+        self.remember.leave_source(id);
         self.secrets.leave(id);
         // A window leaves while it is released, so its own entry no longer upgrades.
         let main = self
@@ -1016,6 +1017,10 @@ impl Vault {
     pub fn set_config(&mut self, config: VaultConfig, cx: &mut Context<Self>) {
         if self.config.attachments_dir != config.attachments_dir {
             self.tree_rev += 1;
+            cx.notify();
+        }
+        if self.config.password != config.password {
+            self.remember.change_source(config.password.as_ref());
             cx.notify();
         }
         self.config = config;

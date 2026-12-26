@@ -150,6 +150,7 @@ fn the_fields_of_a_call_show_once() {
     let dir = at(&body("yield* daily({ di| });")).unwrap();
     assert_eq!(dir.items[0].help, "Where a new daily note goes.");
     assert_eq!(labels(&body("yield* encryption({ l| });")), ["lockAfter"]);
+    assert_eq!(labels(&body("yield* encryption({ p| });")), ["password"]);
     assert_eq!(
         labels(&body("yield* key(\"cmd-1\", \"x\", { | });")),
         ["when"]
