@@ -345,6 +345,10 @@ impl Vault {
         let mut rep = Replayed::default();
         for j in self.history.journal_running()? {
             let recs = self.history.group(j.group)?;
+            // Its move waits for the next start after a disk error.
+            if recs.iter().any(|r| r.state == State::Pending) {
+                continue;
+            }
             let Some(mv) = recs
                 .iter()
                 .find(|r| r.kind == Kind::Move && r.state == State::Done)
@@ -356,6 +360,7 @@ impl Vault {
                 writer: Writer::from_label(&mv.writer),
                 reason: mv.reason.clone(),
             };
+            let mut retry = false;
             for n in &j.notes {
                 let written = recs
                     .iter()
@@ -363,8 +368,14 @@ impl Vault {
                 if written {
                     continue;
                 }
-                let Some(cur) = self.read_exact(&n.path)? else {
-                    continue;
+                let cur = match self.read_exact(&n.path) {
+                    Ok(Some(cur)) => cur,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        eprintln!("rnote-engine: retry rename of {}: {e}", n.path);
+                        retry = true;
+                        continue;
+                    }
                 };
                 if cur.hash != n.before {
                     continue;
@@ -376,10 +387,15 @@ impl Vault {
                 match self.do_write(&n.path, n.before, &after, false, Some(j.group), &who) {
                     Ok(_) => rep.relinked.push(n.path.clone()),
                     Err(Error::Conflict(_) | Error::NotFound(_)) => {}
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        eprintln!("rnote-engine: retry rename of {}: {e}", n.path);
+                        retry = true;
+                    }
                 }
             }
-            self.history.journal_set(j.group, JournalState::Done)?;
+            if !retry {
+                self.history.journal_set(j.group, JournalState::Done)?;
+            }
         }
         Ok(rep)
     }

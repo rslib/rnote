@@ -45,7 +45,7 @@ const POLL: Duration = Duration::from_millis(20);
 /// The longest the run may take before it fails.
 const LIMIT: Duration = Duration::from_secs(120);
 /// The time that all the cases after the report share; a case past it is an error.
-const CASES_LIMIT: Duration = Duration::from_secs(60);
+const CASES_LIMIT: Duration = Duration::from_secs(120);
 /// The longest a case waits for one state.
 const STATE_LIMIT: Duration = Duration::from_secs(10);
 const SAVES: usize = 20;

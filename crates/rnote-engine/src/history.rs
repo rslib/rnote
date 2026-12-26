@@ -115,7 +115,7 @@ pub struct Record {
     pub path: String,
     /// The new path of a move.
     pub path2: Option<String>,
-    /// The temporary name of a case-only move.
+    /// The temporary name recovery must check before it settles this change.
     pub tmp: Option<String>,
     pub parent: Option<Hash>,
     pub new: Option<Hash>,
@@ -465,6 +465,23 @@ impl History {
             )
             .map(drop)
         })
+    }
+
+    pub fn keep_sealed(&self, path: &str, sealed: Hash) -> Result<()> {
+        self.insert(
+            &NewRecord {
+                group: None,
+                kind: Kind::Write,
+                path,
+                path2: None,
+                parent: None,
+                new: Some(sealed),
+                writer: &Writer::App,
+                reason: None,
+            },
+            State::Kept,
+        )?;
+        self.publish()
     }
 
     /// Removes a record of a change that never landed.
