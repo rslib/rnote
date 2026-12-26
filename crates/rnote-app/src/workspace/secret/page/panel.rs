@@ -118,34 +118,8 @@ impl Workspace {
                     p,
                     title,
                     move |window, cx| {
-                        me.update(cx, |w, cx| {
-                            if let Some(f) = &mut w.secrets.form
-                                && !f.busy
-                                && f.own != own
-                            {
-                                f.own = own;
-                                f.error = None;
-                                for i in [&f.pass, &f.again, &f.hint] {
-                                    i.update(cx, |i, cx| i.set_value("", window, cx));
-                                }
-                                f.pass.update(cx, |i, cx| {
-                                    i.set_masked(true, window, cx);
-                                    i.set_placeholder(
-                                        if own || f.setup {
-                                            "4 random words"
-                                        } else {
-                                            "Main password"
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                    i.focus(window, cx)
-                                });
-                                f.again.update(cx, |i, cx| i.set_masked(true, window, cx));
-                                cx.notify();
-                            }
-                        })
-                        .ok();
+                        me.update(cx, |w, cx| w.choose_password(own, window, cx))
+                            .ok();
                     },
                 )
                 .flex_1()

@@ -85,6 +85,7 @@ pub(super) fn action(
     let key = run.clone();
     div()
         .id(id)
+        .debug_selector(move || id.into())
         .tab_stop(true)
         .focusable()
         .cursor_pointer()
@@ -201,6 +202,39 @@ fn column(
 }
 
 impl Workspace {
+    fn choose_password(&mut self, own: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(f) = &mut self.secrets.form
+            && !f.busy
+            && f.own != own
+        {
+            f.own = own;
+            f.error = None;
+            f.score = zxcvbn::Score::Zero;
+            for i in [&f.pass, &f.again, &f.hint] {
+                i.update(cx, |i, cx| i.set_value("", window, cx));
+            }
+            f.pass.update(cx, |i, cx| {
+                i.set_masked(true, window, cx);
+                i.set_placeholder(
+                    if own && self.secrets.panel.is_none() {
+                        "4 random words are strong"
+                    } else if own || f.setup {
+                        "4 random words"
+                    } else {
+                        "Main password"
+                    },
+                    window,
+                    cx,
+                );
+                if self.secrets.panel.is_some() {
+                    i.focus(window, cx)
+                }
+            });
+            f.again.update(cx, |i, cx| i.set_masked(true, window, cx));
+            cx.notify();
+        }
+    }
+
     pub(crate) fn new_secret(&mut self, cx: &mut Context<Self>) {
         if self.vault.read(cx).config.lock_after_ms.is_none() {
             return;
@@ -586,24 +620,8 @@ impl Workspace {
                     p,
                     row,
                     move |window, cx| {
-                        me.update(cx, |w, cx| {
-                            if let Some(f) = &mut w.secrets.form {
-                                f.own = own;
-                                f.pass.update(cx, |i, cx| {
-                                    i.set_placeholder(
-                                        if own {
-                                            "4 random words are strong"
-                                        } else {
-                                            "Main password"
-                                        },
-                                        window,
-                                        cx,
-                                    )
-                                });
-                                cx.notify()
-                            }
-                        })
-                        .ok();
+                        me.update(cx, |w, cx| w.choose_password(own, window, cx))
+                            .ok();
                     },
                 ));
             }

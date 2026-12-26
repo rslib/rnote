@@ -62,12 +62,17 @@ impl EditorView {
             }))
         })
         .on_action(cx.listener(|this, _: &Cut, _, cx| this.command(cx, Self::cut_edit)))
-        .on_action(cx.listener(|this, _: &Copy, _, cx| {
-            let text = this.editor.copy();
-            if !text.is_empty() {
-                this.write_clip(text, cx);
-            }
-        }))
+        .when(
+            self.editor.selections().iter().any(|s| !s.is_empty()),
+            |body| {
+                body.on_action(cx.listener(|this, _: &Copy, _, cx| {
+                    let text = this.editor.copy();
+                    if !text.is_empty() {
+                        this.write_clip(text, cx);
+                    }
+                }))
+            },
+        )
         .on_action(cx.listener(|this, _: &Paste, _, cx| this.command(cx, Self::paste_edit)))
         .on_action(cx.listener(|this, _: &PastePlain, _, cx| {
             this.command(cx, |this, now, cx| {

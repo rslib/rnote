@@ -128,7 +128,7 @@ fn each_item_has_something_that_runs_it(cx: &mut TestAppContext) {
         draw(win, cx);
         cx.simulate_keystrokes(win.into(), "left");
     }
-    cx.simulate_keystrokes(win.into(), "cmd-z");
+    cx.simulate_keystrokes(win.into(), "cmd-z cmd-a");
     draw(win, cx);
     let mut all = Vec::new();
     for menu in menus(cx) {
