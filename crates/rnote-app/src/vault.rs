@@ -16,9 +16,7 @@ use rnote_core::{
     CellRefusal, FileKind, PropNode, PropScalar, PropStep, Resolution, VaultConfig, is_bib_path,
 };
 
-use crate::engine::{
-    Engine, EngineError, Feed, HistoryRow, NoteText as Read, Opened, Renamed, Watch, Written,
-};
+use crate::engine::{Engine, EngineError, Feed, NoteText as Read, Opened, Renamed, Watch, Written};
 use crate::graph_view::is_graph_tab;
 use crate::history_view;
 use crate::note_view::{self, Backlink};
@@ -587,7 +585,7 @@ pub enum Save {
 
 /// What `rename` did, kept for Cmd+Z in the tree.
 struct RenameUndo {
-    group: i64,
+    record: i64,
     /// The note's path after the rename, where the undo moves it from.
     to: String,
 }
@@ -2127,7 +2125,7 @@ impl Vault {
                         cx,
                     );
                     v.undo = Some(RenameUndo {
-                        group: done.group,
+                        record: done.record,
                         to,
                     });
                 }
@@ -2320,7 +2318,7 @@ impl Vault {
     #[cfg(test)]
     pub fn renamed(&mut self, to: &str) {
         let to = to.to_string();
-        self.undo = Some(RenameUndo { group: 1, to });
+        self.undo = Some(RenameUndo { record: 1, to });
     }
 
     /// Cmd+Z in the tree: rolls back the last rename, with its link updates.
@@ -2329,36 +2327,22 @@ impl Vault {
             return;
         }
         let Some(u) = self.undo.take() else { return };
-        self.holds.hold(&u.to);
-        let history = self.call::<Vec<HistoryRow>>(Op::History {
-            path: None,
-            limit: 100,
-            after: None,
-        });
-        let engine = self.engine.clone();
-        let name = self.name.clone();
+        self.error = None;
+        let held = self.holds.hold(&u.to);
+        let rollback = self.call_moving(Op::Rollback { change: u.record }, None, cx);
         cx.spawn(async move |this, cx| {
-            let r: Result<(), String> = async {
-                let rows = history.await.map_err(|e| e.to_string())?;
-                let id = rows
-                    .iter()
-                    .find(|r| r.group == Some(u.group))
-                    .map(|r| r.id)
-                    .ok_or("the rename is no longer in the history")?;
-                engine
-                    .call::<serde_json::Value>(name.as_deref(), Op::Rollback { change: id })
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(())
-            }
-            .await;
+            let r = rollback.await;
             this.update(cx, |v, cx| match r {
-                Ok(()) => {
+                Ok(_) => {
                     v.set_notice("Rename undone".to_string(), cx);
                 }
                 Err(e) => {
-                    v.holds.release(&u.to);
-                    v.fail(format!("Cannot undo the rename: {e}"), cx)
+                    v.holds.refused(&held, &e);
+                    if e.kind == Some(ErrorKind::Conflict) {
+                        v.fail(format!("Cannot undo the rename. A file changed or the rename was already undone. {e}"), cx)
+                    } else {
+                        v.fail(format!("Cannot undo the rename: {e}"), cx)
+                    }
                 }
             })
             .ok();
