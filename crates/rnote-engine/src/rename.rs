@@ -20,7 +20,6 @@ const LINK_RESERVED: &[char] = &['#', '|', '[', ']', '^'];
 pub struct Renamed {
     pub group: i64,
     /// The change record of the move.
-    #[serde(skip)]
     pub record: i64,
     /// Notes whose links now name the new path.
     pub updated: Vec<String>,

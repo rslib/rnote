@@ -376,7 +376,7 @@ impl Sidebar {
 
     /// Deletes the file at `path` when the user says so.
     pub fn ask_delete(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.vault.update(cx, |v, cx| v.may_delete(path, cx)) {
+        if !self.vault.update(cx, |v, cx| v.may_move(path, cx)) {
             return;
         }
         let path = path.to_string();

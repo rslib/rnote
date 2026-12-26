@@ -614,6 +614,59 @@ async fn a_bib_change_reaches_a_subscriber_and_the_papers() {
 }
 
 #[tokio::test]
+async fn rename_record_undoes_only_its_move_and_links_after_100_other_changes() {
+    let d = Dirs::new();
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let vault = Some(name.as_str());
+    let root = d.vault.path();
+    let rename = |from: &str, to: &str| Op::Rename {
+        from: from.into(),
+        to: to.into(),
+        reason: None,
+    };
+    let moved = call(&mut c, vault, None, rename("b.md", "new.md")).await;
+    let change = moved["record"].as_i64().expect("move record");
+    let history = Op::History {
+        path: Some("new.md".into()),
+        limit: 1,
+        after: None,
+    };
+    assert_eq!(call(&mut c, vault, None, history).await[0]["id"], change);
+    for i in 0..100 {
+        let create = Op::Create {
+            path: format!("other-{i}.md"),
+            text: String::new(),
+            reason: None,
+        };
+        call(&mut c, vault, None, create).await;
+    }
+    call(&mut c, vault, None, Op::Rollback { change }).await;
+    assert!(root.join("b.md").exists() && !root.join("new.md").exists());
+    assert!(
+        std::fs::read_to_string(root.join("a.md"))
+            .unwrap()
+            .contains("[[b]]")
+    );
+    assert!(root.join("other-99.md").exists());
+    let again = c.call(vault, None, &Op::Rollback { change }).await;
+    assert!(matches!(again, Err(CallError::Engine(b)) if b.kind == ErrorKind::Conflict));
+
+    let moved = call(&mut c, vault, None, rename("b.md", "new.md")).await;
+    let change = moved["record"].as_i64().unwrap();
+    call(&mut c, vault, None, rename("new.md", "last.md")).await;
+    let stale = c.call(vault, None, &Op::Rollback { change }).await;
+    assert!(matches!(stale, Err(CallError::Engine(b)) if b.kind == ErrorKind::Conflict));
+    assert!(root.join("last.md").exists() && !root.join("new.md").exists());
+    assert!(
+        std::fs::read_to_string(root.join("a.md"))
+            .unwrap()
+            .contains("[[last]]")
+    );
+}
+
+#[tokio::test]
 async fn history_after_returns_only_newer_changes() {
     let d = Dirs::new();
     let e = d.start();

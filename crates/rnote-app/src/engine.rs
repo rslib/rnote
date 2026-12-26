@@ -77,15 +77,8 @@ pub struct Written {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Renamed {
-    pub group: i64,
+    pub record: i64,
     pub updated: Vec<String>,
-}
-
-/// A change record in `history`; the app looks for the one of a rename group.
-#[derive(Debug, Clone, Deserialize)]
-pub struct HistoryRow {
-    pub id: i64,
-    pub group: Option<i64>,
 }
 
 /// The engine connection and its runtime.

@@ -3343,6 +3343,33 @@ fn group_rollback_checks_names_before_restoring_links() {
 }
 
 #[test]
+fn pdf_rename_undo_checks_for_highlights_added_at_either_name() {
+    let app = Who::app();
+    let old = ".p.pdf.highlights.json";
+    let new = ".q.pdf.highlights.json";
+    for side in [old, new] {
+        let t = T::new(&[("p.pdf", "%PDF")]);
+        let moved = t.v.rename("p.pdf", "q.pdf", &app).unwrap();
+        t.v.create(side, b"[]", &app).unwrap();
+        let before = t.records();
+        assert!(
+            matches!(t.v.rollback(moved.record, &app), Err(Error::Conflict(_))),
+            "{side}"
+        );
+        assert_eq!(t.records(), before);
+        assert_eq!(t.text(side), "[]");
+        assert_eq!(t.text("q.pdf"), "%PDF");
+        assert!(!t.path("p.pdf").exists());
+    }
+    let t = T::new(&[("p.pdf", "%PDF")]);
+    t.v.create(old, b"[]", &app).unwrap();
+    let moved = t.v.rename("p.pdf", "q.pdf", &app).unwrap();
+    t.v.rollback(moved.record, &app).unwrap();
+    assert_eq!(t.text(old), "[]");
+    assert!(!t.path(new).exists());
+}
+
+#[test]
 fn group_rollback_checks_highlight_names_before_restoring_the_pdf() {
     let side = ".a.pdf.highlights.json";
     let t = T::new(&[("a.pdf", "%PDF"), (side, "saved")]);

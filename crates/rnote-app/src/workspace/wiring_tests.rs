@@ -4762,9 +4762,16 @@ pub(crate) fn fake_engine(
                     std::fs::rename(&path, root.join("test-moved")).unwrap();
                     Ok(json!({"record": 1}))
                 }
+                "rollback" if req["change"] == 1 && root.join("After.md").exists() => {
+                    std::fs::rename(root.join("After.md"), root.join("Before.md")).unwrap();
+                    Ok(json!([2]))
+                }
                 "rollback" if req["change"] == 1 => {
                     std::fs::rename(root.join("test-moved"), root.join("Diary.md.enc")).unwrap();
                     Ok(json!([2]))
+                }
+                "rollback" if req["change"] == 42 => {
+                    Err(json!({"kind": "conflict", "message": "change 43 came after change 42"}))
                 }
                 "rollback" if root.join("rollback-error").exists() => {
                     let kind = std::fs::read_to_string(root.join("rollback-error")).unwrap();
@@ -4811,7 +4818,7 @@ pub(crate) fn fake_engine(
                     if root.join("engine-moves-sidecar").exists() {
                         fail("not_found")
                     } else {
-                        Ok(json!({"group": 1, "updated": []}))
+                        Ok(json!({"group": 7, "record": 42, "updated": []}))
                     }
                 }
                 "paper_pdf" => Ok(json!({"path": pdf})),
@@ -6085,6 +6092,78 @@ fn secret_typing_and_lock_send_only_armor_with_the_original_password(cx: &mut Te
     });
     assert!(rnote_seal::open(&written, &pass).is_ok_and(|t| *t == "Typed Body"));
     assert!(d.vault.read_with(cx, |v, _| v.carets.is_empty()));
+}
+
+#[gpui_kit::test]
+fn tree_undo_saves_a_draft_at_the_restored_path_only_after_the_move(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("After.md", "one")], cx);
+    std::fs::write(d.root.join("After.md"), "one").unwrap();
+    fake_engine(&d, None, cx);
+    d.ws.update(cx, |w, cx| w.open_note("After.md", cx));
+    draw(d.w, cx);
+    super::windows::type_in(&d.ws, "draft ", cx);
+    d.vault.update(cx, |v, cx| {
+        crate::vault::tests::sync(v);
+        v.renamed("After.md");
+        v.undo_rename(cx);
+    });
+    wait(&d, cx, "undo reply", |cx| {
+        notice(&d, cx).as_deref() == Some("Rename undone")
+    });
+    d.ws.update(cx, |w, cx| w.flush_all(cx));
+    cx.run_until_parked();
+    assert!(d.ws.read_with(cx, |w, _| !w.held.is_empty()));
+    assert_eq!(
+        std::fs::read_to_string(d.root.join("Before.md")).unwrap(),
+        "one"
+    );
+    d.vault.update(cx, |v, cx| {
+        v.on_change(
+            crate::vault::tests::change(2, "move", "After.md", Some("Before.md")),
+            true,
+            cx,
+        );
+    });
+    wait(&d, cx, "save after undo", |cx| {
+        !d.ws.read_with(cx, |w, cx| w.has_drafts(cx))
+    });
+    assert_eq!(
+        std::fs::read_to_string(d.root.join("Before.md")).unwrap(),
+        "draft one"
+    );
+    assert!(!d.root.join("After.md").exists());
+}
+
+#[gpui_kit::test]
+fn tree_undo_uses_the_move_record_and_reports_a_stale_rename(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "one")], cx);
+    std::fs::write(d.root.join("A.md"), "one").unwrap();
+    let refused = fake_engine(&d, None, cx);
+    d.vault.update(cx, |v, cx| {
+        crate::vault::tests::sync(v);
+        v.rename_note("A.md", "B.md", cx);
+    });
+    wait(&d, cx, "rename", |cx| {
+        d.vault.read_with(cx, |v, _| v.can_undo_rename())
+    });
+    d.vault.update(cx, |v, cx| v.undo_rename(cx));
+    wait(&d, cx, "rollback error", |cx| {
+        d.vault.read_with(cx, |v, _| v.error.is_some())
+    });
+    let error = notice(&d, cx).unwrap();
+    assert!(
+        error.contains("changed or the rename was already undone"),
+        "{error}"
+    );
+    assert_eq!(
+        error,
+        "Cannot undo the rename. The note was renamed again, a file changed or the rename was already undone."
+    );
+    assert_eq!(refused.load(Ordering::SeqCst), 0);
+    d.vault.read_with(cx, |v, _| {
+        assert!(!v.can_undo_rename());
+        assert!(!v.holds_saves("B.md"));
+    });
 }
 
 #[gpui_kit::test]
