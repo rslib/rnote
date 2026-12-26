@@ -145,6 +145,14 @@ struct Part {
     token: Token,
     answer: Answer,
     canvas: Option<CanvasBlock>,
+    /// Its script runs again, and it shows the plot from before.
+    is_behind: bool,
+}
+
+impl Part {
+    fn is_loading(&self) -> bool {
+        self.is_behind || self.token.is_loading()
+    }
 }
 
 /// The pages that show.
@@ -422,6 +430,7 @@ impl PagesView {
             return Found::Same;
         };
         let mut canvas = None;
+        let mut is_behind = false;
         let (token, answer): (Token, Box<dyn Fn() -> Answer>) = match &*ask {
             Ask::Notes => {
                 let data = (live.query)();
@@ -475,6 +484,7 @@ impl PagesView {
                     // A pt is 4/3 px.
                     let width = (live.setup.text_width() / 0.75).round();
                     let paper = block.paper(width, gather::plot_look());
+                    is_behind = block.is_behind(width, gather::plot_look());
                     canvas = Some(block);
                     paper
                 });
@@ -495,11 +505,14 @@ impl PagesView {
         match old {
             Some(old) if keeps || old.token == token => {
                 old.canvas = canvas;
-                Found::Same
+                match std::mem::replace(&mut old.is_behind, is_behind) && !is_behind {
+                    true => Found::First,
+                    false => Found::Same,
+                }
             }
             old => {
-                let was_loading = old.is_some_and(|old| old.token.is_loading());
-                let is_ready = was_loading && !token.is_loading();
+                let was_loading = old.is_some_and(|old| old.is_loading());
+                let is_ready = was_loading && !is_behind && !token.is_loading();
                 let answer = answer();
                 self.parts.insert(
                     ask,
@@ -507,6 +520,7 @@ impl PagesView {
                         token,
                         answer,
                         canvas,
+                        is_behind,
                     },
                 );
                 match is_ready {
@@ -518,7 +532,7 @@ impl PagesView {
     }
 
     fn is_waiting(&self) -> bool {
-        self.parts.values().any(|p| p.token.is_loading())
+        self.parts.values().any(Part::is_loading)
     }
 
     fn sources(&self, cx: &App) -> Option<Sources> {

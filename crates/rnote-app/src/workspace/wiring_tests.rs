@@ -5885,6 +5885,18 @@ fn a_view_of_a_query_draws_the_rows_with_a_function_of_lib(cx: &mut TestAppConte
         faces(&d, cx) == ["drawn"]
     });
     assert_eq!(heights(&d, cx), [4.0]);
+    d.ws.update(cx, |w, cx| w.open_current_pages(cx));
+    let pages = d.ws.read_with(cx, |w, _| w.pages_of("A.md").unwrap());
+    let picture = |cx: &mut TestAppContext| {
+        wait(&d, cx, "the pages", |cx| {
+            cx.executor().advance_clock(Duration::from_millis(400));
+            pages.read_with(cx, |v, _| v.is_settled())
+        });
+        pages.read_with(cx, |v, cx| v.job(cx).files.concat())
+    };
+    let before = picture(cx);
+    assert!(!before.is_empty());
+    let draws = canvases(&d, cx).draws();
 
     let text = run(9);
     d.vault.update(cx, |v, cx| {
@@ -5900,6 +5912,11 @@ fn a_view_of_a_query_draws_the_rows_with_a_function_of_lib(cx: &mut TestAppConte
         heights(&d, cx) == [9.0]
     });
     assert_eq!(faces(&d, cx).len(), 1, "one block draws both");
+    for _ in 0..12 {
+        assert!(picture(cx) != before, "the pages wait for the new plot");
+    }
+    assert_eq!(heights(&d, cx), [9.0]);
+    assert_eq!(canvases(&d, cx).draws(), draws + 1, "it ran once");
 }
 
 #[gpui_kit::test]

@@ -191,6 +191,8 @@ struct Block {
     scenes: Vec<(SceneKey, Picture)>,
     /// Pictures of this draw and of those before it must not show again.
     forgot: u64,
+    /// The script started again after this draw, so newer ones are of the new run.
+    rerun: u64,
     /// A layout is on its way.
     laying: bool,
     /// The script gave no shapes for these ones, so they are not asked again.
@@ -328,6 +330,7 @@ impl Canvases {
 
     fn open(&self, note_path: &str, source: &str, view: Option<String>) -> CanvasBlock {
         let mut inner = self.inner.borrow_mut();
+        let inner = &mut *inner;
         let found = inner.blocks.iter_mut().find(|b| {
             *b.source == *source && b.note_path == note_path && b.view.is_some() == view.is_some()
         });
@@ -335,6 +338,9 @@ impl Canvases {
             Some(b) => {
                 let is_new = b.view != view;
                 b.view = view;
+                if is_new {
+                    b.rerun = inner.draws;
+                }
                 (b.id, is_new)
             }
             None => {
@@ -351,6 +357,7 @@ impl Canvases {
                     drawn: None,
                     scenes: Vec::new(),
                     forgot: 0,
+                    rerun: 0,
                     laying: false,
                     missed: Vec::new(),
                     hover: None,
@@ -491,6 +498,7 @@ impl Canvases {
             if b.face == Face::Asks {
                 b.face = Face::Loading;
             }
+            b.rerun = inner.draws;
             let source = b.view.clone().unwrap_or_else(|| b.source.to_string());
             rt.act(CanvasAct::Run { block: id, source });
             if !b.shown {
@@ -597,6 +605,12 @@ impl Canvases {
         let inner = self.inner.borrow();
         let plot = |b: &Block| Some((b.drawn.as_ref()?.plot.clone(), b.shown));
         inner.blocks.iter().filter_map(plot).collect()
+    }
+
+    /// How many plots came in.
+    #[cfg(test)]
+    pub fn draws(&self) -> u64 {
+        self.inner.borrow().draws
     }
 
     /// The shapes in the newest picture of each block.
@@ -857,6 +871,22 @@ impl CanvasBlock {
     /// False once it was dropped.
     pub fn is_there(&self) -> bool {
         self.all.with(self.id, |_| ()).is_some()
+    }
+
+    /// True while it shows a plot of the run before this one.
+    pub fn is_behind(&self, width: f32, look: PlotLook) -> bool {
+        let key = SceneKey {
+            draw: 0,
+            width,
+            height: None,
+            look,
+        };
+        let is_behind = self.all.with(self.id, |b| {
+            let laid = b.scenes.iter().map(|(k, _)| k);
+            let mut keys = laid.chain(&b.missed);
+            b.face == Face::Plot && !keys.any(|k| k.draw > b.rerun && k.is_same_place(&key))
+        });
+        is_behind == Some(true)
     }
 
     /// Keeps the block running, as one in view does.
