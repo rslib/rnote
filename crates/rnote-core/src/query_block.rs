@@ -752,13 +752,13 @@ fn split_unquoted(input: &str, at: char) -> impl Iterator<Item = &str> {
     let mut quote = None;
     let mut blank = true;
     input.split(move |ch: char| {
-        let ends = ch == at && quote.is_none();
+        let ends = quote.is_none() && (ch == at || (at == ' ' && ch.is_whitespace()));
         if quote == Some(ch) {
             quote = None;
         } else if blank && (ch == '"' || ch == '\'') {
             quote = Some(ch);
         }
-        blank = ends || blank && ch.is_whitespace();
+        blank = ends || (quote.is_none() && ch.is_whitespace());
         ends
     })
 }
@@ -879,12 +879,12 @@ fn parse_filter_token(token: &str) -> Option<QueryFilter> {
 }
 
 fn parse_columns(rest: &str) -> Vec<String> {
-    let iter: Vec<&str> = if rest.contains(',') {
-        rest.split(',').collect()
+    let at = if split_unquoted(rest, ',').nth(1).is_some() {
+        ','
     } else {
-        rest.split_whitespace().collect()
+        ' '
     };
-    iter.into_iter()
+    split_unquoted(rest, at)
         .map(unquote)
         .filter(|col| !col.is_empty())
         .collect()
@@ -1052,6 +1052,13 @@ mod tests {
 
     #[test]
     fn parses_directives_and_clamps_limit() {
+        for columns in [
+            r#"title "due date" "city, state""#,
+            r#"title, "due date", "city, state""#,
+        ] {
+            let spec = parse_query_spec(&format!("columns: {columns}"));
+            assert_eq!(spec.columns, ["title", "due date", "city, state"]);
+        }
         let src = r#"
 filter: tag:Work -prop:archived
 where: path:projects/ prop:status="in progress"

@@ -957,7 +957,8 @@ fn symbol_command(cmd: &str) -> Option<&'static str> {
         "beta" => Some("\u{03b2}"),
         "gamma" => Some("\u{03b3}"),
         "delta" => Some("\u{03b4}"),
-        "epsilon" | "varepsilon" => Some("\u{03b5}"),
+        "epsilon" => Some("\u{03f5}"),
+        "varepsilon" => Some("\u{03b5}"),
         "zeta" => Some("\u{03b6}"),
         "eta" => Some("\u{03b7}"),
         "theta" => Some("\u{03b8}"),
@@ -977,7 +978,8 @@ fn symbol_command(cmd: &str) -> Option<&'static str> {
         "varsigma" => Some("\u{03c2}"),
         "tau" => Some("\u{03c4}"),
         "upsilon" => Some("\u{03c5}"),
-        "phi" | "varphi" => Some("\u{03c6}"),
+        "phi" => Some("\u{03d5}"),
+        "varphi" => Some("\u{03c6}"),
         "chi" => Some("\u{03c7}"),
         "psi" => Some("\u{03c8}"),
         "omega" => Some("\u{03c9}"),
@@ -1132,7 +1134,7 @@ fn format_node(node: &MathNode) -> String {
             }
         }
         MathNode::Script { base, sub, sup } => {
-            let mut out = format_node(base);
+            let mut out = format_fraction_part(std::slice::from_ref(base.as_ref()));
             if let Some(s) = sub {
                 out.push_str(&format_script_sub(&format_nodes(s)));
             }
@@ -1764,6 +1766,12 @@ mod tests {
 
     #[test]
     fn formats_inline_math_expressions() {
+        assert_eq!(
+            format_inline_math(r"\epsilon\varepsilon\phi\varphi"),
+            "\u{03f5}\u{03b5}\u{03d5}\u{03c6}"
+        );
+        assert_eq!(format_inline_math("{a+b}^2"), "(a + b)\u{00b2}");
+        assert_eq!(format_inline_math(r"\frac{a}{b}^2"), "(a/b)\u{00b2}");
         assert_eq!(format_inline_math("E = mc^2"), "E = mc\u{00b2}");
         assert_eq!(
             format_inline_math(r"x_i \in \mathbb{R}^d"),
