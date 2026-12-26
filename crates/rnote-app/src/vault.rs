@@ -506,7 +506,7 @@ impl PropOp {
                 }
                 return node.clone().try_set_at(text, path);
             }
-            PropOp::Remove(path) => return changed(rnote_core::remove_prop_at(text, path)?),
+            PropOp::Remove(path) => return rnote_core::remove_prop_at(text, path),
             PropOp::PushItem(path, item) => {
                 return changed(rnote_core::push_list_item(text, path, item.clone()));
             }
