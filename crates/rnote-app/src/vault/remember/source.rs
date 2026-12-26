@@ -187,13 +187,10 @@ fn unlock(
         if !trust.allows(root, &ask.password_key()) {
             return Outcome::Ask(ask, hash(check.as_bytes()));
         }
-        rt.block_on(async {
-            tokio::select! {
-                biased;
-                _ = stop => Err(Reason::NotAllowed),
-                result = run_password(root, trust, &ask) => result,
-            }
-        })
+        let stopped = async {
+            let _ = stop.await;
+        };
+        rt.block_on(run_password(root, trust, &ask, stopped))
     } else {
         #[cfg(not(test))]
         {

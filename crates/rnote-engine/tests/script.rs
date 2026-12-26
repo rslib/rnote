@@ -269,7 +269,7 @@ async fn vault_password_stops_the_group_when_the_app_dies() {
         let ask = password_command(&vault, home, "/bin/sh", &args).unwrap();
         let trust = CommandTrust::default();
         trust.allow(&vault, &ask.password_key()).unwrap();
-        let _ = run_password(&vault, &trust, &ask).await;
+        let _ = run_password(&vault, &trust, &ask, std::future::pending()).await;
         panic!("the command ended before the app");
     }
     let home = tempfile::tempdir().unwrap();

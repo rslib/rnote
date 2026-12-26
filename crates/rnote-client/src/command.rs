@@ -371,11 +371,12 @@ impl Drop for Group {
     }
 }
 
-/// Runs an approved command off the window thread. A cancelled attempt kills the group.
+/// Runs an approved command off the window thread. The end of `stopped` kills the group.
 pub async fn run_password(
     root: &Path,
     trust: &CommandTrust,
     ask: &CommandAsk,
+    stopped: impl Future<Output = ()>,
 ) -> Result<Zeroizing<String>, Reason> {
     check(&ask.program, &ask.args).map_err(|e| e.reason)?;
     let (dirs, program, folder) =
@@ -396,16 +397,31 @@ pub async fn run_password(
     let pid = guard.id().ok_or(Reason::Failed)?;
     let mut group = Group(Some(pid));
     let mut child = command(&program, &ask.args, &folder, &dirs, true)
-        .and_then(|mut cmd| cmd.process_group(pid as i32).spawn())
-        .map_err(|_| Reason::NotFound)?;
-    let done = output(&program, &mut child, || kill_groups(group.0.take()), true);
-    let result = tokio::time::timeout(PASSWORD_TIME, done).await;
+        .and_then(|mut cmd| cmd.process_group(pid as i32).spawn());
+    let result = match &mut child {
+        Err(_) => Err(Reason::NotFound),
+        Ok(child) => {
+            let done = output(&program, child, || kill_groups(group.0.take()), true);
+            tokio::select! {
+                biased;
+                () = stopped => Err(Reason::NotAllowed),
+                done = tokio::time::timeout(PASSWORD_TIME, done) => match done {
+                    Ok(done) => done.map(Zeroizing::new).map_err(|e| e.reason),
+                    Err(_) => Err(Reason::TimedOut),
+                },
+            }
+        }
+    };
     drop(group);
-    let _ = guard.wait().await;
+    // The runtime can end after this, and then nobody else takes their exit status.
+    let _ = tokio::time::timeout(DRAIN, async {
+        let _ = guard.wait().await;
+        if let Ok(child) = &mut child {
+            let _ = child.wait().await;
+        }
+    })
+    .await;
     result
-        .map_err(|_| Reason::TimedOut)?
-        .map(Zeroizing::new)
-        .map_err(|e| e.reason)
 }
 
 /// The one private pipe that carries the user's password to the app.

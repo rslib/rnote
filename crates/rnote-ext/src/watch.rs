@@ -143,6 +143,8 @@ struct Folders {
     global: Option<(PathBuf, FolderId)>,
     targets: BTreeSet<PathBuf>,
     target_dirs: BTreeMap<PathBuf, FolderId>,
+    /// The targets that are folders of an extension.
+    tools: Vec<PathBuf>,
     links: Vec<Link>,
 }
 
@@ -153,14 +155,15 @@ impl Folders {
         let global = global_dir.map(|dir| follow(dir, &mut links));
         let mut files = Vec::new();
         if let Some(dir) = &global {
-            files.push(dir.join(EXT_CONFIG_FILE));
+            files.extend([EXT_CONFIG_FILE, EXTENSIONS_DIR].map(|name| dir.join(name)));
             let entries = fs::read_dir(dir.join(EXTENSIONS_DIR)).into_iter().flatten();
-            let scripts = entries
-                .flatten()
-                .filter(|e| e.file_name().to_str().is_some_and(is_ext_script_name));
-            files.extend(scripts.map(|e| e.path()));
+            files.extend(entries.flatten().map(|e| e.path()));
         }
-        files.retain(|file| file.is_symlink());
+        files.retain(|file| {
+            let name = file.file_name().and_then(|name| name.to_str());
+            let is_loaded = name.is_some_and(is_ext_script_name) || file.is_dir();
+            is_loaded && file.is_symlink()
+        });
         files.sort_unstable();
         let targets: BTreeSet<_> = files.iter().map(|f| follow(f, &mut links)).collect();
         Self {
@@ -170,6 +173,7 @@ impl Folders {
                 .iter()
                 .filter_map(|p| nearest_dir(p.parent()?))
                 .collect(),
+            tools: targets.iter().filter(|p| p.is_dir()).cloned().collect(),
             targets,
             own: global,
             links,
@@ -206,6 +210,7 @@ impl ExtWatcher {
         let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (tx, rx) = mpsc::channel::<()>(1);
         let (links, targets) = (folders.links.clone(), folders.targets.clone());
+        let tools = folders.tools.clone();
         let lost = Arc::new(AtomicBool::new(false));
         let has_lost = lost.clone();
         let filter_rnote = rnote_root.clone();
@@ -226,6 +231,10 @@ impl ExtWatcher {
                 let is_near = links.iter().any(|(link, _)| link.starts_with(p))
                     || targets.iter().any(|target| target.starts_with(p));
                 if targets.contains(p) || (is_near && is_stale()) {
+                    return true;
+                }
+                let is_script = |p: &Path| p.ends_with(MANIFEST_FILE) || is_importable(p);
+                if is_script(p) && tools.iter().any(|tool| p.starts_with(tool)) {
                     return true;
                 }
                 is_relevant_ext_path(p, &filter_rnote, filter_global.as_deref(), &is_stale)
@@ -255,9 +264,19 @@ impl ExtWatcher {
                 let _ = watcher.watch(global, RecursiveMode::NonRecursive);
             }
         }
+        let home = std::env::var_os("HOME").map(|home| real_path(Path::new(&home)));
+        for tool in folders
+            .tools
+            .iter()
+            .filter(|dir| !is_too_wide(dir, home.as_deref()))
+        {
+            if !whole.iter().any(|whole| tool.starts_with(whole)) {
+                let _ = watcher.watch(tool, RecursiveMode::Recursive);
+                whole.push(tool.clone());
+            }
+        }
         let target_dirs = folders.target_dirs.keys().map(PathBuf::as_path);
         let target_dirs = target_dirs.filter(|dir| !is_too_wide(dir, None));
-        let home = std::env::var_os("HOME").map(|home| real_path(Path::new(&home)));
         let parents = folders.links.iter().filter_map(|(link, _)| link.parent());
         let parents = parents.filter(|dir| !is_too_wide(dir, home.as_deref()));
         let dirs: BTreeSet<_> = parents.chain(target_dirs).collect();
@@ -460,6 +479,14 @@ mod tests {
         fires(&|| fs::write(at("files/a.ts"), "4").unwrap(), false).await;
         fires(&|| point(&at("files/b.ts"), &tool), true).await;
         fires(&|| fs::write(at("files/b.ts"), "5").unwrap(), false).await;
+
+        fs::create_dir_all(at("dev/kit/src")).unwrap();
+        symlink(at("dev/kit"), own.join("extensions/kit")).unwrap();
+        fires(&|| fs::write(at("dev/kit/index.ts"), "1").unwrap(), false).await;
+        fires(&|| fs::write(at("dev/kit/src/a.ts"), "1").unwrap(), false).await;
+        fs::rename(own.join("extensions"), at("dev/all")).unwrap();
+        symlink(at("dev/all"), own.join("extensions")).unwrap();
+        fires(&|| fs::write(at("dev/all/more.ts"), "1").unwrap(), false).await;
     }
 
     #[tokio::test]
