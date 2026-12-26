@@ -1095,6 +1095,7 @@ impl Vault {
 
     /// Cycles a task note's `status` in YAML front matter (`todo` -> `in-progress` -> `done` -> `todo`).
     pub fn cycle_task_status(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.error = None;
         let today = crate::tasks_view::today_ymd();
         let path = path.to_string();
         let read = self.call::<Read>(Op::Read { path: path.clone() });
@@ -1154,6 +1155,7 @@ impl Vault {
 
     /// Applies `op` to the front matter tree of `path` and writes the note back.
     pub fn edit_front_matter(&mut self, path: &str, op: PropOp, cx: &mut Context<Self>) {
+        self.error = None;
         let path = path.to_string();
         let read = self.call::<Read>(Op::Read { path: path.clone() });
         cx.spawn(async move |this, cx| {

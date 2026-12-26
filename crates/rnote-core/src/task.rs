@@ -356,7 +356,8 @@ pub(crate) fn split_yaml_comment(val: &str) -> (&str, &str) {
         }
         return (trimmed, "");
     }
-    if let Some(idx) = trimmed.find(" #") {
+    let gap = trimmed.as_bytes().windows(2);
+    if let Some(idx) = gap.into_iter().position(|w| matches!(w, b" #" | b"\t#")) {
         (trimmed[..idx].trim_end(), &trimmed[idx..])
     } else if trimmed.starts_with('#') {
         ("", val)
@@ -449,7 +450,8 @@ pub fn front_matter_status(text: &str) -> Option<TaskStatus> {
 /// Updates `status` in a note's YAML front matter. When moving to `Done` on a task
 /// with a valid `repeat` rule and at least one valid date (`scheduled`, `deadline`,
 /// or `due`), advances those dates and resets `status` to `todo`; otherwise stamps
-/// or removes `closed`. Preserves inline `# comments` and quoted keys.
+/// or removes `closed`. Preserves inline `# comments` and quoted keys, and a `closed`
+/// that holds more than one plain value.
 pub fn set_front_matter_status(
     text: &str,
     new_status: TaskStatus,
@@ -464,14 +466,9 @@ pub fn set_front_matter_status(
             (with_block.as_str(), "")
         }
     };
-    let entries = crate::props::load_editable_map(fm_body).ok_or(refusal)?;
-    for (key, value) in &entries {
-        if (key.eq_ignore_ascii_case("closed") || key.eq_ignore_ascii_case("status"))
-            && !matches!(value, crate::PropNode::Scalar(_))
-        {
-            return Err("Cannot change status. Move lists or maps out of status and closed first.");
-        }
-    }
+    let load = crate::props::load_editable_map;
+    let entries =
+        load(fm_body).ok_or("Cannot change status. Fix the YAML in the front matter first.")?;
     let start = text.find('\n').ok_or(refusal)? + 1;
     let nl = if text[..start].ends_with("\r\n") {
         "\r\n"
@@ -483,7 +480,8 @@ pub fn set_front_matter_status(
         .map(|l| l.trim_end_matches('\r').to_string())
         .collect();
 
-    for key in ["status", "closed"] {
+    let dates = ["scheduled", "deadline", "due"];
+    for key in ["status", "closed", "repeat"].iter().chain(&dates) {
         let parsed = entries
             .iter()
             .filter(|(k, _)| k.eq_ignore_ascii_case(key))
@@ -491,7 +489,24 @@ pub fn set_front_matter_status(
         if parsed != lines.iter().filter(|l| kv_parts(l, key).is_some()).count() {
             return Err(refusal);
         }
+        if parsed > 1 && matches!(*key, "status" | "closed") {
+            return Err("Cannot change status. Keep only one status and one closed property.");
+        }
     }
+    // A value that goes on below its line does not read the same from that line alone.
+    let fits_its_line = |key: &str| {
+        let line = lines.iter().find(|l| kv_parts(l, key).is_some());
+        line.is_none_or(|line| {
+            load(line).is_some_and(|own| {
+                matches!(own.as_slice(), [(_, crate::PropNode::Scalar(_))])
+                    && entries.contains(&own[0])
+            })
+        })
+    };
+    if !fits_its_line("status") {
+        return Err("Cannot change status. Write one plain value after status first.");
+    }
+    let edits_closed = fits_its_line("closed");
 
     let repeat = lines
         .iter()
@@ -502,7 +517,7 @@ pub fn set_front_matter_status(
     if let Some(rep) = repeat
         && new_status == TaskStatus::Done
     {
-        for key in ["scheduled", "deadline", "due"] {
+        for key in dates {
             for line in &mut lines {
                 if let Some((_, val, _)) = kv_parts(line, key)
                     && let Some(date) = normalize_ymd(val.trim_matches(['"', '\'']))
@@ -532,7 +547,9 @@ pub fn set_front_matter_status(
         lines.insert(0, format!("status: {}", effective_status.as_str()));
     }
 
-    if effective_status.is_closed() {
+    if !edits_closed {
+        // Its text is the user's own.
+    } else if effective_status.is_closed() {
         let mut replaced_closed = false;
         for line in &mut lines {
             if let Some((raw_k, _, comment)) = kv_parts(line, "closed") {
@@ -554,7 +571,26 @@ pub fn set_front_matter_status(
         out.push_str(nl);
     }
     out.push_str(&text[start + fm_body.len()..]);
-    if front_matter_status(&out) != Some(effective_status) {
+    let kept = |map: Vec<(String, crate::PropNode)>| {
+        let is_edited = |key: &str| {
+            key.eq_ignore_ascii_case("status")
+                || edits_closed && key.eq_ignore_ascii_case("closed")
+                || advanced_any && dates.iter().any(|date| key.eq_ignore_ascii_case(date))
+        };
+        map.into_iter()
+            .filter(|(key, _)| !is_edited(key))
+            .collect::<Vec<_>>()
+    };
+    let after = crate::parse::extract_front_matter(&out).and_then(|(body, _)| load(body));
+    let after = after.ok_or(refusal)?;
+    let stamp = load(&format!("closed: {today}")).unwrap_or_default();
+    let is_stamped = after.iter().any(|(key, value)| {
+        key.eq_ignore_ascii_case("closed") && stamp.first().is_some_and(|(_, v)| v == value)
+    });
+    if front_matter_status(&out) != Some(effective_status)
+        || edits_closed && is_stamped != effective_status.is_closed()
+        || kept(after) != kept(entries)
+    {
         return Err(refusal);
     }
     Ok(out)
@@ -826,23 +862,27 @@ mod tests {
     }
 
     #[test]
-    fn status_refuses_to_overwrite_structured_closed_values() {
+    fn a_status_edit_keeps_a_closed_that_is_not_one_plain_value() {
         let tree = crate::props::parse_front_matter_tree;
         for closed in [
             "closed: {by: Alice, ticket: 42}",
             "'Closed': [café, x] # keep",
             "\"CLOSED\":\r\n  by: Alice",
             "closed:\r\n- ticket",
+            "closed: |\r\n  2026-12-10\r\n  merged",
+            "closed: >\r\n  merged",
+            "closed: merged\r\n  by Alice",
+            "closed: 'merged\r\n  by Alice'",
+            "closed:\r\n  2026-12-10",
         ] {
             let note = format!(
-                "\u{feff}---\r\nstatus: todo\r\nempty:\r\nproject: {{name: café}}\r\n{closed}\r\n---\r\nBody"
+                "\u{feff}---\r\nstatus: todo\r\nempty:\r\ntitle: Plan\r\n{closed}\r\n---\r\nBody"
             );
-            let before = tree(&note);
-            assert_eq!(before.len(), 4);
+            assert_eq!(tree(&note).len(), 4);
             for status in [TaskStatus::InProgress, TaskStatus::Done] {
-                let err = set_front_matter_status(&note, status, "2026-12-20").unwrap_err();
-                assert!(err.contains("closed"), "{err}");
-                assert_eq!(tree(&note), before);
+                let next = set_front_matter_status(&note, status, "2026-12-20").unwrap();
+                let status = format!("status: {}", status.as_str());
+                assert_eq!(next, note.replace("status: todo", &status));
             }
         }
         let note =
@@ -852,6 +892,40 @@ mod tests {
         assert_eq!(tree(&next)[2..], tree(note)[2..]);
         let open = set_front_matter_status(&next, TaskStatus::Todo, "2026-12-20").unwrap();
         assert_eq!(tree(&open)[1..], tree(note)[2..]);
+    }
+
+    #[test]
+    fn a_status_edit_that_could_change_another_property_is_refused() {
+        for (yaml, why) in [
+            ("status: todo\nStatus: waiting", "only one"),
+            ("status: todo\nclosed: 2026-12-10\nClosed: true", "only one"),
+            ("status: |\n  todo", "one plain value"),
+            ("status: [todo]", "one plain value"),
+            ("status:\n  todo", "one plain value"),
+            ("{status: todo, project: X}", "one property per line"),
+            (
+                "status: todo\nrepeat: +1d\ndue: 2026-12-20\nnote: \"plan:\ndue: 2026-12-20\nend\"",
+                "Cannot change status",
+            ),
+            (
+                "status: todo\ndue: 2026-12-20\nnote: \"plan:\nrepeat: +1d\nend\"",
+                "Cannot change status",
+            ),
+            ("status: todo\ntitle: Fix: the parser", "Fix the YAML"),
+        ] {
+            let note = format!("---\n{yaml}\n---\nBody");
+            let err = set_front_matter_status(&note, TaskStatus::Done, "2026-12-20").unwrap_err();
+            assert!(err.contains(why), "{yaml}: {err}");
+        }
+        let note = "---\nstatus: todo\n...\n---\nBody";
+        assert!(set_front_matter_status(note, TaskStatus::Done, "2026-12-20").is_err());
+    }
+
+    #[test]
+    fn a_comment_after_a_tab_stays() {
+        let note = "---\nstatus: todo\t# keep\nrepeat: +1d\t# daily\ndue: 2026-12-20\n---\nBody";
+        let next = set_front_matter_status(note, TaskStatus::Done, "2026-12-20").unwrap();
+        assert_eq!(next, note.replace("12-20", "12-21"));
     }
 
     #[test]

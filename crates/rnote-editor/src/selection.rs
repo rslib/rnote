@@ -77,7 +77,13 @@ impl Selections {
     pub(crate) fn snap(&mut self, buf: &crate::Buffer) {
         let mut changed = false;
         for s in &mut self.list {
-            let ends = (buf.caret(s.anchor), buf.caret(s.head));
+            let head = buf.caret(s.head);
+            let anchor = if s.is_empty() {
+                head
+            } else {
+                buf.caret(s.anchor)
+            };
+            let ends = (anchor, head);
             changed |= ends != (s.anchor, s.head);
             (s.anchor, s.head) = ends;
         }

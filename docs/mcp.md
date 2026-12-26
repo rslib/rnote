@@ -58,8 +58,9 @@ Each takes an optional `reason` for the history.
 | `note_set_property` | Sets one top-level front matter key to a string, number, bool, list or map, or removes it when `value` is left out or null. Setting `status` to a task status follows the rules of `task_set_status`. |
 
 Status edits match `status` and `closed` without regard to case and keep the spelling of each key.
-Write one property per line and use a single value for each of these two keys.
-If the whole block is a map in braces or either key holds a list or map, the tool returns an error and leaves the file unchanged.
+Write one property per line and use one plain value for `status`.
+A `closed` that holds a list, a map or longer text stays as it is.
+When rnote cannot change the block safely, such as a map in braces, the tool returns an error and leaves the file unchanged.
 The tool also refuses to remove the last property if that would turn note text into front matter.
 
 ## Review tools
