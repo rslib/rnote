@@ -5945,6 +5945,33 @@ fn tab_goes_to_each_row_when_edits_move_rows_to_another_page(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn tab_goes_on_from_the_old_place_of_a_row_that_its_edit_moved(cx: &mut TestAppContext) {
+    let src = "x\n```query\ncolumns: title, status, effort\nsort: status\nlimit: 5\n```\ny";
+    for forward in [true, false] {
+        let (view, cx) = open_in_root(cx, src);
+        let mut notes = many_notes(10);
+        provide_notes(&view, notes.clone(), 1, cx);
+        let (cell, key, edited, moved, next) = if forward {
+            ("block-cell-4-1", "tab", 4, "done", "N005.md")
+        } else {
+            click_on("block-next", Modifiers::default(), cx);
+            ("block-cell-0-2", "shift-tab", 5, "done", "N004.md")
+        };
+        click_on(cell, Modifiers::default(), cx);
+        let open = |cx: &mut VisualTestContext| {
+            draw(cx);
+            view.read_with(cx, |v, _| v.tables.open_cell(1).map(|c| c.0))
+        };
+        cx.simulate_keystrokes(key);
+        notes[edited].props[0].1 = moved.into();
+        provide_notes(&view, notes, 2, cx);
+        assert_eq!(open(cx), Some(format!("N{edited:03}.md")), "the row stays");
+        cx.simulate_keystrokes(key);
+        assert_eq!(open(cx).as_deref(), Some(next));
+    }
+}
+
+#[gpui_kit::test]
 fn an_open_cell_stays_when_a_line_comes_in_above_its_table(cx: &mut TestAppContext) {
     let src = "x\n```query\ncolumns: title, status\n```\ny";
     for new in [false, true] {

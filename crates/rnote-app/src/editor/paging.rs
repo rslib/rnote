@@ -33,6 +33,8 @@ pub struct Held {
     pub id: u64,
     pub page: Page,
     pub paths: Vec<String>,
+    /// What the table sorts by, of each row when the first cell opened.
+    pub sort: Vec<String>,
 }
 
 impl Held {

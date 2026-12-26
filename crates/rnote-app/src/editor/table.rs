@@ -26,7 +26,7 @@ pub(super) struct Tables {
     /// The source of a table and the path of its new note, until it shows that note.
     made: Option<(String, String)>,
     open: Option<OpenCell>,
-    /// How many cells opened.
+    /// How many times rows were held.
     opened: u64,
     naming: Option<Naming>,
 }
@@ -145,6 +145,8 @@ struct Table {
     /// The rows of `page`.
     rows: Rc<[QueryRow]>,
     page: Page,
+    /// The rows of the open cell.
+    held: Option<Rc<Held>>,
     sort: (String, bool),
     /// What the "New note" line of each lane makes and where it is, in px from the top of
     /// the block. A table is one lane.
@@ -234,6 +236,9 @@ impl EditorView {
         let close = self.block_close(&fence, lang.as_deref())?;
         let (block, _) = self.custom_block(&fence, lang.as_deref())?;
         let source = self.editor.buffer().line_to_byte(fence.start + 1)..close;
+        let open = self.tables.open.as_ref();
+        let open = open.filter(|cell| cell.fence.line == fence_start);
+        let held = open.map(|cell| cell.held.clone());
         match block {
             RenderedBlock::Table {
                 columns,
@@ -249,6 +254,7 @@ impl EditorView {
                     columns,
                     rows,
                     page,
+                    held,
                     sort,
                     new_rows: vec![new_row.map(|row| (row, span))],
                 })
@@ -258,6 +264,7 @@ impl EditorView {
                 columns: Vec::new(),
                 rows: Rc::default(),
                 page: *board.page(),
+                held: None,
                 sort: Default::default(),
                 new_rows: board.new_rows(),
             }),
@@ -350,15 +357,11 @@ impl EditorView {
         let input = cx.new(|cx| InputState::new(window, cx).default_value(was.clone()));
         let blur = self.take_keyboard(&input, window, cx);
         self.show_span(fence_start, custom_blocks::row_span(&table.columns, row));
-        self.tables.opened += 1;
+        let held = table.held.clone().unwrap_or_else(|| self.hold(table));
         self.tables.open = Some(OpenCell {
             fence: self.fence(fence_start),
             source: self.table_source(table),
-            held: Rc::new(Held {
-                id: self.tables.opened,
-                page: table.page,
-                paths: table.rows.iter().map(|row| row.path.clone()).collect(),
-            }),
+            held,
             path: path.to_string(),
             column,
             name: name.clone(),
@@ -366,6 +369,22 @@ impl EditorView {
             input,
             _blur: blur,
         });
+    }
+
+    fn hold(&mut self, table: &Table) -> Rc<Held> {
+        self.tables.opened += 1;
+        let mut held = Held {
+            id: self.tables.opened,
+            page: table.page,
+            paths: table.rows.iter().map(|row| row.path.clone()).collect(),
+            sort: Vec::new(),
+        };
+        if let Some(query) = &self.query {
+            let data = query();
+            let rows = held.rows(&data.notes);
+            held.sort = rows.iter().map(|n| n.cell(&table.sort.0)).collect();
+        }
+        Rc::new(held)
     }
 
     fn fence(&self, line: usize) -> Fence {
@@ -506,9 +525,17 @@ impl EditorView {
         let found = query_matches(&spec, &data.notes);
         let shown = table.rows.iter().enumerate();
         let shown: HashMap<&str, usize> = shown.map(|(i, r)| (r.path.as_str(), i)).collect();
+        let held = table.held.iter();
+        let held = held.flat_map(|held| held.paths.iter().zip(&held.sort));
+        let old: HashMap<&str, &String> = held.map(|(path, was)| (path.as_str(), was)).collect();
         let mut at = vec![None; table.rows.len()];
         for (i, note) in found.iter().enumerate() {
-            if let Some(&row) = shown.get(note.path.as_str()) {
+            let Some(&row) = shown.get(note.path.as_str()) else {
+                continue;
+            };
+            // An edit of what the table sorts by sent this row away from its place.
+            let was = old.get(note.path.as_str());
+            if was.is_none_or(|was| **was == note.cell(&table.sort.0)) {
                 at[row] = Some(i);
             }
         }

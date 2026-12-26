@@ -52,6 +52,8 @@ pub(super) struct QueryState {
     pending: Option<(Scanned, FileRows)>,
     /// True while a scan reads many files for the first time.
     reading: bool,
+    /// How many files the last scan went through.
+    listed: usize,
     /// The notes of the open editors, with the editor and `edit_gen` each was read at. A
     /// note that was replaced has the same key in a new editor.
     live: HashMap<EdKey, (EntityId, u64, Arc<QueryNote>)>,
@@ -253,8 +255,8 @@ impl Workspace {
             self.query.new_rev();
         }
         // The first scan can find an empty list, because the tree of the vault comes later.
-        let known = self.query.base.notes.len() + self.query.files.len();
-        let reading = files.len() > known + SLOW_SCAN;
+        let listed = files.len();
+        let reading = listed > self.query.listed + SLOW_SCAN;
         if self.query.reading != reading {
             self.query.reading = reading;
             self.query.new_rev();
@@ -269,6 +271,7 @@ impl Workspace {
             let (notes, files) = read.await;
             this.update(cx, |this, cx| {
                 this.query.scan = None;
+                this.query.listed = listed;
                 this.query.found.retain(|file, _| !found.contains(file));
                 this.set_query_base(notes, files);
                 this.overlay_open_editors(cx);
