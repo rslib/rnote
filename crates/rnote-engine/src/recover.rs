@@ -35,7 +35,7 @@ enum At {
     Unknown,
 }
 
-enum Outcome {
+pub(crate) enum Outcome {
     Done,
     Drop,
     Keep,
@@ -54,87 +54,104 @@ impl Vault {
         }
     }
 
-    /// True when the staged file came from outside and the change must be dropped.
-    pub(crate) fn settle_stage(&self, r: &Record) -> Result<bool> {
-        let Some(tmp) = r.tmp.as_deref() else {
-            return Ok(false);
-        };
-        let held = self.at(tmp);
-        if held == At::Gone {
-            return Ok(false);
-        }
-        self.full(&r.path)?;
-        let staged = self.full_any(tmp)?;
+    // A seal must commit its purge before it can retire the displaced clear text.
+    pub(crate) fn settle(&self, r: &mut Record, sealing: bool) -> Result<Outcome> {
+        let relocated = self.relocate_stage(r);
         let at = self.at(&r.path);
-        let parent = r.parent.map(At::Text);
         let new = r.new.map(At::Text);
-        // Only the fallback takes the original away while the new file is still waiting.
-        let waiting = r.kind == Kind::Write
-            && at == At::Gone
-            && staged
-                .with_file_name(format!("{}{}", vault::TMP_PREFIX, r.id))
-                .try_exists()?;
-        match r.kind {
-            Kind::Write if Some(held) == new || Some(held) == parent => {
-                if waiting {
-                    self.restore_staged(&staged, &r.path)?;
-                } else if Some(at) == new
-                    || Some(at) == parent
-                    || matches!(held, At::Text(h) if self.store.get(&h).is_ok())
-                {
-                    self.make_durable(r)?;
-                    fsutil::remove_synced(&staged)?;
-                } else {
-                    // This can be the only complete copy of a hard-linked note.
-                    self.place_staged(&staged, &r.path, 1)?;
-                }
-            }
-            Kind::Delete if Some(held) == parent && at == At::Gone => {
-                fsutil::remove_synced(&staged)?;
-            }
-            Kind::Move
-                if at == At::Gone
-                    && Some(held) == parent
-                    && r.path2
-                        .as_deref()
-                        .is_some_and(|to| Some(self.at(to)) == new) =>
-            {
-                self.make_durable(r)?;
-                fsutil::remove_synced(&staged)?;
-            }
-            Kind::Move
-                if Some(held) == parent
-                    && at == At::Gone
-                    && r.path2.as_deref().is_some_and(|to| self.at(to) == At::Gone) => {}
-            _ => {
-                if r.kind == Kind::Write && at == At::Gone && !waiting {
-                    self.place_staged(&staged, &r.path, 1)?;
-                } else if let (Kind::Write, Some(h)) = (r.kind, r.new) {
-                    self.undo_exchange(&r.path, tmp, h)?;
-                } else {
-                    self.restore_staged(&staged, &r.path)?;
-                }
-                self.observe_locked(&r.path)?;
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    fn settle(&self, r: &Record) -> Result<Outcome> {
-        if r.kind == Kind::Move
-            && let Some((rel, tmp)) = self.relocated_stage(r)
+        let parent = r.parent.map(At::Text);
+        let dst = r.path2.as_deref().map_or(At::Gone, |p| self.at(p));
+        let held = r.tmp.as_deref().map_or(At::Gone, |p| self.at(p));
+        if let Some(tmp) = &r.tmp
+            && held != At::Gone
         {
-            let to = self.restore_staged(&self.full_any(&tmp)?, &rel)?;
-            self.observe_locked(&to)?;
-            return Ok(Outcome::Abort);
+            self.full(&r.path)?;
+            let staged = self.full_any(tmp)?;
+            let stored = || matches!(held, At::Text(h) if self.store.get(&h).is_ok());
+            let waiting = if r.kind == Kind::Write && at == At::Gone {
+                let tmp = staged.with_file_name(format!("{}{}", vault::TMP_PREFIX, r.id));
+                let ready = tmp.with_added_extension("ready");
+                if ready.try_exists()? {
+                    let to = self.place_staged(&ready, &r.path, 1, None)?;
+                    if sealing && Some(self.at(&to)) == new {
+                        r.path = to;
+                    }
+                }
+                tmp.try_exists()?
+            } else {
+                false
+            };
+            let retire = || -> Result<()> {
+                self.make_durable(r)?;
+                Ok(fsutil::remove_synced(&staged)?)
+            };
+            match r.kind {
+                Kind::Write if waiting && Some(held) == parent => {
+                    self.restore_staged(&staged, &r.path)?;
+                    return Ok(Outcome::Drop);
+                }
+                Kind::Write
+                    if sealing
+                        && (Some(held) == parent || (Some(held) == new && Some(at) != parent)) =>
+                {
+                    return Ok(Outcome::Done);
+                }
+                Kind::Write if Some(held) == parent || Some(held) == new => {
+                    if Some(at) == new
+                        || Some(at) == parent
+                        || ((Some(held) == parent || at == At::Gone) && stored())
+                    {
+                        retire()?;
+                    } else {
+                        self.place_staged(&staged, &r.path, 1, None)?;
+                    }
+                }
+                Kind::Delete if Some(held) == parent && (at == At::Gone || stored()) => {
+                    fsutil::remove_synced(&staged)?;
+                    return Ok(Outcome::Done);
+                }
+                Kind::Move if held == dst && matches!(held, At::Text(_)) => {
+                    retire()?;
+                    return Ok(Outcome::Done);
+                }
+                Kind::Move if Some(held) == parent => {
+                    if !relocated
+                        && !tmp.ends_with(".ready")
+                        && at == At::Gone
+                        && dst == At::Gone
+                        && let Some(to) = &r.path2
+                        && let Ok(dest) = self.full(to)
+                    {
+                        match fsutil::rename_synced(&staged, &dest, true) {
+                            Ok(()) => return Ok(Outcome::Done),
+                            Err(e) if !staged.try_exists()? => return Err(e.into()),
+                            Err(_)
+                                if std::fs::symlink_metadata(&staged)
+                                    .is_ok_and(|m| fsutil::same_file(&m, &dest)) =>
+                            {
+                                retire()?;
+                                return Ok(Outcome::Done);
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    let to = self.restore_staged(&staged, &r.path)?;
+                    self.observe_locked(&to)?;
+                    return Ok(Outcome::Abort);
+                }
+                _ => {
+                    if r.kind == Kind::Write && at == At::Gone && !waiting {
+                        self.place_staged(&staged, &r.path, 1, None)?;
+                    } else if let (Kind::Write, Some(h)) = (r.kind, r.new) {
+                        self.undo_exchange(&r.path, tmp, h)?;
+                    } else {
+                        self.restore_staged(&staged, &r.path)?;
+                    }
+                    self.observe_locked(&r.path)?;
+                    return Ok(Outcome::Drop);
+                }
+            }
         }
-        if self.settle_stage(r)? {
-            return Ok(Outcome::Drop);
-        }
-        let at = self.at(&r.path);
-        let new = r.new.map(At::Text);
-        let parent = r.parent.map(At::Text);
         Ok(match r.kind {
             Kind::Write if Some(at) == new => Outcome::Done,
             Kind::Write if Some(at) == parent => Outcome::Drop,
@@ -142,32 +159,9 @@ impl Vault {
             Kind::Create if Some(at) == new => Outcome::Done,
             Kind::Delete if at == At::Gone => Outcome::Done,
             Kind::Delete if Some(at) == parent => Outcome::Drop,
-            Kind::Move => {
-                let to = r.path2.as_deref().unwrap_or_default();
-                let dst = self.at(to);
-                let tmp = r.tmp.as_deref().map_or(At::Gone, |t| self.at(t));
-                if at == At::Gone && Some(dst) == new {
-                    Outcome::Done
-                } else if at == At::Gone && Some(tmp) == new && dst == At::Gone {
-                    let t = r.tmp.as_deref().unwrap_or_default();
-                    let staged = self.full_any(t)?;
-                    let moved = self
-                        .full(to)
-                        .and_then(|dst| Ok(fsutil::rename_synced(&staged, &dst, true)?));
-                    if let Err(e) = moved {
-                        if !staged.try_exists()? {
-                            return Err(e);
-                        }
-                        self.restore_staged(&staged, &r.path)?;
-                        return Ok(Outcome::Abort);
-                    }
-                    Outcome::Done
-                } else if Some(at) == new && dst == At::Gone && tmp == At::Gone {
-                    Outcome::Drop
-                } else {
-                    Outcome::Abort
-                }
-            }
+            Kind::Move if at == At::Gone && Some(dst) == new => Outcome::Done,
+            Kind::Move if Some(at) == new && dst == At::Gone => Outcome::Drop,
+            Kind::Move => Outcome::Abort,
             _ => Outcome::Keep,
         })
     }
@@ -191,16 +185,26 @@ impl Vault {
 
     /// Runs once at start, before the file watch is handled and before the start passes.
     pub fn recover(&self) -> Result<Recovered> {
+        self.retry_purge(true);
         let _w = self.lock();
         let mut rep = Recovered::default();
         let mut claimed = BTreeSet::new();
-        for r in self.history.pending()? {
+        for mut r in self.history.pending()? {
             claimed.insert(format!("{}{}", vault::MOVE_PREFIX, r.id));
             if let Some(tmp) = &r.tmp {
-                claimed.insert(tmp.rsplit('/').next().unwrap_or(tmp).to_owned());
+                let name = tmp.rsplit('/').next().unwrap_or(tmp);
+                claimed.insert(name.to_owned());
+                if r.kind == Kind::Move {
+                    claimed.insert(format!("{name}.ready"));
+                }
+            }
+            if self.awaiting_purge(&r) {
+                claimed.insert(format!("{}{}", vault::TMP_PREFIX, r.id));
+                claimed.insert(format!("{}{}.ready", vault::TMP_PREFIX, r.id));
+                continue;
             }
             let outcome = self
-                .settle(&r)
+                .settle(&mut r, false)
                 .and_then(|outcome| {
                     if matches!(outcome, Outcome::Done) {
                         self.make_durable(&r)?;
@@ -246,18 +250,24 @@ impl Vault {
         rep.rename_missing = replay.missing;
         let sealing = self.purge_pending();
         for t in vault::named_files(&self.root, |n| {
-            n.starts_with(vault::TMP_PREFIX)
-                || (!sealing && n.starts_with(vault::MOVE_PREFIX) && !claimed.contains(n))
+            !claimed.contains(n)
+                && (n.starts_with(vault::TMP_PREFIX)
+                    || (!sealing && n.starts_with(vault::MOVE_PREFIX)))
         }) {
             let name = t.file_name().unwrap_or_default().to_string_lossy();
             if name.starts_with(vault::TMP_PREFIX) {
-                fsutil::remove_synced(&t)?;
-                rep.temp_removed += 1;
+                match fsutil::remove_synced(&t) {
+                    Ok(()) => rep.temp_removed += 1,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => eprintln!("rnote-engine: cannot clean {}: {e}", t.display()),
+                }
             } else if let Ok(rel) = t.strip_prefix(&self.root) {
-                let dest = if name.ends_with(".enc") {
-                    "Recovered.md.enc"
-                } else {
-                    "Recovered.md"
+                let dest = match name.trim_end_matches(".ready").rsplit('.').next() {
+                    Some("enc") => "Recovered.md.enc",
+                    Some("pdf") => "Recovered.pdf",
+                    Some("canvas") => "Recovered.canvas",
+                    Some("rboard") => "Recovered.rboard",
+                    _ => "Recovered.md",
                 };
                 if let Some(path) = rel.with_file_name(dest).to_str()
                     && let Err(e) = self

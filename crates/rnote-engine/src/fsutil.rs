@@ -4,6 +4,7 @@ use std::io::{self, Write};
 #[cfg(target_os = "macos")]
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 pub use rnote_client::safe_fs::open_in_vault;
@@ -27,8 +28,28 @@ pub fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .write(true)
         .create_new(true)
         .open(path)?;
-    f.write_all(bytes)?;
-    f.sync_all()
+    let result = (|| {
+        #[cfg(test)]
+        if bytes.starts_with(b"-----BEGIN AGE") && crate::write_tests::SHORT_WRITE.replace(false) {
+            f.write_all(&bytes[..bytes.len() / 2])?;
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
+        f.write_all(bytes)?;
+        #[cfg(test)]
+        crate::write_tests::step()?;
+        f.sync_all()
+    })();
+    if result.is_err()
+        && let Ok(m) = f.metadata()
+        && same_file(&m, path)
+    {
+        let _ = fs::remove_file(path);
+    }
+    result
+}
+
+pub fn same_file(m: &fs::Metadata, path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|other| (other.dev(), other.ino()) == (m.dev(), m.ino()))
 }
 
 /// Gives `to` the mode and extended attributes of `from`.
@@ -65,23 +86,36 @@ pub fn try_link(from: &Path, to: &Path) -> io::Result<bool> {
     }
 }
 
-/// Without exclusive rename or links, a concurrent create can win the last check.
-pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+pub fn exclusive(from: &Path, to: &Path) -> io::Result<bool> {
     #[cfg(target_os = "macos")]
     let flags = libc::RENAME_EXCL;
     #[cfg(target_os = "linux")]
     let flags = libc::RENAME_NOREPLACE;
-    match rename_with_flags(from, to, flags) {
-        Err(e) if unsupported(&e) => {}
-        result => return result,
+    rename_with_flags(from, to, flags)
+}
+
+/// Without exclusive rename or links, a concurrent create can win the last check.
+pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    if exclusive(from, to)? {
+        return Ok(());
     }
+    fallback(from, to)
+}
+
+pub fn fallback(from: &Path, to: &Path) -> io::Result<()> {
     let private = to.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
         n.starts_with(crate::vault::MOVE_PREFIX) || n.starts_with(crate::vault::TMP_PREFIX)
     });
     if !private && try_link(from, to)? {
         #[cfg(test)]
-        crate::write_tests::step();
+        if let Some(action) = crate::write_tests::AFTER_LINK.take() {
+            action();
+        }
+        #[cfg(test)]
+        crate::write_tests::step()?;
         sync_dir(parent(to))?;
+        #[cfg(test)]
+        crate::write_tests::step()?;
         return fs::remove_file(from);
     }
     match fs::symlink_metadata(to) {
@@ -97,17 +131,13 @@ pub fn exchange(from: &Path, to: &Path) -> io::Result<bool> {
     let flags = libc::RENAME_SWAP;
     #[cfg(target_os = "linux")]
     let flags = libc::RENAME_EXCHANGE;
-    match rename_with_flags(from, to, flags) {
-        Ok(()) => Ok(true),
-        Err(e) if unsupported(&e) => Ok(false),
-        Err(e) => Err(e),
-    }
+    rename_with_flags(from, to, flags)
 }
 
-fn rename_with_flags(from: &Path, to: &Path, flags: libc::c_uint) -> io::Result<()> {
+fn rename_with_flags(from: &Path, to: &Path, flags: libc::c_uint) -> io::Result<bool> {
     #[cfg(test)]
     if crate::write_tests::NO_EXCHANGE.get() {
-        return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+        return Ok(false);
     }
     let f = CString::new(from.as_os_str().as_bytes())?;
     let t = CString::new(to.as_os_str().as_bytes())?;
@@ -124,17 +154,17 @@ fn rename_with_flags(from: &Path, to: &Path, flags: libc::c_uint) -> io::Result<
         )
     };
     if rc == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+        return Ok(true);
     }
+    let e = io::Error::last_os_error();
+    if unsupported(&e) { Ok(false) } else { Err(e) }
 }
 
 /// Removes a file and makes the change durable.
 pub fn remove_synced(path: &Path) -> io::Result<()> {
     fs::remove_file(path)?;
     #[cfg(test)]
-    crate::write_tests::step();
+    crate::write_tests::step()?;
     sync_dir(parent(path))
 }
 
@@ -146,7 +176,7 @@ pub fn rename_synced(from: &Path, to: &Path, noreplace: bool) -> io::Result<()> 
         fs::rename(from, to)?;
     }
     #[cfg(test)]
-    crate::write_tests::step();
+    crate::write_tests::step()?;
     sync_dir(parent(to))?;
     if parent(from) != parent(to) {
         sync_dir(parent(from))?;

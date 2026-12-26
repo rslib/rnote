@@ -467,6 +467,23 @@ impl History {
         })
     }
 
+    pub fn keep_sealed(&self, path: &str, sealed: Hash) -> Result<()> {
+        self.insert(
+            &NewRecord {
+                group: None,
+                kind: Kind::Write,
+                path,
+                path2: None,
+                parent: None,
+                new: Some(sealed),
+                writer: &Writer::App,
+                reason: None,
+            },
+            State::Kept,
+        )?;
+        self.publish()
+    }
+
     /// Removes a record of a change that never landed.
     pub fn drop_record(&self, id: i64) -> Result<()> {
         self.with(|c| {

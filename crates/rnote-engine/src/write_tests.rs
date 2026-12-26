@@ -26,15 +26,22 @@ thread_local! {
     pub(crate) static CHECK_NAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static STAGE_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static STOP_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ERROR_AT_STEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static SHORT_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static AFTER_LINK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
 }
 
-pub(crate) fn step() {
+pub(crate) fn step() -> std::io::Result<()> {
     if STOP_AT.get() > 0 {
         STOP_AT.set(STOP_AT.get() - 1);
         if STOP_AT.get() == 0 {
+            if ERROR_AT_STEP.get() {
+                return Err(std::io::Error::from_raw_os_error(libc::EIO));
+            }
             panic!("simulated step");
         }
     }
+    Ok(())
 }
 
 fn sync_note(path: &Path) {
@@ -368,102 +375,517 @@ fn recovery_checks_the_displaced_text_before_finishing_a_change() {
 }
 
 #[test]
-fn every_change_recovers_at_each_step_with_or_without_an_outside_edit() {
-    let note = format!("before\n```secret\n{ARMOR}```\nafter");
-    for (fallback, no_links) in [(false, false), (true, true), (true, false)] {
+fn an_interrupted_part_keeps_a_readable_sealed_version() {
+    for fallback in [true, false] {
+        let t = T::new(&[("a.md", "private")]);
+        let note = format!("```secret\n{ARMOR}```");
         NO_EXCHANGE.set(fallback);
-        NO_LINKS.set(no_links);
-        for op in ["write", "delete", "move", "seal", "linked", "part"] {
-            for edit in [false, true] {
-                for stop in 1.. {
-                    let t = T::new(&[("a.md", "original")]);
-                    let base = t.h("a.md");
-                    let app = Who::app();
-                    if op == "linked" {
-                        fs::hard_link(t.path("a.md"), t._dir.path().join("link")).unwrap();
-                    }
-                    let case = format!(
-                        "{op}, step {stop}, edit {edit}, fallback {fallback}, no links {no_links}"
-                    );
-                    STOP_AT.set(stop);
-                    let result =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match op {
-                            "write" | "linked" => t.v.write("a.md", base, b"saved", &app).map(drop),
-                            "delete" => t.v.delete("a.md", Some(base), &app).map(drop),
-                            "move" => t.v.rename("a.md", "b.md", &app).map(drop),
-                            "seal" => t.v.seal_note("a.md", base, ARMOR, &app).map(drop),
-                            "part" => t.v.seal_part("a.md", base, &note, &app).map(drop),
-                            _ => unreachable!(),
-                        }));
-                    STOP_AT.set(0);
-                    match result {
-                        Ok(done) => {
-                            done.unwrap();
-                            assert!(stop > 4, "{case}");
-                            break;
-                        }
-                        Err(panic) if panic.downcast_ref::<&str>() == Some(&"simulated step") => {}
-                        Err(panic) => std::panic::resume_unwind(panic),
-                    }
-                    let target = if t.path("a.md.enc").exists() {
-                        "a.md.enc"
-                    } else if t.path("b.md").exists() {
-                        "b.md"
-                    } else {
-                        "a.md"
-                    };
-                    let sealed = op == "part" && t.path("a.md").exists() && t.text("a.md") == note;
-                    if edit {
-                        sync_note(&t.path(target));
-                    }
-                    let t = t.reopen();
-                    t.v.recover().unwrap();
-                    let names = crate::vault::walk(&t.v.root);
-                    assert_eq!(
-                        names.len(),
-                        fs::read_dir(&t.v.root).unwrap().count(),
-                        "{case}"
-                    );
-                    if edit {
-                        assert_eq!(t.text(target), "synced", "{case}");
-                    } else if op != "delete" {
-                        assert_eq!(names.len(), 1, "{case}");
-                        let text = t.text(&names[0].path);
-                        assert!(
-                            text == "original"
-                                || match op {
-                                    "seal" => text == ARMOR,
-                                    "part" => text == note,
-                                    "write" | "linked" =>
-                                        text == "saved"
-                                            || (text.is_empty()
-                                                && t.v.store.get(&hash(b"saved")).unwrap()
-                                                    == b"saved"),
-                                    _ => false,
-                                },
-                            "{case}"
-                        );
-                    } else {
-                        assert!(names.is_empty() || t.text("a.md") == "original", "{case}");
-                    }
-                    if sealed {
-                        assert!(!t.v.store.has(&base), "{case}");
-                        assert_eq!(names.len(), 1, "{case}");
-                    }
-                    assert!(!t.v.purge_pending(), "{case}");
-                    assert!(!t._dir.path().join("data/sealing.json").exists(), "{case}");
-                    assert!(!t._dir.path().join("data/purging.json").exists(), "{case}");
-                    assert!(t.v.history.pending().unwrap().is_empty(), "{case}");
-                    assert!(t.v.history.journal_running().unwrap().is_empty(), "{case}");
-                    assert_eq!(
-                        t.reopen().v.recover().unwrap(),
-                        crate::recover::Recovered::default(),
-                        "{case}"
-                    );
-                }
+        AFTER_STAGE.set(Some(|_| panic!("simulated crash")));
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            t.v.seal_part("a.md", t.h("a.md"), &note, &Who::app())
+        }));
+        assert!(crash.is_err());
+        t.put("a.md", "outside");
+        let t = t.reopen();
+        t.v.recover().unwrap();
+        assert_eq!(t.text("a.md"), "outside");
+        assert!(
+            t.v.history(Some("a.md"), 10, &Who::app())
+                .unwrap()
+                .iter()
+                .any(|r| r.state == State::Kept
+                    && r.parent.is_none()
+                    && r.new == Some(hash(note.as_bytes())))
+        );
+        assert_eq!(
+            t.v.snapshot(&hash(note.as_bytes()).to_string(), &Who::app())
+                .unwrap(),
+            Some(note)
+        );
+        assert!(!t.v.store.has(&hash(b"private")));
+    }
+}
+
+#[test]
+fn an_interrupted_large_part_has_a_readable_copy_after_an_outside_delete() {
+    let old = "v".repeat(crate::vault::LARGE_FILE as usize + 1);
+    let t = T::new(&[("a.md", &old)]);
+    let note = format!("{}\n```secret\n{ARMOR}```", "x".repeat(1024 * 1024));
+    AFTER_STAGE.set(Some(|_| panic!("simulated crash")));
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            t.v.seal_part("a.md", t.h("a.md"), &note, &Who::app())
+        }))
+        .is_err()
+    );
+    fs::remove_file(t.path("a.md")).unwrap();
+    FAIL_SYNC.set(true);
+    let t = t.reopen();
+    assert!(t.v.purge_pending());
+    t.v.recover().unwrap();
+    assert!(!t.path("a.md").exists());
+    assert_eq!(t.h("a (recovered 1).md"), hash(note.as_bytes()));
+    assert_eq!(fs::read_dir(&t.v.root).unwrap().count(), 1);
+}
+
+#[test]
+fn an_interrupted_large_lock_keeps_the_armor_after_a_late_delete() {
+    let t = T::new(&[("a.md", "clear")]);
+    let armor = ARMOR.replacen(
+        '\n',
+        &format!("\n{}\n", "x".repeat(crate::vault::LARGE_FILE as usize)),
+        1,
+    );
+    crate::write::seal::STOP.set(10);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            t.v.seal_note("a.md", t.h("a.md"), &armor, &Who::app())
+                .unwrap()
+        }))
+        .is_err()
+    );
+    assert!(t._dir.path().join("data/purging.json").exists());
+    fs::remove_file(t.path("a.md.enc")).unwrap();
+    let t = t.reopen();
+    t.v.recover().unwrap();
+    assert!(!t.path("a.md.enc").exists());
+    assert!(!t.v.store.has(&hash(b"clear")));
+    assert_eq!(t.h("a.md (recovered 1).enc"), hash(armor.as_bytes()));
+    assert_eq!(fs::read_dir(&t.v.root).unwrap().count(), 1);
+}
+
+#[test]
+fn an_interrupted_armor_write_never_publishes_a_broken_note() {
+    let t = T::new(&[("a.md", "original")]);
+    SHORT_WRITE.set(true);
+    let lock = || t.v.seal_note("a.md", t.h("a.md"), ARMOR, &Who::app());
+    assert!(matches!(lock(), Err(Error::Io(_))));
+    assert!(!t.path("a.md.enc").exists());
+    assert_eq!(fs::read_dir(&t.v.root).unwrap().count(), 1);
+    lock().unwrap();
+    assert_eq!(t.text("a.md.enc"), ARMOR);
+}
+
+#[test]
+fn an_interrupted_temp_write_removes_only_its_own_file() {
+    let t = T::new(&[]);
+    let tmp = t.path(".rnote-tmp-1");
+    SHORT_WRITE.set(true);
+    assert!(crate::fsutil::write_new(&tmp, ARMOR.as_bytes()).is_err());
+    assert!(!tmp.exists());
+    fs::write(&tmp, "outside").unwrap();
+    assert!(crate::fsutil::write_new(&tmp, ARMOR.as_bytes()).is_err());
+    assert_eq!(fs::read_to_string(tmp).unwrap(), "outside");
+}
+
+#[test]
+fn an_interrupted_change_follows_its_folder_on_restart() {
+    for op in ["write", "delete", "fallback"] {
+        let t = T::new(&[("old/a.md", "old")]);
+        NO_EXCHANGE.set(op == "fallback");
+        AFTER_STAGE.set(Some(|_| panic!("simulated crash")));
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if op == "delete" {
+                t.v.delete("old/a.md", None, &Who::app()).map(drop)
+            } else {
+                t.v.write("old/a.md", t.h("old/a.md"), b"new", &Who::app())
+                    .map(drop)
             }
+        }));
+        assert!(crash.is_err());
+        fs::rename(t.path("old"), t.path("new")).unwrap();
+        t.put("old/a.md", "outside");
+        let t = t.reopen();
+        t.v.recover().unwrap();
+        assert_eq!(
+            fs::read_dir(t.path("new")).unwrap().count(),
+            usize::from(op != "delete")
+        );
+        let t = t.reopen();
+        assert_eq!(t.v.recover().unwrap(), crate::recover::Recovered::default());
+        assert_eq!(t.text("old/a.md"), "outside");
+        if op != "delete" {
+            assert_eq!(
+                t.text("new/a.md"),
+                if op == "write" { "new" } else { "old" }
+            );
+        } else {
+            assert_eq!(fs::read_dir(t.path("new")).unwrap().count(), 0);
         }
     }
+}
+
+#[test]
+fn an_interrupted_delete_does_not_restore_a_note_beside_a_new_one() {
+    let t = T::new(&[("a.md", "before")]);
+    AFTER_STAGE.set(Some(|_| panic!("simulated crash")));
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.v.delete(
+            "a.md",
+            None,
+            &Who::app()
+        )))
+        .is_err()
+    );
+    t.put("a.md", "outside");
+    let t = t.reopen();
+    assert_eq!(t.v.recover().unwrap().done.len(), 1);
+    assert_eq!(t.text("a.md"), "outside");
+    assert_eq!(fs::read_dir(&t.v.root).unwrap().count(), 1);
+    assert_eq!(t.v.store.get(&hash(b"before")).unwrap(), b"before");
+}
+
+#[test]
+fn an_interrupted_rename_retries_an_unreadable_link_update() {
+    let t = T::new(&[("a.md", "before"), ("ref.md", "[[a]]")]);
+    AFTER_STAGE.set(Some(|_| panic!("simulated crash")));
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.v.rename(
+            "a.md",
+            "b.md",
+            &Who::app()
+        )))
+        .is_err()
+    );
+    fs::rename(t.path("ref.md"), t.path("real")).unwrap();
+    std::os::unix::fs::symlink(t.path("real"), t.path("ref.md")).unwrap();
+    let t = t.reopen();
+    t.v.recover().unwrap();
+    assert_eq!(t.v.history.journal_running().unwrap().len(), 1);
+    fs::rename(t.path("real"), t.path("ref.md")).unwrap();
+    let t = t.reopen();
+    assert_eq!(t.v.recover().unwrap().relinked, ["ref.md"]);
+    assert_eq!(t.text("ref.md"), "[[b]]");
+}
+
+#[test]
+fn an_interrupted_temp_cleanup_does_not_block_recovery() {
+    let t = T::new(&[]);
+    t.put(".rnote-tmp-100", "unused");
+    FAIL_SYNC.set(true);
+    t.v.recover().unwrap();
+    assert!(!t.path(".rnote-tmp-100").exists());
+}
+
+#[test]
+fn a_same_size_edit_with_the_same_time_survives_a_save_and_a_delete() {
+    for delete in [false, true] {
+        let t = T::new(&[("a.md", "before")]);
+        NO_EXCHANGE.set(true);
+        AFTER_CHECK.set(Some(|p| {
+            let time = fs::metadata(p).unwrap().modified().unwrap();
+            fs::write(p, "edited").unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        }));
+        let result = if delete {
+            t.v.delete("a.md", None, &Who::app()).map(drop)
+        } else {
+            t.v.write("a.md", t.h("a.md"), b"saved", &Who::app())
+                .map(drop)
+        };
+        assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
+        assert_eq!(t.text("a.md"), "edited");
+    }
+}
+
+#[test]
+fn an_interrupted_short_linked_write_returns_a_visible_copy() {
+    let t = T::new(&[("a.md", "old")]);
+    fs::hard_link(t.path("a.md"), t._dir.path().join("other")).unwrap();
+    STOP_AFTER_TRUNCATE.set(true);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.v.write(
+            "a.md",
+            t.h("a.md"),
+            b"complete",
+            &Who::app()
+        )))
+        .is_err()
+    );
+    let t = t.reopen();
+    assert_eq!(t.v.recover().unwrap().kept.len(), 1);
+    assert_eq!(t.text("a (recovered 1).md"), "complete");
+}
+
+#[test]
+fn an_interrupted_purge_owns_its_stage_until_it_can_retry() {
+    let t = T::new(&[("a.md", "private")]);
+    let note = format!("```secret\n{ARMOR}```");
+    AFTER_STAGE.set(Some(|_| panic!("simulated crash")));
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.v.seal_part(
+            "a.md",
+            t.h("a.md"),
+            &note,
+            &Who::app()
+        )))
+        .is_err()
+    );
+    t.put("a.md", "outside");
+    FAIL_SYNC.set(true);
+    let t = t.reopen();
+    assert!(t.v.purge_pending());
+    FAIL_SYNC.set(true);
+    t.v.recover().unwrap();
+    assert_eq!(t.v.history.pending().unwrap().len(), 1);
+    assert!(t.v.purge_pending());
+    t.v.recover().unwrap();
+    assert!(!t.v.purge_pending());
+    assert!(!t.v.store.has(&hash(b"private")));
+    assert_eq!(t.text("a.md"), "outside");
+    assert_eq!(fs::read_dir(&t.v.root).unwrap().count(), 1);
+}
+
+#[test]
+fn an_interrupted_link_install_keeps_the_change_pending() {
+    for op in ["move", "write", "part"] {
+        let t = T::new(&[("a.md", "old")]);
+        let note = format!("```secret\n{ARMOR}```");
+        NO_EXCHANGE.set(true);
+        AFTER_STAGE.set(Some(|_| AFTER_LINK.set(Some(|| FAIL_SYNC.set(true)))));
+        let result = match op {
+            "move" => t.v.rename("a.md", "b.md", &Who::app()).map(drop),
+            "part" => {
+                t.v.seal_part("a.md", t.h("a.md"), &note, &Who::app())
+                    .map(drop)
+            }
+            _ => {
+                t.v.write("a.md", t.h("a.md"), b"new", &Who::app())
+                    .map(drop)
+            }
+        };
+        assert!(matches!(result, Err(Error::Io(_))));
+        assert_eq!(t.v.history.pending().unwrap().len(), 1);
+        let t = t.reopen();
+        t.v.recover().unwrap();
+        assert_eq!(fs::read_dir(&t.v.root).unwrap().count(), 1);
+        assert!(t.v.history.pending().unwrap().is_empty());
+        if op == "part" {
+            assert!(!t.v.store.has(&hash(b"old")));
+            assert_eq!(t.text("a.md"), note);
+        }
+    }
+}
+
+#[test]
+fn an_interrupted_move_replay_does_not_restore_a_link_that_landed() {
+    let t = T::new(&[("a.md", "old")]);
+    NO_EXCHANGE.set(true);
+    AFTER_STAGE.set(Some(|_| panic!("simulated crash")));
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            t.v.rename("a.md", "b.md", &Who::app())
+        }))
+        .is_err()
+    );
+    let t = t.reopen();
+    AFTER_LINK.set(Some(|| FAIL_SYNC.set(true)));
+    assert_eq!(t.v.recover().unwrap().done.len(), 1);
+    assert_eq!(t.text("b.md"), "old");
+    assert!(!t.path("a.md").exists());
+    assert_eq!(fs::read_dir(&t.v.root).unwrap().count(), 1);
+}
+
+#[test]
+fn an_interrupted_link_followed_by_a_delete_keeps_the_name_free() {
+    let t = T::new(&[("a.md", "old")]);
+    NO_EXCHANGE.set(true);
+    AFTER_STAGE.set(Some(|_| AFTER_LINK.set(Some(|| panic!("simulated crash")))));
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.v.write(
+            "a.md",
+            t.h("a.md"),
+            b"new",
+            &Who::app()
+        )))
+        .is_err()
+    );
+    assert_eq!(t.text("a.md"), "new");
+    fs::remove_file(t.path("a.md")).unwrap();
+    let t = t.reopen();
+    t.v.recover().unwrap();
+    assert!(!t.path("a.md").exists());
+}
+
+#[test]
+fn an_unclaimed_stage_keeps_the_type_of_a_canvas_or_pdf() {
+    let t = T::new(&[]);
+    t.put(".rnote-mv-80.pdf", "%PDF-1.7");
+    t.put(".rnote-mv-82.rboard.ready", "board");
+    t.put(".rnote-mv-81.canvas", r#"{"nodes":[],"edges":[]}"#);
+    t.v.recover().unwrap();
+    assert_eq!(t.text("Recovered.pdf"), "%PDF-1.7");
+    assert_eq!(t.text("Recovered.rboard"), "board");
+    assert_eq!(t.text("Recovered.canvas"), r#"{"nodes":[],"edges":[]}"#);
+}
+
+#[test]
+fn every_change_recovers_at_each_step_with_or_without_an_outside_edit() {
+    std::thread::scope(|scope| {
+        for (fallback, no_links) in [(false, false), (true, true), (true, false)] {
+            scope.spawn(move || {
+                NO_EXCHANGE.set(fallback);
+                NO_LINKS.set(no_links);
+                for op in ["write", "delete", "move", "seal", "linked", "part"] {
+                    let mut steps = None;
+                    for change in ["none", "create", "edit", "delete", "folder", "error"] {
+                        for stop in 1.. {
+                            let case = format!("{op}, step {stop}, {change}, fallback {fallback}, no links {no_links}");
+                            if !recover_step(op, change, stop, &case) {
+                                assert!(stop > 4, "{case}");
+                                assert_eq!(stop, *steps.get_or_insert(stop), "{case}");
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn recover_step(op: &str, change: &str, stop: usize, case: &str) -> bool {
+    let note = format!("before\n```secret\n{ARMOR}```\nafter");
+    let t = T::new(&[("sub/a.md", "original")]);
+    let base = t.h("sub/a.md");
+    let app = Who::app();
+    if op == "linked" {
+        fs::hard_link(t.path("sub/a.md"), t._dir.path().join("link")).unwrap();
+    }
+    ERROR_AT_STEP.set(change == "error");
+    STOP_AT.set(stop);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match op {
+        "write" | "linked" => t.v.write("sub/a.md", base, b"saved", &app).map(drop),
+        "delete" => t.v.delete("sub/a.md", Some(base), &app).map(drop),
+        "move" => t.v.rename("sub/a.md", "sub/b.md", &app).map(drop),
+        "seal" => t.v.seal_note("sub/a.md", base, ARMOR, &app).map(drop),
+        "part" => {
+            t.v.seal_part("sub/a.md", base, &note, &app)
+                .and_then(|saved| {
+                    t.v.purge_versions(vec![("sub/a.md".to_owned(), saved)], &app)
+                        .map(drop)
+                })
+        }
+        _ => unreachable!(),
+    }));
+    let hit = STOP_AT.replace(0) == 0;
+    ERROR_AT_STEP.set(false);
+    match result {
+        Ok(done) if !hit => {
+            done.unwrap();
+            return false;
+        }
+        Ok(_) if change == "error" => {}
+        Ok(done) => panic!("{case}: {done:?}"),
+        Err(panic) if panic.downcast_ref::<&str>() == Some(&"simulated step") => {}
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+    let target = if t.path("sub/a.md.enc").exists() {
+        "sub/a.md.enc"
+    } else if t.path("sub/b.md").exists() {
+        "sub/b.md"
+    } else {
+        "sub/a.md"
+    };
+    let sealed = (op == "part" && t.path("sub/a.md").exists() && t.text("sub/a.md") == note)
+        || t._dir.path().join("data/purging.json").exists()
+        || (matches!(op, "seal" | "part") && !t.v.store.has(&base));
+    let deleted = change == "delete" && t.path(target).exists();
+    match change {
+        "create" => sync_note(&t.path(target)),
+        "edit" => t.put(target, "synced"),
+        "delete" if deleted => fs::remove_file(t.path(target)).unwrap(),
+        "folder" => fs::rename(t.path("sub"), t.path("moved")).unwrap(),
+        _ => {}
+    }
+    let t = t.reopen();
+    t.v.recover().unwrap();
+    let dir = if change == "folder" { "moved" } else { "sub" };
+    let names = crate::vault::walk(&t.v.root);
+    assert_eq!(
+        names.len(),
+        fs::read_dir(t.path(dir)).unwrap().count(),
+        "{case}"
+    );
+    let visible = |text: &str| names.iter().any(|e| t.text(&e.path) == text);
+    let records = t.v.history(None, 100, &app).unwrap();
+    let readable = |text: &str| {
+        let h = hash(text.as_bytes());
+        visible(text)
+            || (records
+                .iter()
+                .any(|r| r.parent == Some(h) || r.new == Some(h))
+                && t.v.snapshot(&h.to_string(), &app).unwrap().as_deref() == Some(text))
+    };
+    if matches!(change, "create" | "edit") {
+        assert_eq!(t.text(target), "synced", "{case}");
+        if op == "move" && target == "sub/b.md" {
+            assert_ne!(
+                fs::read(t.path("sub/a.md")).ok().as_deref(),
+                Some(b"synced".as_slice()),
+                "{case}"
+            );
+        }
+    }
+    if deleted {
+        assert!(!t.path(target).exists(), "{case}");
+    }
+    let new = match op {
+        "seal" => ARMOR,
+        "part" => &note,
+        "linked" | "write" => "saved",
+        _ => "original",
+    };
+    assert!(
+        readable("original") || readable(new),
+        "{case}: neither version can be opened"
+    );
+    if matches!(change, "none" | "folder") {
+        if op == "linked" && visible("") {
+            assert_eq!(names.len(), 2, "{case}");
+            assert!(visible("saved"), "{case}");
+        } else if op == "delete" {
+            assert!(
+                names.is_empty() || (names.len() == 1 && visible("original")),
+                "{case}"
+            );
+        } else {
+            assert_eq!(names.len(), 1, "{case}");
+            assert!(visible("original") || visible(new), "{case}");
+        }
+    }
+    if sealed || (matches!(op, "part" | "seal") && visible(new) && !visible("original")) {
+        assert!(!visible("original") && !t.v.store.has(&base), "{case}");
+        assert!(
+            records
+                .iter()
+                .all(|r| r.parent != Some(base) && r.new != Some(base)),
+            "{case}"
+        );
+        assert!(readable(new), "{case}");
+        if op == "part" && !deleted {
+            assert_eq!(names.len(), 1, "{case}");
+        }
+    }
+    assert!(!t.v.purge_pending(), "{case}");
+    assert!(!t._dir.path().join("data/sealing.json").exists(), "{case}");
+    assert!(!t._dir.path().join("data/purging.json").exists(), "{case}");
+    assert!(t.v.history.pending().unwrap().is_empty(), "{case}");
+    assert!(t.v.history.journal_running().unwrap().is_empty(), "{case}");
+    let t = t.reopen();
+    assert_eq!(
+        t.v.recover().unwrap(),
+        crate::recover::Recovered::default(),
+        "{case}"
+    );
+    assert_eq!(crate::vault::walk(&t.v.root).len(), names.len(), "{case}");
+    assert_eq!(t.v.history(None, 100, &app).unwrap(), records, "{case}");
+    true
 }
 
 #[test]
