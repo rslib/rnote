@@ -9,7 +9,7 @@ use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{DevicePixels, ImageCacheError, ParsedSvg, Size, SvgRenderer, SvgSize, size};
 use resvg::usvg::{self, roxmltree};
@@ -263,13 +263,15 @@ pub fn run_helper() {
         if thread.spawn(work).is_err() {
             return;
         }
-        let start = busy();
+        let (start, clock) = (busy(), Instant::now());
         let pixels = loop {
             match drawn.recv_timeout(Duration::from_millis(20)) {
                 Ok(pixels) if memory() < MAX_MEMORY => break pixels,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break Size::default(),
                 Err(mpsc::RecvTimeoutError::Timeout)
-                    if busy() - start < MAX_TIME && memory() < MAX_MEMORY => {}
+                    if busy().saturating_sub(start) < MAX_TIME
+                        && clock.elapsed() < MAX_WAIT
+                        && memory() < MAX_MEMORY => {}
                 _ => quit(0),
             }
         };
@@ -296,7 +298,6 @@ fn read_job(socket: &mut UnixStream) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     /// The helper process of the other tests.
     #[test]
@@ -317,7 +318,7 @@ mod tests {
             r##"<image width="9" height="9" href="{}"/>"##,
             pipe.display()
         )));
-        assert!(start.elapsed() < MAX_TIME);
+        assert!(start.elapsed() < MAX_WAIT);
     }
 
     #[test]
