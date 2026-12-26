@@ -8,6 +8,7 @@ use std::ops::Range;
 use comrak::nodes::{ListType, NodeValue, TableAlignment};
 use comrak::{Arena, Node, parse_document};
 use rnote_core::{fold, markdown_options};
+use serde::{Deserialize, Serialize};
 
 use crate::math::math;
 use crate::wire::{Item, Job};
@@ -23,7 +24,8 @@ const WHOLE_ROWS: usize = 12;
 const WHOLE_CALLOUT: usize = 900;
 
 /// The look of the pages.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Look {
     /// A serif font and wide margins.
     #[default]
@@ -34,7 +36,8 @@ pub enum Look {
     Columns,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Paper {
     #[default]
     A4,
@@ -64,20 +67,33 @@ impl Paper {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Setup {
     pub look: Look,
     pub paper: Paper,
     pub page_numbers: bool,
     /// The fonts of [`Look::Clean`], the first one that the computer has.
+    #[serde(skip)]
     pub fonts: Vec<String>,
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Setup {
+            look: Look::default(),
+            paper: Paper::default(),
+            page_numbers: true,
+            fonts: Vec::new(),
+        }
+    }
 }
 
 const MM: f32 = 72.0 / 25.4;
 const GUTTER: f32 = 7.0;
 
 impl Setup {
-    fn columns(&self) -> usize {
+    pub fn columns(&self) -> usize {
         if self.look == Look::Columns { 2 } else { 1 }
     }
 
@@ -86,6 +102,16 @@ impl Setup {
         match (self.look, self.paper) {
             (Look::Columns, _) | (_, Paper::A5) => (16.0, 15.0),
             _ => (25.0, 22.0),
+        }
+    }
+
+    /// The families of the text, as in [`Setup::fonts`].
+    pub fn families(&self) -> &[String] {
+        static BOOK: std::sync::LazyLock<[String; 1]> =
+            std::sync::LazyLock::new(|| ["Libertinus Serif".into()]);
+        match self.look {
+            Look::Clean => &self.fonts,
+            _ => &*BOOK,
         }
     }
 
@@ -105,13 +131,11 @@ impl Setup {
             Look::Clean => 10.5,
             Look::Columns => 9.5,
         };
-        let fonts = match self.look {
-            Look::Clean => self.fonts.iter().fold(String::new(), |mut all, name| {
-                let _ = write!(all, "{}, ", quoted(name));
-                all
-            }),
-            _ => "\"Libertinus Serif\", ".into(),
-        };
+        let families = self.families().iter();
+        let fonts = families.fold(String::new(), |mut all, name| {
+            let _ = write!(all, "{}, ", quoted(name));
+            all
+        });
         let _ = writeln!(
             out,
             "#let look = (paper: \"{}\", columns: {}, side: {side}mm, top: {top}mm, size: {size}pt, \
@@ -135,7 +159,7 @@ impl Setup {
 pub enum Drawn {
     /// Its code.
     Code,
-    /// Its text, since the app cannot draw it.
+    /// Its code, since the app cannot draw it.
     Source,
     /// The bytes of a picture.
     Picture(Vec<u8>),
@@ -145,6 +169,8 @@ pub enum Drawn {
         /// A muted line under it.
         foot: Option<String>,
     },
+    /// Plain text.
+    Text(String),
     /// Each one is an item of a list.
     Lines(Vec<String>),
     /// One muted line.
@@ -659,17 +685,16 @@ impl Writer<'_> {
         } else {
             self.parts.fence(place, lang, code)
         };
+        if drawn == Drawn::Source {
+            self.failed.push(line);
+        }
         match drawn {
-            Drawn::Code => {
+            Drawn::Code | Drawn::Source => {
                 let _ = write!(self.out, "#raw(block: true, ");
                 if !lang.is_empty() {
                     let _ = write!(self.out, "lang: {}, ", quoted(lang));
                 }
                 let _ = write!(self.out, "{});", quoted(code));
-            }
-            Drawn::Source => {
-                self.failed.push(line);
-                self.source(source);
             }
             Drawn::Picture(bytes) => self.picture(line, bytes, source, None, "", false),
             Drawn::Table { head, rows, foot } => {
@@ -683,6 +708,16 @@ impl Writer<'_> {
                 if let Some(foot) = foot {
                     let _ = write!(self.out, "\n\n#quiet({});", quoted(&foot));
                 }
+            }
+            Drawn::Text(text) => {
+                self.out.push_str("#block[");
+                for (i, line) in text.lines().enumerate() {
+                    if i > 0 {
+                        self.out.push_str("#linebreak();");
+                    }
+                    self.text(line);
+                }
+                self.out.push_str("];");
             }
             Drawn::Lines(lines) => {
                 self.out.push_str("#list(");
@@ -714,6 +749,9 @@ impl Writer<'_> {
         alt: &str,
         inline: bool,
     ) {
+        // Typst counts 96 pixels in an inch of an SVG and 72 in one of other pictures.
+        let is_svg = bytes.trim_ascii_start().starts_with(b"<");
+        let dot = if is_svg { 1.0 } else { 0.75 };
         let file = self.files.iter().position(|f| *f == bytes);
         let file = file.unwrap_or_else(|| {
             self.files.push(bytes);
@@ -722,7 +760,11 @@ impl Writer<'_> {
         self.item(line, Some(file), source, |w| {
             let name = if inline { "inline-picture" } else { "picture" };
             let width = width.map_or("none".into(), |w| w.to_string());
-            let _ = write!(w.out, "#{name}(\"/{file}\", {width}, {});", quoted(alt));
+            let _ = write!(
+                w.out,
+                "#{name}(\"/{file}\", {dot}, {width}, {});",
+                quoted(alt)
+            );
         });
     }
 

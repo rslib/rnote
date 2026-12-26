@@ -21,6 +21,7 @@ impl Parts for Vault {
                 rows: vec![vec!["#panic()".into(), "done".into()]; 40],
                 foot: Some("40 of 90 \"rows\"".into()),
             },
+            "text" => Drawn::Text("#panic()\n\ntwo".into()),
             "list" => Drawn::Lines(vec!["#panic()".into(), "two".into()]),
             "mermaid" => Drawn::Picture(DOT.into()),
             "odd" => Drawn::Source,
@@ -135,6 +136,17 @@ fn each_kind_of_block_goes_on_paper_in_each_look() {
 }
 
 #[test]
+fn a_picture_with_no_width_has_the_size_of_its_pixels() {
+    let mut program = Program::start();
+    let mut end_of = |name: &str| {
+        let pages = all_drawn(&mut program, &format!("![[{name}]]\n\nEnd"));
+        pages.marks.last().unwrap().y
+    };
+    assert_eq!(end_of("dot.svg"), end_of("dot.svg|40"));
+    assert!(end_of("dot.svg") > end_of("dot.svg|20") + 5.0);
+}
+
+#[test]
 fn a_block_that_fails_shows_its_source_and_the_rest_stays() {
     let mut program = Program::start();
     let job = book(
@@ -232,7 +244,7 @@ fn a_heading_at_the_top_is_the_title() {
 fn one_picture_goes_in_once() {
     let job = book("![[dot.svg]]\n\n![](dot.svg)\n\n![[dot.svg|300]]");
     assert_eq!(job.files.len(), 1);
-    assert!(job.source.contains("(\"/0\", 300, "));
+    assert!(job.source.contains("(\"/0\", 1, 300, "));
 }
 
 #[test]

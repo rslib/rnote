@@ -74,16 +74,17 @@
   )))),
   body,
 ))
-#let fit(name, width, alt, room) = {
+// `dot` is what a point of its own width is on paper.
+#let fit(name, dot, width, alt, room) = {
   let size = measure(image(name))
-  let wide = calc.min(room, if width == none { size.width * 0.75 } else { width * 0.75pt })
+  let wide = calc.min(room, if width == none { size.width * dot } else { width * 0.75pt })
   let high = size.height * (wide / size.width)
   image(name, alt: alt, width: wide * calc.min(1, look.tall / high))
 }
-#let picture(name, width, alt) = block(width: 100%, breakable: false, align(center, layout(
-  size => fit(name, width, alt, size.width),
+#let picture(name, dot, width, alt) = block(width: 100%, breakable: false, align(center, layout(
+  size => fit(name, dot, width, alt, size.width),
 )))
-#let inline-picture(name, width, alt) = context box(fit(name, width, alt, look.wide))
+#let inline-picture(name, dot, width, alt) = context box(fit(name, dot, width, alt, look.wide))
 #let grid-table(columns, align, whole, small, head, ..cells) = {
   set text(0.86em) if small
   show table: set block(breakable: not whole)
