@@ -1,6 +1,7 @@
 //! Vault pictures and query table previews. Workers read and draw the files.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -133,13 +134,45 @@ fn check_canvas((width, height): (u32, u32), limit: u64) -> Result<(), ImageCach
     Ok(())
 }
 
-fn svg_frame(
-    reader: impl Read,
-    renderer: &SvgRenderer,
-    limit: u64,
-    small: bool,
-    svg_bytes: u64,
-) -> Picture {
+/// Drops each picture file that `svg` names, since the renderer would open any path.
+fn without_outside_pictures(svg: &str) -> Result<Cow<'_, str>, ImageCacheError> {
+    let options = usvg::roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let doc = usvg::roxmltree::Document::parse_with_options(svg, options)
+        .map_err(usvg::Error::ParsingFailed)?;
+    // An entity used twice gives the same place twice.
+    let places: BTreeMap<usize, usize> = doc
+        .descendants()
+        .filter(|n| matches!(n.tag_name().name(), "image" | "feImage"))
+        .flat_map(|n| n.attributes())
+        .filter(|a| a.name() == "href" && !is_data_url(a.value()))
+        .map(|a| (a.range_value().start, a.range_value().end))
+        .collect();
+    if places.is_empty() {
+        return Ok(Cow::Borrowed(svg));
+    }
+    let mut out = String::with_capacity(svg.len());
+    let mut from = 0;
+    for (start, end) in places {
+        out.push_str(&svg[from..start]);
+        out.push_str("data:,");
+        from = end;
+    }
+    out.push_str(&svg[from..]);
+    Ok(Cow::Owned(out))
+}
+
+fn is_data_url(href: &str) -> bool {
+    let head = href.split('#').next().unwrap_or_default().trim_start();
+    head.contains(',')
+        && head
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+}
+
+fn svg_frame(reader: impl Read, renderer: &SvgRenderer, limit: u64, small: bool) -> Picture {
     static FONTS: std::sync::LazyLock<Arc<usvg::fontdb::Database>> =
         std::sync::LazyLock::new(|| {
             let mut db = usvg::fontdb::Database::new();
@@ -147,12 +180,13 @@ fn svg_frame(
             Arc::new(db)
         });
     let mut source = String::new();
-    reader.take(svg_bytes + 1).read_to_string(&mut source)?;
-    if source.len() as u64 > svg_bytes {
+    reader.take(SVG_BYTES + 1).read_to_string(&mut source)?;
+    if source.len() as u64 > SVG_BYTES {
         return Err(too_large());
     }
     let resolve = usvg::ImageHrefResolver::default_data_resolver();
-    let left = std::sync::Mutex::new(svg_bytes);
+    // One picture drawn many times counts each time.
+    let left = std::sync::Mutex::new(SVG_BYTES * 4);
     let over = AtomicBool::new(false);
     let refuse = || over.store(true, Ordering::Relaxed);
     let mut options = usvg::Options {
@@ -172,13 +206,11 @@ fn svg_frame(
             if reader.format().is_some() {
                 let size = reader.into_dimensions().ok()?;
                 check_canvas(size, limit).inspect_err(|_| refuse()).ok()?;
-            } else if !matches!(mime, "image/svg+xml" | "text/plain")
-                || data.starts_with(&[0x1f, 0x8b])
-            {
+            } else if data.starts_with(&[0x1f, 0x8b]) {
+                refuse();
                 return None;
             }
-            let bytes = (data.len() as u64).div_ceil(3) * 4;
-            *left = left.checked_sub(bytes).or_else(|| {
+            *left = left.checked_sub(data.len() as u64).or_else(|| {
                 refuse();
                 None
             })?;
@@ -191,27 +223,11 @@ fn svg_frame(
         return Err(too_large());
     }
     let size = tree.size();
-    // The writer drops grouped text in clips. Only image-free XML may bypass it.
-    let clean = if !tree.clip_paths().is_empty()
-        && usvg::roxmltree::Document::parse(&source).is_ok_and(|doc| {
-            !doc.descendants()
-                .any(|n| matches!(n.tag_name().name(), "image" | "feImage"))
-        }) {
-        source
-    } else {
-        drop(source);
-        tree.to_string(&usvg::WriteOptions {
-            preserve_text: true,
-            ..Default::default()
-        })
-    };
     drop(tree);
-    // The writer spells out each point, so a compact path grows about three times.
-    if clean.len() as u64 > svg_bytes * 4 {
-        return Err(too_large());
-    }
+    let clean = without_outside_pictures(&source)?;
     let parsed = renderer.parse_svg(clean.as_bytes())?;
     drop(clean);
+    drop(source);
     if small {
         let scale = SIDE as f32 / size.width().max(size.height());
         let side = |n: f32| gpui_kit::DevicePixels((n * scale).round().max(1.) as i32);
@@ -225,7 +241,7 @@ fn image_preview(file: &Path, renderer: &SvgRenderer, limit: u64, small: bool) -
     let reader = BufReader::new(std::fs::File::open(file)?);
     let mut reader = ImageReader::new(reader).with_guessed_format()?;
     let Some(format) = reader.format() else {
-        return svg_frame(reader.into_inner(), renderer, limit, small, SVG_BYTES);
+        return svg_frame(reader.into_inner(), renderer, limit, small);
     };
     let still = image::Limits::default().max_alloc.unwrap_or(u64::MAX);
     match format {
@@ -464,7 +480,7 @@ mod tests {
         let renderer = SvgRenderer::new(Arc::new(()));
         let expected = renderer.render_single_frame(text, 1.).unwrap();
         assert!(expected.as_bytes(0).unwrap().iter().any(|&b| b != 0));
-        let image = svg_frame(&text[..], &renderer, DECODE_BYTES, false, SVG_BYTES).unwrap();
+        let image = svg_frame(&text[..], &renderer, DECODE_BYTES, false).unwrap();
         assert!(image.as_bytes(0) == expected.as_bytes(0));
     }
 
@@ -472,29 +488,46 @@ mod tests {
     fn svg_thumbnail_keeps_the_short_side() {
         let text = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10000" height="50"/>"#;
         let renderer = SvgRenderer::new(Arc::new(()));
-        let image = svg_frame(&text[..], &renderer, DECODE_BYTES, true, SVG_BYTES).unwrap();
+        let image = svg_frame(&text[..], &renderer, DECODE_BYTES, true).unwrap();
         assert_eq!((image.size(0).width.0, image.size(0).height.0), (96, 1));
     }
 
+    const RED: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='2' height='2'%3E%3Crect width='2' height='2' fill='red'/%3E%3C/svg%3E";
+
     #[test]
-    fn svg_bounds_the_expanded_drawing() {
-        let svg = format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10">
-            <defs><path id="box" d="M0 0{}z"/></defs>{}</svg>"##,
-            "h9v9".repeat(40),
-            r##"<use xlink:href="#box"/>"##.repeat(64)
+    fn svg_keeps_grouped_clip_text_beside_a_picture() {
+        let text = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="40">
+        <clipPath id="letters"><text transform="translate(2 22)" font-size="20">Hi</text></clipPath>
+        <image width="2" height="2" href="{RED}"/>
+        <rect width="60" height="40" clip-path="url(#letters)"/></svg>"##
         );
         let renderer = SvgRenderer::new(Arc::new(()));
-        assert!(
-            svg_frame(
-                svg.as_bytes(),
-                &renderer,
-                DECODE_BYTES,
-                false,
-                svg.len() as u64
+        let expected = renderer.render_single_frame(text.as_bytes(), 1.).unwrap();
+        let image = svg_frame(text.as_bytes(), &renderer, DECODE_BYTES, false).unwrap();
+        assert!(image.as_bytes(0) == expected.as_bytes(0));
+    }
+
+    #[test]
+    fn svg_drops_only_outside_pictures_also_from_an_entity() {
+        let svg = |a: &str, b: &str| {
+            format!(
+                r##"<!DOCTYPE svg [<!ENTITY far "/tmp/a.png"><!ENTITY img "<image href='{a}'/>">]>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/1999/xlink">&img;&img;
+<image href="{b}"/><feImage x:href='{a}'/><image href="{RED}"/><a href="/tmp/a.png"/></svg>"##
             )
-            .is_err()
+        };
+        assert_eq!(
+            without_outside_pictures(&svg("/tmp/a.png", "&far;")).unwrap(),
+            svg("data:,", "data:,")
         );
+        let odd = ["data:image/png", "data:#,", "#id", "", "é.png", " a,b"];
+        assert!(odd.iter().all(|h| !is_data_url(h)));
+        assert!(is_data_url(" DATA:image/png;base64,AA=="));
+        assert!(matches!(
+            without_outside_pictures(&svg("data:,a", RED)).unwrap(),
+            Cow::Borrowed(_)
+        ));
     }
 
     #[test]
