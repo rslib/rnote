@@ -488,3 +488,23 @@ fn live_queries_only_publish_the_current_revision_without_copying_on_edit(
         );
     });
 }
+
+#[test]
+fn open_notes_go_among_the_notes_and_not_the_files() {
+    let note = |path: &str, text: &str| Arc::new(QueryNote::read(path, text));
+    let list = Arc::new(vec![
+        note("b.md", "old"),
+        note("d.md", ""),
+        note("a.pdf", ""),
+    ]);
+    let diffs = [
+        note("e.md", ""),
+        note("b.md", "# New"),
+        note("c.md", ""),
+        note("a.md", ""),
+    ];
+    let all = with_diffs(&list, 2, &diffs);
+    let paths: Vec<&str> = all.iter().map(|n| n.path.as_str()).collect();
+    assert_eq!(paths, ["a.md", "b.md", "c.md", "d.md", "e.md", "a.pdf"]);
+    assert_eq!(all[1], diffs[1]);
+}

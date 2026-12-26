@@ -5974,12 +5974,13 @@ fn tab_goes_on_from_the_old_place_of_a_row_that_its_edit_moved(cx: &mut TestAppC
 #[gpui_kit::test]
 fn tab_leaves_a_page_whose_rows_all_moved(cx: &mut TestAppContext) {
     let src = "x\n```query\ncolumns: title, status, effort\nsort: status desc\nlimit: 5\n```\ny";
-    for (key, cell, next) in [
-        ("tab", "block-cell-4-2", "N010.md"),
-        ("shift-tab", "block-cell-0-1", "N004.md"),
+    for (key, cell, count, next) in [
+        ("tab", "block-cell-4-2", 15, Some("N010.md")),
+        ("tab", "block-cell-4-2", 10, None),
+        ("shift-tab", "block-cell-0-1", 15, Some("N004.md")),
     ] {
         let (view, cx) = open_in_root(cx, src);
-        let mut notes = many_notes(15);
+        let mut notes = many_notes(count);
         provide_notes(&view, notes.clone(), 1, cx);
         click_on("block-next", Modifiers::default(), cx);
         click_on(cell, Modifiers::default(), cx);
@@ -5990,7 +5991,7 @@ fn tab_leaves_a_page_whose_rows_all_moved(cx: &mut TestAppContext) {
         cx.simulate_keystrokes(key);
         draw(cx);
         let open = view.read_with(cx, |v, _| v.tables.open_cell(1).map(|c| c.0));
-        assert_eq!(open.as_deref(), Some(next));
+        assert_eq!(open.as_deref(), next);
     }
 }
 

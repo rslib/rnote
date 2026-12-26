@@ -562,6 +562,10 @@ impl EditorView {
         // The row itself can be gone, and then its place is that of the closest one behind.
         let next = if forward {
             let from = at[..=row].iter().rev().flatten().next().map(|i| i + 1);
+            let last = |held: &Rc<Held>| held.around[1].is_none();
+            if from.is_none() && table.held.as_ref().is_some_and(last) {
+                return None;
+            }
             let from = from.or_else(|| beside(1)).unwrap_or(first);
             found[from..].iter().find(new)
         } else {
