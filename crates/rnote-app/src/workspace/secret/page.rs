@@ -416,7 +416,9 @@ impl Workspace {
                         || !s.trim_end().ends_with("-----END AGE ENCRYPTED FILE-----")
                 });
             let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
-            let pass = self.password_input(
+            let key = (v.id, v.tabs.get(v.active).cloned().unwrap_or_default());
+            let pass = self.password_input_at(
+                key.clone(),
                 if setup || main {
                     "4 random words are strong"
                 } else {
@@ -425,10 +427,10 @@ impl Workspace {
                 window,
                 cx,
             );
-            let again = self.password_input("", window, cx);
+            let again = self.password_input_at(key.clone(), "", window, cx);
             let hint = cx
                 .new(|cx| InputState::new(window, cx).placeholder("Something only you understand"));
-            let old = self.password_input("", window, cx);
+            let old = self.password_input_at(key, "", window, cx);
             let events = [&name, &pass, &again, &hint, &old]
                 .into_iter()
                 .map(|i| {

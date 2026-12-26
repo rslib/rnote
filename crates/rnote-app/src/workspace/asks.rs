@@ -128,16 +128,18 @@ pub(super) fn preview(before: &str, after: &str) -> Preview {
                 .map(|o| (same(l.text.chars(), o.text.chars()), o.text))
                 .max_by_key(|(same, _)| *same);
             let (head, other) = nearest.unwrap_or_default();
-            if nearest.is_some() {
-                let tail = same(l.text.chars().rev(), other.chars().rev());
-                cut |= l.text.chars().count().saturating_sub(head + tail) > CHANGE_CHARS;
-            }
             // Keep the first difference near the left edge even in a narrow pane.
             let skip = if head > 48 { head - 12 } else { 0 };
             let start = if skip > 0 { "..." } else { "" };
             let part: String = l.text.chars().skip(skip).take(PREVIEW_CHARS + 1).collect();
             let spaced = escaped(l.text, true);
             let only_tabs = others().any(|o| escaped(o.text, true) == spaced);
+            if nearest.is_some() {
+                let tail = same(l.text.chars().rev(), other.chars().rev());
+                let changed = l.text.chars().count().saturating_sub(head + tail);
+                let changed: String = l.text.chars().skip(head).take(changed).collect();
+                cut |= escaped(&changed, !only_tabs).chars().count() > CHANGE_CHARS;
+            }
             let mut text = format!("{start}{}", escaped(&part, !only_tabs));
             if text.chars().nth(PREVIEW_CHARS).is_some() {
                 text.truncate(text.char_indices().nth(PREVIEW_CHARS - 3).unwrap().0);
@@ -653,6 +655,8 @@ mod tests {
         let ends = preview(&long("old"), &long("new").replace("xx", "xy"));
         assert!(ends.cut && !card.cut, "a second change far to the right");
         assert!(preview("", &"new ".repeat(80)).cut, "a long new line");
+        let coded = format!("a{}end", "\u{200b}".repeat(30));
+        assert!(preview("a", &coded).cut, "the codes push the end out");
         let both = format!("x{}", long("new").replace("xx", "xy"));
         assert!(preview(&long("old"), &both).cut, "the start differs too");
         for (before, after) in [("a\tb", "a    b"), ("\ta\n\tb", "    a\n    b")] {
