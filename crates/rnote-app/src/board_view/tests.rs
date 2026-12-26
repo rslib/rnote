@@ -627,6 +627,29 @@ fn a_move_saves_once_after_hiding_or_closing_the_tab_mid_drag(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn closing_the_tab_in_a_pen_stroke_saves_the_stroke(cx: &mut TestAppContext) {
+    use crate::workspace::windows::draw as frame;
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine, open_board, wait};
+    let d = dir_vault(&[("A.md", ""), ("arch.rboard", CARD_CLEAR)], cx);
+    let path = d.root.join("arch.rboard");
+    std::fs::write(&path, CARD_CLEAR).unwrap();
+    let view = open_board(&d, cx);
+    fake_engine(&d, None, cx);
+    d.vault.update(cx, |v, _| crate::vault::tests::sync(v));
+    let mut window = VisualTestContext::from_window(d.w.into(), cx);
+    view.update(&mut window, |v, cx| v.set_tool(BoardTool::Pen, cx));
+    hold_drag(&view, (400., 250.), &[(450., 300.)], &mut window);
+    d.ws.update(cx, |w, cx| w.close_tab(cx));
+    frame(d.w, cx);
+    settle(cx);
+    wait(&d, cx, "stroke save", |cx| {
+        !view.read_with(cx, |v, _| v.is_dirty())
+    });
+    let board = parse_board(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(board.strokes.len(), 1);
+}
+
+#[gpui_kit::test]
 fn autosave_during_a_resize_keeps_the_drag_and_release_saves_nothing_twice(
     cx: &mut TestAppContext,
 ) {

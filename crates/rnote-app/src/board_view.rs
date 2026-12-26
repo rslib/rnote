@@ -1137,7 +1137,7 @@ impl BoardView {
 
     /// Closes the inline field and pending color fields into the board, then saves at once.
     pub fn flush(&mut self, cx: &mut Context<Self>) {
-        self.finish_drag(None, cx);
+        self.end_drag(cx);
         self.commit_edit(cx);
         self.commit_color(ColorSlot::Stroke, cx);
         self.commit_color(ColorSlot::Fill, cx);
@@ -1617,7 +1617,7 @@ impl BoardView {
     }
 
     fn on_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.finish_drag(None, cx);
+        self.end_drag(cx);
         window.focus(&self.focus, cx);
         if self.error.is_some() {
             return;
@@ -1786,6 +1786,11 @@ impl BoardView {
 
     fn on_mouse_up(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_drag(Some((self.world_at(e.position), window)), cx);
+    }
+
+    /// Ends a drag that gets no mouse release. It keeps a stroke and drops an unfinished shape.
+    pub fn end_drag(&mut self, cx: &mut Context<Self>) {
+        self.finish_drag(None, cx);
     }
 
     fn finish_drag(&mut self, release: Option<([f32; 2], &mut Window)>, cx: &mut Context<Self>) {
