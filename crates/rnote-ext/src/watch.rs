@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use rnote_client::safe_fs::{GITIGNORE_FILE, RNOTE_DIR};
-use rnote_client::script::{EXT_CONFIG_FILE, ExtError};
+use rnote_client::script::ExtError;
 use tokio::sync::mpsc;
 
 use crate::discover::{
@@ -163,10 +163,10 @@ impl Folders {
         let global = global_dir.map(|dir| follow(dir, &mut links));
         let mut files = Vec::new();
         if let Some(dir) = &global {
-            files.extend([EXT_CONFIG_FILE, EXTENSIONS_DIR].map(|name| dir.join(name)));
-            let entries = fs::read_dir(dir.join(EXTENSIONS_DIR)).into_iter().flatten();
-            let entries = entries.flatten().map(|e| e.path());
-            files.extend(entries.filter(|path| !is_hidden(path)));
+            for dir in [dir.clone(), dir.join(EXTENSIONS_DIR)] {
+                let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+                files.extend(entries.map(|e| e.path()).filter(|path| !is_hidden(path)));
+            }
         }
         files.retain(|file| {
             let name = file.file_name().and_then(|name| name.to_str());
@@ -229,7 +229,7 @@ impl ExtWatcher {
         let has_lost = lost.clone();
         let filter_rnote = rnote_root.clone();
         let filter_global = global_root.clone();
-        let mut watcher = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
+        let on_event = move |ev: notify::Result<notify::Event>| {
             let Ok(ev) = ev else {
                 return;
             };
@@ -243,13 +243,15 @@ impl ExtWatcher {
             }
             if ev.paths.iter().any(|p| {
                 let is_near = links.iter().any(|(link, _)| link.starts_with(p))
-                    || targets.iter().any(|target| target.starts_with(p));
+                    || targets.iter().any(|target| target.starts_with(p))
+                    || filter_global.as_deref() == p.parent();
                 let is_tool = tools.iter().any(|(tool, _)| tool == p);
                 if (targets.contains(p) && !is_tool) || (is_near && is_stale()) {
                     return true;
                 }
                 if own_extensions.as_deref() == p.parent() && !is_hidden(p) {
-                    return true;
+                    let name = p.file_name().and_then(|name| name.to_str());
+                    return !name.is_some_and(is_ignored_watch_name);
                 }
                 let is_script = |p: &Path| p.ends_with(MANIFEST_FILE) || is_importable(p);
                 if is_script(p) && tools.iter().any(|(tool, _)| p.starts_with(tool)) {
@@ -259,8 +261,11 @@ impl ExtWatcher {
             }) {
                 let _ = raw_tx.try_send(());
             }
-        })
-        .map_err(|e| ExtError::Io(e.to_string()))?;
+        };
+        // Linux would follow a link to the home folder and watch all of it.
+        let config = notify::Config::default().with_follow_symlinks(false);
+        let mut watcher = notify::RecommendedWatcher::new(on_event, config)
+            .map_err(|e| ExtError::Io(e.to_string()))?;
 
         if folders.rnote.is_some() {
             watcher
@@ -291,14 +296,15 @@ impl ExtWatcher {
             }
         }
         let target_dirs = folders.target_dirs.keys().map(PathBuf::as_path);
-        // The watch of a file is on its folder, but a linked folder has a watch of its own.
-        let has_file = |dir: &Path| {
-            let is_tool = |path: &Path| folders.tools.iter().any(|(tool, _)| tool == path);
-            (folders.targets.iter()).any(|path| path.parent() == Some(dir) && !is_tool(path))
+        // Only the home folder can tell that a linked script in it changed or came back.
+        let has_script = |dir: &Path| {
+            let is_script = |p: &Path| p.file_name()?.to_str().map(is_ext_script_name);
+            let mut scripts = (folders.targets.iter()).filter(|p| is_script(p) == Some(true));
+            scripts.any(|p| (p.parent().and_then(nearest_dir)).is_some_and(|(near, _)| near == dir))
         };
         let target_dirs = target_dirs.filter(|dir| {
-            let home = home.as_deref().filter(|_| !has_file(dir));
-            !is_too_wide(dir, home)
+            let is_needed = home.as_deref() == Some(dir) && has_script(dir);
+            is_needed || !is_too_wide(dir, home.as_deref())
         });
         let parents = folders.links.iter().filter_map(|(link, _)| link.parent());
         let parents = parents.filter(|dir| !is_too_wide(dir, home.as_deref()));
@@ -529,6 +535,9 @@ mod tests {
             true,
         )
         .await;
+        fs::create_dir_all(at("shared/in")).unwrap();
+        fires(&|| symlink(at("shared"), own.join("shared")).unwrap(), true).await;
+        fires(&|| fs::write(at("shared/in/a.ts"), "1").unwrap(), false).await;
         fs::create_dir_all(at("dev/third")).unwrap();
         fires(
             &|| fs::rename(at("dev/third"), at("dev/all/third")).unwrap(),
