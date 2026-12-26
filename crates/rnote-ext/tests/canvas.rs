@@ -183,6 +183,23 @@ async fn a_block_restarted_at_once_cannot_send_a_waiting_plot_from_its_first_run
 }
 
 #[tokio::test]
+async fn a_block_stopped_and_run_at_once_finishes_its_cleanup_first() {
+    let mut c = canvas(&[]);
+    let old = r#"yield* Effect.addFinalizer(() => Effect.sync(() => {
+        let n = 0;
+        for (let i = 0; i < 300000; i++) n += i;
+        globalThis.cleaned = n;
+    }));
+    canvas.plot(bar([{ a: "old", b: 1 }], { x: "a", y: "b" }));"#;
+    let new = r#"canvas.plot(bar([{ a: globalThis.cleaned ? "clean" : "cut", b: 1 }], { x: "a", y: "b" }));"#;
+    c.rt.run(1, old.into());
+    assert_eq!(names(&c.plot().await.1.marks[0].x), ["old"]);
+    c.rt.stop(1);
+    c.rt.run(1, new.into());
+    assert_eq!(names(&c.plot().await.1.marks[0].x), ["clean"]);
+}
+
+#[tokio::test]
 async fn stopping_a_block_frees_the_next_block_on_a_full_channel() {
     let (send, mut events) = channel(1);
     let rt = CanvasRuntime::start(Arc::new(MockHost::default()), None, send).unwrap();

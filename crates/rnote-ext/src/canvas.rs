@@ -308,12 +308,22 @@ impl Worker {
                 run().catch(ctx).map_err(|e| describe(e, block))
             })
             .await;
+        self.end_turn(block, result).await
+    }
+
+    /// Runs what the turn of `block` left and sends its error.
+    async fn end_turn<T>(&self, block: u64, result: Result<T, String>) -> Option<T> {
+        let engine = self.engine.as_ref()?;
+        let watch = &engine.watch;
         engine.jobs().await;
+        if let Err(message) = &result {
+            watch.look(message);
+        }
+        watch.leave();
         match result {
             Ok(v) => Some(v),
             Err(message) => {
-                engine.watch.look(&message);
-                if engine.watch.fault() == Fault::None && self.live.has_changed().is_ok() {
+                if watch.fault() == Fault::None && self.live.has_changed().is_ok() {
                     self.send(block, CanvasEvent::Error { block, message })
                         .await;
                 }
@@ -350,14 +360,7 @@ impl Worker {
         let result = engine
             .with(move |ctx| start_block(ctx, block, shown, code))
             .await;
-        engine.jobs().await;
-        if let Err(message) = result {
-            engine.watch.look(&message);
-            if engine.watch.fault() == Fault::None && self.live.has_changed().is_ok() {
-                self.send(block, CanvasEvent::Error { block, message })
-                    .await;
-            }
-        }
+        self.end_turn(block, result).await;
     }
 
     /// Starts the runtime again after a script used all the time or memory. That block waits
@@ -635,6 +638,14 @@ impl Watch {
         self.block.load(Ordering::Relaxed)
     }
 
+    /// The turn is over, so a stop of its block must not end the next one. A fault keeps the
+    /// block to blame.
+    fn leave(&self) {
+        if self.fault() == Fault::None {
+            self.block.store(0, Ordering::Relaxed);
+        }
+    }
+
     fn fault(&self) -> Fault {
         match self.fault.load(Ordering::Relaxed) {
             0 => Fault::None,
@@ -663,9 +674,10 @@ impl Watch {
         if self.live.has_changed().is_err() || self.fault() == Fault::Slow {
             return true;
         }
+        // A stopped block has no run left, so its cleanup may go on.
         let block = self.block();
-        if block != 0 && self.live.borrow().get(&block) != self.running.lock().unwrap().get(&block)
-        {
+        let run = self.running.lock().unwrap().get(&block).copied();
+        if run.is_some() && self.live.borrow().get(&block).copied() != run {
             return true;
         }
         let over = began != 0 && self.now() - began >= TURN.as_millis() as u64;
@@ -724,6 +736,9 @@ impl<F: Future> Future for Turn<F> {
         let more = out.is_pending() && again.asked.load(Ordering::Relaxed);
         let waited = self.watch.waiting.swap(0, Ordering::Relaxed);
         self.carried = more.then_some((began, waited));
+        if out.is_pending() && !more {
+            self.watch.leave();
+        }
         out
     }
 }
@@ -1125,6 +1140,38 @@ fn read_column(
 
 fn gone() -> ReadError {
     ReadError::Plot("a column is gone".into())
+}
+
+#[tokio::test]
+async fn a_stop_ends_only_a_turn_of_its_own_block() {
+    let (events, _rx) = mpsc::channel(1);
+    let (stops, live) = watch::channel(HashMap::from([(1, 1), (2, 2)]));
+    let running = Arc::new(Mutex::new(live.borrow().clone()));
+    let worker = Worker {
+        running: running.clone(),
+        host: Arc::new(crate::NoopHost),
+        live,
+        events,
+        files: None,
+        blocks: BTreeMap::new(),
+        engine: None,
+    };
+    let watch = Arc::new(Watch::new(&worker));
+    watch.block.store(1, Ordering::Relaxed);
+    let mut idle = std::pin::pin!(Turn::new(std::future::pending::<()>(), &watch));
+    assert!(
+        idle.as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    stops.send_modify(|live| {
+        live.insert(1, 3);
+    });
+    assert!(!watch.is_over());
+    watch.block.store(1, Ordering::Relaxed);
+    assert!(watch.is_over());
+    running.lock().unwrap().remove(&1);
+    assert!(!watch.is_over());
 }
 
 #[tokio::test]
