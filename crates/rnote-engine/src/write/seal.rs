@@ -24,7 +24,7 @@ pub(crate) fn sync_kept_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
-fn regular(path: &Path) -> io::Result<bool> {
+pub(crate) fn regular(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(m) => Ok(m.is_file()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -209,6 +209,10 @@ impl Vault {
         if let Some(part) = &job.part {
             job.hashes.push(part.base);
         }
+        job.hashes.extend(
+            self.history
+                .journal_hashes_for(|n| job.paths.contains(&n.path))?,
+        );
         job.hashes.sort_unstable();
         job.hashes.dedup();
         if let Some(swap) = &job.swap {
@@ -700,7 +704,9 @@ impl Vault {
         }
         self.history.delete_records(&ids)?;
         step()?;
-        let mut keep = self.history.journal_hashes()?;
+        let mut keep = self
+            .history
+            .journal_hashes_for(|n| !job.paths.contains(&n.path))?;
         keep.extend(self.pending_base_hashes());
         for h in &job.hashes {
             if !self.needed(h, &keep)? {

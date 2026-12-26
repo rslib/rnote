@@ -633,10 +633,19 @@ impl History {
 
     /// Every before and after hash in a running rename journal.
     pub fn journal_hashes(&self) -> Result<std::collections::HashSet<Hash>> {
+        self.journal_hashes_for(|_| true)
+    }
+
+    pub(crate) fn journal_hashes_for(
+        &self,
+        include: impl Fn(&JournalNote) -> bool,
+    ) -> Result<std::collections::HashSet<Hash>> {
         Ok(self
             .journal_running()?
             .into_iter()
-            .flat_map(|j| j.notes.into_iter().flat_map(|n| [n.before, n.after]))
+            .flat_map(|j| j.notes)
+            .filter(include)
+            .flat_map(|n| [n.before, n.after])
             .collect())
     }
 
@@ -664,22 +673,42 @@ impl History {
 
     pub fn journal_running(&self) -> Result<Vec<Journal>> {
         self.with(|c| {
-            c.prepare("SELECT grp, old, new, notes, state FROM journal WHERE state = 'running' ORDER BY grp")?
-                .query_map([], |r| {
-                    let data: String = r.get(3)?;
-                    let (highlights, notes) = serde_json::from_str(&data).map_err(|e| {
-                        rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e))
-                    })?;
-                    Ok(Journal {
-                        group: r.get(0)?,
-                        old: r.get(1)?,
-                        new: r.get(2)?,
+            let mut stmt = c.prepare(
+                "SELECT grp, old, new, notes FROM journal WHERE state = 'running' ORDER BY grp",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut running = Vec::new();
+            let mut invalid = Vec::new();
+            while let Some(row) = rows.next()? {
+                let group = row.get(0)?;
+                let data = row
+                    .get_ref(3)?
+                    .as_str()
+                    .ok()
+                    .and_then(|s| serde_json::from_str(s).ok());
+                if let (Ok(old), Ok(new), Some((highlights, notes))) =
+                    (row.get(1), row.get(2), data)
+                {
+                    running.push(Journal {
+                        group,
+                        old,
+                        new,
                         highlights,
                         notes,
-                        state: enum_from(r.get(4)?)?,
-                    })
-                })?
-                .collect()
+                        state: JournalState::Running,
+                    });
+                } else {
+                    invalid.push(group);
+                }
+            }
+            for group in invalid {
+                eprintln!("rnote-engine: unreadable rename journal for group {group}");
+                c.execute(
+                    "UPDATE journal SET state = 'aborted' WHERE grp = ?1",
+                    [group],
+                )?;
+            }
+            Ok(running)
         })
     }
 

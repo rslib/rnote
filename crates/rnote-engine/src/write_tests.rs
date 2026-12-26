@@ -1333,13 +1333,96 @@ fn an_interrupted_delete_does_not_restore_a_note_beside_a_new_one() {
 }
 
 #[test]
+fn recovery_skips_links_when_the_old_name_returns_or_the_new_file_is_gone() {
+    for restore_old in [false, true] {
+        let t = T::new(&[("a.md", "target"), ("ref.md", "[[a]]")]);
+        ERROR_AT_STEP.set(true);
+        STOP_AT.set(8);
+        let result = t.v.rename("a.md", "b.md", &Who::app());
+        ERROR_AT_STEP.set(false);
+        assert!(matches!(result, Err(Error::Io(_))));
+        assert_eq!(t.text("b.md"), "target");
+        if restore_old {
+            t.put("a.md", "another note");
+        } else {
+            fs::remove_file(t.path("b.md")).unwrap();
+        }
+        let t = t.reopen();
+        assert!(t.v.recover().unwrap().relinked.is_empty());
+        assert_eq!(t.text("ref.md"), "[[a]]");
+        assert!(t.v.history.journal_running().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_pdf_rename_updates_links_when_the_highlights_change_or_disappear() {
+    let old = ".p.pdf.highlights.json";
+    for removed in [false, true] {
+        let t = T::new(&[("p.pdf", "%PDF"), (old, "marks"), ("Ref.md", "[[p.pdf]]")]);
+        AFTER_STAGE.set(Some(if removed {
+            |path| fs::remove_file(path.with_file_name(".p.pdf.highlights.json")).unwrap()
+        } else {
+            |path| fs::write(path.with_file_name(".p.pdf.highlights.json"), "changed").unwrap()
+        }));
+        let moved = t.v.rename("p.pdf", "q.pdf", &Who::app()).unwrap();
+        assert_eq!(moved.updated, ["Ref.md"]);
+        assert_eq!(t.text("Ref.md"), "[[q.pdf]]");
+        assert!(!t.path(".q.pdf.highlights.json").exists());
+        if removed {
+            assert!(!t.path(old).exists());
+        } else {
+            assert_eq!(t.text(old), "changed");
+        }
+        assert!(t.v.history.journal_running().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn recovery_retries_highlights_only_after_a_temporary_error() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let old = ".p.pdf.highlights.json";
+    let new = ".q.pdf.highlights.json";
+    for fault in ["folder", "symlink", "socket", "unreadable"] {
+        let t = T::new(&[("p.pdf", "%PDF"), (old, "marks"), ("Ref.md", "[[p.pdf]]")]);
+        ERROR_AT_STEP.set(true);
+        STOP_AT.set(8);
+        let result = t.v.rename("p.pdf", "q.pdf", &Who::app());
+        ERROR_AT_STEP.set(false);
+        assert!(matches!(result, Err(Error::Io(_))));
+        let t = t.reopen();
+        let path = t.path(old);
+        if fault == "unreadable" {
+            fs::set_permissions(&path, PermissionsExt::from_mode(0o000)).unwrap();
+        } else {
+            fs::remove_file(&path).unwrap();
+            match fault {
+                "folder" => fs::create_dir(&path).unwrap(),
+                "symlink" => symlink(t.path("q.pdf"), &path).unwrap(),
+                _ => drop(std::os::unix::net::UnixListener::bind(&path).unwrap()),
+            }
+        }
+        t.v.recover().unwrap();
+        assert_eq!(t.text("Ref.md"), "[[q.pdf]]");
+        assert!(!t.path(new).exists());
+        assert!(path.exists());
+        if fault == "unreadable" {
+            fs::set_permissions(&path, PermissionsExt::from_mode(0o600)).unwrap();
+            assert_eq!(t.v.history.journal_running().unwrap().len(), 1);
+            t.v.recover().unwrap();
+            assert_eq!(t.text(new), "marks");
+        }
+        assert!(t.v.history.journal_running().unwrap().is_empty(), "{fault}");
+    }
+}
+
+#[test]
 fn an_interrupted_pdf_rename_moves_only_the_original_highlights_once() {
     let old = ".p.pdf.highlights.json";
     let new = "sub/.q.pdf.highlights.json";
-    for change in ["none", "source", "destination", "pdf", "publish"] {
+    for change in ["none", "source", "destination", "pdf", "publish", "staged"] {
         let t = T::new(&[("p.pdf", "%PDF"), (old, "marks"), ("Ref.md", "[[p.pdf]]")]);
         ERROR_AT_STEP.set(change == "publish");
-        STOP_AT.set(8);
+        STOP_AT.set(if change == "staged" { 12 } else { 8 });
         let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             t.v.rename("p.pdf", "sub/q.pdf", &Who::app())
         }));
@@ -1355,10 +1438,18 @@ fn an_interrupted_pdf_rename_moves_only_the_original_highlights_once() {
         assert_eq!(journals.len(), 1, "{change}");
         let group = journals[0].group;
         let rows = t.v.history.group(group).unwrap();
-        assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].state, State::Done);
         assert_eq!(t.text("sub/q.pdf"), "%PDF");
-        assert_eq!(t.text(old), "marks");
+        if change == "staged" {
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[1].state, State::Pending);
+            assert_eq!(rows[1].path, old);
+            assert_eq!(t.text(rows[1].tmp.as_ref().unwrap()), "marks");
+            assert!(!t.path(old).exists() && !t.path(new).exists());
+        } else {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(t.text(old), "marks");
+        }
         match change {
             "source" => t.put(old, "changed"),
             "destination" => t.put(new, "other"),
@@ -1367,9 +1458,9 @@ fn an_interrupted_pdf_rename_moves_only_the_original_highlights_once() {
         }
         t.v.recover().unwrap();
         if change == "pdf" {
-            assert_eq!(t.text("Ref.md"), "[[p.pdf]]");
+            assert_eq!(t.text("sub/q.pdf"), "different");
         }
-        if matches!(change, "none" | "publish") {
+        if matches!(change, "none" | "publish" | "pdf" | "staged") {
             assert!(!t.path(old).exists());
             assert_eq!(t.text(new), "marks");
             assert_eq!(t.text("Ref.md"), "[[q.pdf]]");
@@ -1975,6 +2066,24 @@ fn a_note_with_a_long_name_blocks_no_lock() {
 }
 
 #[test]
+fn pending_names_too_long_for_the_disk_do_not_block_recovery() {
+    let t = T::new(&[]);
+    let ids = [256, 1024].map(|n| {
+        t.pending(
+            Kind::Create,
+            &"a".repeat(n),
+            None,
+            None,
+            Some(hash(b"body")),
+        )
+    });
+    let t = t.reopen();
+    assert_eq!(t.v.recover().unwrap().kept, ids);
+    assert!(t.v.history.pending().unwrap().is_empty());
+    assert_eq!(t.v.recover().unwrap(), crate::recover::Recovered::default());
+}
+
+#[test]
 fn a_move_that_can_never_land_gives_the_note_back() {
     use std::os::unix::fs::PermissionsExt;
     let mut tried = false;
@@ -2306,6 +2415,25 @@ fn rename_updates_links_and_rolls_back_as_one() {
 }
 
 #[test]
+fn a_case_only_rename_cannot_change_the_spelling_of_the_folder() {
+    let t = T::new(&[("Folder/a.md", "target"), ("ref.md", "[[a]]")]);
+    allow_all(&t);
+    let before = t.records();
+    for who in [Who::app(), agent()] {
+        let result = t.v.rename("Folder/a.md", "folder/a.md", &who);
+        assert!(
+            matches!(result, Err(Error::Bad(ref why)) if why.contains("folder")),
+            "{result:?}"
+        );
+        assert_eq!(t.text("Folder/a.md"), "target");
+        assert!(t.v.index.file("folder/a.md").unwrap().is_none());
+        assert!(t.v.index.file("Folder/a.md").unwrap().is_some());
+        assert_eq!(t.records(), before);
+        assert!(t.v.history.journal_running().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn case_only_rename() {
     let t = T::new(&[("note.md", "n\n"), ("a.md", "[[note]]\n")]);
     allow_all(&t);
@@ -2633,6 +2761,40 @@ fn recovery_settles_delete_and_move_rows() {
 }
 
 #[test]
+fn an_unreadable_journal_aborts_without_stopping_the_vault() {
+    let mut t = T::new(&[("a.md", "note")]);
+    let db = rusqlite::Connection::open(t._dir.path().join("data/history.db")).unwrap();
+    t.v.store_cap = 1;
+    for (group, data) in [(1, "["), (2, "[]"), (3, "null")] {
+        db.execute(
+            "INSERT INTO journal VALUES (?1, 'a.md', 'b.md', ?2, 'running')",
+            rusqlite::params![group, data],
+        )
+        .unwrap();
+        match group {
+            1 => {
+                t.v.recover().unwrap();
+            }
+            2 => {
+                t.v.prune().unwrap();
+            }
+            _ => {
+                t.v.seal_note("a.md", t.h("a.md"), ARMOR, &Who::app())
+                    .unwrap();
+            }
+        }
+        let state: String = db
+            .query_row("SELECT state FROM journal WHERE grp=?1", [group], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(state, "aborted");
+    }
+    assert!(t.v.history.journal_hashes().unwrap().is_empty());
+    assert_eq!(t.text("a.md.enc"), ARMOR);
+}
+
+#[test]
 fn crash_in_a_rename_finishes_once_at_start() {
     let t = T::new(&[
         ("old.md", "o\n"),
@@ -2839,12 +3001,86 @@ fn agent_rename_leaves_notes_it_may_not_edit() {
 }
 
 #[test]
+fn rename_lists_unreadable_sources_as_stale_and_updates_other_links() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = T::new(&[("x.md", "x"), ("a.md", "[[x]]"), ("b.md", "[[x]]")]);
+    fs::set_permissions(t.path("a.md"), PermissionsExt::from_mode(0o000)).unwrap();
+    let rename = t.v.rename("x.md", "y.md", &Who::app());
+    fs::set_permissions(t.path("a.md"), PermissionsExt::from_mode(0o600)).unwrap();
+    let rename = rename.unwrap();
+    assert_eq!(rename.stale, ["a.md"]);
+    assert_eq!(rename.updated, ["b.md"]);
+    assert_eq!(t.text("a.md"), "[[x]]");
+    assert_eq!(t.text("b.md"), "[[y]]");
+}
+
+#[test]
 fn rename_sees_a_link_the_watch_has_not_reported() {
     let t = T::new(&[("x.md", "x\n")]);
     allow_all(&t);
     t.put("late.md", "[[x]]\n");
     t.v.rename("x.md", "y.md", &agent()).unwrap();
     assert_eq!(t.text("late.md"), "[[y]]\n");
+}
+
+#[test]
+fn group_rollback_takes_back_landed_steps_on_a_disk_error() {
+    for fault in ["before", "after", "outside edit"] {
+        let t = T::new(&[("a.md", "target"), ("ref.md", "[[a]]")]);
+        let app = Who::app();
+        let moved = t.v.rename("a.md", "b.md", &app).unwrap();
+        match fault {
+            "after" => AFTER_STAGE.set(Some(|_| AFTER_STAGE.set(Some(|_| FAIL_SYNC.set(true))))),
+            "before" => AFTER_STAGE.set(Some(|_| AFTER_CHECK.set(Some(|_| FAIL_SYNC.set(true))))),
+            _ => AFTER_STAGE.set(Some(|_| {
+                AFTER_CHECK.set(Some(|path| {
+                    sync_note(&path.with_file_name("ref.md"));
+                    FAIL_SYNC.set(true);
+                }))
+            })),
+        }
+        let err = t.v.rollback(moved.record, &app).unwrap_err();
+        assert_eq!(
+            t.text("ref.md"),
+            if fault == "outside edit" {
+                "synced"
+            } else {
+                "[[b]]"
+            }
+        );
+        assert_eq!(t.text("b.md"), "target");
+        assert!(!t.path("a.md").exists());
+        assert!(t.v.history.pending().unwrap().is_empty());
+        let message = err.to_string();
+        assert!(
+            matches!(err, Error::Io(_)) && message.contains("b.md"),
+            "{message}"
+        );
+        assert_eq!(
+            message.contains("ref.md"),
+            fault == "outside edit",
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn group_rollback_names_the_files_when_it_cannot_read_back_its_records() {
+    let t = T::new(&[("a.md", "target"), ("ref.md", "[[a]]")]);
+    let moved = t.v.rename("a.md", "b.md", &Who::app()).unwrap();
+    let db = rusqlite::Connection::open(t._dir.path().join("data/history.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER unreadable AFTER UPDATE OF seq ON changes WHEN NEW.path = 'ref.md'
+         BEGIN UPDATE changes SET kind = 'bad' WHERE id = NEW.id; END",
+    )
+    .unwrap();
+    AFTER_STAGE.set(Some(|_| AFTER_CHECK.set(Some(|_| FAIL_SYNC.set(true)))));
+    let e =
+        t.v.rollback(moved.record, &Who::app())
+            .unwrap_err()
+            .to_string();
+    assert_eq!(t.text("ref.md"), "[[a]]");
+    assert!(e.contains("ref.md") && e.contains("b.md"), "{e}");
 }
 
 #[test]
@@ -3043,6 +3279,30 @@ fn an_outside_pdf_delete_reaches_subscribers_once() {
 }
 
 #[test]
+fn a_missing_vault_folder_does_not_delete_the_index_or_record_deletes() {
+    let t = T::new(&[("a.md", "one"), ("b.md", "two")]);
+    let before = t.records();
+    let root = &t.v.root;
+    let offline = t._dir.path().join("offline");
+    fs::rename(root, &offline).unwrap();
+    for replaced in [false, true] {
+        if replaced {
+            fs::write(root, "file").unwrap();
+        }
+        assert!(t.v.observe("a.md").is_err());
+        assert!(t.v.pass_quick().is_err());
+        assert!(t.v.rename("a.md", "c.md", &Who::app()).is_err());
+        assert!(t.v.reindex("b.md").is_err());
+        assert_eq!(t.v.index.files().unwrap().len(), 2);
+        assert_eq!(t.records(), before);
+    }
+    fs::remove_file(root).unwrap();
+    fs::rename(offline, root).unwrap();
+    t.v.pass_quick().unwrap();
+    assert_eq!(t.records(), before);
+}
+
+#[test]
 fn an_unreadable_note_keeps_its_row_and_history_until_the_next_read() {
     use std::os::unix::fs::PermissionsExt;
     let t = T::new(&[("a.md", "before")]);
@@ -3068,6 +3328,31 @@ fn an_unreadable_note_keeps_its_row_and_history_until_the_next_read() {
     assert_eq!(records.len(), before.len() + 1);
     assert_eq!(records[0].kind, Kind::Write);
     assert_eq!(records[0].parent, Some(hash(b"before")));
+}
+
+#[test]
+fn a_write_that_landed_succeeds_when_the_index_cannot_read_it_yet() {
+    use std::os::unix::fs::PermissionsExt;
+    for scan in [false, true] {
+        let t = T::new(&[("a.md", "one")]);
+        let before = t.records().len();
+        AFTER_STAGE.set(Some(|p| {
+            fs::set_permissions(p, PermissionsExt::from_mode(0o000)).unwrap()
+        }));
+        let saved = t.v.write("a.md", t.h("a.md"), b"changed", &Who::app());
+        fs::set_permissions(t.path("a.md"), PermissionsExt::from_mode(0o600)).unwrap();
+        saved.unwrap();
+        assert_eq!(t.text("a.md"), "changed");
+        let indexed = || t.v.index.file("a.md").unwrap().unwrap().hash;
+        assert_eq!(indexed(), hash(b"one"));
+        if scan {
+            t.v.pass_quick().unwrap();
+        } else {
+            assert_eq!(t.v.observe("a.md").unwrap(), None);
+        }
+        assert_eq!(indexed(), hash(b"changed"));
+        assert_eq!(t.records().len(), before + 1);
+    }
 }
 
 #[test]
@@ -4498,6 +4783,38 @@ fn seal_note_restores_the_source_when_the_index_refuses() {
     assert!(!t.path("a.md.enc").exists());
     assert!(t.v.store.has(&hash(b"age")));
     assert!(t.v.index.file("a.md").unwrap().is_some());
+}
+
+#[test]
+fn sealing_a_linked_note_purges_both_texts_of_a_running_rename() {
+    for delayed in [false, true] {
+        let t = T::new(&[
+            ("a.md", "target"),
+            ("ref.md", "secret [[a]]"),
+            ("other.md", "[[a]]"),
+        ]);
+        ERROR_AT_STEP.set(true);
+        STOP_AT.set(8);
+        let result = t.v.rename("a.md", "b.md", &Who::app());
+        ERROR_AT_STEP.set(false);
+        assert!(matches!(result, Err(Error::Io(_))));
+        let texts = [hash(b"secret [[a]]"), hash(b"secret [[b]]")];
+        assert!(texts.iter().all(|h| t.v.store.has(h)));
+        let db = delayed.then(|| stuck_purge(&t));
+        let (_, pending) =
+            t.v.seal_note("ref.md", t.h("ref.md"), ARMOR, &Who::app())
+                .unwrap();
+        assert_eq!(pending, delayed);
+        if let Some(db) = db {
+            t.v.recover().unwrap();
+            db.execute_batch("DROP TRIGGER stuck").unwrap();
+        }
+        let t = t.reopen();
+        assert!(texts.iter().all(|h| !t.v.store.has(h)));
+        t.v.recover().unwrap();
+        assert_eq!(t.text("ref.md.enc"), ARMOR);
+        assert_eq!(t.text("other.md"), "[[b]]");
+    }
 }
 
 #[test]

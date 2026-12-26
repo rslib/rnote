@@ -9,6 +9,7 @@ use rnote_core::Resolution;
 use crate::history::{Journal, JournalNote, JournalState, Kind, State, Writer};
 use crate::rules::{Judged, Ruling};
 use crate::vault;
+use crate::write::seal::regular;
 use crate::write::{Answer, Card, Outcome, Vault, Who};
 use crate::{Error, Result};
 
@@ -23,8 +24,7 @@ pub struct Renamed {
     pub record: i64,
     /// Notes whose links now name the new path.
     pub updated: Vec<String>,
-    /// Notes whose links still name the old path: they changed while the rename
-    /// ran, or a rule keeps the agent from editing them.
+    /// Notes whose links still name the old path after the rename.
     pub stale: Vec<String>,
 }
 
@@ -116,11 +116,17 @@ impl Vault {
 
     /// The text of each note whose links point at `old`, before and after the rename.
     /// Paths are where each note will be after the move.
-    fn link_updates(&self, old: &str, new: &str) -> Result<Vec<Relink>> {
+    fn link_updates(&self, old: &str, new: &str, stale: &mut Vec<String>) -> Result<Vec<Relink>> {
         let mut out = Vec::new();
         for src in self.index.linking_notes(old)? {
-            let Some(d) = self.read_exact(&src)? else {
-                continue;
+            let d = match self.read_exact(&src) {
+                Ok(Some(d)) => d,
+                Ok(None) => continue,
+                Err(Error::Io(_)) => {
+                    stale.push(src);
+                    continue;
+                }
+                Err(e) => return Err(e),
             };
             let Ok(text) = std::str::from_utf8(&d.bytes) else {
                 continue;
@@ -202,12 +208,9 @@ impl Vault {
             )));
         }
         self.refresh()?;
+        self.check_destination(new, Some(old))?;
         let mut judged = None;
         if j.binds() {
-            let case_only = old.to_lowercase() == new.to_lowercase();
-            if let Some(other) = self.clash(new, case_only.then_some(old))? {
-                return Err(Error::Conflict(format!("{new}: {other} already exists")));
-            }
             let cur = self
                 .read_exact(old)?
                 .ok_or_else(|| Error::NotFound(old.to_string()))?;
@@ -248,7 +251,7 @@ impl Vault {
         let mut stale = Vec::new();
         let mut updates = Vec::new();
         let mut rulings = Vec::new();
-        for u in self.link_updates(old, new)? {
+        for u in self.link_updates(old, new, &mut stale)? {
             // The engine keeps the links of a hidden note whole; the agent does not hear of it.
             if j.hides(&u.0) {
                 rulings.push((Some(Ruling::Allow), u));
@@ -297,8 +300,11 @@ impl Vault {
         self.rename_suggestions(old, new);
         self.stamps.moved(old, new);
         if let Some((old_side, new_side, hash)) = &sidecar_move {
-            self.do_move(old_side, new_side, Some(*hash), Some(group), who)?;
-            self.rename_suggestions(old_side, new_side);
+            match self.do_move(old_side, new_side, Some(*hash), Some(group), who) {
+                Ok(_) => self.rename_suggestions(old_side, new_side),
+                Err(Error::Conflict(_) | Error::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
         }
         let mut r = Renamed {
             group,
@@ -343,6 +349,23 @@ impl Vault {
                 self.history.journal_set(j.group, JournalState::Aborted)?;
                 continue;
             };
+            let moved = || -> Result<bool> {
+                self.full(&j.old)?;
+                Ok(!self.exists_exact(&j.old)?
+                    && regular(&self.full(&j.new)?)?
+                    && self.exists_exact(&j.new)?)
+            };
+            match moved() {
+                Ok(true) => {}
+                Err(Error::Io(e)) if !crate::recover::blocked(&e) => {
+                    eprintln!("rnote-engine: retry rename of {}: {e}", j.old);
+                    continue;
+                }
+                _ => {
+                    self.history.journal_set(j.group, JournalState::Aborted)?;
+                    continue;
+                }
+            }
             let who = Who {
                 writer: Writer::from_label(&mv.writer),
                 reason: mv.reason.clone(),
@@ -351,20 +374,20 @@ impl Vault {
             if let Some(hash) = j.highlights {
                 let from = rnote_pdf::sidecar_path(&j.old);
                 let to = rnote_pdf::sidecar_path(&j.new);
-                match self.recovery_hash(&j.new) {
-                    Ok(pdf) if pdf == mv.new => {}
-                    Ok(_) => {
-                        self.history.journal_set(j.group, JournalState::Aborted)?;
-                        continue;
-                    }
-                    Err(e) => {
-                        eprintln!("rnote-engine: retry rename of {}: {e}", j.new);
-                        continue;
-                    }
-                }
                 if !recs.iter().any(|r| r.kind == Kind::Move && r.path == from) {
                     match self.do_move(&from, &to, Some(hash), Some(j.group), &who) {
-                        Ok(_) | Err(Error::Conflict(_) | Error::NotFound(_)) => {}
+                        Ok(_)
+                        | Err(
+                            Error::Conflict(_)
+                            | Error::NotFound(_)
+                            | Error::Bad(_)
+                            | Error::Denied(_),
+                        ) => {}
+                        Err(Error::Io(e))
+                            if crate::recover::blocked(&e)
+                                || self
+                                    .full(&from)
+                                    .is_ok_and(|p| matches!(regular(&p), Ok(false))) => {}
                         Err(e) => {
                             eprintln!("rnote-engine: retry rename of {from}: {e}");
                             retry = true;

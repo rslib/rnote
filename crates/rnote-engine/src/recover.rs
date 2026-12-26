@@ -10,7 +10,7 @@ use rnote_core::Hash;
 use crate::fsutil;
 use crate::history::{Kind, Record, State};
 use crate::vault;
-use crate::write::Vault;
+use crate::write::{Vault, Who};
 use crate::{Error, Result};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
@@ -43,7 +43,7 @@ pub(crate) enum Outcome {
     Abort,
 }
 
-fn blocked(e: &io::Error) -> bool {
+pub(crate) fn blocked(e: &io::Error) -> bool {
     matches!(
         e.raw_os_error(),
         Some(libc::ELOOP | libc::ENOTDIR | libc::ENAMETOOLONG)
@@ -266,6 +266,58 @@ impl Vault {
             Outcome::Abort => self.history.set_state(r.id, State::Aborted)?,
         }
         Ok(outcome)
+    }
+
+    pub(crate) fn cancel_rollback(
+        &self,
+        group: i64,
+        who: &Who,
+        tried: &[Record],
+        error: Error,
+    ) -> Error {
+        let failed = &tried[0];
+        let path = failed.path2.as_ref().unwrap_or(&failed.path);
+        let mut msg = format!("Could not undo {path}. {error}");
+        match self.history.group(group) {
+            Err(e) => {
+                let paths: Vec<_> = tried
+                    .iter()
+                    .flat_map(|r| std::iter::once(r.path.as_str()).chain(r.path2.as_deref()))
+                    .collect();
+                msg.push_str(&format!(". Could not check {}. {e}", paths.join(", ")));
+            }
+            Ok(rows) => {
+                let mut changed = Vec::new();
+                for mut row in rows.into_iter().rev() {
+                    // The last step may have landed before its folder sync failed.
+                    let landed = match row.state {
+                        State::Done => true,
+                        State::Pending => match self.recover_record(&mut row) {
+                            Ok(Outcome::Done) => true,
+                            Ok(Outcome::Drop | Outcome::Abort) => continue,
+                            _ => false,
+                        },
+                        State::Kept => false,
+                        State::Aborted => continue,
+                    };
+                    if !landed || self.undo(&row, Some(group), who).is_err() {
+                        changed.push(row.path);
+                        changed.extend(row.path2);
+                    }
+                }
+                if !changed.is_empty() {
+                    msg.push_str(&format!(". Could not restore {}", changed.join(", ")));
+                }
+            }
+        }
+        match error {
+            Error::Conflict(_) => Error::Conflict(msg),
+            Error::NotFound(_) => Error::NotFound(msg),
+            Error::Bad(_) => Error::Bad(msg),
+            Error::Denied(_) => Error::Denied(msg),
+            Error::Io(e) => io::Error::new(e.kind(), msg).into(),
+            _ => io::Error::other(msg).into(),
+        }
     }
 
     pub(crate) fn recover_highlights(&self, path: Option<&str>) -> Result<()> {

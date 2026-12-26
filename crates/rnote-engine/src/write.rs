@@ -416,7 +416,11 @@ impl Vault {
     }
 
     pub(crate) fn check_destination(&self, to: &str, from: Option<&str>) -> Result<bool> {
-        let case_only = from.filter(|&p| p != to && p.to_lowercase() == to.to_lowercase());
+        let case_only = from.filter(|&p| {
+            p != to
+                && parent(Path::new(p)) == parent(Path::new(to))
+                && name_of(p).to_lowercase() == name_of(to).to_lowercase()
+        });
         if case_only.is_none() {
             self.check_folder_case(to)?;
         }
@@ -444,10 +448,10 @@ impl Vault {
     fn read_for_index(&self, rel: &str) -> Result<Option<(FileMeta, Option<Vec<u8>>)>> {
         let f = match open_in_vault(&self.root, rel) {
             Ok(f) => f,
-            Err(e)
-                if e.kind() == io::ErrorKind::NotFound
-                    || matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) =>
-            {
+            Err(e) if e.kind() == io::ErrorKind::NotFound || crate::recover::blocked(&e) => {
+                if !self.root.is_dir() {
+                    return Err(Error::NotFound("the vault folder is missing".into()));
+                }
                 return Ok(None);
             }
             Err(e) => {
@@ -472,8 +476,14 @@ impl Vault {
 
     /// Brings the index entry of `rel` in line with the disk, by its exact name.
     pub(crate) fn reindex(&self, rel: &str) -> Result<()> {
-        let Some((meta, bytes)) = self.read_for_index(rel)? else {
-            return self.index.remove(&[rel.to_string()]);
+        let (meta, bytes) = match self.read_for_index(rel) {
+            Ok(Some(file)) => file,
+            Ok(None) => return self.index.remove(&[rel.to_string()]),
+            Err(Error::Io(e)) => {
+                eprintln!("rnote-engine: cannot read {rel}: {e}");
+                return Ok(());
+            }
+            Err(e) => return Err(e),
         };
         let up = if let Some(bytes) = bytes {
             Update::prepare(rel, meta, &bytes)
@@ -1628,8 +1638,14 @@ impl Vault {
                 out.extend(gone.highlights);
                 out.push(gone.id);
             } else {
-                for r in recs.iter().rev() {
-                    out.push(self.undo(r, group, &who)?);
+                for (i, r) in recs.iter().enumerate().rev() {
+                    match self.undo(r, group, &who) {
+                        Ok(id) => out.push(id),
+                        Err(e) => {
+                            let Some(group) = group else { return Err(e) };
+                            return Err(self.cancel_rollback(group, &who, &recs[i..], e));
+                        }
+                    }
                 }
             }
             let paths: Vec<&str> = recs
@@ -1814,7 +1830,7 @@ impl Vault {
         })
     }
 
-    fn undo(&self, r: &Record, group: Option<i64>, who: &Who) -> Result<i64> {
+    pub(crate) fn undo(&self, r: &Record, group: Option<i64>, who: &Who) -> Result<i64> {
         let new = r.new.unwrap_or(Hash([0; 32]));
         match r.kind {
             Kind::Write => self.do_write(&r.path, new, &self.undo_text(r)?, false, group, who),
