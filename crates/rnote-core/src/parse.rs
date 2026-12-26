@@ -104,7 +104,8 @@ pub enum BlockKind {
     Other,
 }
 
-fn options() -> Options<'static> {
+/// How rnote reads Markdown.
+pub fn markdown_options() -> Options<'static> {
     let mut o = Options::default();
     let e = &mut o.extension;
     e.front_matter_delimiter = Some("---".into());
@@ -124,7 +125,7 @@ fn options() -> Options<'static> {
 
 pub fn parse(text: &str) -> Note {
     let arena = Arena::new();
-    let root = parse_document(&arena, text, &options());
+    let root = parse_document(&arena, text, &markdown_options());
     let lines = LineStarts::new(text);
     let mut note = Note::default();
     let mut tags = HashSet::new();
@@ -651,7 +652,7 @@ pub fn secret_parts(text: &str) -> Vec<SecretPart<'_>> {
         return vec![];
     }
     let arena = Arena::new();
-    let root = parse_document(&arena, text, &options());
+    let root = parse_document(&arena, text, &markdown_options());
     let lines = LineStarts::new(text);
     root.children()
         .filter_map(|child| {
