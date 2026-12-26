@@ -1193,7 +1193,14 @@ fn format_script_base(base: &MathNode) -> String {
         }
     }
     let is_open = match inner {
-        MathNode::Group(nodes) => needs_parens(nodes) && !is_in_parens(&text),
+        // Upright letters are one word, such as `max`.
+        MathNode::Styled {
+            style: MathStyle::Normal,
+            ..
+        } => false,
+        MathNode::Group(nodes) | MathNode::Styled { body: nodes, .. } => {
+            needs_parens(nodes) && !is_in_parens(&text)
+        }
         MathNode::Frac { .. } | MathNode::Sqrt { .. } => true,
         MathNode::Script { sup, .. } => sup.is_some(),
         _ => false,
@@ -1808,6 +1815,9 @@ mod tests {
         assert_eq!(format_inline_math("{x^2}^3"), "(x\u{00b2})\u{00b3}");
         assert_eq!(format_inline_math("{(a+b)}^2"), "(a + b)\u{00b2}");
         assert_eq!(format_inline_math("{(a)(b)}^2"), "((a)(b))\u{00b2}");
+        assert_eq!(format_inline_math(r"\mathbf{AB}^2"), "(AB)\u{00b2}");
+        assert_eq!(format_inline_math(r"\mathrm{max}^2"), "max\u{00b2}");
+        assert_eq!(format_inline_math(r"\mathbb{R}^2"), "\u{211d}\u{00b2}");
         assert_eq!(format_inline_math(r"\to^2"), "\u{2192}\u{00b2}");
         assert_eq!(format_inline_math("E = mc^2"), "E = mc\u{00b2}");
         assert_eq!(
