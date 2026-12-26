@@ -401,7 +401,7 @@ impl History {
 
     // A failed undo can still cancel every row. The vault writer serializes changes.
     pub(crate) fn defer_publish(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
-        self.batch.write().unwrap()
+        self.batch.write().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Gives each final record without a `seq` its `seq`, in record order, and
@@ -648,7 +648,7 @@ impl History {
     /// Runs `f` on one read snapshot of the records, so the pages of one request
     /// neither skip nor repeat a record that is published meanwhile.
     pub fn snapshot<T>(&self, f: impl FnOnce(&Snapshot) -> Result<T>) -> Result<T> {
-        let _read = self.batch.read().unwrap();
+        let _read = self.batch.read().unwrap_or_else(|e| e.into_inner());
         let c = self.conn.lock().unwrap();
         let tx = c.unchecked_transaction()?;
         let out = f(&Snapshot(&tx))?;

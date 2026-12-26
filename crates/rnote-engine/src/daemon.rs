@@ -55,7 +55,7 @@ struct Slot {
     /// True once the hash pass ends; until then the engine is not idle.
     hashed: AtomicBool,
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
-    rewatch: AtomicBool,
+    rewatch: AtomicU64,
     vault_id: String,
     /// Each piece of work on the vault holds a read guard; `close` takes the write
     /// guard, so it returns only when the work in flight has ended.
@@ -93,12 +93,13 @@ impl Slot {
     }
 
     fn resume_watch(&self) -> Result<()> {
-        let mut watcher = self.watcher.lock().unwrap();
+        let mut watcher = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
         let w = watcher.as_mut().ok_or_else(closing)?;
         if self.stop.load(Ordering::Acquire) {
             return Err(closing());
         }
-        if !self.rewatch.load(Ordering::Acquire) {
+        let lost = self.rewatch.load(Ordering::Acquire);
+        if lost == 0 {
             return Ok(());
         }
         let root = &self.vault.root;
@@ -110,7 +111,10 @@ impl Slot {
             .map_err(|e| io::Error::other(e.to_string()))?;
         self.vault.recover()?;
         self.vault.pass_quick()?;
-        self.rewatch.store(false, Ordering::Release);
+        // The watch can go away again during the scan.
+        let _ = self
+            .rewatch
+            .compare_exchange(lost, 0, Ordering::AcqRel, Ordering::Acquire);
         self.pdf_notify.notify_one();
         Ok(())
     }
@@ -123,7 +127,10 @@ impl Slot {
         self.closed.send_replace(true);
         // A resume holds the watcher through the scan on a blocking thread.
         drop(self.gate.write().await);
-        self.watcher.lock().unwrap().take();
+        self.watcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         self.gate_of_agents.close().await;
         self.script.lock().await.stop().await;
     }
@@ -261,7 +268,7 @@ impl Engine {
             state: watch::Sender::new(State::Starting),
             hashed: AtomicBool::new(false),
             watcher: Mutex::new(Some(w)),
-            rewatch: AtomicBool::new(false),
+            rewatch: AtomicU64::new(0),
             vault_id: entry.id,
             gate: Arc::new(tokio::sync::RwLock::new(())),
             stop: Arc::new(AtomicBool::new(false)),
@@ -386,11 +393,13 @@ impl Engine {
                         match m {
                             Watched::Paths(p) => all.extend(p),
                             Watched::Rescan => rescan = true,
-                            Watched::Detached => s.rewatch.store(true, Ordering::Release),
+                            Watched::Detached => {
+                                s.rewatch.fetch_add(1, Ordering::AcqRel);
+                            }
                         }
                     }
                     if rescan && !s.vault.root.is_dir() {
-                        s.rewatch.store(true, Ordering::Release);
+                        s.rewatch.fetch_add(1, Ordering::AcqRel);
                     }
                     let slot = s.clone();
                     let Ok(guard) = s.enter(&self.stopping).await else { break };
@@ -398,7 +407,7 @@ impl Engine {
                     let r = blocking(move || {
                         let _guard = guard;
                         let v = &slot.vault;
-                        if slot.rewatch.load(Ordering::Acquire) {
+                        if slot.rewatch.load(Ordering::Acquire) != 0 {
                             if !slot.same_vault()? {
                                 return Ok(false);
                             }
@@ -446,7 +455,7 @@ impl Engine {
                 "vault {name} failed to start: {e}"
             ))));
         }
-        if s.rewatch.load(Ordering::Acquire) {
+        if s.rewatch.load(Ordering::Acquire) != 0 {
             let guard = s.enter(&self.stopping).await?;
             let slot = s.clone();
             blocking(move || {
@@ -1569,8 +1578,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (e, s, name) = watched_vault(dir.path()).await;
         let (release, writer) = hold_writer(s.vault.clone()).await;
-        s.rewatch.store(true, Ordering::Release);
+        s.rewatch.fetch_add(1, Ordering::AcqRel);
         let request = start_resume(e, &s, name).await;
+        s.rewatch.fetch_add(1, Ordering::AcqRel);
         let close = s.close();
         tokio::pin!(close);
         assert!(
@@ -1581,6 +1591,8 @@ mod tests {
         release.send(()).unwrap();
         writer.await.unwrap();
         request.await.unwrap().unwrap();
+        let lost = s.rewatch.load(Ordering::Acquire);
+        assert_ne!(lost, 0, "a watch lost during the scan needs another resume");
         timeout(Duration::from_secs(5), close).await.unwrap();
     }
 
@@ -1603,9 +1615,9 @@ mod tests {
             "CREATE TRIGGER stuck BEFORE INSERT ON files BEGIN SELECT RAISE(ABORT, 'stuck'); END",
         )
         .unwrap();
-        s.rewatch.store(true, Ordering::Release);
+        s.rewatch.fetch_add(1, Ordering::AcqRel);
         assert!(matches!(e.slot(Some(&name)).await, Err(Error::Sql(_))));
-        assert!(s.rewatch.load(Ordering::Acquire));
+        assert_ne!(s.rewatch.load(Ordering::Acquire), 0);
         db.execute_batch("DROP TRIGGER stuck").unwrap();
         let (release, writer) = hold_writer(s.vault.clone()).await;
         let first = start_resume(e.clone(), &s, name.clone()).await;
@@ -1620,7 +1632,7 @@ mod tests {
         writer.await.unwrap();
         first.await.unwrap().unwrap();
         second.await.unwrap();
-        assert!(!s.rewatch.load(Ordering::Acquire));
+        assert_eq!(s.rewatch.load(Ordering::Acquire), 0);
         assert!(s.vault.index.file("offline.md").unwrap().is_some());
         timeout(Duration::from_secs(5), s.close()).await.unwrap();
     }
@@ -1642,11 +1654,11 @@ mod tests {
                 .unwrap();
         }
         let mut events = s.vault.history.events();
-        s.rewatch.store(true, Ordering::Release);
+        s.rewatch.fetch_add(1, Ordering::AcqRel);
         fs::write(root.join("wake.md"), "back").unwrap();
         let wait = Duration::from_secs(5);
         timeout(wait, async {
-            while s.rewatch.load(Ordering::Acquire) {
+            while s.rewatch.load(Ordering::Acquire) != 0 {
                 e.worked.notified().await;
             }
         })
