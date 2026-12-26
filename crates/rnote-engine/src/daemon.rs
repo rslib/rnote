@@ -45,6 +45,7 @@ enum State {
 enum Watched {
     Paths(Vec<PathBuf>),
     Rescan,
+    Detached,
 }
 
 struct Slot {
@@ -54,6 +55,8 @@ struct Slot {
     /// True once the hash pass ends; until then the engine is not idle.
     hashed: AtomicBool,
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
+    rewatch: AtomicBool,
+    vault_id: String,
     /// Each piece of work on the vault holds a read guard; `close` takes the write
     /// guard, so it returns only when the work in flight has ended.
     gate: Arc<tokio::sync::RwLock<()>>,
@@ -81,6 +84,33 @@ impl Slot {
             return Err(closing());
         }
         Ok(g)
+    }
+
+    fn same_vault(&self) -> Result<bool> {
+        let root = &self.vault.root;
+        Ok(fs::symlink_metadata(root).is_ok_and(|m| m.is_dir())
+            && registry::vault_id(root)?.as_ref() == Some(&self.vault_id))
+    }
+
+    fn resume_watch(&self) -> Result<()> {
+        let mut watcher = self.watcher.lock().unwrap();
+        let w = watcher.as_mut().ok_or_else(closing)?;
+        if !self.rewatch.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let root = &self.vault.root;
+        if !self.same_vault()? {
+            return Err(Error::NotFound("the vault folder is missing".into()));
+        }
+        let _ = w.unwatch(root);
+        w.watch(root, notify::RecursiveMode::Recursive)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        self.rewatch.store(false, Ordering::Release);
+        drop(watcher);
+        self.vault.recover()?;
+        self.vault.pass_quick()?;
+        self.pdf_notify.notify_one();
+        Ok(())
     }
 
     /// Refuses new work, stops the watch and the hash pass, and waits for the
@@ -194,10 +224,21 @@ impl Engine {
         let trash = self.trash.clone();
         let v = Arc::new(blocking(move || Vault::open_with_trash(&root, &data, trash)).await?);
         let (tx, rx) = mpsc::unbounded_channel::<Watched>();
+        let root = v.root.clone();
         let mut w = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
             let msg = match ev {
                 Ok(ev) if ev.need_rescan() => Watched::Rescan,
                 Ok(ev) if ev.kind.is_access() => return,
+                Ok(ev)
+                    if ev.paths.contains(&root)
+                        && (ev.kind.is_remove()
+                            || matches!(
+                                ev.kind,
+                                notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+                            )) =>
+                {
+                    Watched::Detached
+                }
                 Ok(ev) => Watched::Paths(ev.paths),
                 Err(_) => Watched::Rescan,
             };
@@ -217,6 +258,8 @@ impl Engine {
             state: watch::Sender::new(State::Starting),
             hashed: AtomicBool::new(false),
             watcher: Mutex::new(Some(w)),
+            rewatch: AtomicBool::new(false),
+            vault_id: entry.id,
             gate: Arc::new(tokio::sync::RwLock::new(())),
             stop: Arc::new(AtomicBool::new(false)),
             pdf_notify: Arc::new(Notify::new()),
@@ -340,20 +383,28 @@ impl Engine {
                         match m {
                             Watched::Paths(p) => all.extend(p),
                             Watched::Rescan => rescan = true,
+                            Watched::Detached => s.rewatch.store(true, Ordering::Release),
                         }
                     }
-                    let v = s.vault.clone();
+                    if rescan && !s.vault.root.is_dir() {
+                        s.rewatch.store(true, Ordering::Release);
+                    }
+                    let slot = s.clone();
                     let Ok(guard) = s.enter(&self.stopping).await else { break };
                     let (pool, stop) = (self.hash_pool.clone(), s.stop.clone());
                     let r = blocking(move || {
                         let _guard = guard;
+                        let v = &slot.vault;
+                        if slot.rewatch.load(Ordering::Acquire) && !slot.same_vault()? {
+                            return Ok(false);
+                        }
                         if rescan {
                             // Lost events may hide an edit that kept size and mtime.
                             v.pass_quick()?;
                             v.pass_hash(&pool, &stop)?;
                             Ok(true)
                         } else {
-                            observe_paths(&v, &all)
+                            observe_paths(v, &all)
                         }
                     })
                     .await;
@@ -384,12 +435,21 @@ impl Engine {
             .await
             .map(|st| st.clone())
             .unwrap_or(State::Failed("the vault stopped".into()));
-        match state {
-            State::Failed(e) => Err(Error::Io(io::Error::other(format!(
+        if let State::Failed(e) = state {
+            return Err(Error::Io(io::Error::other(format!(
                 "vault {name} failed to start: {e}"
-            )))),
-            _ => Ok(s),
+            ))));
         }
+        if s.rewatch.load(Ordering::Acquire) {
+            let guard = s.enter(&self.stopping).await?;
+            let slot = s.clone();
+            blocking(move || {
+                let _guard = guard;
+                slot.resume_watch()
+            })
+            .await?;
+        }
+        Ok(s)
     }
 
     /// Runs one request and writes its result as JSON into `out`.
@@ -1097,6 +1157,8 @@ async fn stream_events(
                     }
                     let (v, who) = (s.vault.clone(), who.clone());
                     let rec = tokio::task::spawn_blocking(move || -> Result<_> {
+                        // A failed undo can still cancel every record in this group.
+                        let _writer = v.lock();
                         let Some(r) = v.history.get(id)? else { return Ok(None) };
                         Ok(v.visible(&r, &who)?.then_some(r))
                     })
@@ -1420,6 +1482,59 @@ async fn serve_vaults(trash: Option<crate::write::trash::Mover>) -> io::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_request_after_the_vault_returns_restores_file_events() {
+        use tokio::time::{Duration, timeout};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vault");
+        let away = dir.path().join("away");
+        fs::create_dir(&root).unwrap();
+        let e = Engine::new(dir.path().join("data")).unwrap();
+        let (name, entry) = e.registry.lock().unwrap().open(&root).unwrap();
+        let s = e.start_locked(name.clone(), entry).await.unwrap();
+        let wait = Duration::from_secs(5);
+        timeout(wait, async {
+            while !s.hashed.load(Ordering::Acquire) {
+                e.worked.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+        fs::rename(&root, &away).unwrap();
+        timeout(wait, async {
+            while e.slot(Some(&name)).await.is_ok() {
+                e.worked.notified().await;
+            }
+        })
+        .await
+        .expect("the watch missed the removal of the vault");
+        fs::create_dir(&root).unwrap();
+        assert!(matches!(e.slot(Some(&name)).await, Err(Error::NotFound(_))));
+        fs::remove_dir(&root).unwrap();
+        fs::write(away.join("offline.md"), "while away").unwrap();
+        fs::rename(&away, &root).unwrap();
+        // Linux drops the watch on unmount.
+        let _ = s
+            .watcher
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .unwatch(&s.vault.root);
+        e.slot(Some(&name)).await.unwrap();
+        assert!(s.vault.index.file("offline.md").unwrap().is_some());
+        let mut events = s.vault.history.events();
+        fs::write(root.join("later.md"), "after return").unwrap();
+        timeout(wait, async {
+            while s.vault.index.file("later.md").unwrap().is_none() {
+                events.recv().await.unwrap();
+            }
+        })
+        .await
+        .expect("the watch never resumed");
+        s.close().await;
+    }
 
     #[test]
     fn a_folder_event_removes_the_note_it_replaced() {

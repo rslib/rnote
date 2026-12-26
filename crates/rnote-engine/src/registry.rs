@@ -60,7 +60,7 @@ fn valid_id(id: &str) -> bool {
 
 const VAULT_FILE: &str = ".rnote/vault.json";
 
-fn vault_id(root: &Path) -> io::Result<Option<String>> {
+pub(crate) fn vault_id(root: &Path) -> io::Result<Option<String>> {
     let mut s = String::new();
     match crate::fsutil::open_in_vault(root, VAULT_FILE) {
         Ok(mut f) => f.read_to_string(&mut s)?,

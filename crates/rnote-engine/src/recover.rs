@@ -69,6 +69,9 @@ impl Vault {
 
     // A seal must commit its purge before it can retire the displaced clear text.
     pub(crate) fn settle(&self, r: &mut Record, sealing: bool) -> Result<Outcome> {
+        if !self.root.is_dir() {
+            return Err(io::Error::new(ErrorKind::NotFound, "the vault folder is missing").into());
+        }
         let relocated = self.relocate_stage(r);
         let at = self.at(&r.path)?;
         let new = r.new.map(At::Text);
@@ -232,6 +235,9 @@ impl Vault {
             })
             .or_else(|e| match e {
                 Error::Io(_) => Err(e),
+                Error::NotFound(msg) if !self.root.is_dir() => {
+                    Err(io::Error::new(ErrorKind::NotFound, msg).into())
+                }
                 _ => {
                     eprintln!("rnote-engine: keeping change {}: {e}", r.id);
                     Ok(Outcome::Keep)
@@ -268,6 +274,30 @@ impl Vault {
         Ok(outcome)
     }
 
+    fn reverse_undo(&self, row: &mut Record, group: i64, who: &Who) -> Result<bool> {
+        match row.state {
+            State::Done => {}
+            State::Pending => match self.recover_record(row)? {
+                Outcome::Done => {}
+                Outcome::Drop | Outcome::Abort => return Ok(true),
+                Outcome::Keep => return Ok(false),
+            },
+            State::Kept => return Ok(false),
+            State::Aborted => return Ok(true),
+        }
+        let last = self.history.last_id()?;
+        if self.undo(row, Some(group), who).is_ok() {
+            return Ok(true);
+        }
+        // The reversal too can land before its folder sync fails.
+        let Some(mut back) = self.history.group(group)?.pop().filter(|r| r.id > last) else {
+            return Ok(false);
+        };
+        Ok(back.state == State::Done
+            || (back.state == State::Pending
+                && matches!(self.recover_record(&mut back)?, Outcome::Done)))
+    }
+
     pub(crate) fn cancel_rollback(
         &self,
         group: i64,
@@ -288,25 +318,24 @@ impl Vault {
             }
             Ok(rows) => {
                 let mut changed = Vec::new();
-                for mut row in rows.into_iter().rev() {
-                    // The last step may have landed before its folder sync failed.
-                    let landed = match row.state {
-                        State::Done => true,
-                        State::Pending => match self.recover_record(&mut row) {
-                            Ok(Outcome::Done) => true,
-                            Ok(Outcome::Drop | Outcome::Abort) => continue,
-                            _ => false,
-                        },
-                        State::Kept => false,
-                        State::Aborted => continue,
-                    };
-                    if !landed || self.undo(&row, Some(group), who).is_err() {
+                let mut remaining = rows.into_iter().rev();
+                while let Some(mut row) = remaining.next() {
+                    if !matches!(self.reverse_undo(&mut row, group, who), Ok(true)) {
                         changed.push(row.path);
                         changed.extend(row.path2);
+                        if row.kind == Kind::Move {
+                            // Restoring the links now would point them at the wrong file.
+                            changed.extend(
+                                remaining.flat_map(|r| std::iter::once(r.path).chain(r.path2)),
+                            );
+                            break;
+                        }
                     }
                 }
                 if !changed.is_empty() {
                     msg.push_str(&format!(". Could not restore {}", changed.join(", ")));
+                } else if let Err(e) = self.history.abort_group(group) {
+                    msg.push_str(&format!(". Could not cancel undo group {group}. {e}"));
                 }
             }
         }

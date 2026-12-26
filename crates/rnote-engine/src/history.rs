@@ -65,7 +65,7 @@ pub enum State {
     Done,
     /// Recovery could not tell what happened; the owner resolves it in the app.
     Kept,
-    /// A move recovery gave up on; shown in the app.
+    /// A cancelled change that has no effect on the vault.
     Aborted,
 }
 
@@ -551,6 +551,16 @@ impl History {
             &format!("SELECT {COLS} FROM changes WHERE grp = ?1 ORDER BY id"),
             [g],
         )
+    }
+
+    pub(crate) fn abort_group(&self, group: i64) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE changes SET state = 'aborted' WHERE grp = ?1 AND state = 'done'",
+                [group],
+            )
+        })?;
+        self.publish()
     }
 
     /// Aborted changes and unverified deletes do not block rollback.

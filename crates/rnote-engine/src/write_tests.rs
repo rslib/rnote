@@ -3029,6 +3029,7 @@ fn group_rollback_takes_back_landed_steps_on_a_disk_error() {
         let t = T::new(&[("a.md", "target"), ("ref.md", "[[a]]")]);
         let app = Who::app();
         let moved = t.v.rename("a.md", "b.md", &app).unwrap();
+        let events = t.v.history.events();
         match fault {
             "after" => AFTER_STAGE.set(Some(|_| AFTER_STAGE.set(Some(|_| FAIL_SYNC.set(true))))),
             "before" => AFTER_STAGE.set(Some(|_| AFTER_CHECK.set(Some(|_| FAIL_SYNC.set(true))))),
@@ -3061,7 +3062,112 @@ fn group_rollback_takes_back_landed_steps_on_a_disk_error() {
             fault == "outside edit",
             "{message}"
         );
+        let t = t.reopen();
+        assert_eq!(t.v.recover().unwrap(), crate::recover::Recovered::default());
+        if fault == "outside edit" {
+            assert!(matches!(
+                t.v.rollback(moved.record, &app),
+                Err(Error::Conflict(_))
+            ));
+            assert_eq!(t.text("ref.md"), "synced");
+        } else {
+            let latest = t.v.history.last_at("ref.md").unwrap().unwrap();
+            let cancelled = t.records()[0].group.unwrap();
+            assert_ne!(cancelled, moved.group);
+            let rows = t.v.history.group(cancelled).unwrap();
+            assert_eq!(events.len(), rows.len());
+            assert!(rows.iter().all(|r| r.state == State::Aborted));
+            t.v.rollback(moved.record, &app).unwrap();
+            assert_eq!(latest.group, Some(moved.group));
+            assert_eq!(t.text("a.md"), "target");
+            assert_eq!(t.text("ref.md"), "[[a]]");
+        }
     }
+}
+
+#[test]
+fn a_move_back_that_landed_before_a_sync_error_counts_as_restored() {
+    let t = T::new(&[("a.md", "target"), ("ref.md", "[[a]]")]);
+    let app = Who::app();
+    let moved = t.v.rename("a.md", "b.md", &app).unwrap();
+    AFTER_STAGE.set(Some(|_| {
+        AFTER_STAGE.set(Some(|_| {
+            FAIL_SYNC.set(true);
+            AFTER_STAGE.set(Some(|_| FAIL_SYNC.set(true)));
+        }))
+    }));
+    let err = t.v.rollback(moved.record, &app).unwrap_err();
+    assert_eq!(t.text("b.md"), "target");
+    assert!(t.v.history.pending().unwrap().is_empty());
+    assert_eq!(t.text("ref.md"), "[[b]]");
+    assert!(!err.to_string().contains("Could not restore"), "{err}");
+    assert_eq!(
+        t.v.history.last_at("b.md").unwrap().unwrap().id,
+        moved.record
+    );
+    t.v.rollback(moved.record, &app).unwrap();
+    assert_eq!(t.text("a.md"), "target");
+    assert_eq!(t.text("ref.md"), "[[a]]");
+}
+
+#[test]
+fn a_failed_move_back_leaves_links_with_the_file_and_names_them() {
+    let t = T::new(&[("a.md", "target"), ("ref.md", "[[a]]")]);
+    let app = Who::app();
+    let moved = t.v.rename("a.md", "b.md", &app).unwrap();
+    AFTER_STAGE.set(Some(|_| {
+        AFTER_STAGE.set(Some(|_| {
+            FAIL_SYNC.set(true);
+            AFTER_CHECK.set(Some(|_| FAIL_SYNC.set(true)));
+        }))
+    }));
+    let e = t.v.rollback(moved.record, &app).unwrap_err().to_string();
+    assert_eq!(t.text("a.md"), "target");
+    assert!(!t.path("b.md").exists());
+    assert_eq!(t.text("ref.md"), "[[a]]");
+    assert!(
+        e.contains("a.md") && e.contains("b.md") && e.contains("ref.md"),
+        "{e}"
+    );
+    assert!(t.v.history.pending().unwrap().is_empty());
+    let t = t.reopen();
+    t.v.recover().unwrap();
+    assert_eq!(t.text("ref.md"), "[[a]]");
+    assert_eq!(
+        t.v.history.last_at("a.md").unwrap().unwrap().state,
+        State::Done
+    );
+}
+
+#[test]
+fn a_disconnected_vault_keeps_a_staged_undo_pending() {
+    let t = T::new(&[("a.md", "target"), ("ref.md", "[[a]]")]);
+    let app = Who::app();
+    let moved = t.v.rename("a.md", "b.md", &app).unwrap();
+    AFTER_STAGE.set(Some(|_| {
+        AFTER_STAGE.set(Some(|p| {
+            let root = p.parent().unwrap();
+            fs::rename(root, root.with_file_name("offline")).unwrap();
+        }))
+    }));
+    let err = t.v.rollback(moved.record, &app).unwrap_err();
+    assert!(err.to_string().contains("b.md"), "{err}");
+    let pending = t.v.history.pending().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].path, "b.md");
+    let root = &t.v.root;
+    fs::write(root, "occupied").unwrap();
+    let mut row = pending[0].clone();
+    assert!(matches!(t.v.recover_record(&mut row), Err(Error::Io(_))));
+    assert_eq!(t.v.history.pending().unwrap(), pending);
+    fs::remove_file(root).unwrap();
+    fs::rename(root.with_file_name("offline"), root).unwrap();
+    let t = t.reopen();
+    assert_eq!(t.v.recover().unwrap().done, [row.id]);
+    assert_eq!(t.text("a.md"), "target");
+    assert_eq!(t.text("ref.md"), "[[a]]");
+    assert!(!t.path("Recovered.md").exists());
+    assert!(t.v.history.pending().unwrap().is_empty());
 }
 
 #[test]
