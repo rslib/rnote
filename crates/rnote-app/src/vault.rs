@@ -247,13 +247,19 @@ impl Holds {
     }
 
     fn release(&mut self, path: &str, to: Option<&str>) {
-        let Some(i) = self.0.iter().position(|h| h.path.as_ref() == path) else {
-            return;
-        };
-        if !self.0[i].lost_reply {
+        if let Some(i) = self
+            .0
+            .iter()
+            .position(|h| !h.lost_reply && h.path.as_ref() == path)
+        {
             self.0.remove(i);
-        } else if let Some(to) = to {
-            self.0[i].path = Arc::from(to);
+        }
+        if let Some(to) = to {
+            for h in &mut self.0 {
+                if h.lost_reply && h.path.as_ref() == path {
+                    h.path = Arc::from(to);
+                }
+            }
         }
     }
 
@@ -436,19 +442,28 @@ fn undo_rename_error(e: &EngineError) -> String {
             "The note was renamed again, a file changed or the rename was already undone."
         }
         Some(ErrorKind::NotFound) => "It is no longer in the history.",
-        _ => {
-            let message = e
-                .message
-                .strip_prefix("io: ")
-                .or_else(|| e.message.strip_prefix("bad request: "))
-                .unwrap_or(&e.message);
-            return format!("Cannot undo the rename. {message}");
-        }
+        _ => &e.message,
     };
     let mut message = format!("Cannot undo the rename. {why}");
-    if let Some(at) = e.message.find("Could not restore ") {
+    if matches!(e.kind, Some(ErrorKind::Conflict | ErrorKind::NotFound))
+        && let Some(at) = e
+            .message
+            .find("Could not restore ")
+            .or_else(|| e.message.find("Could not check "))
+    {
         message.push(' ');
         message.push_str(&e.message[at..]);
+    }
+    for prefix in [
+        ". io: ",
+        ". sqlite: ",
+        ". bad request: ",
+        ". denied: ",
+        ". needs approval: ",
+    ] {
+        if message.contains(prefix) {
+            message = message.replace(prefix, ". ");
+        }
     }
     message
 }
@@ -1715,7 +1730,7 @@ impl Vault {
     /// fails the cursor and the held records stay and it tries again.
     fn catch_up(&mut self, cx: &mut Context<Self>) {
         let Some(from) = self.seq.or(self.start.seq()) else {
-            self.synced = true;
+            self.caught_up(cx);
             self.reread_open(cx);
             return;
         };
@@ -1773,10 +1788,7 @@ impl Vault {
                 if lagged {
                     v.catch_up(cx);
                 } else {
-                    v.synced = true;
-                    if v.holds.replayed() {
-                        cx.notify();
-                    }
+                    v.caught_up(cx);
                     if !first {
                         v.reread_open(cx);
                     }
@@ -1785,6 +1797,13 @@ impl Vault {
             .ok();
         })
         .detach();
+    }
+
+    fn caught_up(&mut self, cx: &mut Context<Self>) {
+        self.synced = true;
+        if self.holds.replayed() {
+            cx.notify();
+        }
     }
 
     fn reread_open(&mut self, cx: &mut Context<Self>) {
@@ -2154,8 +2173,8 @@ impl Vault {
         self.holds.holds(path)
     }
 
-    /// True when a delete of `path` may start now; else shows why not.
-    pub fn may_delete(&mut self, path: &str, cx: &mut Context<Self>) -> bool {
+    /// True when a move or delete of `path` may start now.
+    pub fn may_move(&mut self, path: &str, cx: &mut Context<Self>) -> bool {
         if !self.may_change_paths(cx) {
             return false;
         }
@@ -2167,7 +2186,7 @@ impl Vault {
     }
 
     pub fn rename_note(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
-        if from == to || !self.may_change_paths(cx) {
+        if from == to || !self.may_move(from, cx) {
             return;
         }
         self.error = None;
@@ -2199,7 +2218,15 @@ impl Vault {
                 }
                 Err(e) => {
                     v.move_failed(&[held], &e, cx);
-                    v.fail(format!("Cannot rename {from}: {e}"), cx)
+                    let message = if e.kind.is_none() {
+                        let name = tree::file_name(&from);
+                        format!(
+                            "Could not check whether {name} was renamed. Look at the file tree."
+                        )
+                    } else {
+                        format!("Cannot rename {from}: {e}")
+                    };
+                    v.fail(message, cx)
                 }
             })
             .ok();
@@ -2328,7 +2355,7 @@ impl Vault {
             );
             return;
         };
-        if !self.may_delete(path, cx) {
+        if !self.may_move(path, cx) {
             return;
         }
         let held = self.holds.hold(path);
@@ -2391,14 +2418,11 @@ impl Vault {
 
     /// Cmd+Z in the tree: rolls back the last rename, with its link updates.
     pub fn undo_rename(&mut self, cx: &mut Context<Self>) {
-        if self.undo.is_none() || !self.may_change_paths(cx) {
-            return;
-        }
-        if self.undo.as_ref().is_some_and(|u| self.holds.holds(&u.to)) {
-            self.set_notice(NOT_IN_SYNC.to_string(), cx);
-            return;
-        }
         let Some(u) = self.undo.take() else { return };
+        if !self.may_move(&u.to, cx) {
+            self.undo = Some(u);
+            return;
+        }
         let rev = self.rename_rev;
         self.error = None;
         let held = self.holds.hold(&u.to);
@@ -2649,16 +2673,17 @@ impl Vault {
     }
 
     pub fn accept_suggestion(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.decide_suggestion(Op::AcceptSuggestion { id }, "apply", cx);
+        self.decide_suggestion(Op::AcceptSuggestion { id }, cx);
     }
 
     pub fn reject_suggestion(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.decide_suggestion(Op::RejectSuggestion { id }, "dismiss", cx);
+        self.decide_suggestion(Op::RejectSuggestion { id }, cx);
     }
 
     /// The stream brings the new suggestion list, and after an accept the change.
-    fn decide_suggestion(&mut self, op: Op, verb: &'static str, cx: &mut Context<Self>) {
+    fn decide_suggestion(&mut self, op: Op, cx: &mut Context<Self>) {
         self.error = None;
+        let applying = matches!(op, Op::AcceptSuggestion { .. });
         let path = match &op {
             Op::AcceptSuggestion { id } => self
                 .suggestions
@@ -2673,7 +2698,13 @@ impl Vault {
             let Err(e) = call.await else { return };
             this.update(cx, |v, cx| {
                 v.move_failed(&[], &e, cx);
-                v.fail(format!("Cannot {verb} the suggestion: {e}"), cx)
+                let message = match (e.kind, applying) {
+                    (None, true) => "Could not check whether the suggestion was applied. Look at the file tree.".into(),
+                    (None, false) => "Could not check whether the suggestion was dismissed. Check the suggestions.".into(),
+                    (Some(_), true) => format!("Cannot apply the suggestion: {e}"),
+                    (Some(_), false) => format!("Cannot dismiss the suggestion: {e}"),
+                };
+                v.fail(message, cx)
             })
             .ok();
         })
@@ -2947,20 +2978,12 @@ impl Vault {
     /// Undo on an agent row of Recent: rolls back that change. The engine's error,
     /// such as a later edit on top or a rule that asks first, shows as the notice.
     pub fn undo_change(&mut self, id: i64, cx: &mut Context<Self>) {
-        self.roll_back(
-            id,
-            |v, e, cx| v.set_notice(format!("Cannot undo: {e}"), cx),
-            cx,
-        );
+        self.roll_back(id, "undo", Self::set_notice, cx);
     }
 
     /// Rollback in a history tab: the engine's error stays until the next action.
     pub fn rollback(&mut self, id: i64, cx: &mut Context<Self>) {
-        self.roll_back(
-            id,
-            |v, e, cx| v.fail(format!("Cannot roll back: {e}"), cx),
-            cx,
-        );
+        self.roll_back(id, "roll back", Self::fail, cx);
     }
 
     /// The paths that a rollback of record `id` moves or deletes: undoing a move moves
@@ -2983,7 +3006,8 @@ impl Vault {
     fn roll_back(
         &mut self,
         id: i64,
-        refused: fn(&mut Vault, EngineError, &mut Context<Vault>),
+        verb: &'static str,
+        refused: fn(&mut Vault, String, &mut Context<Vault>),
         cx: &mut Context<Self>,
     ) {
         if !self.may_change_paths(cx) {
@@ -2991,6 +3015,10 @@ impl Vault {
         }
         self.error = None;
         let paths = self.paths_undone_by(id);
+        if paths.iter().any(|r| self.holds.holds(&r.path)) {
+            self.set_notice(NOT_IN_SYNC.to_string(), cx);
+            return;
+        }
         let held: Vec<_> = paths.iter().map(|r| self.holds.hold(&r.path)).collect();
         let moving = paths
             .iter()
@@ -3005,7 +3033,13 @@ impl Vault {
             this.update(cx, |v, cx| {
                 if let Err(e) = r {
                     v.move_failed(&held, &e, cx);
-                    refused(v, e, cx);
+                    let message = if e.kind.is_none() {
+                        "Could not check whether the change was undone. Look at the file tree."
+                            .into()
+                    } else {
+                        format!("Cannot {verb}: {e}")
+                    };
+                    refused(v, message, cx);
                 }
             })
             .ok();

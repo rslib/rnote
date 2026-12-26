@@ -425,6 +425,44 @@ fn a_lost_reply_holds_the_moved_path_until_the_last_replay() {
 }
 
 #[test]
+fn a_lost_rename_does_not_hide_the_delete_of_its_destination() {
+    let mut h = Holds::default();
+    let rename = h.hold("A.md");
+    h.hold("B.md");
+    h.refused(
+        &rename,
+        &EngineError {
+            kind: None,
+            message: "lost".into(),
+        },
+    );
+    h.record(&change(1, "move", "A.md", Some("B.md")));
+    h.record(&change(2, "delete", "B.md", None));
+    assert!(h.holds("B.md"));
+    assert!(h.replayed());
+    assert!(!h.holds("B.md"));
+}
+
+#[test]
+fn every_lost_hold_follows_a_move_during_replay() {
+    let mut h = Holds::default();
+    for path in ["A.md", "B.md"] {
+        let held = h.hold(path);
+        h.refused(
+            &held,
+            &EngineError {
+                kind: None,
+                message: "lost".into(),
+            },
+        );
+    }
+    h.record(&change(1, "move", "A.md", Some("B.md")));
+    h.record(&change(2, "move", "B.md", Some("C.md")));
+    assert!(!h.holds("B.md"));
+    assert!(h.holds("C.md"));
+}
+
+#[test]
 fn a_pdf_hold_covers_its_highlights_until_the_pdf_moves() {
     let mut h = Holds::default();
     h.hold("sub/P.PDF");
@@ -682,6 +720,58 @@ fn tree_undo_request(
 }
 
 #[gpui_kit::test]
+fn a_second_rename_cannot_hold_the_same_path(cx: &mut gpui_kit::TestAppContext) {
+    let (d, _listener, _main) = slow_vault(cx);
+    d.vault.update(cx, |v, cx| {
+        v.rename_note("A.md", "B.md", cx);
+        v.rename_note("A.md", "C.md", cx);
+        assert_eq!(v.notice.as_deref(), Some(NOT_IN_SYNC));
+        v.on_change(change(1, "move", "A.md", Some("B.md")), true, cx);
+        assert!(!v.holds_saves("A.md"));
+    });
+}
+
+#[gpui_kit::test]
+fn a_rollback_waits_if_a_rename_holds_any_path_in_the_group(cx: &mut gpui_kit::TestAppContext) {
+    let (d, _listener, _main) = slow_vault(cx);
+    d.vault.update(cx, |v, cx| {
+        let mut first = change(1, "create", "sub/A.md", None);
+        first.group = Some(7);
+        let mut second = change(2, "create", "A.md", None);
+        second.id = 2;
+        second.group = first.group;
+        v.set_history("A.md", vec![first, second]);
+        v.rename_note("A.md", "B.md", cx);
+        v.rollback(1, cx);
+        assert_eq!(v.notice.as_deref(), Some(NOT_IN_SYNC));
+        assert!(!v.holds_saves("sub/A.md"));
+        v.on_change(change(3, "move", "A.md", Some("B.md")), true, cx);
+        assert!(!v.holds_saves("A.md"));
+    });
+}
+
+#[gpui_kit::test]
+fn a_catch_up_without_a_cursor_releases_only_lost_holds(cx: &mut gpui_kit::TestAppContext) {
+    let (d, _listener, _main) = slow_vault(cx);
+    d.vault.update(cx, |v, cx| {
+        v.start = Baseline::Degraded;
+        v.seq = None;
+        let held = v.holds.hold("A.md");
+        v.holds.hold("sub/A.md");
+        v.move_failed(
+            &[held],
+            &EngineError {
+                kind: None,
+                message: "lost".into(),
+            },
+            cx,
+        );
+        assert!(!v.holds_saves("A.md"));
+        assert!(v.holds_saves("sub/A.md"));
+    });
+}
+
+#[gpui_kit::test]
 fn tree_undo_cannot_run_the_previous_rename_while_a_new_one_waits(
     cx: &mut gpui_kit::TestAppContext,
 ) {
@@ -778,6 +868,16 @@ fn tree_undo_shows_the_files_a_failed_rollback_could_not_restore(
             "not found: change 1",
             "It is no longer in the history.",
         ),
+        (
+            "conflict",
+            "conflict: Could not undo B.md. conflict: A.md: a file with this name exists. Could not check A.md, B.md, Ref.md. sqlite: database is locked",
+            "The note was renamed again, a file changed or the rename was already undone. Could not check A.md, B.md, Ref.md. database is locked",
+        ),
+        (
+            "not_found",
+            "not found: Could not undo B.md. not found: B.md. Could not check A.md, B.md. sqlite: database is locked",
+            "It is no longer in the history. Could not check A.md, B.md. database is locked",
+        ),
         ("bad", "bad request: invalid path", "invalid path"),
     ] {
         let (d, listener, _main) = slow_vault(cx);
@@ -801,6 +901,89 @@ fn tree_undo_shows_the_files_a_failed_rollback_could_not_restore(
     }
 }
 
+#[test]
+fn tree_undo_keeps_the_disk_error_without_the_engine_prefixes() {
+    let e = EngineError {
+        kind: Some(ErrorKind::Io),
+        message: "io: Could not undo B.md. io: No space left on device (os error 28). Could not restore Ref.md".into(),
+    };
+    assert_eq!(
+        undo_rename_error(&e),
+        "Cannot undo the rename. Could not undo B.md. No space left on device (os error 28). Could not restore Ref.md"
+    );
+}
+
+#[test]
+fn tree_undo_omits_database_and_rule_error_prefixes() {
+    for (kind, message, why) in [
+        (
+            ErrorKind::Io,
+            "sqlite: database is locked",
+            "database is locked",
+        ),
+        (ErrorKind::Denied, "denied: read only", "read only"),
+        (
+            ErrorKind::NeedsApproval,
+            "needs approval: ask first",
+            "ask first",
+        ),
+    ] {
+        let e = EngineError {
+            kind: Some(kind),
+            message: message.into(),
+        };
+        assert_eq!(
+            undo_rename_error(&e),
+            format!("Cannot undo the rename. {why}")
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn a_lost_dismissal_reply_does_not_claim_the_suggestion_was_refused(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (d, _listener, main) = slow_vault(cx);
+    d.vault.update(cx, |v, cx| v.reject_suggestion(42, cx));
+    request_id(&main, "reject_suggestion");
+    drop(main);
+    wait(&d, cx, "lost dismissal", |cx| {
+        d.vault.read_with(cx, |v, _| v.error.is_some())
+    });
+    assert_eq!(
+        d.vault.read_with(cx, |v, _| v.error.clone()).as_deref(),
+        Some("Could not check whether the suggestion was dismissed. Check the suggestions.")
+    );
+}
+
+#[gpui_kit::test]
+fn a_lost_accept_suggestion_reply_replays_the_change(cx: &mut gpui_kit::TestAppContext) {
+    let (d, listener, mut main) = slow_vault(cx);
+    d.vault.update(cx, |v, cx| v.accept_suggestion(42, cx));
+    drop(move_request(&d, &listener, "accept_suggestion", cx));
+    wait(&d, cx, "lost acceptance", |cx| {
+        d.vault.read_with(cx, |v, _| v.error.is_some())
+    });
+    assert!(d.vault.read_with(cx, |v, _| v.catching.is_some()));
+    let id = request_id(&main, "history");
+    writeln!(
+        main,
+        "{}",
+        serde_json::json!({"id":id,"ok":[change(1,"move","A.md",Some("B.md"))]})
+    )
+    .unwrap();
+    wait(&d, cx, "accepted rename", |cx| {
+        d.vault.read_with(cx, |v, _| v.catching.is_none())
+    });
+    d.vault.read_with(cx, |v, _| {
+        assert!(v.files.contains("B.md") && !v.files.contains("A.md"));
+        assert_eq!(
+            v.error.as_deref(),
+            Some("Could not check whether the suggestion was applied. Look at the file tree.")
+        );
+    });
+}
+
 #[gpui_kit::test]
 fn a_lost_rename_reply_keeps_the_save_held_until_history_recovers(
     cx: &mut gpui_kit::TestAppContext,
@@ -813,6 +996,10 @@ fn a_lost_rename_reply_keeps_the_save_held_until_history_recovers(
     wait(&d, cx, "lost rename", |cx| {
         d.vault.read_with(cx, |v, _| v.error.is_some())
     });
+    assert_eq!(
+        d.vault.read_with(cx, |v, _| v.error.clone()).as_deref(),
+        Some("Could not check whether A.md was renamed. Look at the file tree.")
+    );
     assert!(d.vault.read_with(cx, |v, _| v.holds_saves("A.md")));
     drop(move_request(&d, &listener, "history", cx));
     let mut retry = None;
@@ -918,7 +1105,7 @@ fn two_slow_moves_of_the_same_name_keep_separate_notices(cx: &mut gpui_kit::Test
     d.vault.update(cx, |v, cx| {
         v.error = None;
         assert!(
-            !v.may_delete("A.md", cx),
+            !v.may_move("A.md", cx),
             "the lost reply can still have a pending record"
         );
     });
@@ -984,13 +1171,30 @@ fn a_broken_delete_reply_cannot_end_the_next_hold(cx: &mut gpui_kit::TestAppCont
 }
 
 #[gpui_kit::test]
+fn a_lost_recent_undo_reply_warns_in_the_notice(cx: &mut gpui_kit::TestAppContext) {
+    let (d, listener, _main) = slow_vault(cx);
+    d.vault.update(cx, |v, cx| v.undo_change(1, cx));
+    drop(move_request(&d, &listener, "rollback", cx));
+    wait(&d, cx, "lost undo", |cx| {
+        d.vault.read_with(cx, |v, _| v.notice.is_some())
+    });
+    assert_eq!(
+        d.ws.read_with(cx, |w, cx| w.notice(cx)),
+        Some((
+            "Could not check whether the change was undone. Look at the file tree.".into(),
+            false
+        ))
+    );
+}
+
+#[gpui_kit::test]
 fn a_lost_reply_of_a_rename_rollback_reads_the_history_before_the_next_move(
     cx: &mut gpui_kit::TestAppContext,
 ) {
     let (d, listener, _main) = slow_vault(cx);
     d.vault.update(cx, |v, cx| {
         v.on_change(change(1, "move", "B.md", Some("A.md")), true, cx);
-        v.roll_back(1, |v, e, cx| v.fail(e.message, cx), cx);
+        v.rollback(1, cx);
     });
     drop(move_request(&d, &listener, "rollback", cx));
     wait(&d, cx, "broken socket", |cx| {
@@ -998,6 +1202,10 @@ fn a_lost_reply_of_a_rename_rollback_reads_the_history_before_the_next_move(
     });
     assert!(d.vault.read_with(cx, |v, _| v.catching.is_some()));
     assert!(d.vault.read_with(cx, |v, _| v.holds_saves("A.md")));
+    assert_eq!(
+        d.vault.read_with(cx, |v, _| v.error.clone()).as_deref(),
+        Some("Could not check whether the change was undone. Look at the file tree.")
+    );
 }
 
 #[gpui_kit::test]
