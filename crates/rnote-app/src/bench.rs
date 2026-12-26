@@ -48,6 +48,8 @@ const LIMIT: Duration = Duration::from_secs(120);
 const CASES_LIMIT: Duration = Duration::from_secs(120);
 /// The longest a case waits for one state.
 const STATE_LIMIT: Duration = Duration::from_secs(10);
+/// The first table reads every note, which is slow for a large vault on a CI machine.
+const SCAN_LIMIT: Duration = Duration::from_secs(60);
 const SAVES: usize = 20;
 /// The pause between saves, so the work after one is mostly over before the next.
 const SAVE_GAP: Duration = Duration::from_millis(250);
@@ -414,9 +416,19 @@ impl Cases {
         &self,
         what: &str,
         cx: &mut AsyncWindowContext,
+        done: impl FnMut(&App) -> bool,
+    ) -> Result<(), String> {
+        self.until_in(STATE_LIMIT, what, cx, done).await
+    }
+
+    async fn until_in(
+        &self,
+        limit: Duration,
+        what: &str,
+        cx: &mut AsyncWindowContext,
         mut done: impl FnMut(&App) -> bool,
     ) -> Result<(), String> {
-        let end = self.end.min(Instant::now() + STATE_LIMIT);
+        let end = self.end.min(Instant::now() + limit);
         loop {
             let ok = cx
                 .update(|window, cx| {
@@ -523,6 +535,7 @@ impl Cases {
     async fn show(
         &self,
         what: &str,
+        limit: Duration,
         ed: &Entity<EditorView>,
         line: usize,
         cx: &mut AsyncWindowContext,
@@ -535,7 +548,8 @@ impl Cases {
             })
         })
         .map_err(|e| e.to_string())?;
-        self.until(what, cx, |cx| done(drawn(ed.read(cx)))).await
+        self.until_in(limit, what, cx, |cx| done(drawn(ed.read(cx))))
+            .await
     }
 
     async fn panel_keys(&self, cx: &mut AsyncWindowContext) -> Result<Vec<f64>, String> {
@@ -583,13 +597,16 @@ impl Cases {
                 .collect()
         };
         let (plain, tables) = (find("Line "), find("```query"));
+        let mut limit = SCAN_LIMIT;
         for table in &tables {
             let above = plain.iter().rfind(|l| *l < table);
             let above = *above.ok_or("no line above a table")?;
-            self.show("a table and an equation draw", &ed, above, cx, |d| {
+            let what = "a table and an equation draw";
+            self.show(what, limit, &ed, above, cx, |d| {
                 d.tables > 0 && d.equations > 0
             })
             .await?;
+            limit = STATE_LIMIT;
         }
         let at = lines(plain.len(), WARM_KEYS + TIMED_KEYS);
         let at = at.into_iter().map(|i| plain[i]).collect();
@@ -620,8 +637,10 @@ impl Cases {
         let text = ed.read_with(cx, |e, _| e.text());
         let part = text.lines().position(|l| l.starts_with("```secret"));
         let above = part.ok_or("the note has no secret part")? - 2;
-        self.show("the secret part draws", &ed, above, cx, |d| d.parts == 1)
-            .await?;
+        self.show("the secret part draws", STATE_LIMIT, &ed, above, cx, |d| {
+            d.parts == 1
+        })
+        .await?;
         let at = self.lines_of(&ed, WARM_KEYS + TIMED_KEYS, cx);
         let out = type_keys(&ed, at, cx, |cx| {
             self.in_time()?;
@@ -649,8 +668,10 @@ impl Cases {
         .await?;
         let marked = ed.read_with(cx, |e, _| change_lines(e));
         for line in &marked {
-            self.show("an agent mark draws", &ed, *line, cx, |d| d.changes > 0)
-                .await?;
+            self.show("an agent mark draws", STATE_LIMIT, &ed, *line, cx, |d| {
+                d.changes > 0
+            })
+            .await?;
         }
         let first = *marked.first().ok_or("no agent mark")?;
         let mut at = lines(MARKS_SPAN, WARM_KEYS + TIMED_KEYS);
