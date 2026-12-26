@@ -1184,29 +1184,44 @@ pub fn import_json_canvas(src: &str) -> Result<Board, String> {
         strokes: Vec::new(),
         extra: canvas.extra,
     };
-    if board.extra.contains_key("version")
-        || board.extra.contains_key("strokes")
-        || board
-            .nodes
-            .iter()
-            .any(|n| n.extra.keys().any(|k| is_reserved_node_key(k, &n.kind)))
-        || board.edges.iter().any(|e| {
-            e.extra.keys().any(|k| {
-                matches!(
-                    k.as_str(),
-                    "from"
-                        | "to"
-                        | "from_side"
-                        | "to_side"
-                        | "route"
-                        | "from_arrow"
-                        | "to_arrow"
-                        | "style"
-                )
-            })
-        })
-    {
-        return Err("JSON Canvas field conflicts with a board field".into());
+    for key in ["version", "strokes"] {
+        if board.extra.contains_key(key) {
+            return Err(format!(
+                "JSON Canvas field {key:?} conflicts with a board field"
+            ));
+        }
+    }
+    for node in &board.nodes {
+        if let Some(key) = node
+            .extra
+            .keys()
+            .find(|k| is_reserved_node_key(k, &node.kind))
+        {
+            return Err(format!(
+                "JSON Canvas node {:?} has a conflicting field {key:?}",
+                node.id
+            ));
+        }
+    }
+    for edge in &board.edges {
+        if let Some(key) = edge.extra.keys().find(|k| {
+            matches!(
+                k.as_str(),
+                "from"
+                    | "to"
+                    | "from_side"
+                    | "to_side"
+                    | "route"
+                    | "from_arrow"
+                    | "to_arrow"
+                    | "style"
+            )
+        }) {
+            return Err(format!(
+                "JSON Canvas edge {:?} has a conflicting field {key:?}",
+                edge.id
+            ));
+        }
     }
     validate_board(&board)?;
     Ok(board)
@@ -1575,7 +1590,13 @@ mod tests {
             let mut conflict = canvas.clone();
             let (parent, key) = path.rsplit_once('/').unwrap();
             conflict.pointer_mut(parent).unwrap()[key] = json!("plugin");
-            assert!(import_json_canvas(&conflict.to_string()).is_err(), "{path}");
+            let why = import_json_canvas(&conflict.to_string()).unwrap_err();
+            assert!(why.contains(key), "{path}: {why}");
+            if parent == "/nodes/1" {
+                assert!(why.contains("node") && why.contains('1'), "{why}");
+            } else if parent == "/edges/0" {
+                assert!(why.contains("edge") && why.contains("\"e\""), "{why}");
+            }
         }
     }
 

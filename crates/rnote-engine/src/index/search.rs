@@ -44,7 +44,7 @@ impl Query {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Hit {
     pub path: String,
-    /// 1-based line of the first word match or, with no words, the first positive line group.
+    /// 1-based line of the first word match or, if none, the first positive line group.
     pub line: Option<usize>,
     /// 1-based page of the match for a PDF hit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -657,6 +657,7 @@ fn check_lines(
     need.extend(groups.iter().map(|(_, neg)| !neg));
     let negs = groups.iter().any(|(_, neg)| *neg);
     let mut first = None;
+    let mut first_group = None;
     let mut failed = false;
     let read = each_line(file, chunk, |n, raw| {
         let line = if raw.is_ascii() {
@@ -676,19 +677,24 @@ fn check_lines(
                 need[i] = false;
             }
         }
-        if first.is_none()
-            && ((words.is_empty() && group_match) || words.iter().any(|w| line.has(w)))
-        {
+        let hit = || {
             let text = String::from_utf8_lossy(raw);
             let t = text.trim();
-            first = Some((n, t[..t.floor_char_boundary(160)].to_string()));
+            (n, t[..t.floor_char_boundary(160)].to_string())
+        };
+        if first.is_none() {
+            if words.iter().any(|w| line.has(w)) {
+                first = Some(hit());
+            } else if group_match && first_group.is_none() {
+                first_group = Some(hit());
+            }
         }
         negs || need.contains(&true) || (first.is_none() && !words.is_empty())
     });
     if read.is_err() || failed || need.contains(&true) {
         return None;
     }
-    let (line, snippet) = first.unzip();
+    let (line, snippet) = first.or(first_group).unzip();
     Some((line, snippet))
 }
 
@@ -796,7 +802,7 @@ mod tests {
 #[cfg(test)]
 mod vault_tests {
     #[test]
-    fn line_search_returns_the_first_positive_group_when_there_are_no_plain_words() {
+    fn line_search_uses_the_first_group_when_no_word_matches_a_line() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap().join("v");
         std::fs::create_dir(&root).unwrap();
@@ -804,12 +810,13 @@ mod vault_tests {
             "{}  red fox  \r\nfox red\njump high\nlast\n",
             "red\n".repeat(29)
         );
-        std::fs::write(root.join("a.md"), text).unwrap();
+        std::fs::write(root.join("Fox hunt.md"), text).unwrap();
         let v = crate::Vault::open(&root, &d.path().join("data")).unwrap();
         v.pass_quick().unwrap();
         let search = |q| v.index.search(&root, q, 5).unwrap();
         for q in [
             "line:(red fox)",
+            "hunt line:(red fox)",
             "line:(jump high) line:(red fox) -line:(cat)",
         ] {
             let hits = search(q);

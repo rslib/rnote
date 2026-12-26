@@ -482,6 +482,13 @@ impl PropOp {
 
     /// Gives the updated text or the reason the edit is unsafe.
     pub fn try_apply(&self, text: &str, today: &str) -> Result<String, &'static str> {
+        let changed = |updated: String| {
+            if updated == text {
+                Err("Cannot edit the front matter of this note")
+            } else {
+                Ok(updated)
+            }
+        };
         let (column, was, typed) = match self {
             PropOp::Cell { column, was, typed } => (column, was, typed),
             PropOp::All(ops) => {
@@ -497,11 +504,11 @@ impl PropOp {
                 {
                     return rnote_core::set_front_matter_status(text, st, today);
                 }
-                return Ok(rnote_core::set_prop_at(text, path, node.clone()));
+                return node.clone().try_set_at(text, path);
             }
-            PropOp::Remove(path) => return rnote_core::remove_prop_at(text, path),
+            PropOp::Remove(path) => return changed(rnote_core::remove_prop_at(text, path)?),
             PropOp::PushItem(path, item) => {
-                return Ok(rnote_core::push_list_item(text, path, item.clone()));
+                return changed(rnote_core::push_list_item(text, path, item.clone()));
             }
             PropOp::AddEntry(path, key, node) => {
                 if path.is_empty()
@@ -517,7 +524,7 @@ impl PropOp {
                     }
                     return rnote_core::set_front_matter_status(text, st, today);
                 }
-                return Ok(rnote_core::add_map_entry(text, path, key, node.clone()));
+                return changed(rnote_core::add_map_entry(text, path, key, node.clone()));
             }
         };
         let edit = rnote_core::cell_edit(text, column, was, typed).map_err(|e| match e {
@@ -532,11 +539,7 @@ impl PropOp {
             Some(node) => PropOp::Set(path, node),
             None => PropOp::Remove(path),
         };
-        let updated = op.try_apply(text, today)?;
-        if updated == text {
-            return Err("Cannot edit the front matter of this note");
-        }
-        Ok(updated)
+        op.try_apply(text, today)
     }
 
     #[cfg(test)]

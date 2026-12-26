@@ -81,25 +81,30 @@ pub fn scalar_from_input(raw: &str) -> PropScalar {
 /// Sets or inserts the node at `path`. When the note has no front matter and
 /// `path` is `[PropStep::Key(k)]`, prepends a new front matter block.
 pub fn set_prop_at(text: &str, path: &[PropStep], value: PropNode) -> String {
-    let Some(PropStep::Key(root_key)) = path.first() else {
-        return text.to_string();
-    };
-    let mut doc = match FrontMatterDoc::open(text) {
-        OpenFrontMatter::Editable(doc) => doc,
-        OpenFrontMatter::Missing => {
-            if let [PropStep::Key(key)] = path
-                && is_valid_key(key)
-            {
-                return prepend_front_matter(text, &[(key.clone(), value)]);
+    value
+        .try_set_at(text, path)
+        .unwrap_or_else(|_| text.to_string())
+}
+
+impl PropNode {
+    /// Sets this value at `path`, reporting an unsafe edit even when the text would not change.
+    pub fn try_set_at(self, text: &str, path: &[PropStep]) -> Result<String, &'static str> {
+        let refusal = "Cannot edit the front matter of this note";
+        let Some(PropStep::Key(root_key)) = path.first() else {
+            return Err(refusal);
+        };
+        let mut doc = match FrontMatterDoc::open(text) {
+            OpenFrontMatter::Editable(doc) => doc,
+            OpenFrontMatter::Missing if path.len() == 1 && is_valid_key(root_key) => {
+                return Ok(prepend_front_matter(text, &[(root_key.clone(), self)]));
             }
-            return text.to_string();
+            _ => return Err(refusal),
+        };
+        if !set_in_map(&mut doc.entries, path, self) {
+            return Err(refusal);
         }
-        OpenFrontMatter::Uneditable => return text.to_string(),
-    };
-    if !set_in_map(&mut doc.entries, path, value) {
-        return text.to_string();
+        doc.render_spliced(root_key)
     }
-    doc.render_spliced(root_key)
 }
 
 /// Sets each property of `props`, or takes it out for `None`. Fails when the front matter
@@ -143,7 +148,7 @@ pub fn remove_prop_at(text: &str, path: &[PropStep]) -> Result<String, &'static 
             "Cannot remove the last property. The text below it would become front matter.",
         );
     }
-    Ok(doc.render_spliced(root_key))
+    doc.render_spliced(root_key)
 }
 
 /// Appends `item` to the [`PropNode::List`] at `path`.
@@ -159,6 +164,7 @@ pub fn push_list_item(text: &str, path: &[PropStep], item: PropNode) -> String {
     };
     items.push(item);
     doc.render_spliced(root_key)
+        .unwrap_or_else(|_| text.to_string())
 }
 
 /// Adds `(key, value)` inside the [`PropNode::Map`] at `path` (or the root front
@@ -194,6 +200,7 @@ pub fn add_map_entry(text: &str, path: &[PropStep], key: &str, value: PropNode) 
         _ => key,
     };
     doc.render_spliced(root_key)
+        .unwrap_or_else(|_| text.to_string())
 }
 
 /// Emits a root mapping as idiomatic YAML lines terminated by `\n` (empty string
@@ -316,7 +323,6 @@ enum OpenFrontMatter<'a> {
 }
 
 struct FrontMatterDoc<'a> {
-    original: &'a str,
     has_bom: bool,
     nl: &'static str,
     closing_nl: &'static str,
@@ -345,7 +351,6 @@ impl<'a> FrontMatterDoc<'a> {
             nl
         };
         OpenFrontMatter::Editable(Self {
-            original: text,
             has_bom,
             nl,
             closing_nl,
@@ -355,10 +360,10 @@ impl<'a> FrontMatterDoc<'a> {
         })
     }
 
-    fn render_spliced(self, root_key: &str) -> String {
+    fn render_spliced(self, root_key: &str) -> Result<String, &'static str> {
         let bom = if self.has_bom { "\u{feff}" } else { "" };
         if self.entries.is_empty() {
-            return format!("{bom}{}", self.rest);
+            return Ok(format!("{bom}{}", self.rest));
         }
         let valid = |body: &String| {
             load_editable_map(body).is_some_and(|after| {
@@ -375,13 +380,11 @@ impl<'a> FrontMatterDoc<'a> {
             .splice(root_key)
             .filter(valid)
             .or_else(|| Some(emit_yaml_map_nl(&self.entries, self.nl)).filter(valid));
-        let Some(body) = body else {
-            return self.original.to_string();
-        };
-        format!(
+        let body = body.ok_or("Cannot edit this property without changing other properties.")?;
+        Ok(format!(
             "{bom}---{}{body}---{}{}",
             self.nl, self.closing_nl, self.rest
-        )
+        ))
     }
 
     fn splice(&self, root_key: &str) -> Option<String> {
@@ -901,7 +904,7 @@ mod tests {
                 other
             };
             let base = format!(
-                "{raw}: 42 # keep\ncopy: &a [1, 2]\nalias: *a\nblock: |\n  first\n  second\n"
+                "{raw}: 42 # keep\nid: 12345678901234567890\nversion: 1.10\ncopy: &a [1, 2]\nalias: *a\nblock: |\n  first\n  second\n"
             );
             let value = p_text("Atlas");
             for (old, new) in [
@@ -926,13 +929,17 @@ mod tests {
                 };
                 let note = format!("---\n{base}{line}---\nBody\n").replace('\n', nl);
                 let mut want = parse_front_matter_tree(&note);
-                assert_eq!(want.len(), 4 + usize::from(!old.is_empty()), "{note}");
+                assert_eq!(want.len(), 6 + usize::from(!old.is_empty()), "{note}");
                 want.retain(|(k, _)| k != key);
                 if let Some(v) = new.clone() {
                     want.push((key.into(), v));
                 }
                 let check = |edited: String| {
                     assert_eq!(parse_front_matter_tree(&edited), want, "{note} -> {edited}");
+                    assert!(
+                        edited.starts_with(&format!("---{nl}{}", base.replace('\n', nl))),
+                        "{note} -> {edited}"
+                    );
                     assert!(edited.ends_with(&format!("---{nl}Body{nl}")));
                 };
                 match old {

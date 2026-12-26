@@ -395,7 +395,10 @@ pub(crate) fn split_kv_colon(line: &str) -> Option<(&str, &str)> {
         }
         return None;
     }
-    line.split_once(':')
+    let (i, _) = line
+        .match_indices(':')
+        .find(|(i, _)| matches!(bytes.get(i + 1), None | Some(b' ' | b'\t')))?;
+    Some((&line[..i], &line[i + 1..]))
 }
 
 pub(crate) fn unquote_yaml_key(raw_k: &str) -> String {

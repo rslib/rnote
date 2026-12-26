@@ -110,6 +110,7 @@ fn options() -> Options<'static> {
     e.tasklist = true;
     e.strikethrough = true;
     e.footnotes = true;
+    o.parse.leave_footnote_definitions = true;
     e.highlight = true;
     e.ofm_callouts = true;
     e.ofm_comments = true;
@@ -148,8 +149,6 @@ pub fn parse(text: &str) -> Note {
         }
     }
 
-    // Comrak moves footnotes to the end, past blocks that follow them in the source.
-    note.blocks.sort_by_key(|b| b.range.start);
     let mut skip = Vec::new();
     let mut prev_space = true;
     for node in root.descendants() {
@@ -676,6 +675,28 @@ mod tests {
             Some(Subpath::Heading("Figure 4".into()))
         );
         assert_eq!(n.links[0].alias.as_deref(), Some("figure 4"));
+    }
+
+    #[test]
+    fn a_nested_footnote_keeps_the_id_on_its_quote_or_list_item() {
+        for (kind, block) in [
+            (
+                BlockKind::Quote,
+                "> First[^f].\n>\n> [^f]: Footnote.\n>\n> Last.",
+            ),
+            (
+                BlockKind::ListItem,
+                "- First[^f].\n\n  [^f]: Footnote.\n\n  Last.",
+            ),
+        ] {
+            for suffix in [" ^q\n", "\n\n^q\n"] {
+                let text = format!("{block}{suffix}");
+                let note = parse(&text);
+                assert_eq!(note.block_ids, [("q".into(), 0)], "{text}");
+                assert_eq!(note.blocks[0].kind, kind);
+                assert!(text[note.blocks[0].range.clone()].contains("Last."));
+            }
+        }
     }
 
     #[test]
