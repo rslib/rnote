@@ -6098,7 +6098,7 @@ fn secret_typing_and_lock_send_only_armor_with_the_original_password(cx: &mut Te
 fn tree_undo_saves_a_draft_at_the_restored_path_only_after_the_move(cx: &mut TestAppContext) {
     let d = dir_vault(&[("After.md", "one")], cx);
     std::fs::write(d.root.join("After.md"), "one").unwrap();
-    serve_files(&d, None, 1, cx);
+    fake_engine(&d, None, cx);
     d.ws.update(cx, |w, cx| w.open_note("After.md", cx));
     draw(d.w, cx);
     super::windows::type_in(&d.ws, "draft ", cx);
@@ -6138,7 +6138,7 @@ fn tree_undo_saves_a_draft_at_the_restored_path_only_after_the_move(cx: &mut Tes
 fn tree_undo_uses_the_move_record_and_reports_a_stale_rename(cx: &mut TestAppContext) {
     let d = dir_vault(&[("A.md", "one")], cx);
     std::fs::write(d.root.join("A.md"), "one").unwrap();
-    let refused = serve_files(&d, None, 1, cx);
+    let refused = fake_engine(&d, None, cx);
     d.vault.update(cx, |v, cx| {
         crate::vault::tests::sync(v);
         v.rename_note("A.md", "B.md", cx);
