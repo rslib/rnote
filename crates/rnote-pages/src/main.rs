@@ -16,7 +16,7 @@ use typst::{Library, LibraryExt, World, WorldExt};
 use typst_kit::fonts::{self, FontStore};
 use typst_layout::PagedDocument;
 
-/// Each round names at least one more bad part.
+/// Each round names at least one more bad part. Half way, no `typst` block runs any more.
 const MAX_ROUNDS: usize = 24;
 /// What one job drew is still there for this many next ones.
 const KEPT_JOBS: usize = 4;
@@ -107,15 +107,9 @@ fn lay_out(job: Job, fonts: &FontStore) -> Pages {
         let world = Note::new(format!("#image(\"/{file}\")"), &[], fonts, &files);
         typst::compile::<PagedDocument>(&world).output.is_err()
     };
-    let broken: Vec<bool> = (0..files.len()).map(is_broken).collect();
-    let mut bad: Vec<usize> = (0..items.len())
-        .filter(|&i| {
-            let file = items[i].file;
-            file.is_some_and(|f| broken.get(f).copied().unwrap_or(true))
-        })
-        .collect();
+    let mut bad: Vec<usize> = Vec::new();
     let mut error = String::new();
-    for _ in 0..MAX_ROUNDS {
+    for round in 0..MAX_ROUNDS {
         let world = Note::new(source.clone(), &bad, fonts, &files);
         let errors = match typst::compile::<PagedDocument>(&world).output {
             Ok(doc) => match typst_pdf::pdf(&doc, &typst_pdf::PdfOptions::default()) {
@@ -125,6 +119,23 @@ fn lay_out(job: Job, fonts: &FontStore) -> Pages {
             Err(errors) => errors,
         };
         let known = bad.len();
+        if round == 0 {
+            let broken: Vec<bool> = (0..files.len()).map(is_broken).collect();
+            let is_bad = |file: usize| broken.get(file).copied().unwrap_or(true);
+            bad.extend((0..items.len()).filter(|&i| items[i].file.is_some_and(is_bad)));
+        }
+        if round == MAX_ROUNDS / 2 {
+            let is_code = |i: &usize| {
+                let code = source.get(items[*i].range.clone());
+                code.is_some_and(|c| c.starts_with("#block(eval("))
+            };
+            let code = (0..items.len()).filter(|i| !bad.contains(i) && is_code(i));
+            bad.extend(code.collect::<Vec<_>>());
+        }
+        if bad.len() > known {
+            // One of them can be the cause.
+            continue;
+        }
         for e in &errors {
             let places = places(e, &world);
             // The smallest part around the error that still draws its own form.

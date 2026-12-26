@@ -1,7 +1,8 @@
 #let ink = rgb("#222222")
 #let muted = rgb("#6f6f72")
 #let rule = rgb("#dcdcde")
-#let mono = "DejaVu Sans Mono"
+// `mono` is a function of math.
+#let mono-font = "DejaVu Sans Mono"
 #set text(size: look.size, fill: ink, lang: "en", hyphenate: look.columns > 1)
 #set text(font: look.font) if look.font != none
 #set page(
@@ -20,7 +21,7 @@
   it
 }
 #show link: it => underline(stroke: 0.5pt + muted, offset: 2.2pt, it)
-#show raw: set text(font: mono, size: 0.86em)
+#show raw: set text(font: mono-font, size: 0.86em)
 #show raw.where(block: true): it => block(
   width: 100%,
   inset: (x: 10pt, y: 8pt),
@@ -30,6 +31,11 @@
   align(left, it),
 )
 #show math.equation: set text(font: "New Computer Modern Math")
+// A formula that is wider than the text gets smaller.
+#show math.equation.where(block: true): it => layout(room => {
+  let wide = measure(it).width
+  if wide > room.width { align(center, scale(room.width / wide * 100%, reflow: true, box(width: wide, it))) } else { it }
+})
 #show table: set par(leading: 0.5em, justify: false)
 #set list(marker: text(fill: muted)[•], indent: 0.2em, body-indent: 0.7em)
 // Many fonts have few small letters of their own, or say a wrong size for them.
@@ -39,6 +45,11 @@
 #set footnote.entry(separator: line(length: 25%, stroke: 0.5pt + rule))
 
 #let mark(line) = [#metadata(line)<rnote-line>]
+// The heading can be in a part that is not on the pages.
+#let go-to(name, body) = context {
+  let found = query(label(name))
+  if found.len() > 0 { link(found.first().location(), body) } else { body }
+}
 #let title(body) = {
   let it = text(size: 2em, weight: 700, hyphenate: false, body)
   if look.columns > 1 {
@@ -70,13 +81,14 @@
     radius: 1.5pt,
     stroke: 0.7pt + muted,
     fill: if done { ink },
-    if done { align(center + horizon, text(0.6em, fill: white, font: mono)[✓]) },
+    if done { align(center + horizon, text(0.6em, fill: white, font: mono-font)[✓]) },
   )))),
   body,
 ))
 // `dot` is what a point of its own width is on paper.
 #let fit(name, dot, width, alt, room) = {
   let size = measure(image(name))
+  if size.width <= 0pt or size.height <= 0pt { return }
   let wide = calc.min(room, if width == none { size.width * dot } else { width * 0.75pt })
   let high = size.height * (wide / size.width)
   image(name, alt: alt, width: wide * calc.min(1, look.tall / high))

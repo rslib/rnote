@@ -43,6 +43,11 @@ impl Parts for Vault {
                 place: "You.md".into(),
                 text: "Other words\n\n![[Me]]".into(),
             },
+            "Fan" => Embed::Note {
+                title: "Fan".into(),
+                place: format!("Fan.md {place}"),
+                text: format!("{}\n\n", "![[Fan]]\n\n".repeat(100)),
+            },
             "near.svg" if place == "Near.md" => Embed::Picture(DOT.into()),
             "Near" => Embed::Note {
                 title: "Near".into(),
@@ -131,6 +136,8 @@ fn each_kind_of_block_goes_on_paper_in_each_look() {
             assert_eq!(pages.error, None);
             assert_eq!(source_lines(&job, &pages), [0; 0], "{look:?} {paper:?}");
             assert!(pages.pages.len() >= 2, "it has a page break");
+            assert!(pages.marks.is_sorted_by_key(|m| m.line));
+            assert!(pages.marks.iter().all(|m| m.x > 0.0), "{look:?}");
         }
     }
 }
@@ -260,4 +267,59 @@ fn the_program_ends_with_the_app() {
     program.0.shutdown(std::net::Shutdown::Write).unwrap();
     assert_eq!(program.0.read(&mut [0]).unwrap(), 0);
     assert!(program.1.wait().unwrap().success());
+}
+
+#[test]
+fn many_bad_parts_do_not_take_the_note_away() {
+    let mut program = Program::start();
+    let bad = "```typst\n#panic()\n```\n\n".repeat(40);
+    let job = book(&format!("First\n\n{bad}Last"));
+    let pages = program.lay_out(&job);
+    assert_eq!(pages.error, None);
+    assert_eq!(source_lines(&job, &pages).len(), 40);
+}
+
+#[test]
+fn a_bad_cell_leaves_the_rest_of_its_table() {
+    let mut program = Program::start();
+    let job = book("| $x$ | b |\n|---|---|\n| ![[dot.svg]] | ![](broken.png) |\n| $y$ | d |");
+    let pages = program.lay_out(&job);
+    assert_eq!(pages.error, None);
+    for item in &job.items {
+        let source = &job.source[item.range.clone()];
+        assert_eq!(
+            source.matches("#grid-table").count(),
+            usize::from(item.file.is_none() && !source.starts_with('$'))
+        );
+    }
+    let bad: Vec<_> = pages.bad.iter().map(|&i| job.items[i].file).collect();
+    assert_eq!(bad, [Some(1)]);
+}
+
+#[test]
+fn notes_in_notes_have_a_limit() {
+    let job = book(&"![[Fan]]\n\n".repeat(100));
+    assert!(job.source.len() < 4 << 20, "{}", job.source.len());
+    assert!(!job.failed.is_empty());
+}
+
+#[test]
+fn a_link_to_a_heading_that_is_not_on_the_pages_is_plain_text() {
+    let mut program = Program::start();
+    all_drawn(&mut program, "See [[#Hidden]].\n\n[^x]: # Hidden");
+}
+
+#[test]
+fn styles_of_html_nest_and_lose_no_words() {
+    let source = book("<u>a <u>b</u> c</u> d").source;
+    assert!(source.contains("#underline[#\"a \";#underline[#\"b\";];#\" c\";];#\" d\";"));
+    let deep = format!("{}word{}", "<u>".repeat(20), "</u>".repeat(20));
+    let source = book(&deep).source;
+    assert!(source.contains("#\"word\";"));
+}
+
+#[test]
+fn a_comment_stays_out_of_the_source_of_a_part() {
+    assert!(!book("a %%hidden%% b").source.contains("hidden"));
+    assert!(!book("%%\nhidden\n%%\n\nb").source.contains("hidden"));
 }

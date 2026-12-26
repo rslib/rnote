@@ -16,6 +16,11 @@ use crate::wire::{Item, Job};
 const PRELUDE: &str = include_str!("prelude.typ");
 /// Notes in notes.
 const MAX_EMBEDS: usize = 3;
+/// What one job takes: notes in notes, bytes of source, and bytes of pictures. Past them,
+/// a part that comes from another file does not show.
+const MAX_ALL_EMBEDS: usize = 200;
+const MAX_SOURCE: usize = 16 << 20;
+const MAX_PICTURES: usize = 256 << 20;
 /// Blocks in blocks and styles in styles. The layout stops the job when they nest too deep.
 const MAX_BLOCKS: usize = 12;
 const MAX_STYLES: usize = 12;
@@ -233,11 +238,14 @@ pub fn to_typst(title: &str, text: &str, setup: &Setup, parts: &mut dyn Parts) -
         out,
         items: Vec::new(),
         files: Vec::new(),
+        found: HashMap::new(),
         parts,
         setup,
         blocks: 0,
         styles: 0,
         footnotes: 0,
+        in_footnote: false,
+        embeds: 0,
         last_mark: None,
         places: Vec::new(),
         failed: Vec::new(),
@@ -255,20 +263,36 @@ struct Writer<'p> {
     out: String,
     items: Vec<Item>,
     files: Vec<Vec<u8>>,
+    /// The number of the picture that a place and a link name.
+    found: HashMap<(String, String), usize>,
     parts: &'p mut dyn Parts,
     setup: &'p Setup,
     blocks: usize,
     styles: usize,
     footnotes: usize,
+    /// Around this place. The lines of a footnote are not in the order of the pages.
+    in_footnote: bool,
+    embeds: usize,
     last_mark: Option<usize>,
     /// The notes around this place.
     places: Vec<String>,
     failed: Vec<usize>,
 }
 
+/// A cell of a table before it is in its place.
+struct Cell {
+    source: String,
+    letters: usize,
+    /// Its parts, with ranges that count from `at`.
+    items: Range<usize>,
+    at: usize,
+}
+
 /// The note that a node is from.
 struct Doc<'a> {
     text: &'a str,
+    /// Where each line starts.
+    lines: Vec<usize>,
     /// The line of the first note, for all of a note in it.
     line: Option<usize>,
     /// The words of each heading and its line, from 1.
@@ -287,10 +311,22 @@ impl Doc<'_> {
     /// The Markdown of a node.
     fn source(&self, node: Node) -> String {
         let at = node.data().sourcepos;
+        let start = |line: usize| self.lines.get(line).copied().unwrap_or(self.text.len());
         let from = at.start.line.saturating_sub(1);
-        let count = (at.end.line + 1).saturating_sub(at.start.line).max(1);
-        let lines: Vec<&str> = self.text.lines().skip(from).take(count).collect();
-        lines.join("\n")
+        let source = &self.text[start(from)..start(at.end.line.max(from + 1))];
+        let mut source = source.trim_end_matches(['\n', '\r']).to_string();
+        for n in node.descendants() {
+            match &n.data().value {
+                NodeValue::CommentInline(c) => {
+                    source = source.replacen(&format!("%%{}%%", c.literal), "", 1);
+                }
+                NodeValue::MultilineComment(c) => {
+                    source = source.replacen(c.literal.trim_end(), "", 1);
+                }
+                _ => {}
+            }
+        }
+        source
     }
 }
 
@@ -328,6 +364,25 @@ fn tag(html: &str) -> Option<String> {
     Some(name.to_ascii_lowercase())
 }
 
+/// The place of the tag that closes each open one of `nodes`.
+fn tag_ends(nodes: &[Node]) -> HashMap<usize, usize> {
+    let mut open: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut ends = HashMap::new();
+    for (i, node) in nodes.iter().enumerate() {
+        let NodeValue::HtmlInline(html) = &node.data().value else {
+            continue;
+        };
+        let name = tag(html).unwrap_or_default();
+        if let Some(name) = name.strip_prefix('/') {
+            let start = open.get_mut(name).and_then(Vec::pop);
+            ends.extend(start.map(|start| (start, i)));
+        } else {
+            open.entry(name).or_default().push(i);
+        }
+    }
+    ends
+}
+
 fn html_style(tag: &str) -> Option<&'static str> {
     Some(match tag {
         "u" | "ins" => "underline",
@@ -347,6 +402,9 @@ impl Writer<'_> {
         let root = parse_document(&arena, text, &markdown_options());
         let mut doc = Doc {
             text,
+            lines: std::iter::once(0)
+                .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+                .collect(),
             line,
             headings: Vec::new(),
             footnotes: HashMap::new(),
@@ -423,7 +481,7 @@ impl Writer<'_> {
     }
 
     fn mark(&mut self, doc: &Doc, node: Node) {
-        if doc.line.is_some() {
+        if doc.line.is_some() || self.in_footnote {
             return;
         }
         let line = doc.line(node);
@@ -603,12 +661,17 @@ impl Writer<'_> {
 
     fn table<'a>(&mut self, doc: &Doc<'a>, node: Node<'a>, sides: &[TableAlignment]) {
         let mut rows = node.children();
-        let cells = |w: &mut Self, row: Node<'a>| -> Vec<(String, usize)> {
+        let cells = |w: &mut Self, row: Node<'a>| -> Vec<Cell> {
             row.children()
                 .map(|cell| {
-                    let start = w.out.len();
+                    let (at, first) = (w.out.len(), w.items.len());
                     w.inlines(doc, cell);
-                    (w.out.split_off(start), plain(cell).chars().count())
+                    Cell {
+                        source: w.out.split_off(at),
+                        letters: plain(cell).chars().count(),
+                        items: first..w.items.len(),
+                        at,
+                    }
                 })
                 .collect()
         };
@@ -617,20 +680,29 @@ impl Writer<'_> {
         self.write_table(&head, &rows, sides);
     }
 
-    /// Each cell comes with the number of its letters.
-    fn write_table(
-        &mut self,
-        head: &[(String, usize)],
-        rows: &[Vec<(String, usize)>],
-        sides: &[TableAlignment],
-    ) {
+    fn cell(&mut self, cell: &Cell) {
+        self.out.push('[');
+        let to = self.out.len();
+        for item in &mut self.items[cell.items.clone()] {
+            let place = |at: usize| at - cell.at + to;
+            item.range = place(item.range.start)..place(item.range.end);
+        }
+        self.out.push_str(&cell.source);
+        self.out.push_str("], ");
+    }
+
+    fn write_table(&mut self, head: &[Cell], rows: &[Vec<Cell>], sides: &[TableAlignment]) {
         if head.is_empty() {
             return;
         }
         let room = if self.setup.columns() > 1 { 44 } else { 84 };
         let longest = |col: usize| {
             let cells = rows.iter().filter_map(|row| row.get(col));
-            cells.chain(head.get(col)).map(|c| c.1).max().unwrap_or(0)
+            cells
+                .chain(head.get(col))
+                .map(|c| c.letters)
+                .max()
+                .unwrap_or(0)
         };
         let sizes: Vec<usize> = (0..head.len()).map(longest).collect();
         let is_short = |size: usize| size <= room / 6;
@@ -656,14 +728,16 @@ impl Writer<'_> {
         }
         let whole = rows.len() <= WHOLE_ROWS;
         let _ = write!(self.out, "), {whole}, {small}, (");
-        for (cell, _) in head {
-            let _ = write!(self.out, "[{cell}], ");
+        for cell in head {
+            self.cell(cell);
         }
         self.out.push_str("), ");
         for row in rows {
             for col in 0..head.len() {
-                let cell = row.get(col).map_or("", |c| c.0.as_str());
-                let _ = write!(self.out, "[{cell}], ");
+                match row.get(col) {
+                    Some(cell) => self.cell(cell),
+                    None => self.out.push_str("[], "),
+                }
             }
         }
         self.out.push_str(");");
@@ -696,11 +770,16 @@ impl Writer<'_> {
                 }
                 let _ = write!(self.out, "{});", quoted(code));
             }
-            Drawn::Picture(bytes) => self.picture(line, bytes, source, None, "", false),
+            Drawn::Picture(bytes) => {
+                let file = self.file(bytes);
+                self.picture(line, file, source, None, "", false);
+            }
             Drawn::Table { head, rows, foot } => {
-                let cell = |text: &String| {
-                    let count = text.chars().count();
-                    (format!("#{};", quoted(text)), count)
+                let cell = |text: &String| Cell {
+                    source: format!("#{};", quoted(text)),
+                    letters: text.chars().count(),
+                    items: 0..0,
+                    at: 0,
                 };
                 let head: Vec<_> = head.iter().map(cell).collect();
                 let rows: Vec<Vec<_>> = rows.iter().map(|r| r.iter().map(cell).collect()).collect();
@@ -740,23 +819,26 @@ impl Writer<'_> {
         });
     }
 
+    fn file(&mut self, bytes: Vec<u8>) -> usize {
+        let file = self.files.iter().position(|f| *f == bytes);
+        file.unwrap_or_else(|| {
+            self.files.push(bytes);
+            self.files.len() - 1
+        })
+    }
+
     fn picture(
         &mut self,
         line: usize,
-        bytes: Vec<u8>,
+        file: usize,
         source: &str,
         width: Option<u32>,
         alt: &str,
         inline: bool,
     ) {
         // Typst counts 96 pixels in an inch of an SVG and 72 in one of other pictures.
-        let is_svg = bytes.trim_ascii_start().starts_with(b"<");
+        let is_svg = self.files[file].trim_ascii_start().starts_with(b"<");
         let dot = if is_svg { 1.0 } else { 0.75 };
-        let file = self.files.iter().position(|f| *f == bytes);
-        let file = file.unwrap_or_else(|| {
-            self.files.push(bytes);
-            self.files.len() - 1
-        });
         self.item(line, Some(file), source, |w| {
             let name = if inline { "inline-picture" } else { "picture" };
             let width = width.map_or("none".into(), |w| w.to_string());
@@ -794,33 +876,45 @@ impl Writer<'_> {
         let line = doc.line(node);
         let words = plain(node);
         let value = &node.data().value;
-        let place = self.places.last().map_or("", String::as_str);
-        let (target, embed) = match value {
-            NodeValue::Image(link) => {
-                let found = self.parts.picture(place, &link.url);
-                (
-                    link.url.clone(),
-                    found.map_or(Embed::Missing, Embed::Picture),
-                )
-            }
-            NodeValue::WikiLink(link) => (link.url.clone(), self.parts.embed(place, &link.url)),
+        let place = self.places.last().cloned().unwrap_or_default();
+        let (target, is_image) = match value {
+            NodeValue::Image(link) => (link.url.clone(), true),
+            NodeValue::WikiLink(link) => (link.url.clone(), false),
             _ => return,
+        };
+        let key = (place, target.clone());
+        let known = self.found.get(&key).copied();
+        let pictures: usize = self.files.iter().map(Vec::len).sum();
+        let is_full = self.embeds >= MAX_ALL_EMBEDS
+            || self.out.len() >= MAX_SOURCE
+            || pictures >= MAX_PICTURES;
+        let embed = match known {
+            Some(_) => Embed::Picture(Vec::new()),
+            None if is_full => Embed::Missing,
+            None if is_image => match self.parts.picture(&key.0, &target) {
+                Some(bytes) => Embed::Picture(bytes),
+                None => Embed::Missing,
+            },
+            None => self.parts.embed(&key.0, &target),
         };
         let width = picture_width(&words);
         match embed {
             Embed::Picture(bytes) => {
+                let file = known.unwrap_or_else(|| self.file(bytes));
+                self.found.insert(key, file);
                 let source = doc.source(node);
                 let alt = if width.is_some() || words == target {
                     words.rsplit_once('|').map_or("", |(alt, _)| alt)
                 } else {
                     &words
                 };
-                self.picture(line, bytes, &source, width, alt, inline);
+                self.picture(line, file, &source, width, alt, inline);
             }
             Embed::Note { title, place, text } if !inline => {
                 if self.places.len() >= MAX_EMBEDS || self.places.contains(&place) {
                     return self.missing(line, &target);
                 }
+                self.embeds += 1;
                 self.places.push(place);
                 let styles = std::mem::take(&mut self.styles);
                 let _ = write!(self.out, "#embedded({})[", quoted(&title));
@@ -863,6 +957,7 @@ impl Writer<'_> {
     fn run<'a>(&mut self, doc: &Doc<'a>, nodes: &[Node<'a>]) {
         let mut words = String::new();
         let mut at = 0;
+        let ends = tag_ends(nodes);
         while let Some(&node) = nodes.get(at) {
             at += 1;
             let value = &node.data().value;
@@ -882,13 +977,11 @@ impl Writer<'_> {
                     let Some(style) = html_style(&name) else {
                         continue;
                     };
-                    let is_end = |n: &Node| {
-                        matches!(&n.data().value, NodeValue::HtmlInline(html)
-                            if tag(html).as_deref().and_then(|t| t.strip_prefix('/')) == Some(&name))
-                    };
-                    if let Some(len) = nodes[at..].iter().position(is_end) {
-                        self.styled(style, |w| w.run(doc, &nodes[at..at + len]), || plain(node));
-                        at += len + 1;
+                    if let Some(&end) = ends.get(&(at - 1)) {
+                        let inner = &nodes[at..end];
+                        let words = || inner.iter().map(|n| plain(n)).collect();
+                        self.styled(style, |w| w.run(doc, inner), words);
+                        at = end + 1;
                     }
                 }
             }
@@ -934,7 +1027,7 @@ impl Writer<'_> {
                 };
                 match at.filter(|_| doc.line.is_none()) {
                     Some((_, line)) => {
-                        let call = format!("link(<head-{line}>)");
+                        let call = format!("go-to(\"head-{line}\")");
                         self.styled(&call, |w| w.text(&words), || words.clone());
                     }
                     None => self.text(&words),
@@ -976,7 +1069,9 @@ impl Writer<'_> {
             self.footnotes += 1;
             doc.placed.borrow_mut().insert(name.into(), number);
             self.out.push_str("#footnote[");
+            let outer = std::mem::replace(&mut self.in_footnote, true);
             self.children(doc, note);
+            self.in_footnote = outer;
             let _ = write!(self.out, "]<foot-{number}>");
         }
     }
