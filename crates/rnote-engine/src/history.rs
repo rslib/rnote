@@ -514,6 +514,13 @@ impl History {
         )
     }
 
+    pub(crate) fn kept_pdf_deletes(&self) -> Result<Vec<Record>> {
+        self.query(
+            &format!("SELECT {COLS} FROM changes WHERE state = 'kept' AND kind = 'delete' AND grp IS NOT NULL AND path LIKE '%.pdf'"),
+            [],
+        )
+    }
+
     pub fn group(&self, g: i64) -> Result<Vec<Record>> {
         self.query(
             &format!("SELECT {COLS} FROM changes WHERE grp = ?1 ORDER BY id"),
@@ -521,8 +528,7 @@ impl History {
         )
     }
 
-    /// The first final, not aborted record after `seq` that names one of `paths`,
-    /// outside group `except`.
+    /// Aborted changes and unverified deletes do not block rollback.
     pub fn touched_after(
         &self,
         paths: &[&str],
@@ -533,6 +539,7 @@ impl History {
             let hit = self.query(
                 &format!(
                     "SELECT {COLS} FROM changes WHERE seq > ?1 AND state != 'aborted'
+                     AND NOT (kind = 'delete' AND state = 'kept')
                      AND (path = ?2 OR path2 = ?2) AND (?3 IS NULL OR grp IS NOT ?3)
                      ORDER BY seq LIMIT 1"
                 ),

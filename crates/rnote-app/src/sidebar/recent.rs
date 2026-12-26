@@ -27,7 +27,7 @@ pub struct Entry {
     pub time_ms: i64,
     /// `write`, `create`, `delete` or `move`.
     pub kind: String,
-    /// The group of a rename: a rollback of any of its records undoes them all.
+    /// Changes that roll back together share a group.
     pub group: Option<i64>,
 }
 
@@ -45,10 +45,7 @@ impl Entry {
     }
 }
 
-/// The label of each row's Undo, or none. An agent's change has one. A group (a
-/// rename and its link rewrites) has one, since a rollback of any of its records
-/// undoes the whole group: on its move row, else on its newest row in `rows`, as
-/// the move may have dropped out of the list.
+/// Each agent group has one Undo on the move or, if absent, the newest row.
 pub fn undos(rows: &[Entry]) -> Vec<Option<&'static str>> {
     let carrier = |g: i64| {
         rows.iter()
@@ -60,10 +57,10 @@ pub fn undos(rows: &[Entry]) -> Vec<Option<&'static str>> {
         .map(|r| match r.group {
             _ if !r.is_agent() => None,
             None => Some("Undo"),
-            Some(g) => (carrier(g) == Some(r.id)).then_some(if r.kind == "delete" {
-                "Undo delete"
-            } else {
-                "Undo rename"
+            Some(g) => (carrier(g) == Some(r.id)).then_some(match r.kind.as_str() {
+                "delete" => "Undo delete",
+                "move" => "Undo rename",
+                _ => "Undo",
             }),
         })
         .collect()
@@ -332,8 +329,8 @@ mod tests {
         rows.pop();
         assert_eq!(
             undos(&rows),
-            [Some("Undo rename"), None, Some("Undo"), None],
-            "the move fell out of the list: its newest row takes the Undo"
+            [Some("Undo"), None, Some("Undo"), None],
+            "the newest row takes the Undo when there is no visible move"
         );
     }
 
@@ -347,6 +344,9 @@ mod tests {
             undos(&[entry(&r).unwrap(), entry(&side).unwrap()]),
             [Some("Undo delete"), None]
         );
+        let mut restored = r.clone();
+        restored.kind = "create".into();
+        assert_eq!(undos(&[entry(&restored).unwrap()]), [Some("Undo")]);
         r.state = "kept".into();
         assert!(entry(&r).is_none());
     }

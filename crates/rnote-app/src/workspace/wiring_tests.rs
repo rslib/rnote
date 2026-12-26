@@ -3447,6 +3447,15 @@ pub(super) fn fake_engine(
     pdf: Option<PathBuf>,
     cx: &mut TestAppContext,
 ) -> Arc<AtomicUsize> {
+    serve_files(d, pdf, 0, cx)
+}
+
+fn serve_files(
+    d: &Dir,
+    pdf: Option<PathBuf>,
+    extra: usize,
+    cx: &mut TestAppContext,
+) -> Arc<AtomicUsize> {
     let refused = Arc::new(AtomicUsize::new(0));
     let count = refused.clone();
     use std::io::{BufRead, Write};
@@ -3454,8 +3463,7 @@ pub(super) fn fake_engine(
     let sock = dir.join("s");
     let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
     let root = d.root.clone();
-    std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
+    let serve = move |stream: std::os::unix::net::UnixStream| {
         let mut out = stream.try_clone().unwrap();
         for line in std::io::BufReader::new(stream).lines() {
             let Ok(line) = line else { return };
@@ -3540,6 +3548,13 @@ pub(super) fn fake_engine(
             if out.write_all(reply.as_bytes()).is_err() {
                 return;
             }
+        }
+    };
+    std::thread::spawn(move || {
+        for _ in 0..=extra {
+            let (stream, _) = listener.accept().unwrap();
+            let serve = serve.clone();
+            std::thread::spawn(move || serve(stream));
         }
     });
     let engine = Arc::new(crate::engine::Engine::connected_to(&sock));
@@ -4629,7 +4644,7 @@ fn secret_typing_and_lock_send_only_armor_with_the_original_password(cx: &mut Te
 #[gpui_kit::test]
 fn trash_prompts_with_the_file_name_and_cancel_leaves_it_alone(cx: &mut TestAppContext) {
     let d = dir_vault(&[("sub/A.md", "one"), ("doc.pdf", "pdf")], cx);
-    fake_engine(&d, None, cx);
+    serve_files(&d, None, 1, cx);
     d.vault.update(cx, |v, _| crate::vault::tests::sync(v));
     std::fs::create_dir(d.root.join("sub")).unwrap();
     std::fs::write(d.root.join("sub/A.md"), "one").unwrap();
@@ -4676,12 +4691,27 @@ fn trash_prompts_with_the_file_name_and_cancel_leaves_it_alone(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn a_restored_pdf_has_a_rollback_without_a_rename_label(cx: &mut TestAppContext) {
+    let d = dir_vault(&[], cx);
+    let path = "a.pdf";
+    let mut restored = crate::vault::tests::change(1, "create", path, None);
+    restored.group = Some(7);
+    d.vault
+        .update(cx, |v, _| v.set_history(path, vec![restored]));
+    d.ws.update(cx, |w, cx| w.open_history(path, Some(1), cx));
+    draw(d.w, cx);
+    let mut window = VisualTestContext::from_window(d.w.into(), cx);
+    assert!(window.debug_bounds("Rollback rename").is_none());
+    assert!(window.debug_bounds("Rollback").is_some());
+}
+
+#[gpui_kit::test]
 fn undo_delete_restores_a_secret_without_loading_a_snapshot_or_unlocking(cx: &mut TestAppContext) {
     let path = "Diary.md.enc";
     let d = dir_vault(&[], cx);
     let armor = crate::secret::seal("private", &"password".into()).unwrap();
     std::fs::write(d.root.join("test-moved"), &armor).unwrap();
-    fake_engine(&d, None, cx);
+    serve_files(&d, None, 1, cx);
     let hash = text_hash(&armor);
     let mut gone = crate::vault::tests::change(1, "delete", path, None);
     gone.parent = Some(hash.clone());

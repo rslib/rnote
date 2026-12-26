@@ -2747,6 +2747,7 @@ impl Workspace {
         let missing: Vec<String> = records
             .as_deref()
             .and_then(|rows| state.selected(rows))
+            .filter(|r| r.kind != "delete" || r.state != "kept")
             .map(|r| {
                 let vault = self.vault.read(cx);
                 r.parent

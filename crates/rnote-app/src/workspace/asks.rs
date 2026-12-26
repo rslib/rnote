@@ -120,7 +120,7 @@ fn asked(s: &Suggestion, named: bool) -> String {
         SuggestedAct::Edit => format!("{agent} suggested an edit"),
         SuggestedAct::Create => format!("{agent} asks to create {note}"),
         SuggestedAct::Rename { to } => format!("{agent} asks to rename {note} to {to}"),
-        SuggestedAct::Delete => format!("{agent} asks to move {note} to Trash."),
+        SuggestedAct::Delete => format!("{agent} asks to move {note} to Trash"),
     }
 }
 
@@ -553,7 +553,7 @@ mod tests {
             (
                 ask(SuggestedAct::Delete, "a.md", false),
                 false,
-                "codex asks to move this note to Trash.",
+                "codex asks to move this note to Trash",
             ),
             (
                 ask(SuggestedAct::Edit, "x/.a.pdf.highlights.json", false),

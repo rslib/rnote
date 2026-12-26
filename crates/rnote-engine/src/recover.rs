@@ -239,7 +239,10 @@ impl Vault {
             })?;
         match outcome {
             Outcome::Done => self.history.set_state(r.id, State::Done)?,
-            Outcome::Drop => self.history.drop_record(r.id)?,
+            Outcome::Drop => {
+                self.restore_highlights(r)?;
+                self.history.drop_record(r.id)?;
+            }
             Outcome::Keep => {
                 // Save the third text, so the owner can restore any side.
                 match self.read_exact(&r.path) {
@@ -293,6 +296,14 @@ impl Vault {
                 Outcome::Drop => rep.dropped.push(r.id),
                 Outcome::Keep => rep.kept.push(r.id),
                 Outcome::Abort => rep.aborted.push(r.id),
+            }
+        }
+        for pdf in self.history.kept_pdf_deletes()? {
+            if let Err(e) = self.restore_highlights(&pdf) {
+                eprintln!(
+                    "rnote-engine: cannot restore highlights for change {}: {e}",
+                    pdf.id
+                );
             }
         }
         let replay = self.recover_renames()?;

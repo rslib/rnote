@@ -241,6 +241,13 @@ impl Holds {
         }
     }
 
+    fn refused(&mut self, path: &str, e: &EngineError) {
+        // A kept delete also sends a record. Only that record ends the hold.
+        if e.kind != Some(ErrorKind::Io) || !e.message.ends_with(history_view::UNVERIFIED) {
+            self.release(path);
+        }
+    }
+
     /// A record from the stream or a replay: a move or delete of a held path ends
     /// one hold of it.
     fn record(&mut self, r: &ChangeRecord) {
@@ -379,7 +386,7 @@ fn delete_error(path: &str, e: &EngineError) -> String {
     let message = e.message.strip_prefix("io: ").unwrap_or(&e.message);
     match e.kind {
         Some(ErrorKind::Conflict) => format!("{name} changed. Check it before you try again."),
-        None => "Could not verify the move. Check the vault and Trash.".into(),
+        None => history_view::UNVERIFIED.into(),
         Some(ErrorKind::Io)
             if message.starts_with("Cannot move ")
                 || message.starts_with("Could not verify the move.") =>
@@ -662,10 +669,21 @@ pub struct Vault {
 
 /// The Recent row of a change. Your own highlight saves have none, and an agent's, which
 /// Recent can undo, is named after its PDF.
-fn recent_entry(record: &ChangeRecord) -> Option<recent::Entry> {
+fn recent_entry(record: &ChangeRecord, rows: &[ChangeRecord]) -> Option<recent::Entry> {
     let mut row = recent::entry(record)?;
     if rnote_pdf::is_highlights_sidecar(&row.path) {
-        if !row.is_agent() || (row.kind == "delete" && row.group.is_some()) {
+        if row.kind == "delete" && row.group.is_some() {
+            let pdf = rnote_pdf::pdf_of_sidecar(&row.path)?;
+            if !rows.iter().any(|r| {
+                r.group == row.group && r.path == pdf && r.kind == "delete" && r.state == "kept"
+            }) || rows
+                .iter()
+                .any(|r| r.path == row.path && r.seq > record.seq)
+            {
+                return None;
+            }
+            row.group = None;
+        } else if !row.is_agent() {
             return None;
         }
         let name = row.path.rsplit('/').next().unwrap_or(&row.path);
@@ -881,6 +899,41 @@ impl Vault {
         smoke::fail(cx, &msg);
         self.error = Some(msg);
         cx.notify();
+    }
+
+    fn call_moving(
+        &self,
+        op: Op,
+        path: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<serde_json::Value, EngineError>> {
+        let call = self.call(op);
+        let notice = path.map(|p| format!("Moving {} to Trash...", tree::file_name(p)));
+        let delayed = notice.clone().map(|msg| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                this.update(cx, |v, cx| {
+                    v.notice_task = None;
+                    v.notice = Some(msg);
+                    cx.notify();
+                })
+                .ok();
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let result = call.await;
+            drop(delayed);
+            if let Some(msg) = notice {
+                this.update(cx, |v, cx| {
+                    if v.notice.as_ref() == Some(&msg) {
+                        v.notice = None;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+            result
+        })
     }
 
     pub fn set_notice(&mut self, msg: String, cx: &mut Context<Self>) {
@@ -2121,17 +2174,21 @@ impl Vault {
             return;
         }
         self.holds.hold(path);
-        let delete = self.call::<serde_json::Value>(Op::Delete {
-            path: path.to_string(),
-            base: Some(base),
-            reason: None,
-        });
+        let delete = self.call_moving(
+            Op::Delete {
+                path: path.to_string(),
+                base: Some(base),
+                reason: None,
+            },
+            Some(path),
+            cx,
+        );
         let path = path.to_string();
         cx.spawn(async move |this, cx| {
             let r = delete.await;
             this.update(cx, |v, cx| {
                 if let Err(e) = r {
-                    v.holds.release(&path);
+                    v.holds.refused(&path, &e);
                     v.fail(delete_error(&path, &e), cx);
                 }
             })
@@ -2286,7 +2343,7 @@ impl Vault {
             this.update(cx, |v, cx| {
                 recent::merge(
                     &mut v.recent,
-                    rows.iter().filter_map(recent_entry),
+                    rows.iter().filter_map(|r| recent_entry(r, &rows)),
                     recent::CAP,
                 );
                 cx.notify();
@@ -2446,7 +2503,16 @@ impl Vault {
     /// The stream brings the new suggestion list, and after an accept the change.
     fn decide_suggestion(&mut self, op: Op, verb: &'static str, cx: &mut Context<Self>) {
         self.error = None;
-        let call = self.call::<serde_json::Value>(op);
+        let path = match &op {
+            Op::AcceptSuggestion { id } => self
+                .suggestions
+                .values()
+                .flatten()
+                .find(|s| s.id == *id && matches!(s.act, rnote_client::proto::SuggestedAct::Delete))
+                .map(|s| s.path.as_str()),
+            _ => None,
+        };
+        let call = self.call_moving(op, path, cx);
         cx.spawn(async move |this, cx| {
             let Err(e) = call.await else { return };
             this.update(cx, |v, cx| {
@@ -2491,7 +2557,14 @@ impl Vault {
 
     /// Adds a change to Recent and marks the backlinks it can change as stale.
     fn note_change(&mut self, record: &ChangeRecord, cx: &mut Context<Self>) {
-        recent::merge(&mut self.recent, recent_entry(record), recent::CAP);
+        if record.kind == "delete"
+            && record.state == "kept"
+            && record.group.is_some()
+            && rnote_pdf::is_pdf_path(&record.path)
+        {
+            self.load_recent(cx);
+        }
+        recent::merge(&mut self.recent, recent_entry(record, &[]), recent::CAP);
         if record.writer.starts_with("agent:") && matches!(record.kind.as_str(), "write" | "create")
         {
             if self.agent_edits.len() == AGENT_EDITS_MAX {
@@ -2731,7 +2804,7 @@ impl Vault {
 
     /// The paths that a rollback of record `id` moves or deletes: undoing a move moves
     /// the note back and undoing a create deletes it. A group goes as a whole.
-    fn paths_undone_by(&self, id: i64) -> Vec<String> {
+    fn paths_undone_by(&self, id: i64) -> Vec<recent::Entry> {
         let listed = self.histories.values().filter_map(|h| h.rows.as_deref());
         let mut known: Vec<recent::Entry> = self.recent.clone();
         known.extend(listed.flatten().filter_map(recent::entry));
@@ -2743,7 +2816,6 @@ impl Vault {
             .into_iter()
             .filter(|e| e.id == id || (group.is_some() && e.group == group))
             .filter(|e| matches!(e.kind.as_str(), "move" | "create"))
-            .map(|e| e.path)
             .collect()
     }
 
@@ -2757,16 +2829,23 @@ impl Vault {
             return;
         }
         let held = self.paths_undone_by(id);
-        for p in &held {
-            self.holds.hold(p);
+        for entry in &held {
+            self.holds.hold(&entry.path);
         }
-        let rollback = self.call::<serde_json::Value>(Op::Rollback { change: id });
+        let moving = held
+            .iter()
+            .find(|r| r.kind == "create" && !rnote_pdf::is_highlights_sidecar(&r.path));
+        let rollback = self.call_moving(
+            Op::Rollback { change: id },
+            moving.map(|r| r.path.as_str()),
+            cx,
+        );
         cx.spawn(async move |this, cx| {
             let r = rollback.await;
             this.update(cx, |v, cx| {
                 if let Err(e) = r {
-                    for p in &held {
-                        v.holds.release(p);
+                    for entry in &held {
+                        v.holds.refused(&entry.path, &e);
                     }
                     refused(v, e, cx);
                 }

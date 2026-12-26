@@ -1,11 +1,6 @@
 use super::*;
 use std::io::Seek;
 
-pub(super) enum Destination<'a> {
-    System(Option<&'a str>),
-    Highlights,
-}
-
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Item {
     root: PathBuf,
@@ -88,37 +83,56 @@ pub(crate) fn temporary(data: &Path) -> io::Result<Mover> {
 
 #[cfg(all(target_os = "macos", not(test)))]
 pub(crate) fn native(item: &Item) -> io::Result<Option<Moved>> {
-    use std::process::Stdio;
-    use tokio::io::AsyncWriteExt;
-    use tokio::time::{Duration, timeout};
-
     // Finder can omit Put Back data for the second move from a single process.
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command.arg("trash");
+    run_helper(item, command, std::time::Duration::from_secs(10))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn run_helper(
+    item: &Item,
+    mut command: std::process::Command,
+    limit: std::time::Duration,
+) -> io::Result<Option<Moved>> {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
     let request = serde_json::to_vec(item)?;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    rt.block_on(async {
-        let mut child = tokio::process::Command::new(std::env::current_exe()?)
-            .arg("trash")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        let run = async {
-            child.stdin.take().unwrap().write_all(&request).await?;
-            child.wait_with_output().await
-        };
-        let Ok(Ok(output)) = timeout(Duration::from_secs(30), run).await else {
-            return Ok(None);
-        };
-        if !output.status.success() {
-            return Ok(None);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let start = Instant::now();
+    // A broken pipe can mean the helper already exited. Always reap it.
+    let _ = child.stdin.take().unwrap().write_all(&request);
+    let error = loop {
+        match child.try_wait() {
+            Ok(None) if start.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => break "macOS did not answer in time.",
+            Ok(Some(status)) => {
+                if status.success()
+                    && let Ok(reply) = serde_json::from_reader::<
+                        _,
+                        std::result::Result<Option<Moved>, String>,
+                    >(child.stdout.take().unwrap())
+                {
+                    return reply.map_err(io::Error::other);
+                }
+                break "macOS did not return a result.";
+            }
+            Err(_) => break "Could not wait for macOS.",
         }
-        match serde_json::from_slice::<std::result::Result<Option<Moved>, String>>(&output.stdout) {
-            Ok(reply) => reply.map_err(io::Error::other),
-            Err(_) => Ok(None),
-        }
-    })
+    };
+    let _ = child.kill();
+    child.wait()?;
+    if item.check().is_ok() {
+        Err(io::Error::other(error))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Coordinates a single move and returns only the URL supplied by Foundation.
@@ -214,6 +228,13 @@ pub(crate) fn linux(item: &Item, dir: &Path, original: &Path) -> io::Result<Opti
     use std::fmt::Write;
     use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt};
 
+    let volume = original.is_relative();
+    if volume {
+        let top = fs::symlink_metadata(parent(dir))?;
+        if !top.is_dir() || (top.mode() & 0o022 != 0 && top.mode() & libc::S_ISVTX == 0) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
     let files = dir.join("files");
     let info = dir.join("info");
     for folder in [dir, &files, &info] {
@@ -225,8 +246,7 @@ pub(crate) fn linux(item: &Item, dir: &Path, original: &Path) -> io::Result<Opti
         let m = fs::symlink_metadata(folder)?;
         if !m.is_dir()
             || m.uid() != unsafe { libc::geteuid() }
-            || m.mode() & 0o022 != 0
-            || (original.is_relative() && m.mode() & 0o077 != 0)
+            || (volume && m.mode() & 0o022 != 0)
             || m.dev() != item.file.0
         {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -316,23 +336,39 @@ impl Vault {
                 hash: expect.0,
             };
             step!(AFTER_CHECK, &item.path());
-            let result = (self.trash)(&item).map_err(|e| {
-                if item.check().is_ok() {
-                    Error::Io(io::Error::other(format!(
-                        "Cannot move {} to Trash. The file is still in the vault. {e}",
-                        name_of(rel)
-                    )))
-                } else if e.raw_os_error() == Some(libc::EIO) {
-                    Error::Io(e)
-                } else {
-                    conflict(rel, why)
-                }
-            })?;
+            let result = (self.trash)(&item)
+                .and_then(|result| {
+                    if result.is_none() && item.check().is_ok() {
+                        return Err(io::Error::other("No result was returned."));
+                    }
+                    Ok(result)
+                })
+                .map_err(|e| {
+                    if item.check().is_ok() {
+                        Error::Io(io::Error::other(format!(
+                            "Cannot move {} to Trash. The file is still in the vault. {e}",
+                            name_of(rel)
+                        )))
+                    } else if e.raw_os_error() == Some(libc::EIO) {
+                        Error::Io(e)
+                    } else {
+                        conflict(rel, why)
+                    }
+                })?;
             Ok::<_, Error>((open, meta, result))
+        };
+        let restore = || -> Result<()> {
+            if sidecar.is_some()
+                && let Some(pdf) = self.history.get(id)?
+            {
+                self.restore_highlights(&pdf)?;
+            }
+            Ok(())
         };
         let (mut open, meta, moved) = match prepare() {
             Ok(moved) => moved,
             Err(e) => {
+                restore()?;
                 self.history.drop_record(id)?;
                 if matches!(e, Error::Conflict(_)) {
                     self.observe_locked(rel)?;
@@ -341,6 +377,7 @@ impl Vault {
             }
         };
         let uncertain = || {
+            restore()?;
             self.finish(id, State::Kept, || self.reindex(rel))?;
             Err(Error::Io(io::Error::other(
                 "Could not verify the move. Check the vault and Trash.",
@@ -366,6 +403,7 @@ impl Vault {
             let to = match self.restore_staged(&moved.path, rel) {
                 Ok(to) if fsutil::same_file(&actual, &self.root.join(&to)) => to,
                 Err(e) if fsutil::same_file(&actual, &full) => {
+                    restore()?;
                     self.history.drop_record(id)?;
                     self.observe_locked(rel)?;
                     return Err(e);
@@ -378,6 +416,7 @@ impl Vault {
             {
                 let _ = fsutil::remove_synced(&record);
             }
+            restore()?;
             self.history.drop_record(id)?;
             self.observe_locked(rel)?;
             if to != rel {
