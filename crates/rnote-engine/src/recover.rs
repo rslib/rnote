@@ -240,7 +240,15 @@ impl Vault {
         match outcome {
             Outcome::Done => self.history.set_state(r.id, State::Done)?,
             Outcome::Drop => {
-                self.restore_highlights(r)?;
+                if let Err(e) = self.restore_highlights(r, false) {
+                    if matches!(e, Error::Io(_)) {
+                        return Err(e);
+                    }
+                    eprintln!(
+                        "rnote-engine: cannot restore highlights for change {}: {e}",
+                        r.id
+                    );
+                }
                 self.history.drop_record(r.id)?;
             }
             Outcome::Keep => {
@@ -258,6 +266,18 @@ impl Vault {
             Outcome::Abort => self.history.set_state(r.id, State::Aborted)?,
         }
         Ok(outcome)
+    }
+
+    pub(crate) fn recover_highlights(&self, path: Option<&str>) -> Result<()> {
+        for pdf in self.history.pdf_deletes(path)? {
+            if let Err(e) = self.restore_highlights(&pdf, false) {
+                eprintln!(
+                    "rnote-engine: cannot restore highlights for change {}: {e}",
+                    pdf.id
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Runs once at start, before the file watch is handled and before the start passes.
@@ -298,14 +318,7 @@ impl Vault {
                 Outcome::Abort => rep.aborted.push(r.id),
             }
         }
-        for pdf in self.history.kept_pdf_deletes()? {
-            if let Err(e) = self.restore_highlights(&pdf) {
-                eprintln!(
-                    "rnote-engine: cannot restore highlights for change {}: {e}",
-                    pdf.id
-                );
-            }
-        }
+        self.recover_highlights(None)?;
         let replay = self.recover_renames()?;
         rep.relinked = replay.relinked;
         rep.rename_missing = replay.missing;

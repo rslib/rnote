@@ -4673,7 +4673,7 @@ fn trash_prompts_with_the_file_name_and_cancel_leaves_it_alone(cx: &mut TestAppC
         assert_eq!(title, format!("Move {name} to Trash?"));
         assert!(detail.contains("You can restore the file while it is in Trash."));
         assert_eq!(
-            detail.contains("Finder restores only the PDF"),
+            detail.contains("Use Finder or rnote to restore the PDF. rnote restores its highlights while history has them."),
             path == "doc.pdf"
         );
         vcx.simulate_prompt_answer("Cancel");

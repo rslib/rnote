@@ -129,8 +129,9 @@ This works after you empty Trash only if history still has the file.
 History saves files up to and including 10 MiB and can discard older copies.
 Rollback leaves the copy in Trash alone and stops if a file already has that name.
 
-For a PDF with highlights, use **Rollback delete** first to restore both from history.
-Finder restores only the PDF.
+For a PDF, use **Put Back** in Finder or **Rollback delete** in rnote.
+When the original PDF returns, rnote restores its highlights if history still has them.
+It leaves existing highlights alone.
 For a [secret note](secret-notes.md#restore-a-version), **Undo delete** restores the encrypted file and leaves it locked.
 
 ## In a note

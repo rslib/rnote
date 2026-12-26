@@ -514,10 +514,16 @@ impl History {
         )
     }
 
-    pub(crate) fn kept_pdf_deletes(&self) -> Result<Vec<Record>> {
+    pub(crate) fn pdf_deletes(&self, path: Option<&str>) -> Result<Vec<Record>> {
+        let op = if path.is_some() { "=" } else { "LIKE" };
+        // A later delete without highlights also supersedes an earlier pair.
         self.query(
-            &format!("SELECT {COLS} FROM changes WHERE state = 'kept' AND kind = 'delete' AND grp IS NOT NULL AND path LIKE '%.pdf'"),
-            [],
+            &format!(
+                "SELECT {COLS} FROM changes WHERE grp IS NOT NULL AND id IN (
+                 SELECT max(id) FROM changes WHERE path {op} ?1 AND kind = 'delete'
+                 AND state IN ('done', 'kept') GROUP BY path)"
+            ),
+            [path.unwrap_or("%.pdf")],
         )
     }
 

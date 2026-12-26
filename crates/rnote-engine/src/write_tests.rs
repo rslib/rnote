@@ -536,6 +536,136 @@ fn trash_refusal_preserves_the_approval_pdf_and_highlights() {
 }
 
 #[test]
+fn putting_back_a_pdf_restores_only_its_last_highlights_once() {
+    let side = "sub/.a.PDF.highlights.json";
+    let pdf = "sub/a.PDF";
+    for kept in [false, true] {
+        for startup in [false, true] {
+            let mut t = T::new(&[(pdf, "%PDF"), (side, "first")]);
+            let old = t.v.delete(pdf, None, &Who::app()).unwrap().record;
+            t.v.rollback(old, &Who::app()).unwrap();
+            t.put(side, "latest");
+            t.v.observe(side).unwrap();
+            if kept {
+                let move_file = t.v.trash.clone();
+                t.v.trash = Arc::new(move |item| {
+                    move_file(item)?;
+                    Ok(None)
+                });
+            }
+            assert_eq!(t.v.delete(pdf, None, &Who::app()).is_err(), kept);
+            let gone = t.v.history.last_at(side).unwrap().unwrap();
+            t.put(pdf, "%PDF");
+            let t = if startup {
+                let t = t.reopen();
+                t.v.recover().unwrap();
+                t
+            } else {
+                t.v.observe(pdf).unwrap();
+                t
+            };
+            assert_eq!(t.text(side), "latest", "{startup} {kept}");
+            let error = t.v.rollback(gone.id, &Who::app()).unwrap_err();
+            assert!(
+                error.to_string().contains("highlights are already"),
+                "{error}"
+            );
+            fs::remove_file(t.path(side)).unwrap();
+            t.v.observe(side).unwrap();
+            t.v.observe(pdf).unwrap();
+            let t = t.reopen();
+            t.v.recover().unwrap();
+            assert!(!t.path(side).exists());
+        }
+    }
+}
+
+#[test]
+fn put_back_ignores_another_pdf_and_never_replaces_new_highlights() {
+    let side = ".a.pdf.highlights.json";
+    let t = T::new(&[("a.pdf", "%PDF"), (side, "before")]);
+    t.v.delete("a.pdf", None, &Who::app()).unwrap();
+    t.put("a.pdf", "different");
+    t.v.observe("a.pdf").unwrap();
+    assert!(!t.path(side).exists());
+    let t = t.reopen();
+    t.v.recover().unwrap();
+    assert!(!t.path(side).exists());
+    t.put(side, "new");
+    t.put("a.pdf", "%PDF");
+    t.v.observe("a.pdf").unwrap();
+    assert_eq!(t.text(side), "new");
+    t.v.observe(side).unwrap();
+    fs::remove_file(t.path(side)).unwrap();
+    let t = t.reopen();
+    t.v.recover().unwrap();
+    assert!(!t.path(side).exists());
+}
+
+#[test]
+fn a_newer_delete_without_highlights_prevents_an_old_put_back() {
+    let side = ".a.pdf.highlights.json";
+    let t = T::new(&[("a.pdf", "%PDF"), (side, "before")]);
+    t.v.delete("a.pdf", None, &Who::app()).unwrap();
+    t.put("a.pdf", "different");
+    t.v.delete("a.pdf", None, &Who::app()).unwrap();
+    t.put("a.pdf", "%PDF");
+    t.v.observe("a.pdf").unwrap();
+    let t = t.reopen();
+    t.v.recover().unwrap();
+    assert!(!t.path(side).exists());
+}
+
+#[test]
+fn a_changed_pdf_keeps_its_highlights_when_the_delete_is_cancelled() {
+    for moved in [false, true] {
+        let side = ".a.pdf.highlights.json";
+        let mut t = T::new(&[("a.pdf", "%PDF"), (side, "highlights")]);
+        let move_file = t.v.trash.clone();
+        t.v.trash = Arc::new(move |item| {
+            fs::write(item.path(), "changed")?;
+            if !moved {
+                item.check()?;
+            }
+            move_file(item)
+        });
+        assert!(matches!(
+            t.v.delete("a.pdf", None, &Who::app()),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(t.text("a.pdf"), "changed");
+        assert_eq!(t.text(side), "highlights");
+        assert!(
+            !t.records()
+                .iter()
+                .any(|r| r.path == "a.pdf" && r.kind == Kind::Delete)
+        );
+    }
+}
+
+#[test]
+fn a_missing_highlights_copy_does_not_stop_other_recovery() {
+    let side = ".a.pdf.highlights.json";
+    let mut t = T::new(&[("a.pdf", "%PDF"), (side, "lost")]);
+    t.v.trash = Arc::new(|_| panic!("simulated crash"));
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.v.delete(
+            "a.pdf",
+            None,
+            &Who::app()
+        )))
+        .is_err()
+    );
+    t.v.store.remove(&hash(b"lost")).unwrap();
+    let other = t.pending(Kind::Create, "other.md", None, None, Some(hash(b"ok")));
+    t.put("other.md", "ok");
+    let t = t.reopen();
+    assert_eq!(t.v.recover().unwrap().done, [other]);
+    assert_eq!(t.text("a.pdf"), "%PDF");
+    assert!(!t.path(side).exists());
+}
+
+#[test]
 fn a_lost_pdf_reply_restores_highlights_only_for_the_same_pdf() {
     for moved in [false, true] {
         let side = ".a.pdf.highlights.json";
@@ -610,12 +740,14 @@ fn trash_never_rolls_back_an_unverified_pdf_over_a_replacement() {
     assert!(e.to_string().contains("Could not verify the move"), "{e}");
     assert_eq!(t.text("a.pdf"), "new");
     assert_eq!(t.records()[0].state, State::Kept);
-    assert!(t.v.rollback(t.records()[1].id, &Who::app()).is_err());
+    let gone = t.records()[1].clone();
+    assert!(t.v.rollback(t.records()[0].id, &Who::app()).is_err());
+    assert!(t.v.rollback(gone.id, &agent()).is_err());
     assert!(!t.path(side).exists());
-    assert_eq!(
-        t.v.store.get(&t.records()[1].parent.unwrap()).unwrap(),
-        b"highlights"
-    );
+    assert_eq!(t.v.store.get(&gone.parent.unwrap()).unwrap(), b"highlights");
+    assert_eq!(t.v.rollback(gone.id, &Who::app()).unwrap().len(), 1);
+    assert_eq!(t.text(side), "highlights");
+    assert_eq!(t.text("a.pdf"), "new");
 }
 
 #[test]

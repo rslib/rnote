@@ -357,18 +357,18 @@ impl Vault {
                 })?;
             Ok::<_, Error>((open, meta, result))
         };
-        let restore = || -> Result<()> {
+        let restore = |cancelled| -> Result<()> {
             if sidecar.is_some()
                 && let Some(pdf) = self.history.get(id)?
             {
-                self.restore_highlights(&pdf)?;
+                self.restore_highlights(&pdf, cancelled)?;
             }
             Ok(())
         };
         let (mut open, meta, moved) = match prepare() {
             Ok(moved) => moved,
             Err(e) => {
-                restore()?;
+                restore(true)?;
                 self.history.drop_record(id)?;
                 if matches!(e, Error::Conflict(_)) {
                     self.observe_locked(rel)?;
@@ -377,7 +377,7 @@ impl Vault {
             }
         };
         let uncertain = || {
-            restore()?;
+            restore(false)?;
             self.finish(id, State::Kept, || self.reindex(rel))?;
             Err(Error::Io(io::Error::other(
                 "Could not verify the move. Check the vault and Trash.",
@@ -403,7 +403,7 @@ impl Vault {
             let to = match self.restore_staged(&moved.path, rel) {
                 Ok(to) if fsutil::same_file(&actual, &self.root.join(&to)) => to,
                 Err(e) if fsutil::same_file(&actual, &full) => {
-                    restore()?;
+                    restore(true)?;
                     self.history.drop_record(id)?;
                     self.observe_locked(rel)?;
                     return Err(e);
@@ -416,7 +416,7 @@ impl Vault {
             {
                 let _ = fsutil::remove_synced(&record);
             }
-            restore()?;
+            restore(true)?;
             self.history.drop_record(id)?;
             self.observe_locked(rel)?;
             if to != rel {

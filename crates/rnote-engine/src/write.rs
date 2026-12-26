@@ -862,21 +862,24 @@ impl Vault {
         })
     }
 
-    pub(crate) fn restore_highlights(&self, pdf: &Record) -> Result<()> {
+    pub(crate) fn restore_highlights(&self, pdf: &Record, cancelled: bool) -> Result<()> {
         let Some(group) = pdf.group else {
             return Ok(());
         };
         if pdf.kind != Kind::Delete || !rnote_pdf::is_pdf_path(&pdf.path) {
             return Ok(());
         }
+        let Ok(file) = open_in_vault(&self.root, &pdf.path) else {
+            return Ok(());
+        };
         let path = rnote_pdf::sidecar_path(&pdf.path);
-        if !self.exists_exact(&path)?
+        if (fsutil::has_name(&file, name_of(&pdf.path).as_ref()) || self.exists_exact(&pdf.path)?)
+            && !self.exists_exact(&path)?
             && let Some(side) = self.history.last_at(&path)?
             && side.group == Some(group)
             && side.kind == Kind::Delete
             && side.state == State::Done
-            && pdf.parent.is_some()
-            && self.recovery_hash(&pdf.path)? == pdf.parent
+            && (cancelled || Some(rnote_core::hash_reader(file, &mut [0; 8192])?) == pdf.parent)
         {
             self.undo(&side, None, &Who::app())?;
         }
@@ -1529,8 +1532,13 @@ impl Vault {
                         && rec.kind == Kind::Delete
                         && rec.state == State::Done
                         && let Some(pdf) = rnote_pdf::pdf_of_sidecar(&rec.path)
-                        && !self.exists_exact(&pdf)?
                     {
+                        if self.exists_exact(&rec.path)? {
+                            return Err(conflict(
+                                &rec.path,
+                                "the highlights are already in the vault",
+                            ));
+                        }
                         rows.retain(|r| {
                             !(r.path == pdf && r.kind == Kind::Delete && r.state == State::Kept)
                         });
@@ -1869,9 +1877,12 @@ impl Vault {
                     Kind::Create
                 };
                 self.index.apply(vec![Update::attachment(rel, meta)])?;
-                if rnote_pdf::is_pdf_path(rel) || rnote_core::is_bib_path(rel) {
-                    return self.record_bare(kind, rel).map(Some);
+                if rnote_pdf::is_pdf_path(rel) {
+                    self.recover_highlights(Some(rel))?;
+                } else if !rnote_core::is_bib_path(rel) {
+                    return Ok(None);
                 }
+                return self.record_bare(kind, rel).map(Some);
             }
             return Ok(None);
         }

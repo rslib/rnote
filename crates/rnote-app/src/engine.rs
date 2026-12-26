@@ -90,6 +90,8 @@ pub struct HistoryRow {
 pub struct Engine {
     rt: Runtime,
     client: Arc<Mutex<Option<Client>>>,
+    /// Each move holds a clone until its reply arrives.
+    moves: Arc<()>,
     #[cfg(test)]
     socket: Option<std::path::PathBuf>,
 }
@@ -156,6 +158,7 @@ impl Engine {
         Ok(Engine {
             rt,
             client: Arc::new(Mutex::new(None)),
+            moves: Arc::new(()),
             #[cfg(test)]
             socket: None,
         })
@@ -182,11 +185,15 @@ impl Engine {
     where
         T: DeserializeOwned + Send + 'static,
     {
-        // A file provider can stall a move. It must not keep the shared socket.
-        let client = if matches!(
+        // Writes can wait on the same vault lock as a slow move.
+        let moving = matches!(
             op,
             Op::Delete { .. } | Op::Rollback { .. } | Op::AcceptSuggestion { .. }
-        ) {
+        )
+        .then(|| self.moves.clone());
+        let client = if moving.is_some()
+            || (matches!(op, Op::Write { .. }) && Arc::strong_count(&self.moves) > 1)
+        {
             Arc::new(Mutex::new(None))
         } else {
             self.client.clone()
@@ -195,6 +202,7 @@ impl Engine {
         let socket = self.socket.clone();
         let vault = vault.map(str::to_string);
         let task = self.rt.spawn(async move {
+            let _moving = moving;
             let mut slot = client.lock().await;
             for attempt in 0..2 {
                 if slot.is_none() {
@@ -368,6 +376,20 @@ fn a_pending_trash_or_rollback_does_not_block_reads_on_the_main_connection() {
                 .await
                 .unwrap()
                 .unwrap();
+            let save = engine.call::<String>(
+                Some("first"),
+                Op::Write {
+                    path: "draft.md".into(),
+                    text: "typing".into(),
+                    base: "h0".into(),
+                    reason: None,
+                    lossy: false,
+                },
+            );
+            let (_saving, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+                .await
+                .expect("the save must leave the shared connection free")
+                .unwrap();
             let read = engine.call::<String>(
                 Some("second"),
                 Op::Read {
@@ -388,6 +410,7 @@ fn a_pending_trash_or_rollback_does_not_block_reads_on_the_main_connection() {
             )
             .unwrap();
             assert_eq!(read.await.unwrap(), "ready");
+            drop(save);
             drop(slow);
         }
     });

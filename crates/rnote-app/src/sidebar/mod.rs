@@ -398,7 +398,7 @@ impl Sidebar {
                     PromptLevel::Warning,
                     &format!("Move {} to Trash?", tree::file_name(&path)),
                     Some(if rnote_pdf::is_pdf_path(&path) {
-                        "You can restore the file while it is in Trash. Finder restores only the PDF. Use rnote history to restore highlights too."
+                        "You can restore the file while it is in Trash. Use Finder or rnote to restore the PDF. rnote restores its highlights while history has them."
                     } else {
                         "You can restore the file while it is in Trash."
                     }),

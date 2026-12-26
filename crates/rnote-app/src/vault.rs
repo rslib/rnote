@@ -227,24 +227,26 @@ const NOT_IN_SYNC: &str = "Wait until rnote is in sync with the vault.";
 /// Paths of the app's own renames and deletes whose stream record has not come:
 /// a save there waits, since the note may already be gone or moved.
 #[derive(Debug, Default)]
-struct Holds(Vec<String>);
+struct Holds(Vec<Arc<str>>);
 
 impl Holds {
-    fn hold(&mut self, path: &str) {
-        self.0.push(path.to_string());
+    fn hold(&mut self, path: &str) -> Arc<str> {
+        let held = Arc::<str>::from(path);
+        self.0.push(held.clone());
+        held
     }
 
     /// The change was refused, so no record comes.
     fn release(&mut self, path: &str) {
-        if let Some(i) = self.0.iter().position(|p| p == path) {
+        if let Some(i) = self.0.iter().position(|p| p.as_ref() == path) {
             self.0.remove(i);
         }
     }
 
-    fn refused(&mut self, path: &str, e: &EngineError) {
+    fn refused(&mut self, held: &Arc<str>, e: &EngineError) {
         // A kept delete also sends a record. Only that record ends the hold.
         if e.kind != Some(ErrorKind::Io) || !e.message.ends_with(history_view::UNVERIFIED) {
-            self.release(path);
+            self.0.retain(|p| !Arc::ptr_eq(p, held));
         }
     }
 
@@ -604,6 +606,7 @@ pub struct Vault {
     pub notes: HashMap<String, NoteBody>,
     /// A short line about what the last action did.
     pub notice: Option<String>,
+    pub(crate) moving: Vec<Arc<str>>,
     /// An error that stays until the next action.
     pub error: Option<String>,
     /// The engine did not answer within a second.
@@ -794,6 +797,7 @@ impl Vault {
             state,
             notes: HashMap::new(),
             notice: None,
+            moving: Vec::new(),
             error: None,
             slow_start: false,
             writers: HashMap::new(),
@@ -908,13 +912,13 @@ impl Vault {
         cx: &mut Context<Self>,
     ) -> Task<Result<serde_json::Value, EngineError>> {
         let call = self.call(op);
-        let notice = path.map(|p| format!("Moving {} to Trash...", tree::file_name(p)));
+        let notice =
+            path.map(|p| Arc::<str>::from(format!("Moving {} to Trash...", tree::file_name(p))));
         let delayed = notice.clone().map(|msg| {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 this.update(cx, |v, cx| {
-                    v.notice_task = None;
-                    v.notice = Some(msg);
+                    v.moving.push(msg);
                     cx.notify();
                 })
                 .ok();
@@ -925,8 +929,16 @@ impl Vault {
             drop(delayed);
             if let Some(msg) = notice {
                 this.update(cx, |v, cx| {
-                    if v.notice.as_ref() == Some(&msg) {
-                        v.notice = None;
+                    // A lost reply can precede its record. Catch up before the next move.
+                    if result.as_ref().is_err_and(|e| e.kind.is_none()) {
+                        if let Some((_, lagged)) = &mut v.catching {
+                            *lagged = true;
+                        } else {
+                            v.catch_up(cx);
+                        }
+                    }
+                    if let Some(i) = v.moving.iter().position(|n| Arc::ptr_eq(n, &msg)) {
+                        v.moving.remove(i);
                         cx.notify();
                     }
                 })
@@ -2173,7 +2185,7 @@ impl Vault {
         if !self.may_delete(path, cx) {
             return;
         }
-        self.holds.hold(path);
+        let held = self.holds.hold(path);
         let delete = self.call_moving(
             Op::Delete {
                 path: path.to_string(),
@@ -2188,7 +2200,7 @@ impl Vault {
             let r = delete.await;
             this.update(cx, |v, cx| {
                 if let Err(e) = r {
-                    v.holds.refused(&path, &e);
+                    v.holds.refused(&held, &e);
                     v.fail(delete_error(&path, &e), cx);
                 }
             })
@@ -2564,6 +2576,10 @@ impl Vault {
         {
             self.load_recent(cx);
         }
+        if rnote_pdf::is_highlights_sidecar(&record.path) {
+            self.recent
+                .retain(|r| r.path != record.path || r.kind != "delete");
+        }
         recent::merge(&mut self.recent, recent_entry(record, &[]), recent::CAP);
         if record.writer.starts_with("agent:") && matches!(record.kind.as_str(), "write" | "create")
         {
@@ -2828,11 +2844,10 @@ impl Vault {
         if !self.may_change_paths(cx) {
             return;
         }
-        let held = self.paths_undone_by(id);
-        for entry in &held {
-            self.holds.hold(&entry.path);
-        }
-        let moving = held
+        self.error = None;
+        let paths = self.paths_undone_by(id);
+        let held: Vec<_> = paths.iter().map(|r| self.holds.hold(&r.path)).collect();
+        let moving = paths
             .iter()
             .find(|r| r.kind == "create" && !rnote_pdf::is_highlights_sidecar(&r.path));
         let rollback = self.call_moving(
@@ -2844,8 +2859,8 @@ impl Vault {
             let r = rollback.await;
             this.update(cx, |v, cx| {
                 if let Err(e) = r {
-                    for entry in &held {
-                        v.holds.refused(&entry.path, &e);
+                    for hold in &held {
+                        v.holds.refused(hold, &e);
                     }
                     refused(v, e, cx);
                 }

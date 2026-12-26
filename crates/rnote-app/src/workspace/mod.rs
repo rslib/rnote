@@ -625,12 +625,14 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The notice line, and true for an error: the vault's error, else this window's
-    /// notice, else the vault's.
+    /// The notice line and whether it shows an error.
     pub fn notice(&self, cx: &App) -> Option<(String, bool)> {
         let vault = self.vault.read(cx);
         if let Some(e) = &vault.error {
             return Some((e.clone(), true));
+        }
+        if let Some(msg) = vault.moving.last() {
+            return Some((msg.to_string(), false));
         }
         let n = self.notice.as_ref().or(vault.notice.as_ref())?;
         Some((n.clone(), false))
