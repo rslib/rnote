@@ -72,7 +72,7 @@ It tells you when it cannot show a board change.
 
 Cmd+K also lists "Open pane: <title>" for each `pane` of the extensions, and "Toggle Bottom Panel" when an extension has a bottom panel.
 Cmd+K also lists "Toggle Vault Rail" to show or hide the slim vault rail on the left (it shows automatically when 2 or more vaults exist).
-No menu has these commands of Cmd+K: Insert Template, Encrypt note, Change note password, Import Canvas or Excalidraw, Refresh paper notes and Copy paper's PDF into the vault.
+Some commands are only in Cmd+K and in no menu, such as Insert Template, Encrypt note, Refresh paper notes and Copy paper's PDF into the vault.
 
 Each pane keeps its own list for Cmd+[ and Cmd+], up to 50 notes back.
 A note whose tab closed opens again as a preview tab, and a note that no longer exists is skipped.
@@ -303,7 +303,7 @@ It lists the last 50 changes of the note, newest first.
 | Click | Action |
 |---|---|
 | Click on a change | Show its diff |
-| Click on Rollback | Undo that change. The button says "Rollback rename" for a rename, which also puts back the links, and "Rollback delete" for a deleted file. |
+| Click on Rollback | Undo that change. The button says "Rollback rename" for a rename, which also puts back the links, and "Rollback delete" for a PDF that you deleted with its highlights. |
 | Click on Restore or Undo delete | Bring back a version of a [secret note](secret-notes.md#restore-a-version) |
 | Click on Open note | Open the note |
 

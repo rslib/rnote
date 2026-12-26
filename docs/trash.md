@@ -9,14 +9,15 @@ A file that you delete in rnote goes to Trash, so you can get it back there or f
 ## Get it back
 
 On Mac, open Trash and choose **Put Back** if available, or drag the file back.
-In rnote, open **Recent**, choose **Diff** and select **Rollback delete**.
+In rnote, open **Recent**, choose **Diff** and select **Rollback**.
 This works after you empty Trash only if history still has the file.
 History saves files up to and including 10 MiB and can discard older copies.
 Rollback leaves the copy in Trash alone and stops if a file already has that name.
 
 ## A PDF or a secret note
 
-For a PDF, use **Put Back** in Finder or **Rollback delete** in rnote.
+For a PDF, use **Put Back** in Finder or roll the delete back in rnote.
+The button says **Rollback delete** when the PDF had highlights.
 When the original PDF returns, rnote restores its highlights if history still has them.
 It leaves existing highlights alone.
 For a [secret note](secret-notes.md#restore-a-version), **Undo delete** restores the encrypted file and leaves it locked.

@@ -50,6 +50,7 @@ A font is the name of a font on this device, or `System` for the font of the sys
 A color is `#RRGGBB`.
 The first four are the main ones.
 The next ones mix from them until you set them, except `error`, `agent`, the callouts and the colors of code, which have a fixed light and dark value.
+`highlight` is a fixed yellow over the page.
 
 | Color | What it is |
 |---|---|

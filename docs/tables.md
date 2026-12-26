@@ -63,7 +63,7 @@ A note that is open gets the edit in its editor, so Cmd+Z works there.
 
 ## What a table reads
 
-A table in a board is read-only and shows only the first 10 rows, and a click on its row opens the note.
+A table on a [whiteboard](boards.md) is read-only and shows only the first 10 rows, and a click on its row opens the note.
 A table reads all notes and files of the vault, and the first read of a large vault can take a few seconds.
 Of a note it reads the first 1 MiB.
 
@@ -83,7 +83,7 @@ The new note gets what the query asks for, so the table goes to the page that ho
 The line is not there when no new note is sure to fit, such as with `type:pdf`, a plain word that its tags and properties do not hold or `prop:key` with no value.
 A `path:` with no `/` at its end counts only when it names a folder that has files.
 rnote refuses a name that the query keeps out, such as `draft 2` for `-draft`.
-Tables in a board do not have the line.
+Tables on a whiteboard do not have the line.
 
 ## A board of a query
 
@@ -149,7 +149,7 @@ columns: preview, title, status, modified
 
 Hidden files never show.
 A file has the columns `type`, `size` and `modified`, which are read-only, and so is `about`.
-The column `preview` draws a small picture of an image or of the first page of a PDF, but not in a board.
+The column `preview` draws a small picture of an image or of the first page of a PDF, but not on a whiteboard.
 A click on the picture, title or path opens the file.
 
 The other cells of a file come from its file note, a note that links the file and has `about: file` in its properties.

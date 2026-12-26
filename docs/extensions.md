@@ -4,8 +4,40 @@ page-type: reference
 
 # Extensions
 
-An extension is a file that exports a `function*` too.
+An extension is a file that exports a `function*`, like [`config.ts`](config.md).
 Make it take options to use it as a part of a config, such as `yield* journal({ dir: "log" })`.
+
+## Where scripts live
+
+The app loads extensions from `~/.config/rnote/extensions/`, `~/.config/rnote/config.ts`, `.rnote/extensions/` and `.rnote/config.ts` in that order.
+Each `extensions/` folder accepts single scripts (`.ts`, `.mts`, `.mjs`, `.js`) and plugin folders with an optional `manifest.json`.
+Only its `entry` and `enabled` do something, and without an `entry` rnote takes `index.ts`, then `index.js`.
+A `.d.ts` or `.d.mts` file does not load.
+
+## A fence of your own
+
+A fence can name a `block` of `.rnote/config.ts`, in a note or in a block node of a [whiteboard](boards.md).
+The function gets the fence's source and `{ notePath }`, and reads notes through the `Vault` service.
+It returns a string or one of `{ kind: "text", text }`, `{ kind: "list", items }`, `{ kind: "kv", items: [[key, value]] }` and `{ kind: "table", columns, rows, links }`.
+
+```ts
+import { block, config, Vault } from "rnote";
+
+export default config(function* () {
+  yield* block("open", function* () {
+    const vault = yield* Vault;
+    return { kind: "list", items: yield* vault.list("open") };
+  });
+});
+```
+
+The fence shows "Loading..." while the function runs.
+The result stays until the source changes or the extensions load again, so a change in the vault alone does not run the function again.
+Text, lists and key-value pairs show up to 24 rows and tables up to 10.
+A click on a table row with a link opens that note.
+A function that throws or runs for more than 2 s shows a one-line error.
+`import ... from "effect"` gives Effect 4.
+The names `mermaid`, `query`, `base`, `typst` and `canvas` are taken.
 
 ## Slots
 
@@ -42,13 +74,6 @@ Write `lib/lint` in every script, because `./lib/lint` gives another copy too.
 A handler reads the slot with `get`, which works after the load.
 A second argument of `slot` is a function that makes one value of all of them, and an error in it stops the load.
 
-## Where scripts live
-
-The app loads extensions from `~/.config/rnote/extensions/`, `~/.config/rnote/config.ts`, `.rnote/extensions/` and `.rnote/config.ts` in that order.
-Each `extensions/` folder accepts single scripts (`.ts`, `.mts`, `.mjs`, `.js`) and plugin folders with an optional `manifest.json`.
-Only its `entry` and `enabled` do something, and without an `entry` rnote takes `index.ts`, then `index.js`.
-A `.d.ts` or `.d.mts` file does not load.
-
 ## Import a file
 
 A script can import its own files, so `import { colors } from "./theme"` takes `theme.ts`, or `theme/index.ts` when there is no such file.
@@ -74,31 +99,6 @@ The scripts of a vault run in their own process, `rnote-engine script`, and all 
 When it crashes, the engine starts it again and the windows load the scripts anew.
 After 3 crashes in 5 minutes it stays off until you run Cmd+K, Reload extensions.
 `Editor`, `Ui` and `Workspace` act on the window that asked, so a handler can use them but the setup code of a config cannot.
-
-## A fence of your own
-
-A fence can name a `block` of `.rnote/config.ts`, in a note or in a block node of a board.
-The function gets the fence's source and `{ notePath }`, and reads notes through the `Vault` service.
-It returns a string or one of `{ kind: "text", text }`, `{ kind: "list", items }`, `{ kind: "kv", items: [[key, value]] }` and `{ kind: "table", columns, rows, links }`.
-
-```ts
-import { block, config, Vault } from "rnote";
-
-export default config(function* () {
-  yield* block("open", function* () {
-    const vault = yield* Vault;
-    return { kind: "list", items: yield* vault.list("open") };
-  });
-});
-```
-
-The fence shows "Loading..." while the function runs.
-The result stays until the source changes or the extensions load again, so a change in the vault alone does not run the function again.
-Text, lists and key-value pairs show up to 24 rows and tables up to 10.
-A click on a table row with a link opens that note.
-A function that throws or runs for more than 2 s shows a one-line error.
-`import ... from "effect"` gives Effect 4.
-The names `mermaid`, `query`, `base`, `typst` and `canvas` are taken.
 
 ## Keys and clicks in a pane
 

@@ -30,7 +30,7 @@ The settings do not change such a value, and a click goes to its line on the **C
 
 ## The Appearance page
 
-The **Appearance** page of [the settings](settings.md) writes the call of `theme()` for you.
+The **Appearance** page writes the call of [`theme()`](theme.md) for you.
 
 - The sample at the top shows a value while you move it.
   The file changes when you let go.

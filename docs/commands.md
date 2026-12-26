@@ -84,9 +84,9 @@ Be careful with these three things.
 
 ## Commands of a vault ask too
 
-In a vault with no scripts, your own scripts run a [command](commands.md) with no question.
+In a vault with no scripts, your own scripts run a command with no question.
 This also holds for a vault from someone else, so read the [three warnings](#before-you-write-one) first.
-Once the scripts of the vault run, each `cmd` needs your answer first, also one of your own scripts.
+Once the [scripts of the vault](extensions.md#scripts-of-a-vault-ask-first) run, each `cmd` needs your answer first, also one of your own scripts.
 "Always allow this vault" does not count for commands.
 For this rule a script in the vault that your own `~/.config/rnote` links to is a script of the vault.
 

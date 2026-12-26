@@ -35,6 +35,8 @@ claude mcp add rnote -- ~/.cargo/bin/rnote-mcp --agent claude-code --vault ~/Not
 5. Ask the agent for the history, then to roll back one of its changes.
    A rollback of a rename also puts back each link that the rename changed.
    rnote refuses a rollback when the old text is gone, the note changed in a way that conflicts or a rule says no.
+   A rollback by an agent also fails when a rule must ask you, as for a rename or a new note.
+   Roll that one back in rnote yourself.
 
 ## Other ways to do it
 

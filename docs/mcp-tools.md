@@ -12,7 +12,7 @@ The rules of the vault apply to all of them, so a change can wait for the owner.
 
 | Tool | What it does |
 |---|---|
-| `list` | Lists notes with size and time, all of them or those of a `folder`. |
+| `list` | Lists the files of the vault with size and time, all of them or those of a `folder`. |
 | `read` | Returns the text and the `hash` of the note at `path`. |
 | `search` | Finds notes by `query`: words, `"a phrase"`, `-word` or `line:(a b)` for words on one line. `limit` is 50 by default. With more than 5,000 matches the results have no ranking. |
 | `create` | Makes a note at `path` with `text`. It fails when the path exists. |
@@ -24,10 +24,10 @@ The rules of the vault apply to all of them, so a change can wait for the owner.
 | `nearby` | Returns the notes within `depth` links of a note, 1 by default and 5 at most. |
 | `tags` | Returns all tags with their counts. |
 | `history` | Returns the changes, newest first, of one `path` or the whole vault. `limit` is 50 by default. |
-| `rollback` | Undoes one change of the history. |
+| `rollback` | Undoes one `change`, by its ID from `history`. It fails when the undo needs the owner, and does not wait. |
 
 A `rename` and a `delete` wait for the owner unless a rule allows them.
-Each tool that changes a note takes an optional `reason` for the history.
+Each tool that changes a note, except `rollback`, takes an optional `reason` for the history.
 
 ## Task and property tools
 

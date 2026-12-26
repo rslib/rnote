@@ -51,11 +51,11 @@ claude mcp add rnote -- ~/.cargo/bin/rnote-mcp --agent claude-code --vault ~/Not
 ```
 
 Then ask the agent to list, search or edit the notes in `~/Notes`.
-Each change goes to the vault's history, so you can roll it back.
+Each change goes to the vault's history, so you can roll most of them back.
 
 ## Learn more
 
-- [Connect an AI agent to a vault](docs/mcp.md): the tools and the history.
+- [Connect an AI agent to a vault](docs/mcp.md): setup and the first change, with a list of the [tools](docs/mcp-tools.md).
 - [Set rules for the agents](docs/rules.md): what they may see and change, and what a note must be.
 - [Let a bot answer and change your rules](docs/bots.md): a program of yours answers in your place.
 - [Cite papers and keep a note for each one](docs/papers.md): `.bib` files, paper notes and PDF highlights.
