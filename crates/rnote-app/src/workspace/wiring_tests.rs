@@ -2803,6 +2803,43 @@ fn a_sidecar_that_grew_too_large_is_hidden_and_stays_as_it_is(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn a_sidecar_that_grew_too_large_before_its_first_read_is_hidden(cx: &mut TestAppContext) {
+    let d = noted_pdf_vault(cx);
+    d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+    draw(d.w, cx);
+    let view = pdf_view(&d, cx);
+    assert_eq!(comments(&view, cx), ["on disk"]);
+    d.vault.update(cx, |v, _| {
+        v.notes.insert(DOC_SIDE.into(), NoteBody::Loading);
+    });
+    let large = " ".repeat(SIDECAR_MAX_BYTES + 1);
+    std::fs::write(d.root.join(DOC_SIDE), large).unwrap();
+    d.ws.update(cx, |w, cx| w.pdf_changed(DOC_SIDE, cx));
+    draw(d.w, cx);
+    assert!(comments(&view, cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn an_edit_that_makes_the_sidecar_too_large_is_refused(cx: &mut TestAppContext) {
+    let d = pdf_vault(cx);
+    let comment = "x".repeat(SIDECAR_MAX_BYTES - doc_highlight("x").len() + 1);
+    let full = doc_highlight(&comment);
+    assert_eq!(full.len(), SIDECAR_MAX_BYTES);
+    std::fs::write(d.root.join(DOC_SIDE), &full).unwrap();
+    fake_engine(&d, None, cx);
+    d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+    draw(d.w, cx);
+    let view = pdf_view(&d, cx);
+    cx.update(|cx| add_highlight(&view, "hl-extra", cx));
+    draw(d.w, cx);
+    let msg = notice(&d, cx).unwrap();
+    assert!(msg.contains("would be too large"), "{msg}");
+    assert!(!d.ws.read_with(cx, |w, cx| w.saving(cx)));
+    assert!(comments(&view, cx) == [comment], "the old list stays");
+    assert!(std::fs::read_to_string(d.root.join(DOC_SIDE)).unwrap() == full);
+}
+
+#[gpui_kit::test]
 fn a_highlight_change_that_cannot_be_written_says_so(cx: &mut TestAppContext) {
     let d = noted_pdf_vault(cx);
     save_changed(&d, cx);

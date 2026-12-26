@@ -432,6 +432,7 @@ impl Workspace {
                     let Ok(text) =
                         vault_files::read_in_vault(&root, &side, SIDECAR_MAX_BYTES as u64)
                     else {
+                        self.hide_highlights(&key.1, cx);
                         return;
                     };
                     Sidecar::from_text(text)
@@ -471,7 +472,11 @@ impl Workspace {
     /// Shows no highlights of `pdf` and refuses edits, because its sidecar cannot be used.
     fn hide_highlights(&mut self, pdf: &str, cx: &mut Context<Self>) {
         for (key, entry) in &mut self.pdfs {
-            if key.1 == pdf && entry.given.take().is_some() {
+            if key.1 != pdf {
+                continue;
+            }
+            entry.given = None;
+            if !entry.view.read(cx).highlights().is_empty() {
                 entry
                     .view
                     .update(cx, |v, cx| v.set_highlights(Vec::new(), cx));
@@ -497,7 +502,7 @@ impl Workspace {
                         .update(cx, |v, _| v.took_save(side, text.clone()));
                     disk = Sidecar::from_text(text);
                 }
-                Err(_) => usable = !root.join(side).exists(),
+                Err(_) => usable = root.join(side).symlink_metadata().is_err(),
             }
         }
         if usable {
@@ -557,6 +562,16 @@ impl Workspace {
             self.set_notice(format!("{side} {why}. The change was not saved."), cx);
             return;
         };
+        if content.len() > SIDECAR_MAX_BYTES {
+            view.update(cx, |v, cx| {
+                v.set_highlights(parse_highlights(&given.text), cx)
+            });
+            self.set_notice(
+                format!("{side} would be too large. The change was not saved."),
+                cx,
+            );
+            return;
+        }
         let list = Sidecar::from_text(content.clone());
         if let Some(save) = self.pdf_saves.get_mut(side) {
             save.queued = Some(list.clone());
