@@ -694,6 +694,29 @@ fn stop_and_continue_between_parts_write_only_the_complete_note(cx: &mut gpui_ki
 }
 
 #[gpui_kit::test]
+fn a_new_password_of_a_note_deletes_no_history_when_a_part_did_not_open(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine};
+    for (part, purges) in [("old", true), ("other", false)] {
+        let inside = seal("inside", &part.into()).unwrap();
+        let note = seal(&format!("```secret\n{inside}```\n"), &"old".into()).unwrap();
+        let d = dir_vault(&[("A.md.enc", &note)], cx);
+        std::fs::write(d.root.join("A.md.enc"), &note).unwrap();
+        fake_engine(&d, None, cx);
+        let change = d.vault.update(cx, |v, cx| {
+            let path = "A.md.enc".into();
+            v.change_one(path, "old".into(), "new".into(), None, true, cx)
+        });
+        assert_eq!(cx.foreground_executor().block_test(change), Ok(()));
+        assert_eq!(d.root.join("purged.json").exists(), purges);
+        let notice = d.vault.read_with(cx, |v, _| v.notice.clone());
+        let is_told = notice.is_some_and(|n| n.contains("kept older versions"));
+        assert_eq!(is_told, !purges);
+    }
+}
+
+#[gpui_kit::test]
 fn closing_a_change_during_a_note_leaves_all_its_parts_alone(cx: &mut gpui_kit::TestAppContext) {
     use crate::workspace::windows::draw;
     use crate::workspace::wiring_tests::{dir_vault, fake_engine, wait};

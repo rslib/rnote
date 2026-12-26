@@ -56,6 +56,7 @@ impl Workspace {
             .chain(&self.eds.retiring)
             .map(|e| &e.view)
             .chain(self.secrets.open.values().map(|n| &n.view))
+            .chain(self.secrets.part.iter().map(|p| &p.note.view))
         {
             view.update(cx, |e, _| e.forget_previews());
         }
@@ -346,13 +347,16 @@ impl Vault {
             if lifetime.upgrade().is_none() {
                 return Err("The vault was locked.");
             }
-            let (base, _) = this
+            let (base, all) = this
                 .update(cx, |v, cx| {
                     v.rekey_file(path.clone(), old, new, main, None, cx)
                 })
                 .map_err(|_| "Vault closed.")?
                 .await?;
-            if purge && let Some(base) = base {
+            if purge && !all {
+                this.update(cx, |v, cx| v.set_notice(PARTLY_CHANGED.into(), cx))
+                    .ok();
+            } else if purge && let Some(base) = base {
                 this.update(cx, |v, cx| v.purge(vec![(path, base)], cx))
                     .map_err(|_| "Vault closed.")?
                     .await;

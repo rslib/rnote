@@ -251,6 +251,7 @@ fn a_secret_recovery_waits_until_the_folder_can_sync(cx: &mut TestAppContext) {
     draw(win, cx);
     std::fs::set_permissions(path, perms).unwrap();
     assert!(ws.read_with(cx, |w, cx| w.has_drafts(cx)));
+    recovered(path, "Aone\n\ntwo\n");
     cx.executor().advance_clock(Duration::from_secs(5));
     draw(win, cx);
     recovered(path, "Aone\n\ntwo\n");
@@ -1482,6 +1483,13 @@ fn a_hidden_password_never_reaches_the_clipboard(cx: &mut TestAppContext) {
         assert_eq!(input.read_with(cx, |i, _| i.value()), "first");
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
         cx.simulate_keystrokes(win.into(), "secondary-x");
+        win.update(cx, |_, window, cx| {
+            input.update(cx, |i, cx| {
+                assert_eq!(i.value().is_empty(), !masked);
+                i.set_value("first", window, cx);
+            })
+        })
+        .unwrap();
         for action in [
             SelectAll.boxed_clone(),
             Copy.boxed_clone(),
