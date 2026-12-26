@@ -101,7 +101,10 @@ pub(super) fn svg_frame(reader: impl Read, renderer: &SvgRenderer, small: bool) 
     if source.len() as u64 > SVG_BYTES {
         return Err(too_large());
     }
-    let small = ask_helper(&source, small)?;
+    let full = ask_helper(&source)?;
+    let scale = SIDE as f32 / full.width.0.max(full.height.0) as f32;
+    let side = |n: DevicePixels| DevicePixels((n.0 as f32 * scale).round().max(1.) as i32);
+    let small = small.then(|| size(side(full.width), side(full.height)));
     thread::scope(|s| {
         let work = || draw(&source, renderer, small);
         let drawn = thread::Builder::new()
@@ -115,38 +118,40 @@ fn refused() -> ImageCacheError {
     ImageCacheError::Asset("Cannot draw this SVG".into())
 }
 
-/// Draws `svg` in a helper process. Gives the pixels of the small picture when `small`.
-fn ask_helper(svg: &str, small: bool) -> Result<Option<Size<DevicePixels>>, ImageCacheError> {
+/// Draws `svg` in a helper process. Gives the pixels of the picture.
+fn ask_helper(svg: &str) -> Result<Size<DevicePixels>, ImageCacheError> {
     let helpers = || HELPERS.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let kept = helpers().pop();
         let is_new = kept.is_none();
         let mut helper = kept.map_or_else(start_helper, Ok)?;
-        let mut answer = [0; 9];
         let sent = helper
-            .write_all(&[u8::from(small)])
-            .and_then(|()| helper.write_all(&(svg.len() as u64).to_le_bytes()))
+            .write_all(&(svg.len() as u64).to_le_bytes())
             .and_then(|()| helper.write_all(svg.as_bytes()))
-            .and_then(|()| helper.read_exact(&mut answer));
+            .and_then(|()| helper.read_exact(&mut [0]));
         match sent {
-            Ok(()) => helpers().push(helper),
             // It can have ended for lack of work just before.
             Err(_) if !is_new => continue,
-            Err(_) => return Err(refused()),
+            sent => sent?,
         }
-        let [is_drawn, w0, w1, w2, w3, h0, h1, h2, h3] = answer;
-        if is_drawn == 0 {
-            return Err(refused());
-        }
+        let mut answer = [0; 8];
+        helper.read_exact(&mut answer).map_err(|_| refused())?;
+        helpers().push(helper);
+        let [w0, w1, w2, w3, h0, h1, h2, h3] = answer;
         let side = |bytes| DevicePixels(i32::from_le_bytes(bytes));
         let pixels = size(side([w0, w1, w2, w3]), side([h0, h1, h2, h3]));
-        return Ok(small.then_some(pixels));
+        return if pixels == Size::default() {
+            Err(refused())
+        } else {
+            Ok(pixels)
+        };
     }
 }
 
 fn start_helper() -> io::Result<UnixStream> {
     let (ours, theirs) = UnixStream::pair()?;
     ours.set_read_timeout(Some(2 * MAX_TIME))?;
+    ours.set_write_timeout(Some(MAX_TIME))?;
     // This one still works after an update took the file away.
     #[cfg(target_os = "linux")]
     let mut command = Command::new("/proc/self/exe");
@@ -180,7 +185,8 @@ fn memory() -> u64 {
     {
         let pages = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
         let held = pages.split(' ').nth(1).and_then(|n| n.parse::<u64>().ok());
-        held.unwrap_or(0) * 4096
+        // SAFETY: `sysconf` only reads a setting.
+        held.unwrap_or(0) * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -191,7 +197,7 @@ fn memory() -> u64 {
     }
 }
 
-/// The helper process: reads each SVG from the socket on stdin and says if it could draw it.
+/// The helper process: draws each SVG from the socket on stdin and tells its pixels.
 pub fn run_helper() {
     // SAFETY: zeros are a valid `sigaction`, and `quit` is signal safe.
     unsafe {
@@ -207,60 +213,53 @@ pub fn run_helper() {
     };
     let mut socket = UnixStream::from(socket);
     socket.set_read_timeout(Some(IDLE)).ok();
-    let renderer = SvgRenderer::new(Arc::new(()));
-    while let Ok((svg, small)) = read_job(&mut socket) {
+    let renderer = SvgRenderer::new(Arc::new(gpui_kit::assets::Assets));
+    // The fonts load here, so no SVG pays for them with its time.
+    let text = r#"<svg xmlns="http://www.w3.org/2000/svg"><text>a</text></svg>"#;
+    draw(text, &renderer, None).ok();
+    while let Ok(svg) = read_job(&mut socket) {
+        // From here on the SVG is to blame, and the app does not try it again.
+        if socket.write_all(&[1]).is_err() {
+            return;
+        }
         let (send, drawn) = mpsc::channel();
         let renderer = renderer.clone();
-        let work = move || send.send(try_draw(&svg, &renderer, small));
-        if thread::Builder::new()
-            .stack_size(STACK)
-            .spawn(work)
-            .is_err()
-        {
+        let work = move || {
+            let drawn = draw(&svg, &renderer, None);
+            send.send(drawn.map_or_else(|_| Size::default(), |image| image.size(0)))
+        };
+        let thread = thread::Builder::new().stack_size(STACK);
+        if thread.spawn(work).is_err() {
             return;
         }
         let start = Instant::now();
         let pixels = loop {
             match drawn.recv_timeout(Duration::from_millis(20)) {
-                Ok(pixels) => break pixels,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break None,
-                Err(_) if start.elapsed() > MAX_TIME || memory() > MAX_MEMORY => quit(0),
-                Err(_) => (),
+                Ok(pixels) if memory() < MAX_MEMORY => break pixels,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break Size::default(),
+                Err(mpsc::RecvTimeoutError::Timeout)
+                    if start.elapsed() < MAX_TIME && memory() < MAX_MEMORY => {}
+                _ => quit(0),
             }
         };
-        let mut answer = [0; 9];
-        if let Some(pixels) = pixels {
-            answer[0] = 1;
-            answer[1..5].copy_from_slice(&pixels.width.0.to_le_bytes());
-            answer[5..].copy_from_slice(&pixels.height.0.to_le_bytes());
-        }
-        if socket.write_all(&answer).is_err() {
+        let mut answer = [0; 8];
+        answer[..4].copy_from_slice(&pixels.width.0.to_le_bytes());
+        answer[4..].copy_from_slice(&pixels.height.0.to_le_bytes());
+        // A helper that held a lot would refuse the next SVG for it.
+        if socket.write_all(&answer).is_err() || memory() > MAX_MEMORY / 2 {
             return;
         }
     }
 }
 
-fn read_job(socket: &mut UnixStream) -> io::Result<(String, bool)> {
-    let (mut small, mut len) = ([0], [0; 8]);
-    socket.read_exact(&mut small)?;
+fn read_job(socket: &mut UnixStream) -> io::Result<String> {
+    let mut len = [0; 8];
     socket.read_exact(&mut len)?;
     let mut svg = String::new();
     socket
         .take(u64::from_le_bytes(len))
         .read_to_string(&mut svg)?;
-    Ok((svg, small == [1]))
-}
-
-/// Draws `svg` as the app does. Gives the pixels of its small picture.
-fn try_draw(svg: &str, renderer: &SvgRenderer, small: bool) -> Option<Size<DevicePixels>> {
-    let full = usvg::Tree::from_str(svg, &usvg::Options::default())
-        .ok()?
-        .size();
-    let scale = SIDE as f32 / full.width().max(full.height());
-    let side = |n: f32| DevicePixels((n * scale).round().max(1.) as i32);
-    let pixels = size(side(full.width()), side(full.height()));
-    draw(svg, renderer, small.then_some(pixels)).ok()?;
-    Some(pixels)
+    Ok(svg)
 }
 
 #[cfg(test)]
@@ -273,6 +272,29 @@ mod tests {
         if std::env::var_os(HELPER).is_some() {
             run_helper();
         }
+    }
+
+    #[test]
+    fn svg_that_names_a_pipe_does_not_open_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("a.png");
+        let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+        assert!(made.success());
+        let start = Instant::now();
+        assert!(drawn(&format!(
+            r##"<image width="9" height="9" href="{}"/>"##,
+            pipe.display()
+        )));
+        assert!(start.elapsed() < MAX_TIME);
+    }
+
+    #[test]
+    fn svg_with_no_size_keeps_the_shape_of_its_text() {
+        let text = br#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="4" height="4"/><text y="9">A long line of text beside a small square</text></svg>"#;
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let image = svg_frame(&text[..], &renderer, true).unwrap();
+        assert_eq!(image.size(0).width.0, 96);
+        assert!(image.size(0).height.0 < 24);
     }
 
     const RED: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='2' height='2'%3E%3Crect width='2' height='2' fill='red'/%3E%3C/svg%3E";
