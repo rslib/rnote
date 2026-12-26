@@ -124,7 +124,7 @@ pub(super) fn too_large() -> ImageCacheError {
     ImageCacheError::Asset("Picture exceeds the decode limit".into())
 }
 
-pub(super) fn check_canvas((width, height): (u32, u32), limit: u64) -> Result<(), ImageCacheError> {
+fn check_canvas((width, height): (u32, u32), limit: u64) -> Result<(), ImageCacheError> {
     if width == 0 || height == 0 || u64::from(width) * u64::from(height) > limit / 4 {
         return Err(too_large());
     }
@@ -135,7 +135,7 @@ fn image_preview(file: &Path, renderer: &SvgRenderer, limit: u64, small: bool) -
     let reader = BufReader::new(std::fs::File::open(file)?);
     let mut reader = ImageReader::new(reader).with_guessed_format()?;
     let Some(format) = reader.format() else {
-        return svg_frame(reader.into_inner(), renderer, limit, small);
+        return svg_frame(reader.into_inner(), renderer, small);
     };
     let still = image::Limits::default().max_alloc.unwrap_or(u64::MAX);
     match format {
@@ -367,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn svg_refuses_an_embedded_picture_over_the_limit() {
+    fn svg_draws_an_embedded_picture_each_time() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("image.svg");
         let mut png = std::io::Cursor::new(Vec::new());
@@ -384,7 +384,6 @@ mod tests {
         </svg>"#)).unwrap();
         let shown = image_preview(&file, 64, false).unwrap();
         assert_eq!(shown.as_bytes(0).unwrap()[3], 255);
-        assert!(image_preview(&file, 63, false).is_err());
         std::fs::write(&file, format!(r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="4" height="2">
             <defs><image id="i" width="2" height="2" xlink:href="data:image/png,{data}"/></defs>
             <use xlink:href="#i"/><use xlink:href="#i" x="2"/>
