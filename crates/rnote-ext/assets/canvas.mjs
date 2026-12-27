@@ -3,7 +3,7 @@
 import { Cause, Effect, Exit, Scheduler, Stream, SubscriptionRef } from "effect";
 import * as marks from "rnote:marks";
 import { refOf, state } from "rnote:state";
-import { flamegraph, sunburst } from "rnote:views";
+import { flamegraph, HAS_COLORS, sunburst } from "rnote:views";
 import { toEffect, Vault } from "rnote:sdk";
 
 const native = globalThis.__rnote_canvas;
@@ -197,7 +197,7 @@ function encode({ kind, rows, options }) {
 }
 
 /** The rows of a flamegraph as columns. */
-function encodeFlame({ rows, options }) {
+function encodeFlame({ rows, before, options }) {
   const { path, value, fill, tips } = options;
   const valueOf = marks.read(value);
   return {
@@ -207,6 +207,7 @@ function encodeFlame({ rows, options }) {
     value: column(rows, "value", (row, i) => Number(valueOf(row, i))),
     fill: fill === undefined ? undefined : column(rows, "fill", fill),
     tips: tips.map((name) => ({ name, values: column(rows, "tip", name) })),
+    before: before && encodeFlame({ rows: before, options }),
   };
 }
 
@@ -224,7 +225,7 @@ function show(block, drawn, settings) {
   if (flame && flat.length > 1) {
     throw new TypeError("a flamegraph fills its plot, so it can not be there with other marks");
   }
-  const rows = flat.reduce((sum, m) => sum + m.rows.length, 0);
+  const rows = flat.reduce((sum, m) => sum + m.rows.length + (m.before?.length ?? 0), 0);
   const most = flame ? native.maxFlameRows : native.maxMarks;
   if (rows > most) {
     const what = flame ? "stacks" : "marks";
@@ -233,6 +234,7 @@ function show(block, drawn, settings) {
   const time = (v) => (v instanceof Date ? v.getTime() : v);
   const plain = (axis) => (axis.domain ? { ...axis, domain: axis.domain.map(time) } : axis);
   const all = { ...flame?.settings, ...settings, ...own };
+  if (flame?.before && all.color) throw new TypeError(HAS_COLORS);
   for (const name of ["x", "y", "color"]) if (all[name]) all[name] = plain(all[name]);
   const seq = native.nextDraw();
   block.drawn.set(seq, flat);

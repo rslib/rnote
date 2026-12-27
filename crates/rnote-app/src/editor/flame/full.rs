@@ -12,10 +12,11 @@ use gpui_kit::{
 };
 use rnote_core::plot::PlotLook;
 use rnote_core::plot::flame::{
-    Around, FLAME_FOOT, FLAME_ROW, FlameTree, Function, amount, percent,
+    Around, AroundCell, Change, FLAME_FOOT, FLAME_ROW, FlameTree, Function, amount, percent,
 };
 
-use super::draw::{CLOSE, Place, boxes, fact_el, tip_el};
+use super::compare::{change_el, change_ink, head_el, tag_el};
+use super::draw::{CLOSE, Place, Tip, boxes, fact_el, tip_el};
 use super::{FlameEvent, FlamePlot};
 use crate::editor::canvas::{outline, paint_scene, plot_look};
 use crate::settings_view::{Tones, segment, segments};
@@ -26,7 +27,6 @@ const SIDE_W: f32 = 250.0;
 /// A window narrower than this has no room for the side.
 const SIDE_MIN: f32 = 760.0;
 const LIST_ROW: f32 = 27.0;
-const NUMBER_W: f32 = 104.0;
 const FIND_W: f32 = 170.0;
 /// The most rows of "Most inside".
 const INSIDE: usize = 6;
@@ -42,6 +42,9 @@ pub(super) enum Column {
     Name,
     Own,
     Total,
+    Before,
+    After,
+    Change,
 }
 
 /// What only the full window has.
@@ -55,13 +58,15 @@ pub(super) struct Full {
     pub functions: Vec<Function>,
     /// The most own and the most total value of one function.
     most: [f64; 2],
+    /// The list of two runs has the total values and not the own ones.
+    pub of_total: bool,
     sort: (Column, bool),
     /// The place of the chosen function in the names.
     pub chosen: Option<u32>,
     list: UniformListScrollHandle,
     around: Option<((u32, f32, PlotLook), Rc<Around>)>,
     /// The function under the pointer at the right, and its value there.
-    hover: Option<(Point<Pixels>, u32, f64)>,
+    hover: Option<(Point<Pixels>, AroundCell)>,
     before: Option<FocusHandle>,
     _source: [Subscription; 2],
 }
@@ -75,6 +80,19 @@ impl Full {
         } else {
             tree
         }
+    }
+
+    /// Takes the same boxes seen in another way.
+    pub fn see_as(&mut self, tree: &Rc<FlameTree>) {
+        self.plain = match self.joins {
+            true => Rc::new(self.plain.seen_as(tree.versus())),
+            false => tree.clone(),
+        };
+    }
+
+    /// The change that the list shows for a function.
+    fn change(&self, f: &Function) -> Option<Change> {
+        f.change.map(|c| c[usize::from(self.of_total)])
     }
 }
 
@@ -103,7 +121,7 @@ impl FlamePlot {
                 picked: from.picked,
                 hover: None,
                 drag: None,
-                over: [false; 2],
+                over: [false; 3],
                 find: None,
                 full: Some(Full {
                     tab: Tab::Graph,
@@ -111,6 +129,7 @@ impl FlamePlot {
                     joins: false,
                     functions: Vec::new(),
                     most: [0.0; 2],
+                    of_total: false,
                     sort: (Column::Own, true),
                     chosen: None,
                     list: UniformListScrollHandle::new(),
@@ -148,18 +167,41 @@ impl FlamePlot {
             return;
         };
         let mut all = self.tree.functions();
-        let most = |of: fn(&Function) -> f64| all.iter().map(of).fold(0.0, f64::max);
-        full.most = [most(|f| f.own), most(|f| f.total)];
+        let compares = self.tree.compares();
+        if compares != matches!(full.sort.0, Column::Before | Column::After | Column::Change) {
+            full.sort = match full.sort.0 {
+                Column::Name => full.sort,
+                _ if compares => (Column::Change, true),
+                _ => (Column::Own, true),
+            };
+        }
+        let change = |f: &Function| full.change(f).map_or(0.0, |c| c.delta().abs());
+        let most = |of: &dyn Fn(&Function) -> f64| all.iter().map(of).fold(0.0, f64::max);
+        full.most = match compares {
+            true => [most(&change); 2],
+            false => [most(&|f| f.own), most(&|f| f.total)],
+        };
         if let Some(names) = names {
             all.retain(|f| names.get(f.name as usize) == Some(&true));
         }
         let text = |f: &Function| &self.tree.flame().names()[f.name as usize];
         let (column, down) = full.sort;
+        let key = |f: &Function| {
+            let change = full.change(f);
+            let of = |v: fn(&Change) -> f64| change.as_ref().map_or(0.0, v);
+            match column {
+                Column::Name => 0.0,
+                Column::Own => f.own,
+                Column::Total => f.total,
+                Column::Before => of(|c| c.before),
+                Column::After => of(|c| c.after),
+                Column::Change => of(|c| c.delta().abs()),
+            }
+        };
         all.sort_by(|a, b| {
             let by = match column {
                 Column::Name => text(a).cmp(text(b)),
-                Column::Own => a.own.total_cmp(&b.own),
-                Column::Total => a.total.total_cmp(&b.total),
+                _ => key(a).total_cmp(&key(b)),
             };
             let by = if down { by.reverse() } else { by };
             by.then_with(|| text(a).cmp(text(b)))
@@ -222,7 +264,7 @@ impl FlamePlot {
         full.functions.iter().find(|f| f.name == name)
     }
 
-    fn show_chosen(&self) {
+    pub(super) fn show_chosen(&self) {
         let Some(full) = &self.full else {
             return;
         };
@@ -271,6 +313,7 @@ impl FlamePlot {
         let text = self.tree.flame().names()[name as usize].clone();
         self.set_tab(Tab::Graph, window, cx);
         self.find_text(&text, true, window, cx);
+        self.show_run_of(widest);
         self.show_all();
         self.go_to(widest);
     }
@@ -353,6 +396,7 @@ impl FlamePlot {
     }
 
     fn bar(&self, tab: Tab, p: Skin, tones: Tones, cx: &mut Context<Self>) -> Div {
+        let compares = self.tree.compares();
         let tabs = [("Graph", Tab::Graph), ("Functions", Tab::Functions)];
         let tabs = tabs.map(|(name, to)| {
             segment(name, move || format!("flame-tab-{name}"), tab == to, p)
@@ -360,15 +404,20 @@ impl FlamePlot {
         });
         let right = match tab {
             Tab::Graph => self.tools(p, cx).into_any_element(),
-            Tab::Functions => h_flex()
-                .h(px(26.))
-                .px(px(9.))
-                .rounded(px(p.sizes.corner(7.)))
-                .bg(fill(tones.on))
-                .text_size(px(p.sizes.ui(12.)))
-                .children(self.find_el(FIND_W, p))
-                .into_any_element(),
+            Tab::Functions => {
+                let find = h_flex()
+                    .h(px(26.))
+                    .px(px(9.))
+                    .rounded(px(p.sizes.corner(7.)))
+                    .bg(fill(tones.on))
+                    .text_size(px(p.sizes.ui(12.)))
+                    .children(self.find_el(FIND_W, p));
+                let totals = compares.then(|| self.totals_el(p, tones, cx));
+                let both = h_flex().gap(px(8.)).children(totals).child(find);
+                both.into_any_element()
+            }
         };
+        let units = compares.then(|| self.units_el(p, tones, cx));
         h_flex()
             .flex_none()
             .h(px(HEADER_H))
@@ -380,6 +429,7 @@ impl FlamePlot {
             .border_color(fill(p.line))
             .window_control_area(WindowControlArea::Drag)
             .child(segments(p, tones).occlude().children(tabs))
+            .children(units)
             .child(div().flex_1())
             .child(div().occlude().child(right))
             .child(div().occlude().child(self.tool(
@@ -454,8 +504,18 @@ impl FlamePlot {
             let title = div().mt(px(14.)).mb(px(4.)).text_color(fill(p.muted));
             title.font_weight(MEDIUM).child(text)
         };
-        let inside = self.tree.kids(i).take(INSIDE).map(|k| {
-            let share = percent(self.tree.value(k) / self.tree.whole());
+        let mut kids: Vec<u32> = self.tree.kids(i).collect();
+        let change = self.tree.change(i);
+        if change.is_some() {
+            let size = |k: &u32| self.tree.change(*k).map_or(0.0, |c| c.delta().abs());
+            kids.sort_by(|a, b| size(b).total_cmp(&size(a)));
+        }
+        let inside = kids.into_iter().take(INSIDE).map(|k| {
+            let (share, color) = match self.tree.change(k) {
+                Some(c) if c.is_same() => ("same".into(), p.muted),
+                Some(c) => (c.delta_text(), change_ink(&c, p)),
+                None => (percent(self.tree.value(k) / self.tree.whole()), p.muted),
+            };
             let tree = self.tree.clone();
             h_flex()
                 .id(("flame-inside", k as usize))
@@ -470,9 +530,10 @@ impl FlamePlot {
                         .truncate()
                         .child(self.tree.name(k).to_string()),
                 )
-                .child(div().flex_none().text_color(fill(p.muted)).child(share))
+                .child(div().flex_none().text_color(fill(color)).child(share))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if Rc::ptr_eq(&tree, &this.tree) {
+                        this.show_run_of(k);
                         this.click(super::Under::Box(k));
                     }
                     cx.notify();
@@ -499,13 +560,18 @@ impl FlamePlot {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(self.tree.name(i).to_string()),
             )
+            .children(change.map(|c| change_el(&c, &self.tree.flame().unit, p)))
             .children(self.tree.facts(i).into_iter().map(|f| fact_el(f, p)))
             .when(!callers.is_empty(), |d| {
                 d.child(title("Called from"))
                     .child(div().child(callers.join(" \u{203a} ")))
             })
             .when(!inside.is_empty(), |d| {
-                d.child(title("Most inside")).children(inside)
+                let name = match change {
+                    Some(_) => "Most changed inside",
+                    None => "Most inside",
+                };
+                d.child(title(name)).children(inside)
             })
             .child(
                 v_flex()
@@ -551,8 +617,11 @@ impl FlamePlot {
             .border_color(fill(p.line))
             .font_weight(MEDIUM)
             .child(cell("Function", Column::Name).flex_1())
-            .child(cell("Own", Column::Own).w(px(NUMBER_W)).justify_end())
-            .child(cell("Total", Column::Total).w(px(NUMBER_W)).justify_end())
+            .children(
+                self.columns()
+                    .iter()
+                    .map(|(name, column, w)| cell(name, *column).w(px(*w)).justify_end()),
+            )
     }
 
     fn rows(&mut self, range: Range<usize>, p: Skin, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -566,25 +635,49 @@ impl FlamePlot {
             let (name, tree) = (f.name, self.tree.clone());
             let is_on = full.chosen == Some(name);
             let color = Color(colors.of(f.kind));
-            let number = |v: f64, most: f64| {
-                let part = if most > 0.0 { v / most } else { 0.0 };
-                let room = f64::from(NUMBER_W - 18.);
-                let bar = div()
-                    .absolute()
-                    .right_0()
-                    .bottom(px(2.))
-                    .h(px(2.))
-                    .w(px((part * room) as f32))
-                    .rounded(px(1.))
-                    .bg(tint(color, 0.75));
-                h_flex()
+            let change = full.change(f);
+            let number = |column: Column, w: f32| {
+                let cell = h_flex()
                     .relative()
                     .flex_none()
-                    .w(px(NUMBER_W))
+                    .w(px(w))
                     .h_full()
-                    .justify_end()
-                    .child(percent(v / whole))
-                    .child(bar)
+                    .justify_end();
+                let bar = |part: f64, room: f32, color: Color| {
+                    let bar = div().absolute().bottom(px(2.)).h(px(2.)).rounded(px(1.));
+                    let part = part.clamp(0.0, 1.0) as f32;
+                    bar.w(px(part * room)).bg(tint(color, 0.75))
+                };
+                let part = |v: f64, most: f64| if most > 0.0 { v / most } else { 0.0 };
+                let run = |v: f64, c: &Change| match v > 0.0 {
+                    true => c.text(v),
+                    false => "\u{2013}".into(),
+                };
+                match (column, change) {
+                    (Column::Before, Some(c)) => {
+                        cell.text_color(fill(p.muted)).child(run(c.before, &c))
+                    }
+                    (Column::After, Some(c)) => cell.child(run(c.after, &c)),
+                    (_, Some(c)) if c.is_same() => cell.text_color(fill(p.muted)).child("same"),
+                    // Less goes to the left of the middle and more to the right.
+                    (_, Some(c)) => {
+                        let (ink, half) = (change_ink(&c, p), (w - 18.) / 2.);
+                        let bar = bar(part(c.delta().abs(), full.most[0]), half, ink);
+                        let bar = match c.delta() < 0.0 {
+                            true => bar.right(px(half)),
+                            false => bar.left(px(w - half)),
+                        };
+                        cell.text_color(fill(ink)).child(c.delta_text()).child(bar)
+                    }
+                    (column, None) => {
+                        let (v, most) = match column {
+                            Column::Own => (f.own, full.most[0]),
+                            _ => (f.total, full.most[1]),
+                        };
+                        let bar = bar(part(v, most), w - 18., color).right_0();
+                        cell.child(percent(v / whole)).child(bar)
+                    }
+                }
             };
             h_flex()
                 .id(("flame-function", name as usize))
@@ -598,23 +691,27 @@ impl FlamePlot {
                 .cursor_pointer()
                 .when(is_on, |d| d.bg(tint(p.text, 0.10)))
                 .when(!is_on, |d| d.hover(move |d| d.bg(tint(p.text, 0.05))))
+                .when(change.is_none(), |d| {
+                    let dot = div().flex_none().size(px(8.)).mr(px(8.));
+                    d.child(dot.rounded(px(2.)).bg(fill(color)))
+                })
                 .child(
-                    div()
-                        .flex_none()
-                        .size(px(8.))
-                        .mr(px(8.))
-                        .rounded(px(2.))
-                        .bg(fill(color)),
-                )
-                .child(
-                    div()
+                    h_flex()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .child(self.tree.flame().names()[name as usize].clone()),
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(self.tree.flame().names()[name as usize].clone()),
+                        )
+                        .children(f.change.and_then(|[_, total]| tag_el(&total, p))),
                 )
-                .child(number(f.own, full.most[0]))
-                .child(number(f.total, full.most[1]))
+                .children(
+                    self.columns()
+                        .iter()
+                        .map(|(_, column, w)| number(*column, *w)),
+                )
                 .on_click(
                     cx.listener(move |this, e: &gpui_kit::ClickEvent, window, cx| {
                         if !Rc::ptr_eq(&tree, &this.tree) {
@@ -644,7 +741,11 @@ impl FlamePlot {
             .text_color(fill(p.muted))
             .child("No function has this name");
         v_flex()
-            .w(gpui_kit::relative(0.46))
+            .w(gpui_kit::relative(if self.tree.compares() {
+                0.54
+            } else {
+                0.46
+            }))
             .flex_none()
             .h_full()
             .border_r_1()
@@ -683,12 +784,27 @@ impl FlamePlot {
         let whole = self.tree.whole();
         let name = self.tree.flame().names()[f.name as usize].clone();
         let of = |v: f64| format!("{} \u{b7} {}", amount(v), percent(v / whole));
-        let numbers = format!("own {}   total {}", of(f.own), of(f.total));
+        let change = self.full.as_ref().and_then(|full| full.change(f));
+        let numbers = match change {
+            Some(_) => String::new(),
+            None => format!("own {}   total {}", of(f.own), of(f.total)),
+        };
+        let tag = f.change.and_then(|[_, total]| tag_el(&total, p));
+        let unit = self.tree.flame().unit.clone();
+        let bars = change.map(|c| {
+            let bars = div().flex_none().px(px(14.)).pb(px(6.));
+            bars.child(change_el(&c, &unit, p))
+        });
         let hover = self.full.as_ref().and_then(|f| f.hover);
-        let tip = hover.map(|(at, name, value)| {
-            let unit = self.tree.flame().unit.clone();
-            let name = self.tree.flame().names()[name as usize].clone();
-            tip_el(at, (name, vec![(unit, of(value))]), p, window)
+        let tip = hover.map(|(at, cell)| {
+            let fact = (unit.clone(), of(cell.value));
+            let tip = Tip {
+                name: self.tree.flame().names()[cell.name as usize].clone(),
+                change: cell.change,
+                unit: unit.clone(),
+                facts: cell.change.is_none().then_some(fact).into_iter().collect(),
+            };
+            tip_el(at, tip, p, window)
         });
         let label = |text: &'static str| {
             let label = div().px(px(14.)).py(px(3.)).text_color(fill(p.muted));
@@ -710,9 +826,11 @@ impl FlamePlot {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(name),
                 )
+                .children(tag)
                 .child(div().flex_1())
                 .child(div().flex_none().text_color(fill(p.muted)).child(numbers)),
         )
+        .children(bars)
         .child(label("Called by"))
         .child(self.around_el(p, cx).children(tip))
         .child(label("Calls"))
@@ -794,7 +912,7 @@ impl FlamePlot {
                 if let Some(full) = &mut this.full {
                     let now = full.around.as_ref().map(|(_, around)| around);
                     let on = hit(&seen_move, e.position, now);
-                    full.hover = on.map(|(name, value)| (e.position, name, value));
+                    full.hover = on.map(|cell| (e.position, cell));
                 }
                 cx.notify();
             }))
@@ -809,8 +927,8 @@ impl FlamePlot {
                 cx.listener(move |this, e: &gpui_kit::MouseDownEvent, window, cx| {
                     let around = this.full.as_ref().and_then(|f| f.around.as_ref());
                     let on = hit(&seen_down, e.position, around.map(|(_, a)| a));
-                    if let Some((name, _)) = on {
-                        this.choose(name, window, cx);
+                    if let Some(cell) = on {
+                        this.choose(cell.name, window, cx);
                     }
                 }),
             )
@@ -819,7 +937,7 @@ impl FlamePlot {
 }
 
 /// The keys that work now.
-fn keys(tab: Tab, p: Skin) -> Div {
+fn keys(tab: Tab, compares: bool, p: Skin) -> Div {
     let find = crate::commands::spell("secondary-f");
     let find = find.as_str();
     let keys: &[(&str, &str)] = match tab {
@@ -838,6 +956,10 @@ fn keys(tab: Tab, p: Skin) -> Div {
             ("Esc", "go back"),
         ],
     };
+    let run: &[(&str, &str)] = match tab {
+        Tab::Graph if compares => &[("B", "before or after")],
+        _ => &[],
+    };
     h_flex()
         .flex_none()
         .w_full()
@@ -849,7 +971,7 @@ fn keys(tab: Tab, p: Skin) -> Div {
         .border_color(fill(p.line))
         .text_size(px(p.sizes.ui(12.)))
         .text_color(fill(p.muted))
-        .children(keys.iter().map(|(key, does)| {
+        .children(run.iter().chain(keys).map(|(key, does)| {
             let key = div()
                 .font_weight(MEDIUM)
                 .text_color(fill(p.text))
@@ -892,7 +1014,7 @@ impl Render for FlamePlot {
                 body.child(list).child(self.at_right(p, window, cx))
             }
         };
-        root.child(body).child(keys(tab, p))
+        root.child(body).child(keys(tab, self.tree.compares(), p))
     }
 }
 
@@ -905,9 +1027,12 @@ impl RenderOnce for FullBoxes {
         let frame = div()
             .id("flame-boxes")
             .debug_selector(|| "flame-boxes".into());
-        let frame = frame.relative().size_full();
+        let frame = frame.relative().w_full().flex_1().min_h_0();
+        let dark = cx.global::<Look>().is_dark();
+        let head = head_el(&self.0, None, 1.0, self.1, dark, cx);
         let boxes = boxes(frame, &self.0, Place::Full, 1.0, self.1, (window, cx));
-        let room = div().flex_1().min_w_0().h_full();
-        room.pt(px(10.)).px(px(12.)).child(boxes)
+        let room = v_flex().flex_1().min_w_0().h_full();
+        let top = if head.is_some() { 4. } else { 10. };
+        room.pt(px(top)).px(px(12.)).children(head).child(boxes)
     }
 }

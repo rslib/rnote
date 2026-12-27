@@ -46,7 +46,7 @@ struct Pictures {
 }
 
 impl Pictures {
-    fn new(theme: &'static str) -> Self {
+    fn new(theme: &'static str, job: &str) -> Self {
         let root = crate::test_dir().canonicalize().unwrap();
         let path = root.to_str().unwrap().to_string();
         let mut cx = HeadlessAppContext::with_platform(
@@ -55,7 +55,7 @@ impl Pictures {
             gpui_kit::platform::current_headless_renderer,
         );
         let note = format!(
-            "# Training job\n\nOne hour of the job on 512 ranks.\n\n```canvas\n{JOB}\n```\n\nThe loader waits for the disk.\n"
+            "# Training job\n\nOne hour of the job on 512 ranks.\n\n```canvas\n{job}\n```\n\nThe loader waits for the disk.\n"
         );
         let vault = cx.update(|cx| {
             gpui_kit::init(cx);
@@ -155,7 +155,7 @@ impl Pictures {
 #[test]
 fn pictures() {
     for theme in ["dark", "light"] {
-        let mut p = Pictures::new(theme);
+        let mut p = Pictures::new(theme, JOB);
         let flame = p.flame().unwrap();
         p.change(&flame, |v, _, _| v.over[0] = true);
         p.take("note");
@@ -187,5 +187,52 @@ fn pictures() {
         p.take("functions");
         p.change(&full, |v, window, cx| v.show_in_graph(window, cx));
         p.take("shown");
+    }
+}
+
+/// The same job after its loader changed.
+const CHANGED: &str = r#"const before = rows.concat([
+  { path: "load_data;read_batch;pread64;page_fault", kind: "", value: 260 },
+  { path: "load_data;read_batch;pread64;copy_to_user", kind: "", value: 150 },
+]);
+const slower = (path) => path.startsWith("sync") ? 1.24 : 1;
+const after = rows.map((r) => ({ ...r, value: r.value * slower(r.path) })).concat([
+  { path: "load_data;read_batch;uring_submit;uring_wait", kind: "", value: 130 },
+  { path: "load_data;decode;crc32_check;hash_page", kind: "", value: 165 },
+]);
+canvas.plot(flamegraph(after, { path: "path", value: "value", before }));"#;
+
+#[test]
+fn pictures_of_two_runs() {
+    let rows = &JOB[..JOB.rfind("canvas.plot").unwrap()];
+    for theme in ["dark", "light"] {
+        let mut p = Pictures::new(theme, &format!("{rows}{CHANGED}"));
+        let flame = p.flame().unwrap();
+        p.take("two-note");
+        p.change(&flame, |v, window, _| {
+            let bounds = window.viewport_size();
+            let at = gpui_kit::point(bounds.width * 0.45, bounds.height * 0.3);
+            v.over[0] = true;
+            v.hover = Some(Hover {
+                at,
+                on: Under::Box(1),
+            });
+        });
+        p.take("two-tip");
+        p.change(&flame, |v, _, cx| {
+            v.hover = None;
+            v.flip_run();
+            v.toggle_full(cx);
+        });
+        p.take("two-full");
+        let full =
+            p.w.update(&mut p.cx, |shell, _, _| shell.flame().unwrap().clone())
+                .unwrap();
+        p.change(&full, |v, window, cx| {
+            v.set_tab(full::Tab::Functions, window, cx);
+        });
+        p.take("two-functions");
+        p.change(&full, |v, window, cx| v.show_in_graph(window, cx));
+        p.take("two-shown");
     }
 }

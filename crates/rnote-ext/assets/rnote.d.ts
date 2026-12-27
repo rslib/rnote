@@ -820,6 +820,11 @@ declare module "rnote" {
       fill?: Channel<R>;
       /** Columns to show for a box. Numbers add up, and a text shows its most common one. */
       tip?: (keyof R & string) | readonly (keyof R & string)[];
+      /**
+       * The rows of an older run to compare with. A box is then red when it has more now and blue
+       * when it has less, so there is no `fill`.
+       */
+      before?: readonly R[];
     } & PlotFrame,
   ): Mark;
   /** Rings around the root. A click on a part zooms in, and one on the middle zooms out. */

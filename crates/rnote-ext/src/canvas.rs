@@ -1056,15 +1056,11 @@ fn fits(bytes: usize) -> Result<(), ReadError> {
     Err(ReadError::Plot(format!("the rows are over {mb} MB")))
 }
 
-fn read_flame(from: &Object) -> Result<Arc<Flame>, ReadError> {
+fn read_flame_rows(from: &Object, bytes: &mut usize) -> Result<FlameRows, ReadError> {
     let rows: usize = from.get("rows")?;
-    if rows > MAX_FLAME_ROWS {
-        return Err(ReadError::Plot(format!("the plot has {rows} stacks")));
-    }
-    let mut bytes = 0;
     let mut read = |of: &Object, name: &str| {
-        let column = read_column(of, name, rows, &mut bytes)?;
-        fits(bytes).map(|()| column)
+        let column = read_column(of, name, rows, bytes)?;
+        fits(*bytes).map(|()| column)
     };
     let missing = |name: &str| ReadError::Plot(format!("flamegraph has no {name}"));
     let paths = read(from, "path")?.ok_or_else(|| missing("path"))?;
@@ -1074,20 +1070,36 @@ fn read_flame(from: &Object) -> Result<Arc<Flame>, ReadError> {
     for tip in from.get::<_, Array>("tips")?.iter::<Object>() {
         let tip = tip?;
         let name: String = tip.get("name")?;
-        bytes += name.len() + 64;
-        fits(bytes)?;
-        let values = read_column(&tip, "values", rows, &mut bytes)?;
-        fits(bytes)?;
+        *bytes += name.len() + 64;
+        fits(*bytes)?;
+        let values = read_column(&tip, "values", rows, bytes)?;
+        fits(*bytes)?;
         tips.push((name, values.ok_or_else(|| missing("values"))?));
     }
-    let flame = Flame::new(&FlameRows {
+    Ok(FlameRows {
         paths,
         values,
         kinds,
         tips,
         unit: from.get("unit")?,
     })
-    .map_err(ReadError::Plot)?;
+}
+
+fn read_flame(from: &Object) -> Result<Arc<Flame>, ReadError> {
+    let before: Option<Object> = from.get("before")?;
+    let mut count: usize = from.get("rows")?;
+    if let Some(before) = &before {
+        count = count.saturating_add(before.get("rows")?);
+    }
+    if count > MAX_FLAME_ROWS {
+        return Err(ReadError::Plot(format!("the plot has {count} stacks")));
+    }
+    let mut bytes = 0;
+    let rows = read_flame_rows(from, &mut bytes)?;
+    let before = before
+        .map(|b| read_flame_rows(&b, &mut bytes))
+        .transpose()?;
+    let flame = Flame::new(&rows, before.as_ref()).map_err(ReadError::Plot)?;
     if flame.bytes() > MAX_FLAME_BYTES {
         let mb = MAX_FLAME_BYTES / (1024 * 1024);
         return Err(ReadError::Plot(format!("the flamegraph is over {mb} MB")));

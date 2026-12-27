@@ -1,6 +1,7 @@
 //! A flamegraph that the user can zoom, search and show over the whole window. The script gives
 //! the boxes once, and rnote does the rest.
 
+mod compare;
 mod draw;
 mod full;
 #[cfg(test)]
@@ -104,8 +105,8 @@ pub struct FlamePlot {
     picked: Option<u32>,
     hover: Option<Hover>,
     drag: Option<Drag>,
-    /// The pointer is on the plot, and on its buttons.
-    over: [bool; 2],
+    /// The pointer is on the plot, on its buttons and on the switch over it.
+    over: [bool; 3],
     find: Option<Find>,
     full: Option<Full>,
 }
@@ -166,7 +167,7 @@ impl FlamePlot {
             picked: None,
             hover: None,
             drag: None,
-            over: [false; 2],
+            over: [false; 3],
             find: None,
             full: None,
         }))
@@ -174,7 +175,10 @@ impl FlamePlot {
 
     /// Takes a new draw of the script. The zoom stays on the box that the user chose.
     pub(super) fn take(&mut self, plot: Arc<Plot>, cx: &mut Context<Self>) -> Result<(), String> {
-        let tree = tree_of(&plot)?;
+        let mut tree = tree_of(&plot)?;
+        if tree.compares() {
+            tree = tree.seen_as(self.tree.versus());
+        }
         self.plot = plot;
         self.colors = None;
         self.set_tree(tree);
@@ -204,7 +208,8 @@ impl FlamePlot {
         let is_on = self.picked.is_some_and(|i| old.range(i) == self.range);
         self.picked = self.picked.and_then(|i| self.tree.same_box(&old, i));
         if is_on {
-            self.range = self.picked.map_or(WHOLE, |i| self.tree.range(i));
+            let range = |i| self.tree.range(self.tree.seen(i));
+            self.range = self.picked.map_or(WHOLE, range);
         }
         (self.hover, self.drag) = (None, None);
         self.set_top(self.top);
@@ -260,6 +265,7 @@ impl FlamePlot {
 
     /// Brings box `i` into view.
     fn go_to(&mut self, i: u32) {
+        self.show_run_of(i);
         self.picked = Some(i);
         let [from, to] = self.tree.range(i);
         let is_in = from >= self.range[0] && to <= self.range[1];

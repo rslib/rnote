@@ -205,7 +205,9 @@ fn the_values_of_a_field_show() {
     assert_eq!(labels(flag), ["true", "false"]);
     assert!(taken(flag, "true").contains("polar: true| }"));
     let flame = "import { flamegraph } from \"rnote\";\nflamegraph([], { | });";
-    let fields = ["path", "value", "fill", "tip", "color", "width", "height"];
+    let fields = [
+        "path", "value", "fill", "tip", "before", "color", "width", "height",
+    ];
     assert_eq!(labels(flame), fields);
     assert_eq!(labels(&body("yield* daily({ dir: \"|\" });")), [""; 0]);
 }
