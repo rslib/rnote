@@ -678,7 +678,13 @@ fn a_board_goes_in_the_text_or_on_a_page_of_its_own() {
     let (pages, _) = lay("700x2400", Look::Clean);
     assert!(!pages.sheets[0].is_turned, "a tall board does not turn");
     let (pages, words) = lay("1000x600", Look::Columns);
-    assert!(pages.sheets.is_empty(), "it goes over both columns");
+    let [sheet] = pages.sheets[..] else {
+        panic!("{:?}", pages.sheets);
+    };
+    assert_eq!((sheet.line, sheet.page, sheet.is_turned), (4, 0, false));
+    let height = pages.pages[0].height;
+    let high = sheet.bottom - sheet.top;
+    assert!(high > 200.0 && high < 0.8 * height, "over both columns");
     assert!(
         words.contains("The board Board 1000 is on page 1."),
         "{words}"
@@ -697,6 +703,13 @@ fn a_board_on_its_own_has_one_page_and_one_for_each_group() {
         let pages = program.lay_out(&job);
         assert_eq!(pages.error, None);
         assert_eq!(pages.bad, [0; 0]);
+        // The board in its first card has the link too.
+        let links = job.source.matches("#link(\"https://a.b\")").count();
+        assert_eq!(
+            links,
+            if board_groups { 5 } else { 2 },
+            "a page has its own cards"
+        );
         let is_wide: Vec<bool> = pages.pages.iter().map(|p| p.width > p.height).collect();
         (is_wide, words(&pages))
     };
@@ -706,4 +719,81 @@ fn a_board_on_its_own_has_one_page_and_one_for_each_group() {
     let (is_wide, words) = lay(true);
     assert_eq!(is_wide, [true, false, true, false], "{words}");
     assert!(words.contains("Left") && words.contains("Top"));
+}
+
+#[test]
+fn a_bad_card_leaves_the_others() {
+    let mut program = Program::start();
+    let mut sheet = board("800x600.rboard");
+    let block = "one\n\n```typst\n#panic()\n```\n\n[far](https://a.b)";
+    sheet.cards[0].parts = vec![CardPart::Markdown {
+        place: sheet.place.clone(),
+        text: block.into(),
+        size: 14.0,
+    }];
+    let long = format!("https://{}", "a".repeat(9000));
+    let links = ["", "example.com", "javascript:x", &long].map(|url| CardPart::Link(url.into()));
+    sheet.cards[1].parts = links.into();
+    // Nothing of these is an error.
+    let sizes = [[0.0, 0.0, 0.0, 0.0], [5.0, 5.0, 3.0, 300.0]];
+    let small = sizes.map(|at| Card {
+        at,
+        ..sheet.cards[2].clone()
+    });
+    sheet.cards.extend(small);
+    let job = board_to_typst(&sheet, &Setup::default(), &mut Vault);
+    let pages = program.lay_out(&job);
+    assert_eq!(pages.error, None);
+    let [bad] = pages.bad[..] else {
+        panic!("{:?}", pages.bad);
+    };
+    assert!(job.source[job.items[bad].range.clone()].contains("eval("));
+    let words = words(&pages);
+    for part in ["one", "far", "example.com", "under"] {
+        assert!(words.contains(part), "{part}: {words}");
+    }
+}
+
+#[test]
+fn a_board_with_no_lines_has_a_page() {
+    let sheet = Sheet {
+        title: "Empty".into(),
+        size: [300.0, 100.0],
+        cards: vec![Card {
+            at: [0.0, 0.0, 300.0, 100.0],
+            is_centered: true,
+            parts: vec![CardPart::Small("This board is empty".into())],
+            ..Card::default()
+        }],
+        ..Sheet::default()
+    };
+    let job = board_to_typst(&sheet, &Setup::default(), &mut Vault);
+    let pages = Program::start().lay_out(&job);
+    assert_eq!((pages.error.as_deref(), &pages.bad[..]), (None, &[][..]));
+    assert_eq!(words(&pages), "This board is empty 1");
+}
+
+#[test]
+fn a_bad_part_near_a_board_of_a_footnote_in_a_table_is_found() {
+    let mut program = Program::start();
+    let text = "# T\n\n| a | b |\n|---|---|\n| x[^1] | **y** |\n\n\
+                [^1]: Foot\n\n    ![[1600x900.rboard]]\n\n    ```typst\n    #panic()\n    ```\n\nend";
+    let job = to_typst("T", text, &Setup::default(), &mut Vault);
+    let pages = program.lay_out(&job);
+    assert_eq!(pages.error, None);
+    let sources: Vec<_> = pages
+        .bad
+        .iter()
+        .map(|&i| &job.source[job.items[i].range.clone()])
+        .collect();
+    assert!(sources.iter().all(|s| s.contains("eval(")), "{sources:?}");
+    assert_eq!(sources.len(), 1);
+    assert_eq!(pages.sheets.len(), 1);
+    let card =
+        |i: &&rnote_pages::Item| job.source[i.range.clone()].starts_with("#card-title(\"Head");
+    assert!(
+        job.items.iter().filter(card).count() >= 1,
+        "a card has its place"
+    );
+    assert!(words(&pages).contains("end"));
 }

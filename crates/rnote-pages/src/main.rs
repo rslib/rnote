@@ -206,15 +206,30 @@ fn pages(doc: &PagedDocument, pdf: Vec<u8>, bad: Vec<usize>) -> Pages {
         let Value::Array(value) = value else {
             return None;
         };
+        let page = at.page.get() - 1;
+        let size = doc.pages().get(page)?.frame.size();
         Some(SheetPage {
             line: line_of(value.as_slice().first()?)?,
-            page: at.page.get() - 1,
+            page,
             is_turned: value.as_slice().last()? == &Value::Bool(true),
+            top: 0.0,
+            bottom: size.x.max(size.y).to_pt() as f32,
+        })
+    });
+    // Each one has a mark at its top and one at its bottom.
+    let wide = found("rnote,wide");
+    let wide = wide.as_chunks::<2>().0.iter().filter_map(|[top, bottom]| {
+        Some(SheetPage {
+            line: line_of(&top.0)?,
+            page: top.1.page.get() - 1,
+            is_turned: false,
+            top: top.1.point.y.to_pt() as f32,
+            bottom: bottom.1.point.y.to_pt() as f32,
         })
     });
     Pages {
         marks: marks.collect(),
-        sheets: sheets.collect(),
+        sheets: sheets.chain(wide).collect(),
         pages: doc
             .pages()
             .iter()

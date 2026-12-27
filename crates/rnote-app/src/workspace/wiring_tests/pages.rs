@@ -490,4 +490,51 @@ fn a_click_on_the_page_of_a_wide_board_goes_to_its_line(cx: &mut TestAppContext)
         .unwrap()
         .read_with(cx, |v, _| v.line_of_page(1));
     assert_eq!(line, Some(4));
+    view(&d, cx).unwrap().update(cx, |v, _| v.show_page(1));
+    draw(d.w, cx);
+    click("pages-page-2", &d, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    assert_eq!(ed.read_with(cx, |e, _| e.caret_line()), 4);
+}
+
+#[gpui_kit::test]
+fn the_pages_of_a_note_show_a_board_that_is_not_saved(cx: &mut TestAppContext) {
+    let notes = [
+        ("arch.rboard", BOARD),
+        ("A.md", "one\n\n![[arch.rboard]]\n"),
+    ];
+    let d = dir_vault(&notes, cx);
+    std::fs::write(d.root.join("arch.rboard"), BOARD).unwrap();
+    let board = open_board(&d, cx);
+    open_in(&d, cx);
+    let size = |cx: &mut TestAppContext| {
+        let view = view(&d, cx).unwrap();
+        let files = view.read_with(cx, |v, cx| v.job(cx).files);
+        files.concat().len()
+    };
+    let old = size(cx);
+    board.update(cx, |b, cx| b.edit_for_test(cx));
+    draw(d.w, cx);
+    let view = view(&d, cx).unwrap();
+    assert!(!view.read_with(cx, |v, _| v.is_settled()));
+    settle(&d, cx);
+    assert!(size(cx) > old);
+}
+
+#[gpui_kit::test]
+fn an_export_ends_while_other_files_change(cx: &mut TestAppContext) {
+    let notes = [("A.md", "one\n\n![[B]]\n"), ("B.md", "two")];
+    let d = dir_vault(&notes, cx);
+    std::fs::write(d.root.join("B.md"), "two").unwrap();
+    open_in(&d, cx);
+    click("pages-export", &d, cx);
+    let out = d.root.join("A.pdf");
+    cx.simulate_new_path_selection(|_| Some(out.clone()));
+    for seq in 10..60 {
+        record(&d, "write", "B.md", "outside", seq, cx);
+        draw(d.w, cx);
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    assert!(out.exists(), "5 seconds are enough");
 }

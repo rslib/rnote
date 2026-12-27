@@ -79,7 +79,7 @@ pub struct Mark {
     pub y: f32,
 }
 
-/// A page that has only a board.
+/// The part of a page that has only a board.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SheetPage {
     /// The line of the note that names the board, from 0.
@@ -88,6 +88,9 @@ pub struct SheetPage {
     pub page: usize,
     /// Its top is at the left edge, so it reads well when the page turns to the right.
     pub is_turned: bool,
+    /// From the top of the page in pt.
+    pub top: f32,
+    pub bottom: f32,
 }
 
 fn write_bytes(to: &mut impl Write, bytes: &[u8]) -> io::Result<()> {

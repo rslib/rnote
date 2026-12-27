@@ -935,7 +935,8 @@ pub fn turn_pages(bytes: &[u8], pages: &[usize]) -> Result<Vec<u8>, String> {
     let turn = || -> Result<Vec<u8>, mupdf::Error> {
         let doc = PdfDocument::from_bytes(bytes)?;
         for &page in pages {
-            let page = i32::try_from(page.saturating_sub(1)).unwrap_or(i32::MAX);
+            // No document has the page -1.
+            let page = i32::try_from(page).unwrap_or(i32::MAX) - 1;
             doc.load_pdf_page(page)?.set_rotation(90)?;
         }
         let mut out = Vec::with_capacity(bytes.len());
@@ -1220,7 +1221,7 @@ mod tests {
             .find(|&(x, y)| is_dark(&old, x, y))
             .unwrap();
         assert!(is_dark(&new, old.height - 1 - y, x));
-        assert!(turn_pages(&pdf, &[3]).is_err());
+        assert!(turn_pages(&pdf, &[0]).is_err() && turn_pages(&pdf, &[3]).is_err());
     }
 
     #[test]

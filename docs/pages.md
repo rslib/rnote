@@ -45,9 +45,11 @@ Press Cmd+Shift+P in a note, pick a look and click **Export**.
 
 ## A board
 
-A board in a note takes the width of the text, with its name below.
+A board in a note has its name below and is at most as wide as the text.
+A small board stays small.
 When its words would be too small to read, the board gets a page of its own.
 A wide board lies sideways there, and a line in the text names the page.
+In **Two columns**, a board can go over both columns before it gets a page.
 
 Press Cmd+Shift+P in a [board](boards.md) to make a PDF of that board alone.
 
@@ -58,6 +60,7 @@ Press Cmd+Shift+P in a [board](boards.md) to make a PDF of that board alone.
 
 **Groups** shows only when the board has a group.
 A long note stops at the edge of its card, as on the screen.
+The PDF can still hold some of the text after that edge, so a search or a copy can find it.
 A secret note on a board shows only the words "A secret part".
 
 ## When a part is not drawn

@@ -47,7 +47,8 @@ fn paint(color: Hsla) -> Paint {
 fn line_paint(color: Hsla, p: Skin) -> Paint {
     let c = Rgba::from(color);
     let light = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
-    let is_lost = light > NEAR_WHITE && color != fill(p.line);
+    let is_own = Hsla { a: 1.0, ..color } == fill(p.line);
+    let is_lost = light > NEAR_WHITE && !is_own;
     paint(if is_lost {
         faded(fill(p.text), Some(color.a))
     } else {
@@ -147,16 +148,14 @@ pub fn area(board: &Board) -> Option<Area> {
 /// The lines under the cards and the lines over them.
 pub fn lines(board: &Board, area: Area, p: Skin) -> [Vec<u8>; 2] {
     let mut board = board.clone();
-    // The box of a text with no words only helps to find it on the screen.
-    board.nodes.retain(|n| {
-        !matches!(
-            n.kind,
-            BoardNodeKind::Shape {
-                shape: ShapeKind::Text,
-                label: None
-            }
-        )
-    });
+    // The box of a text with no words only helps to find it on the screen. Its arrows show.
+    for n in &mut board.nodes {
+        if let BoardNodeKind::Shape { shape, label } = &mut n.kind
+            && *shape == ShapeKind::Text
+        {
+            label.get_or_insert_default();
+        }
+    }
     let (mut under, mut over) = (Sketch::of(area, p), Sketch::of(area, p));
     draw_under(&board, None, p, 1.0, &mut under);
     draw_over(&board, None, p, 1.0, &mut over);
@@ -178,7 +177,8 @@ pub fn card(n: &BoardNode, [left, top, ..]: Area, p: Skin) -> Card {
         };
     }
     let pen = card_pen(n, false, p, 1.0);
-    let back = hatch_color(n).map(|color| {
+    let hatch = hatch_color(n).filter(|_| x1 > x0 && y1 > y0);
+    let back = hatch.map(|color| {
         let mut back = Sketch::of([x0, y0, x1 - x0, y1 - y0], p);
         let color = faded(color, Some(HATCH_FILL_ALPHA));
         back.lines(&hatch_lines(n), HATCH_PX, color);

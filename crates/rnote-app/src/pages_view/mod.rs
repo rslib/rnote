@@ -78,6 +78,8 @@ pub struct Live {
     pub root: PathBuf,
     pub files: Arc<Paths>,
     pub open: HashMap<String, SharedString>,
+    /// The boards with an edit that is not saved, by their paths.
+    pub boards: Vec<(String, Entity<BoardView>)>,
     /// Changes with the files of the vault.
     pub files_rev: (u64, u64),
     /// Moves with each change of any file, also one that no window reads.
@@ -101,13 +103,21 @@ enum DocStamp {
     Text(SharedString),
 }
 
+/// The state of the other files.
+#[derive(Debug, Clone, PartialEq)]
+struct FileStamp {
+    rev: (u64, u64),
+    last_change: Option<i64>,
+    /// The boards that are not saved, with their edits.
+    boards: Vec<(EntityId, u64)>,
+}
+
 /// Pages are new when it is.
 #[derive(Debug, Clone, PartialEq)]
 struct Stamp {
     doc: DocStamp,
     setup: Setup,
-    files_rev: (u64, u64),
-    last_change: Option<i64>,
+    files: FileStamp,
     config_rev: u64,
     parts: u64,
 }
@@ -352,16 +362,25 @@ impl PagesView {
         let is_stale = std::mem::take(&mut self.stale);
         self.look_at_parts(is_new_setup || is_stale, cx);
         let live = self.live.as_ref().expect("set above");
-        let (files_rev, last_change) = match &self.wanted {
-            // The files say nothing to these pages.
-            Some(old) if !self.reads_files => (old.files_rev, old.last_change),
-            _ => (live.files_rev, live.last_change),
+        // An export must end, also when other files change all the time.
+        let is_kept = !self.reads_files || (self.export == Export::Saves && !is_stale);
+        let files = match &self.wanted {
+            Some(old) if is_kept => old.files.clone(),
+            _ => FileStamp {
+                rev: live.files_rev,
+                last_change: live.last_change,
+                boards: {
+                    let boards = live.boards.iter().map(|(_, b)| b);
+                    boards
+                        .map(|b| (b.entity_id(), b.read(cx).edit_gen()))
+                        .collect()
+                },
+            },
         };
         let stamp = Stamp {
             doc,
             setup: live.setup.clone(),
-            files_rev,
-            last_change,
+            files,
             config_rev: live.blocks.config_rev,
             parts: self.parts_rev,
         };
@@ -583,6 +602,10 @@ impl PagesView {
             Doc::Text(text, _) => text.clone(),
             Doc::Waiting | Doc::Locked | Doc::None(_) => return None,
         };
+        let mut open = live.open.clone();
+        for (path, board) in &live.boards {
+            open.insert(path.clone(), board.read(cx).text().into());
+        }
         Some(Sources {
             title: self.title.to_string(),
             text,
@@ -591,7 +614,7 @@ impl PagesView {
             setup: live.setup.clone(),
             root: live.root.clone(),
             files: live.files.clone(),
-            open: live.open.clone(),
+            open,
             pdf: live.pdf.clone(),
             blocks: live.blocks.config_blocks.clone(),
         })
@@ -872,7 +895,8 @@ impl PagesView {
         if self.is_board() {
             return Some(0);
         }
-        if let Some(sheet) = laid.sheets.iter().find(|s| s.page == page) {
+        let has = |s: &&SheetPage| s.page == page && s.top <= y && y <= s.bottom;
+        if let Some(sheet) = laid.sheets.iter().find(has) {
             return Some(sheet.line);
         }
         let place = |m: &Mark| laid.place(m.page, m.x);
@@ -1033,12 +1057,10 @@ fn lay_out(
         let what = if is_board { "board" } else { "note" };
         return Err(format!("This {what} has no pages: {e}"));
     }
-    let turned: Vec<usize> = made
-        .sheets
-        .iter()
-        .filter(|s| s.is_turned)
-        .map(|s| s.page)
-        .collect();
+    let turned = made.sheets.iter().filter(|s| s.is_turned);
+    let mut turned: Vec<usize> = turned.map(|s| s.page).collect();
+    turned.sort_unstable();
+    turned.dedup();
     if !turned.is_empty() {
         let numbers: Vec<usize> = turned.iter().map(|page| page + 1).collect();
         made.pdf = turn_pages(&made.pdf, &numbers)?;

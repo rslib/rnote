@@ -39,7 +39,7 @@ const ROWS: usize = 500;
 const NO_SCRIPTS: &str = "Scripts do not run in a secret note.";
 const LOADING: &str = "Loading...";
 /// Between the path of a note and the part of it that shows. No path has this one.
-const PART: char = '\0';
+pub(super) const PART: char = '\0';
 
 const PAGE: u32 = 0xff_ffff;
 const TEXT: u32 = 0x22_2222;

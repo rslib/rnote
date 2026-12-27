@@ -6,7 +6,7 @@ mod math;
 mod wire;
 
 pub use markdown::{
-    Card, CardPart, Citations, Cited, Drawn, Embed, Look, Paper, Parts, Setup, Sheet,
+    Card, CardPart, Citations, Cited, Drawn, Embed, Look, MAX_PICTURES, Paper, Parts, Setup, Sheet,
     board_to_typst, to_typst,
 };
 pub use wire::{

@@ -24,7 +24,9 @@ const MAX_EMBEDS: usize = 3;
 /// a part that comes from another file does not show.
 const MAX_ALL_EMBEDS: usize = 200;
 const MAX_SOURCE: usize = 16 << 20;
-const MAX_PICTURES: usize = 256 << 20;
+pub const MAX_PICTURES: usize = 256 << 20;
+/// The layout stops at a longer link.
+const MAX_LINK: usize = 8000;
 /// Blocks in blocks and styles in styles. The layout stops the job when they nest too deep.
 const MAX_BLOCKS: usize = 12;
 const MAX_STYLES: usize = 12;
@@ -591,7 +593,9 @@ fn picture_width(text: &str) -> Option<u32> {
 
 fn is_outside_link(url: &str) -> bool {
     let scheme = url.split_once(':').map(|(s, _)| s.to_ascii_lowercase());
-    scheme.is_some_and(|s| matches!(s.as_str(), "http" | "https" | "mailto" | "tel" | "doi"))
+    let is_known =
+        scheme.is_some_and(|s| matches!(s.as_str(), "http" | "https" | "mailto" | "tel" | "doi"));
+    is_known && url.len() <= MAX_LINK
 }
 
 /// The tag that this inline HTML opens or closes, such as `u` and `/u`.
@@ -1284,7 +1288,7 @@ impl Writer<'_> {
 
     fn display_math(&mut self, line: usize, latex: &str) {
         let latex = latex.trim();
-        let mark = match self.in_footnote {
+        let mark = match self.in_footnote || self.in_card {
             true => String::new(),
             false => format!("#mark({line}); "),
         };
@@ -1364,13 +1368,9 @@ impl Writer<'_> {
         };
         let key = (place, target.clone());
         let known = self.found.get(&key).copied();
-        let pictures: usize = self.files.iter().map(Vec::len).sum();
-        let is_full = self.embeds >= MAX_ALL_EMBEDS
-            || self.out.len() >= MAX_SOURCE
-            || pictures >= MAX_PICTURES;
         let embed = match known {
             Some(_) => Embed::Picture(Vec::new()),
-            None if is_full => Embed::Missing,
+            None if self.is_full() => Embed::Missing,
             None if is_image => match self.parts.picture(&key.0, &target) {
                 Some(bytes) => Embed::Picture(bytes),
                 None => Embed::Missing,
@@ -1426,6 +1426,12 @@ impl Writer<'_> {
             }
             Embed::Missing => self.missing(line, &target),
         }
+    }
+
+    /// The pages take no more notes and pictures.
+    fn is_full(&self) -> bool {
+        let pictures: usize = self.files.iter().map(Vec::len).sum();
+        self.embeds >= MAX_ALL_EMBEDS || self.out.len() >= MAX_SOURCE || pictures >= MAX_PICTURES
     }
 
     fn missing(&mut self, line: usize, target: &str) {

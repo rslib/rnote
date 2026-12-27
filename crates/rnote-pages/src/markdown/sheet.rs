@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 use rnote_core::plot::Paint;
 
-use super::{File, MAX_EMBEDS, MM, Parts, Piece, Setup, Writer, quoted};
+use super::{File, MAX_EMBEDS, MM, Parts, Piece, Setup, Writer, is_outside_link, quoted};
 use crate::wire::Job;
 
 /// The px of the text of a card.
@@ -73,6 +73,44 @@ pub enum CardPart {
     Picture(Vec<u8>, String),
 }
 
+impl CardPart {
+    /// What it says, or its file.
+    fn words(&self) -> &str {
+        match self {
+            CardPart::Title(text)
+            | CardPart::Small(text)
+            | CardPart::Label(text)
+            | CardPart::Text(text)
+            | CardPart::Link(text)
+            | CardPart::Markdown { text, .. }
+            | CardPart::Fence { source: text, .. }
+            | CardPart::Picture(_, text) => text,
+        }
+    }
+
+    /// The bytes it holds.
+    pub fn weight(&self) -> usize {
+        match self {
+            CardPart::Picture(bytes, _) => bytes.len(),
+            part => part.words().len(),
+        }
+    }
+}
+
+impl Sheet {
+    /// All its lines, and the cards that show in this x, y, width and height.
+    fn part(&self, [x, y, w, h]: [f32; 4]) -> Sheet {
+        let shows = |card: &&Card| {
+            let [left, top, wide, high] = card.at;
+            left < x + w && left + wide > x && top < y + h && top + high > y
+        };
+        Sheet {
+            cards: self.cards.iter().filter(shows).cloned().collect(),
+            ..self.clone()
+        }
+    }
+}
+
 /// Where a board goes in a note.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Spot {
@@ -119,28 +157,30 @@ impl Setup {
 pub fn board_to_typst(sheet: &Sheet, setup: &Setup, parts: &mut dyn Parts) -> Job {
     let mut writer = Writer::start(&sheet.title, setup, parts);
     writer.cites.level = 2;
-    writer.out.push_str("#let sheet = [");
-    writer.item(0, None, &sheet.title, |w| w.sheet(0, sheet));
-    writer.out.push_str("]\n");
     let whole = (String::new(), [0.0, 0.0, sheet.size[0], sheet.size[1]]);
     let groups = sheet.groups.iter().filter(|_| setup.board_groups);
     let groups = groups.map(|(name, [x, y, w, h])| {
         let at = [x - AROUND, y - AROUND, w + 2.0 * AROUND, h + 2.0 * AROUND];
         (name.clone(), at)
     });
-    for (name, [x, y, w, h]) in std::iter::once(whole).chain(groups) {
+    for (name, at @ [x, y, w, h]) in std::iter::once(whole).chain(groups) {
         let (paper_w, paper_h) = setup.paper.size();
         let [short, long] = [paper_w, paper_h].map(|mm| (mm - 2.0 * SIDE) * MM);
         let name_h = if name.is_empty() { 0.0 } else { NAME };
         let (up, side) = ([short, long - name_h], [long, short - name_h]);
         let is_flipped = scale([w, h], side) >= scale([w, h], up);
         let room = if is_flipped { side } else { up };
-        let _ = writeln!(
+        let _ = write!(
             writer.out,
-            "#sheet-page({is_flipped}, {SIDE}mm, {}, crop({x}, {y}, {w}, {h}, {}, sheet))",
+            "#sheet-page({is_flipped}, {SIDE}mm, {}, crop({x}, {y}, {w}, {h}, {}, [",
             quoted(&name),
             scale([w, h], room).min(LARGEST),
         );
+        // The limit is for each page, as they show the same cards.
+        writer.embeds = 0;
+        let part = sheet.part(at);
+        writer.item(0, None, &sheet.title, |w| w.sheet(0, &part));
+        writer.out.push_str("]))\n");
     }
     writer.references();
     writer.job()
@@ -175,7 +215,7 @@ impl Writer<'_> {
                         "#sheet-alone({name}, {number}, {line}, {is_turned}, {wide}pt, {high}pt, "
                     )
                 }
-                _ => write!(w.out, "#sheet-wide({name}, {number}, "),
+                _ => write!(w.out, "#sheet-wide({name}, {number}, {line}, "),
             };
             w.fitted(line, sheet);
             w.out.push_str(");\n\n");
@@ -207,16 +247,20 @@ impl Writer<'_> {
             std::mem::take(&mut self.blocks),
             self.tall.take(),
         );
-        let [w, h] = sheet.size;
-        let under = self.file(sheet.under.clone());
-        let _ = write!(self.out, "#lines({under}, {w}, {h});");
+        self.lines(&sheet.under, sheet.size);
         for card in &sheet.cards {
             self.card(line, card);
         }
-        let over = self.file(sheet.over.clone());
-        let _ = write!(self.out, "#lines({over}, {w}, {h});");
+        self.lines(&sheet.over, sheet.size);
         (self.in_card, self.styles, self.blocks, self.tall) = outer;
         self.places.pop();
+    }
+
+    fn lines(&mut self, svg: &[u8], [w, h]: [f32; 2]) {
+        if !svg.is_empty() {
+            let file = self.file(svg.to_vec());
+            let _ = write!(self.out, "#lines({file}, {w}, {h});");
+        }
     }
 
     fn card(&mut self, line: usize, card: &Card) {
@@ -243,13 +287,27 @@ impl Writer<'_> {
                     .iter()
                     .any(|p| matches!(p, CardPart::Picture(..))),
         );
-        for part in &card.parts {
-            self.card_part(line, part, (h - 2.0 * card.pad).max(1.0));
-        }
+        let words: Vec<&str> = card.parts.iter().map(CardPart::words).collect();
+        self.item(line, None, &words.join("\n"), |writer| {
+            for part in &card.parts {
+                writer.card_part(line, part, (h - 2.0 * card.pad).max(1.0));
+            }
+        });
         self.out.push_str("];");
     }
 
     fn card_part(&mut self, line: usize, part: &CardPart, room: f32) {
+        let is_big = match part {
+            // It is a note, not a text of the board.
+            CardPart::Markdown { place, .. } => self.places.last() != Some(place),
+            CardPart::Picture(..) => true,
+            _ => false,
+        };
+        if is_big && self.is_full() {
+            self.failed.push(line);
+            self.out.push_str("#card-small(\"Not shown\");");
+            return;
+        }
         let mut call = |name: &str, text: &str| {
             let _ = write!(self.out, "#{name}({});", quoted(text));
         };
@@ -258,12 +316,18 @@ impl Writer<'_> {
             CardPart::Small(text) => call("card-small", text),
             CardPart::Label(text) => call("card-label", text),
             CardPart::Text(text) => self.text(text),
-            CardPart::Link(url) => call("link", url),
+            CardPart::Link(url) if is_outside_link(url) => call("link", url),
+            CardPart::Link(url) => self.text(url),
             CardPart::Markdown { place, text, size } => {
                 let _ = write!(self.out, "#card-text({size})[");
-                self.places.push(place.clone());
+                if is_big {
+                    self.embeds += 1;
+                    self.places.push(place.clone());
+                }
                 self.note(text, Some(line), None);
-                self.places.pop();
+                if is_big {
+                    self.places.pop();
+                }
                 self.out.push_str("];");
             }
             CardPart::Fence { lang, source } => {
@@ -293,9 +357,10 @@ impl Writer<'_> {
 
     pub(super) fn put(&mut self, piece: &Piece) {
         let to = self.out.len();
-        for item in &mut self.items[piece.items.clone()] {
-            if item.range.is_empty() {
-                // A paper is in the list, not here.
+        for number in piece.items.clone() {
+            let item = &mut self.items[number];
+            // A paper is in the list, and a board on its own page has its place later.
+            if item.range.is_empty() || self.later.iter().any(|p| p.items.contains(&number)) {
                 continue;
             }
             let place = |at: usize| at - piece.at + to;

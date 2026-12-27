@@ -146,10 +146,12 @@
     set text(font: look.board-font) if look.board-font != none
     set par(leading: 0.55em, spacing: 0.85em, justify: false)
     show heading: set block(above: 1em, below: 0.6em)
+    set heading(outlined: false, bookmarked: false)
     let it = if centered { align(center + horizon, body) } else { body }
     // Text that is too long runs out of the card. In a low block its rows would lie on each other.
-    let high = if fits { (h - 2 * pad) * 1pt } else { 20000pt }
-    place(top + left, dx: pad * 1pt, dy: pad * 1pt, block(width: (w - 2 * pad) * 1pt, height: high, breakable: false, it))
+    let high = if fits { calc.max(0, h - 2 * pad) * 1pt } else { 20000pt }
+    let wide = calc.max(0, w - 2 * pad) * 1pt
+    place(top + left, dx: pad * 1pt, dy: pad * 1pt, block(width: wide, height: high, breakable: false, it))
   }),
 )
 #let crop(x, y, w, h, size, body) = scale(size * 100%, reflow: true, box(
@@ -168,7 +170,9 @@
 })
 // The largest scale of a board, where a px is as large as on a screen.
 #let sheet-in-text(name, w, h, body) = block(width: 100%, breakable: false, align(center, {
-  layout(room => crop(0, 0, w, h, calc.min(0.75, room.width / w / 1pt, look.tall / h / 1pt), body))
+  layout(room => if room.width > 0pt {
+    crop(0, 0, w, h, calc.min(0.75, room.width / w / 1pt, look.tall / h / 1pt), body)
+  })
   v(0.7em, weak: true)
   sheet-name(name)
 }))
@@ -176,9 +180,12 @@
   let at = query(label("sheet," + str(number))).first().location()
   block(text(fill: muted)[The board #link(at, name) is on page #counter(page).at(at).first().])
 }
-#let sheet-wide(name, number, w, h, body) = place(auto, scope: "parent", float: true, clearance: 7mm, {
+#let sheet-wide(name, number, line, w, h, body) = place(auto, scope: "parent", float: true, clearance: 7mm, {
+  let edge = [#metadata(line)#label("rnote,wide")]
   sheet-label(number, none)
+  edge
   sheet-in-text(name, w, h, body)
+  edge
 })
 // It is as large as the text of a page, so nothing goes beside it.
 #let sheet-alone(name, number, line, turned, wide, high, w, h, body) = {

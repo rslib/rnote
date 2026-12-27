@@ -32,6 +32,8 @@ pub fn fake_pages(job: &Job) -> Option<Result<Pages, String>> {
         line: rest.split(", ").nth(2).unwrap().parse().unwrap(),
         page: 1,
         is_turned: true,
+        top: 0.0,
+        bottom: SIZE[0].max(SIZE[1]),
     });
     Some(Ok(Pages {
         sheets: sheet.into_iter().collect(),
@@ -69,6 +71,10 @@ impl PagesView {
     /// Where a click on this page goes to.
     pub fn line_of_page(&self, page: usize) -> Option<usize> {
         self.line_at(page, [10.0, 10.0])
+    }
+
+    pub fn show_page(&mut self, page: usize) {
+        self.scroll_to(self.tops()[page]);
     }
 
     pub fn images(&self) -> usize {
@@ -258,7 +264,8 @@ fn a_board_shows_what_its_cards_name() {
     assert_eq!(count("#heading("), 1, "the title is not there again");
     assert_eq!(count("[#raw("), 0);
     // One in each of the notes, and one for the note that is secret.
-    assert_eq!(count("A secret part"), 2);
+    assert_eq!(count("#quiet(\"A secret part\")"), 1);
+    assert_eq!(count("#card-small(\"A secret part\")"), 1);
     for part in [
         "\"Me\"",
         "\"All\"",
@@ -307,4 +314,60 @@ fn a_board_of_its_own_has_a_page_for_each_group() {
     let made = gather::job(&sources, &HashMap::new());
     assert!(made.error.is_none() && !made.has_groups);
     assert!(made.job.source.contains("This board is empty"));
+}
+
+#[test]
+fn a_card_names_a_secret_note_that_has_no_ending() {
+    let (_dir, root) = board_vault();
+    let board = r#"{"version": 1, "nodes": [
+      {"id": "s", "x": 0, "y": 0, "w": 100, "h": 100, "type": "note", "path": "Mine"}]}"#;
+    std::fs::write(root.join("Me.rboard"), board).unwrap();
+    let mut sources = sources("hush\n\n![[Me.rboard]]", &root, &BOARD_FILES);
+    (sources.note, sources.is_secret) = ("Mine.md.enc".into(), true);
+    let source = source_of(&sources);
+    assert!(
+        source.contains("#card-small(\"A secret part\")"),
+        "{source}"
+    );
+    // The other one is what a bad part shows.
+    assert_eq!(source.matches("#\"hush\"").count(), 1);
+}
+
+#[test]
+fn a_card_stops_between_two_blocks_of_its_note() {
+    let (_dir, root) = board_vault();
+    let long = "\n\nhidden".repeat(200);
+    let diagram = " A-->B\n".repeat(200);
+    let card = |body: &str| {
+        std::fs::write(root.join("Card.md"), body).unwrap();
+        source_of(&sources("![[Me.rboard]]", &root, &BOARD_FILES))
+    };
+    let source = card(&format!("uno\n\n<!-- a{long} -->\n\nend"));
+    assert!(source.contains("#\"uno\"") && !source.contains("#\"hidden\""));
+    assert!(!source.contains("#\"end\""));
+    let source = card(&format!("uno\n\n```mermaid\ngraph LR\n{diagram}```\n\nend"));
+    assert!(source.contains("#\"uno\"") && !source.contains("#raw(block"));
+}
+
+#[test]
+fn an_arrow_to_a_text_with_no_words_shows() {
+    let (_dir, root) = board_vault();
+    let lines = |edges: &str| {
+        let board = format!(
+            r#"{{"version": 1, "nodes": [
+            {{"id": "a", "x": 0, "y": 0, "w": 50, "h": 50, "type": "text", "text": "a"}},
+            {{"id": "b", "x": 200, "y": 0, "w": 50, "h": 50, "type": "shape", "shape": "text"}}],
+            "edges": [{edges}]}}"#
+        );
+        std::fs::write(root.join("Me.rboard"), board).unwrap();
+        let sources = sources("![[Me.rboard]]", &root, &BOARD_FILES);
+        let files = gather::job(&sources, &HashMap::new()).job.files;
+        files
+            .iter()
+            .map(|f| String::from_utf8_lossy(f).matches("<polyline").count())
+            .sum::<usize>()
+    };
+    let arrow = r#"{"id": "e", "from": "a", "to": "b"}"#;
+    assert!(lines(arrow) > lines(""));
+    assert_eq!(lines(""), 0, "the empty text has no box");
 }

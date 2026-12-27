@@ -140,6 +140,14 @@ impl Workspace {
             Some((path.clone(), text.clone()))
         });
         let open = open.collect();
+        let boards = self.boards.iter().filter(|(_, b)| {
+            let board = b.view.read(cx);
+            board.is_dirty() && board.error().is_none()
+        });
+        let mut boards: Vec<_> = boards
+            .map(|((_, path), b)| (path.clone(), b.view.clone()))
+            .collect();
+        boards.sort_by(|a, b| (&a.0, a.1.entity_id()).cmp(&(&b.0, b.1.entity_id())));
         let mut setup = vault.state.pages.clone();
         let own = cx.global::<Look>().fonts.text.to_string();
         setup.fonts = std::iter::once(own)
@@ -154,6 +162,7 @@ impl Workspace {
             root,
             files,
             open,
+            boards,
             files_rev,
             last_change,
             pdf: self.pdf_service.clone(),
