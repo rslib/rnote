@@ -889,6 +889,12 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
                 },
             )
         }
+        Op::PaperEntries { keys } => {
+            if matches!(w.writer, Writer::Agent(_)) {
+                return Err(Error::Denied("only the app can read whole entries".into()));
+            }
+            put(out, v.paper_entries(&keys)?)
+        }
         Op::Tasks => {
             let keep = filter.as_ref().map(|f| move |p: &str| !f.hides(p));
             let keep = keep.as_ref().map(|k| k as &dyn Fn(&str) -> bool);

@@ -213,6 +213,11 @@ pub enum Op {
     PaperPdf {
         key: String,
     },
+    /// The whole entries of papers, by their exact keys, for a list of references. The app
+    /// alone may ask. Reply: a list of [`PaperEntry`].
+    PaperEntries {
+        keys: Vec<String>,
+    },
     /// App-only: the socket of the vault's script program, as a [`ScriptReply`]. Starts the
     /// program when it does not run.
     Script {
@@ -295,6 +300,14 @@ pub struct BibProblem {
     /// Counted from 1.
     pub line: usize,
     pub message: String,
+}
+
+/// One entry of a `.bib` file with the fields that it takes from others.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaperEntry {
+    pub key: String,
+    /// In BibLaTeX.
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

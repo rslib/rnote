@@ -1,6 +1,6 @@
 //! The papers of the vault's `.bib` files. rnote only reads these files.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use biblatex::{
     Bibliography, ChunksExt, Entry, Field, Person, RawBibliography, RawChunk, RawEntry, Spanned,
 };
-use rnote_client::proto::{BibProblem, PaperRow, PapersReply};
+use rnote_client::proto::{BibProblem, PaperEntry, PaperRow, PapersReply};
 use rnote_core::Paper;
 
 use crate::fsutil::open_in_vault;
@@ -48,9 +48,15 @@ const MAX_LINKS: usize = 32;
 const MAX_PARTS: usize = 4096;
 
 fn parse(text: &str) -> BibFile {
+    let (entries, problems) = parse_as(text, entry_of);
+    BibFile { entries, problems }
+}
+
+/// What `make` takes from each entry, and the problems of [`BibFile`].
+fn parse_as<T>(text: &str, make: impl Fn(&Entry) -> T) -> (Vec<T>, Vec<(usize, String)>) {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut out = BibFile::default();
-    let mut raw = RawBibliography::parse(text).unwrap_or_else(|_| parse_each(text, &mut out));
+    let (mut entries, mut problems) = (Vec::new(), Vec::new());
+    let mut raw = RawBibliography::parse(text).unwrap_or_else(|_| parse_each(text, &mut problems));
     let strings: HashMap<_, _> = raw
         .abbreviations
         .drain(..)
@@ -74,7 +80,7 @@ fn parse(text: &str) -> BibFile {
         let paper = match checked {
             Ok(paper) => paper,
             Err(why) => {
-                out.problems.push((line, format!("{key}: {why}")));
+                problems.push((line, format!("{key}: {why}")));
                 return false;
             }
         };
@@ -84,17 +90,17 @@ fn parse(text: &str) -> BibFile {
             links.push(key);
         }
         if keys.contains_key(key) {
-            out.problems
+            problems
                 .push((line, format!("{key} is in the file twice")));
             return false;
         }
         let bytes = entry.span.len() + (limit - budget);
         for field in omitted {
-            out.problems.push((0, format!("Line {line}: {key} is shown without the field {field}. Check the length and references in that field.")));
+            problems.push((0, format!("Line {line}: {key} is shown without the field {field}. Check the length and references in that field.")));
         }
         keys.insert(key.to_string(), refs.len());
         aliases.push(ids);
-        standalone.push((line, entry_of(&paper)));
+        standalone.push((line, make(&paper)));
         refs.push((bytes, links));
         true
     });
@@ -147,28 +153,28 @@ fn parse(text: &str) -> BibFile {
                     && !pair.key.v.eq_ignore_ascii_case("xdata")
             });
             let key = entry.v.key.v;
-            out.problems.push((
+            problems.push((
                 0,
                 format!("Line {line}: {key} is shown without shared fields. Check for circular links or shorten the list of shared fields."),
             ));
         }
-        out.entries.push(paper);
+        entries.push(paper);
     }
     if has_links {
         match Bibliography::from_raw(raw) {
-            Ok(bib) => out.entries = bib.iter().map(entry_of).collect(),
-            Err(_) => out.problems.push((
+            Ok(bib) => entries = bib.iter().map(make).collect(),
+            Err(_) => problems.push((
                 0,
                 "Papers loaded without shared fields. Check the dates and links between entries."
                     .into(),
             )),
         }
     }
-    out.problems.sort_by_key(|p| p.0);
-    out
+    problems.sort_by_key(|p| p.0);
+    (entries, problems)
 }
 
-fn parse_each<'a>(text: &'a str, out: &mut BibFile) -> RawBibliography<'a> {
+fn parse_each<'a>(text: &'a str, problems: &mut Vec<(usize, String)>) -> RawBibliography<'a> {
     let mut raw = RawBibliography {
         entries: vec![],
         abbreviations: vec![],
@@ -187,7 +193,7 @@ fn parse_each<'a>(text: &'a str, out: &mut BibFile) -> RawBibliography<'a> {
                 raw.entries.extend(part.entries);
                 raw.abbreviations.extend(part.abbreviations);
             }
-            Err(e) => out.problems.push((line, e.kind.to_string())),
+            Err(e) => problems.push((line, e.kind.to_string())),
         }
     }
     raw
@@ -456,6 +462,29 @@ fn entry_of(e: &Entry) -> BibEntry {
     }
 }
 
+/// Not for a list of references. The links to other entries did their work already.
+const UNLISTED: [&str; 9] = [
+    "abstract",
+    "annotation",
+    "annote",
+    "crossref",
+    "file",
+    "ids",
+    "keywords",
+    "xdata",
+    "xref",
+];
+
+fn whole_entry(e: &Entry) -> PaperEntry {
+    let mut e = e.clone();
+    e.fields
+        .retain(|name, _| !UNLISTED.contains(&name.as_str()));
+    PaperEntry {
+        text: e.to_biblatex_string(),
+        key: e.key,
+    }
+}
+
 fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -597,6 +626,29 @@ impl Vault {
         Err(crate::Error::NotFound(format!("paper {key}")))
     }
 
+    /// The entries of `keys` as BibLaTeX that needs no other entry. A key with no entry is
+    /// left out.
+    pub fn paper_entries(&self, keys: &[String]) -> Result<Vec<PaperEntry>> {
+        let mut left: HashSet<&str> = keys.iter().map(String::as_str).collect();
+        let mut out = Vec::with_capacity(left.len());
+        for (row, bib, _) in self.bib_files()? {
+            let found = bib.entries.iter().map(|e| e.paper.key.as_str());
+            let here: HashSet<&str> = found.filter_map(|key| left.take(key)).collect();
+            if here.is_empty() {
+                continue;
+            }
+            let Ok(Some(bytes)) = read_bytes(&self.root, &row.path, None) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes.0);
+            let (found, _) = parse_as(&text, |e| {
+                here.contains(e.key.as_str()).then(|| whole_entry(e))
+            });
+            out.extend(found.into_iter().flatten());
+        }
+        Ok(out)
+    }
+
     /// Each `.bib` file with its entries, read again only after it changed. A file that
     /// cannot be read keeps its last entries and says why.
     fn bib_files(&self) -> Result<Vec<Loaded>> {
@@ -605,8 +657,13 @@ impl Vault {
         cache.retain(|path, _| rows.iter().any(|r| r.path == *path));
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            let failed = match read_bib(&self.root, &row.path, cache.get(&row.path)) {
-                Ok(Some(fresh)) => {
+            let failed = match read_bytes(&self.root, &row.path, cache.get(&row.path)) {
+                Ok(Some((bytes, meta))) => {
+                    let fresh = Cached {
+                        size: meta.size,
+                        mtime_ns: meta.mtime_ns,
+                        bib: Arc::new(parse(&String::from_utf8_lossy(&bytes))),
+                    };
                     cache.insert(row.path.clone(), fresh);
                     None
                 }
@@ -626,12 +683,12 @@ impl Vault {
 /// A `.bib` file, its entries and why its last read failed.
 type Loaded = (FileRow, Arc<BibFile>, Option<String>);
 
-/// `None` when `old` is still the file's content.
-fn read_bib(
+/// The bytes of a `.bib` file; `None` when `old` is still its content.
+fn read_bytes(
     root: &Path,
     rel: &str,
     old: Option<&Cached>,
-) -> std::result::Result<Option<Cached>, String> {
+) -> std::result::Result<Option<(Vec<u8>, crate::vault::FileMeta)>, String> {
     let why = |e: std::io::Error| format!("cannot read the file: {}", e.kind());
     let file = open_in_vault(root, rel).map_err(why)?;
     let meta = crate::vault::FileMeta::of(&file.metadata().map_err(why)?);
@@ -649,11 +706,7 @@ fn read_bib(
     if bytes.len() as u64 > BIB_MAX {
         return large();
     }
-    Ok(Some(Cached {
-        size: meta.size,
-        mtime_ns: meta.mtime_ns,
-        bib: Arc::new(parse(&String::from_utf8_lossy(&bytes))),
-    }))
+    Ok(Some((bytes, meta)))
 }
 
 #[cfg(test)]
