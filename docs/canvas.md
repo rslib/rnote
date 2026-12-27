@@ -164,7 +164,7 @@ The plot follows the notes, so it changes when a score changes.
 ### Show where the time goes
 
 `flamegraph` takes one row per stack, with the names joined by `;` or `/`.
-Click a box to zoom to it, and click a box above it to zoom out.
+You can zoom, search and see it on the full screen, as [Read a flamegraph](flamegraph.md) tells.
 `sunburst` takes the same rows and draws rings, and a click on the middle zooms out.
 
 ```canvas

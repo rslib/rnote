@@ -15,7 +15,8 @@ The exact types are in `.rnote/rnote.d.ts`, which rnote writes in a vault with s
 | `canvas.plot(state, draw, settings?)` | Draws what `draw` returns, and again when the state changes |
 | `bar`, `line`, `dot`, `text`, `rule`, `rect` | The marks |
 | `shape`, `gradient` | What a `draw` generator yields, and a color that changes |
-| `partition`, `flamegraph`, `sunburst` | Trees |
+| `partition`, `sunburst` | Trees |
+| `flamegraph(rows, options)` | A tree of time that [fills its plot](flamegraph.md) |
 | `state` | Values that draw the plot again |
 | `Vault`, `Effect`, `Stream`, `SubscriptionRef` | The notes, and the parts of Effect 4 |
 

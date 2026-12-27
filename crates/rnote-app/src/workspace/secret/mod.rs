@@ -203,6 +203,8 @@ impl Workspace {
             cx.notify();
         });
         self.drop_peek(cx);
+        // It can show what is in a secret note.
+        cx.emit(WorkspaceEvent::FullFlame(None));
         self.highlights.clear();
         self.secrets.offer = None;
         self.secrets.rotation = None;

@@ -176,6 +176,9 @@ impl Shell {
                         return this.leave_settings(window, cx);
                     }
                     this.close_finder(window, cx);
+                    if this.flame().is_some() {
+                        return this.close_flame(window, cx);
+                    }
                     this.with_workspace(cx, |w, cx| w.close_tab(cx));
                     this.restore_focus(window, cx);
                 }),

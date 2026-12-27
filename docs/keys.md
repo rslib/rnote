@@ -318,6 +318,7 @@ rnote refuses a rollback when the old text is gone, the file changed in a way th
 | A live table or its lanes | [Live tables](tables.md) |
 | A whiteboard | [Whiteboards](boards.md) |
 | A PDF and its highlights | [PDFs and highlights](pdf.md) |
+| A flamegraph | [Read a flamegraph](flamegraph.md) |
 | The settings and the editor of `config.ts` | [Settings](settings.md) |
 | Your own keys | [The config.ts file](config.md) |
 

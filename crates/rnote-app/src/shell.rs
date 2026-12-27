@@ -21,6 +21,7 @@ use crate::actions::{
     OpenExtPane, OpenRecent, OpenSearch, OpenVault, RunExtCommand, ToggleSettings,
 };
 use crate::commands::{self, When};
+use crate::editor::flame::{FlameEvent, FlamePlot};
 use crate::finder::{Command, Finder, FinderEvent};
 use crate::fonts::tabular;
 use crate::graph_view::GRAPH_PATH;
@@ -59,6 +60,8 @@ struct Open {
     sidebar: Entity<Sidebar>,
     workspace: Entity<Workspace>,
     right_panel: Entity<RightPanel>,
+    /// The flamegraph over the whole window, with the tab that it is from.
+    flame: Option<(Entity<FlamePlot>, Subscription, Option<String>)>,
     _subs: Vec<Subscription>,
 }
 
@@ -1170,6 +1173,7 @@ impl Shell {
             sidebar,
             workspace,
             right_panel,
+            flame: None,
             _subs: vec![title, note, reveal, panel_events],
         });
         if let Some(msg) = refusal {
@@ -1493,6 +1497,12 @@ impl Shell {
                 }
             }
             WorkspaceEvent::Scripts { .. } | WorkspaceEvent::Theme => {}
+            WorkspaceEvent::FullFlame(flame) => {
+                self.close_flame(window, cx);
+                if let Some(flame) = flame {
+                    self.show_flame(flame, window, cx);
+                }
+            }
             WorkspaceEvent::LookAtOffer(id) => {
                 self.show_settings(window, cx, |view, window, cx| {
                     view.look_at(*id, window, cx);
@@ -1734,7 +1744,50 @@ impl Shell {
         std::rc::Rc::new(move |op| Box::pin(engine.call::<serde_json::Value>(name.as_deref(), op)))
     }
 
+    fn show_flame(
+        &mut self,
+        flame: &Entity<FlamePlot>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let tab = open.workspace.read(cx).current().map(String::from);
+        let view = FlamePlot::full(flame, window, cx);
+        let sub = cx.subscribe_in(&view, window, |this, _, _: &FlameEvent, window, cx| {
+            this.close_flame(window, cx);
+        });
+        open.flame = Some((view, sub, tab));
+        cx.notify();
+    }
+
+    pub(crate) fn flame(&self) -> Option<&Entity<FlamePlot>> {
+        Some(&self.open.as_ref()?.flame.as_ref()?.0)
+    }
+
+    /// Closes the flamegraph when another tab came up under it, such as one from an agent.
+    fn drop_old_flame(&mut self, cx: &App) {
+        if let Some(open) = &mut self.open
+            && let Some((.., tab)) = &open.flame
+            && tab.as_deref() != open.workspace.read(cx).current()
+        {
+            open.flame = None;
+        }
+    }
+
+    fn close_flame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let flame = self.open.as_mut().and_then(|o| o.flame.take());
+        if let Some((view, ..)) = flame {
+            let before = view.read(cx).before();
+            let to = before.unwrap_or_else(|| self.focus.clone());
+            window.focus(&to, cx);
+            cx.notify();
+        }
+    }
+
     fn show_finder(&mut self, finder: Entity<Finder>, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_flame(window, cx);
         let sub = cx.subscribe_in(&finder, window, Self::on_finder_event);
         let before = window.focused(cx);
         window.focus(&finder.focus_handle(cx), cx);
@@ -1753,6 +1806,7 @@ impl Shell {
     /// Shows the settings in place of the notes, or the notes again.
     pub(crate) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_finder(window, cx);
+        self.close_flame(window, cx);
         if self.settings.is_some() {
             return self.leave_settings(window, cx);
         }
@@ -1825,6 +1879,7 @@ impl Shell {
     /// Closes what is over the notes, for an action that works on them.
     pub(crate) fn show_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_finder(window, cx);
+        self.close_flame(window, cx);
         self.close_settings(window, cx);
     }
 
@@ -2002,6 +2057,7 @@ fn vault_monogram(path: &Path) -> String {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drop_old_flame(cx);
         // A close or a quit that waits must still see that a pane was refused.
         let quits = cx.try_global::<QuitAttempt>().is_some_and(|q| q.0.busy);
         let waits = self.close.busy || quits;
@@ -2079,7 +2135,8 @@ impl Render for Shell {
             .capture_key_down(
                 cx.listener(move |this, ev: &gpui_kit::KeyDownEvent, window, cx| {
                     this.with_workspace(cx, Workspace::secret_input);
-                    if ev.keystroke.key != "escape" || this.settings.is_some() {
+                    let is_covered = this.settings.is_some() || this.flame().is_some();
+                    if ev.keystroke.key != "escape" || is_covered {
                         return;
                     }
                     if this.overlay {
@@ -2176,6 +2233,11 @@ impl Render for Shell {
             ),
             _ => root,
         };
+        let flame = self.flame().filter(|_| notes).map(|flame| {
+            let cover = div().absolute().inset_0().occlude();
+            cover.bg(fill(p.page)).child(flame.clone())
+        });
+        let root = root.children(flame);
         root.when_some(self.finder.as_ref(), |d, (f, _, _)| d.child(f.clone()))
     }
 }

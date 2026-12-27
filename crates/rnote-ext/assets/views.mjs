@@ -1,9 +1,8 @@
-// Plots of a tree that zoom. They use only what a block can use too.
+// Plots of a tree that zoom.
 
-import { read, rect, rowsOf, treeOf } from "rnote:marks";
+import { checkColumn, isColor, read, rect, rowsOf, treeOf } from "rnote:marks";
 import { state } from "rnote:state";
 
-const ROW = 20;
 const RINGS = 5;
 /** A color wins a box when it has this share of it, else the box is mixed. */
 const MAJORITY = 0.6;
@@ -62,14 +61,40 @@ function branches(boxes) {
   return { names, of: (box) => tops.find((t) => isIn(box, t))?.id ?? MIXED };
 }
 
-function tree(what, rows, options, draw) {
+/** What a flamegraph is made of. rnote lays it out again for each zoom, with no script. */
+export function flamegraph(rows, options) {
+  const list = rowsOf("flamegraph", rows);
+  const { path, value, fill, tip, color, width, height, ...rest } = options ?? {};
+  for (const name of Object.keys(rest)) {
+    throw new TypeError(
+      `flamegraph has no option "${name}". It has path, value, fill, tip, color, width, height`,
+    );
+  }
+  if (path === undefined || value === undefined) throw new TypeError("flamegraph needs path, value");
+  const tips = tip === undefined ? [] : [tip].flat();
+  if (tips.some((name) => typeof name !== "string")) {
+    throw new TypeError('flamegraph: tip must be the names of columns, such as ["file", "bytes"]');
+  }
+  for (const [name, column] of Object.entries({ path, value, fill })) {
+    if (!isColor(name, column)) checkColumn(`flamegraph.${name}`, list, column);
+  }
+  for (const name of tips) checkColumn("flamegraph.tip", list, name);
+  return Object.freeze({
+    kind: "flame",
+    rows: list,
+    options: Object.freeze({ path, value, fill, tips }),
+    settings: Object.freeze({ color, width, height }),
+  });
+}
+
+export function sunburst(rows, options) {
   const { path, value, fill, ...settings } = options ?? {};
-  const list = rowsOf(what, rows);
+  const list = rowsOf("sunburst", rows);
   const boxesOf = treeOf(list, { path, value });
   const all = boxesOf([0, 1]);
   const root = all.find((b) => b.depth === 0);
   const depthOf = (boxes) => boxes.reduce((most, b) => Math.max(most, b.depth), 0);
-  // The plot keeps its height when a shallow box is the view.
+  // The rings keep their width when a shallow part is the view.
   const least = depthOf(all);
   const colors = fill === undefined ? branches(all) : colorsOf(list, { path, value, fill });
   const s = state({ view: [0, 1], depth: 0, name: root?.name ?? "" });
@@ -86,53 +111,27 @@ function tree(what, rows, options, draw) {
       if (root === undefined) return [];
       const boxes = boxesOf(now.view);
       const deep = Math.max(least, depthOf(boxes));
-      return draw(boxes, { now, deep, zoom, tip, colors });
+      return {
+        marks: rect(
+          boxes.filter((box) => box.depth >= now.depth),
+          {
+            fill: (box) => (box.depth === now.depth ? MIXED : colors.of(box)),
+            text: "name",
+            tip,
+            // The middle goes one ring out.
+            onClick: (box) => {
+              const isUp = (b) => b.depth === box.depth - 1 && b.x1 <= box.x1 && b.x2 >= box.x2;
+              zoom(box.depth === now.depth ? (boxes.find(isUp) ?? box) : box);
+            },
+          },
+        ),
+        x: { domain: now.view, show: false },
+        y: { domain: [now.depth, Math.min(deep, now.depth + RINGS) + 1], show: false },
+      };
     },
     color: { domain: colors.names, legend: fill !== undefined },
+    polar: true,
+    height: 360,
     ...settings,
   };
-}
-
-export function flamegraph(rows, options) {
-  const draw = (boxes, { now, deep, zoom, tip, colors }) => {
-    const [from, to] = now.view;
-    const label = (box) => {
-      const share = percent(box.x2 - box.x1);
-      return (box.x2 - box.x1) / (to - from) > 0.25 ? `${box.name}  ${share}` : box.name;
-    };
-    return {
-      marks: rect(boxes, {
-        fill: (box) => (box.depth < now.depth ? MIXED : colors.of(box)),
-        stroke: "#page",
-        text: label,
-        tip,
-        onClick: zoom,
-      }),
-      x: { domain: now.view, show: false },
-      y: { domain: [deep + 1, 0], show: false },
-      height: (deep + 1) * ROW + (options.fill === undefined ? 0 : ROW),
-    };
-  };
-  return tree("flamegraph", rows, options, draw);
-}
-
-export function sunburst(rows, options) {
-  const draw = (boxes, { now, deep, zoom, tip, colors }) => ({
-    marks: rect(
-      boxes.filter((box) => box.depth >= now.depth),
-      {
-        fill: (box) => (box.depth === now.depth ? MIXED : colors.of(box)),
-        text: "name",
-        tip,
-        // The middle goes one ring out.
-        onClick: (box) => {
-          const isUp = (b) => b.depth === box.depth - 1 && b.x1 <= box.x1 && b.x2 >= box.x2;
-          zoom(box.depth === now.depth ? (boxes.find(isUp) ?? box) : box);
-        },
-      },
-    ),
-    x: { domain: now.view, show: false },
-    y: { domain: [now.depth, Math.min(deep, now.depth + RINGS) + 1], show: false },
-  });
-  return tree("sunburst", rows, { polar: true, height: 360, ...options }, draw);
 }

@@ -164,23 +164,26 @@ pub(super) fn build_overlays(
         } else {
             None
         };
-        let mut place = |mut el: AnyElement, at: Point<Pixels>, space, right: bool| {
-            let sz = el.layout_as_root(space, window, cx);
-            let x = if right {
-                at.x + text_w - sz.width
-            } else {
-                at.x
+        type Draw<'a> = (&'a mut Window, &'a mut App);
+        let mut place =
+            |(window, cx): Draw, mut el: AnyElement, at: Point<Pixels>, space, right| {
+                let sz = el.layout_as_root(space, window, cx);
+                let x = if right {
+                    at.x + text_w - sz.width
+                } else {
+                    at.x
+                };
+                el.prepaint_at(point(x, at.y), window, cx);
+                out.push(el);
             };
-            el.prepaint_at(point(x, at.y), window, cx);
-            out.push(el);
-        };
         match ov {
             Overlay::Make { .. } => {}
             Overlay::Part { y, .. } => {
                 if let Some(el) = part {
-                    place(el, point(o.x, o.y + y), block, false);
+                    place((window, cx), el, point(o.x, o.y + y), block, false);
                 } else {
                     place(
+                        (window, cx),
                         small(px(38.)).child("Secret").into_any_element(),
                         point(o.x, o.y + y),
                         block,
@@ -207,7 +210,13 @@ pub(super) fn build_overlays(
                     .gap(px(CODE_TAG_GAP))
                     .children(lang)
                     .child(copy);
-                place(row.into_any_element(), point(o.x, o.y + y), line, true);
+                place(
+                    (window, cx),
+                    row.into_any_element(),
+                    point(o.x, o.y + y),
+                    line,
+                    true,
+                );
             }
             Overlay::Fold {
                 heading,
@@ -234,14 +243,14 @@ pub(super) fn build_overlays(
                     .child(glyph);
                 let button = toggle(button);
                 let at = point(o.x - px(FOLD_W + FOLD_GAP), o.y + y);
-                place(button.into_any_element(), at, line, false);
+                place((window, cx), button.into_any_element(), at, line, false);
                 if folded {
                     let dots = small(row_h)
                         .id(("rnote-fold-dots", heading))
                         .child("\u{2026}");
                     let dots = toggle(dots);
                     let at = point(o.x + end.x + px(FOLD_DOTS_GAP), o.y + end.y);
-                    place(dots.into_any_element(), at, line, false);
+                    place((window, cx), dots.into_any_element(), at, line, false);
                 }
             }
             Overlay::CustomBlock {
@@ -253,7 +262,7 @@ pub(super) fn build_overlays(
                 let open: custom_blocks::OpenRow = Rc::new(move |target, split, cx| {
                     v_open.update(cx, |_, cx| cx.emit(EditorEvent::OpenLink { target, split }));
                 });
-                let edit: custom_blocks::EditSource = Rc::new(move |window, cx| {
+                let edit: custom_blocks::EditSource = Rc::new(move |_, window, cx| {
                     v_edit.update(cx, |this, cx| {
                         window.focus(&this.focus, cx);
                         this.go_to_line(fence_start + 1, cx);
@@ -283,8 +292,8 @@ pub(super) fn build_overlays(
                         previews,
                     }
                 });
-                let el = custom_blocks::element(&b, &st, table, open, edit);
-                place(el, point(o.x, o.y + y), block, false);
+                let el = custom_blocks::element(&b, &st, table, open, edit, window, cx);
+                place((window, cx), el, point(o.x, o.y + y), block, false);
             }
             Overlay::Math { y, latex, edit_at } => {
                 let v = view.clone();
@@ -301,7 +310,13 @@ pub(super) fn build_overlays(
                         cx.stop_propagation();
                     })
                     .child(math_render::render_math_block(&latex, style));
-                place(el.into_any_element(), point(o.x, o.y + y), block, false);
+                place(
+                    (window, cx),
+                    el.into_any_element(),
+                    point(o.x, o.y + y),
+                    block,
+                    false,
+                );
             }
             Overlay::Embed { y, block: b } => {
                 let at = point(o.x, o.y + y);
@@ -312,7 +327,7 @@ pub(super) fn build_overlays(
                                 .max_w(text_w)
                                 .max_h(px(EMBED_IMAGE_H)),
                         );
-                        place(el.into_any_element(), at, block, false);
+                        place((window, cx), el.into_any_element(), at, block, false);
                     }
                     EmbedBlock::Note { target, lines } => {
                         let v = view.clone();
@@ -346,7 +361,7 @@ pub(super) fn build_overlays(
                                     .truncate()
                                     .child(l.clone())
                             }));
-                        place(el.into_any_element(), at, block, false);
+                        place((window, cx), el.into_any_element(), at, block, false);
                     }
                     EmbedBlock::Board { target, board } => {
                         let v = view.clone();
@@ -389,11 +404,11 @@ pub(super) fn build_overlays(
                                     .text_color(theme::fill(p.muted))
                                     .child(name),
                             );
-                        place(el.into_any_element(), at, block, false);
+                        place((window, cx), el.into_any_element(), at, block, false);
                     }
                     EmbedBlock::Highlight { found } => {
                         let el = pdf_embed::element(view, n, found, figure, text_w, style, p);
-                        place(el, at, block, false);
+                        place((window, cx), el, at, block, false);
                     }
                 }
             }

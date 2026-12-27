@@ -201,9 +201,12 @@ fn the_values_of_a_field_show() {
         labels(&body("yield* allow(\"x\", \"rename\", \"de|\");")),
         ["delete"]
     );
-    let flag = "import { bar } from \"rnote\";\nbar([], { x: 1, y: 1 });\nflamegraph([], { path: \"p\", value: \"v\", polar: | });";
+    let flag = "import { bar } from \"rnote\";\nbar([], { x: 1, y: 1 });\nsunburst([], { path: \"p\", value: \"v\", polar: | });";
     assert_eq!(labels(flag), ["true", "false"]);
     assert!(taken(flag, "true").contains("polar: true| }"));
+    let flame = "import { flamegraph } from \"rnote\";\nflamegraph([], { | });";
+    let fields = ["path", "value", "fill", "tip", "color", "width", "height"];
+    assert_eq!(labels(flame), fields);
     assert_eq!(labels(&body("yield* daily({ dir: \"|\" });")), [""; 0]);
 }
 

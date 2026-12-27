@@ -61,7 +61,7 @@ Each change goes to the vault's history, so you can roll most of them back.
 - [Set rules for the agents](docs/rules.md): what they may see and change, and what a note must be.
 - [Let a bot answer and change your rules](docs/bots.md): a program of yours answers in your place.
 - [Cite papers and keep a note for each one](docs/papers.md): `.bib` files, paper notes and PDF highlights.
-- [Draw a plot in a note](docs/canvas.md): charts, flamegraphs and your own plots in TypeScript.
+- [Draw a plot in a note](docs/canvas.md): charts, [flamegraphs](docs/flamegraph.md) and your own plots in TypeScript.
 - [Write a secret note](docs/secret-notes.md) and lock it with a password.
 - [Keys in the app](docs/keys.md), [settings](docs/settings.md) and [the config.ts file](docs/config.md).
 - [All guides](docs/README.md): tables, whiteboards, PDFs, extensions and more.

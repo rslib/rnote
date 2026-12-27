@@ -799,7 +799,15 @@ impl BlockStyle {
 /// Called with a row's note path and whether the click asked for a split.
 pub type OpenRow = Rc<dyn Fn(String, bool, &mut App)>;
 /// Called when a click on a block, other than on a linked row, asks to edit the source.
-pub type EditSource = Rc<dyn Fn(&mut Window, &mut App)>;
+pub type EditSource = Rc<dyn Fn(Press, &mut Window, &mut App)>;
+
+/// Where a press on a block is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Press {
+    Source,
+    /// On a part that has its own click, so two quick presses do not edit the source.
+    Part,
+}
 
 /// What the user does in a query table. A `column` counts from 0 in the table's columns.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -858,17 +866,19 @@ pub fn element(
     table: Option<TableUi>,
     open: OpenRow,
     edit: EditSource,
+    window: &Window,
+    cx: &mut App,
 ) -> AnyElement {
     let h = px(rendered_height(block, st.cols()));
     let frame = div().id(("rnote-custom-block", st.id)).w(st.width).h(h);
     if let RenderedBlock::Canvas(c) = block {
-        return c.element(frame, st, edit);
+        return c.element(frame, st, edit, window, cx);
     }
     let frame =
         frame
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                edit(window, cx);
+                edit(Press::Source, window, cx);
                 cx.stop_propagation();
             });
     match block {

@@ -34,6 +34,7 @@ use crate::board_rough::parse_color;
 use crate::editor::blocks::resolve_vault_image;
 use crate::editor::custom_blocks::{
     self, BlockCache, BlockConfig, BlockContext, BlockRegistry, BlockStyle, EditSource, OpenRow,
+    Press,
 };
 use crate::editor::{PeekNote, QueryData, QueryProvider, canvas, image_ext};
 use crate::paths::Paths;
@@ -1623,8 +1624,11 @@ impl BoardView {
 
     /// A press on a block's element, which takes the press from the canvas: the board
     /// handles it as if the canvas had.
-    fn press_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn press_block(&mut self, on: Press, window: &mut Window, cx: &mut Context<Self>) {
         let position = window.mouse_position();
+        if on == Press::Part {
+            self.presses = Presses::default();
+        }
         let ev = MouseDownEvent {
             position,
             modifiers: window.modifiers(),
@@ -2726,8 +2730,8 @@ impl BoardView {
         (index, w, h): (usize, f32, f32),
         lang: &str,
         source: &str,
-        z: f32,
-        p: Skin,
+        (z, p): (f32, Skin),
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if z < BLOCK_MIN_ZOOM {
@@ -2764,10 +2768,10 @@ impl BoardView {
         let open: OpenRow = Rc::new(move |target, _, cx| {
             opener.update(cx, |_, cx| cx.emit(BoardViewEvent::OpenNote(target)));
         });
-        let edit: EditSource = Rc::new(move |window, cx| {
-            editor.update(cx, |this, cx| this.press_block(window, cx));
+        let edit: EditSource = Rc::new(move |on, window, cx| {
+            editor.update(cx, |this, cx| this.press_block(on, window, cx));
         });
-        custom_blocks::element(&block, &st, None, open, edit)
+        custom_blocks::element(&block, &st, None, open, edit, window, cx)
     }
 
     fn node_el(
@@ -2775,6 +2779,7 @@ impl BoardView {
         n: &BoardNode,
         index: usize,
         p: Skin,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let z = self.zoom;
@@ -2846,8 +2851,8 @@ impl BoardView {
                     (index, inner(w), inner(h)),
                     lang,
                     source,
-                    z,
-                    p,
+                    (z, p),
+                    window,
                     cx,
                 ));
             }
@@ -3110,7 +3115,7 @@ impl Render for BoardView {
         let mut nodes: Vec<AnyElement> = Vec::with_capacity(shown.len());
         for i in shown {
             let n = self.board.nodes[i].clone();
-            nodes.push(self.node_el(&n, i, p, cx));
+            nodes.push(self.node_el(&n, i, p, window, cx));
         }
         let area = div()
             .id("board-canvas")

@@ -762,18 +762,20 @@ declare module "rnote" {
     scale?: "linear" | "log" | "time" | "band";
     show?: boolean;
   }
-  export interface PlotSettings {
-    x?: PlotAxis;
-    y?: PlotAxis;
+  interface PlotFrame {
     color?: {
       domain?: readonly PlotValue[];
       range?: readonly string[];
       legend?: boolean;
     };
-    polar?: boolean;
     width?: number;
     height?: number;
   }
+  export type PlotSettings = {
+    x?: PlotAxis;
+    y?: PlotAxis;
+    polar?: boolean;
+  } & PlotFrame;
 
   const stateOf: unique symbol;
   type Frozen<S> = {
@@ -802,14 +804,24 @@ declare module "rnote" {
   type TreeOptions<R> = {
     path: Channel<R, string>;
     value: Channel<R, number>;
-    /** The kind of a row. A box gets the color of most of its rows. */
+    /** The kind of a row. A box gets the color of the kind with the most in it. */
     fill?: Channel<R>;
   } & PlotSettings;
-  /** A flamegraph with the root on top. A click on a box zooms to it. */
+  /**
+   * A flamegraph with the root on top, which fills its plot. rnote does the zoom, the search and
+   * the full screen.
+   */
   export function flamegraph<R>(
     rows: readonly R[],
-    options: TreeOptions<R>,
-  ): LivePlot;
+    options: {
+      path: Channel<R, string>;
+      value: Channel<R, number>;
+      /** The kind of a row. A box gets the color of the kind with the most in it. */
+      fill?: Channel<R>;
+      /** Columns to show for a box. Numbers add up, and a text shows its most common one. */
+      tip?: (keyof R & string) | readonly (keyof R & string)[];
+    } & PlotFrame,
+  ): Mark;
   /** Rings around the root. A click on a part zooms in, and one on the middle zooms out. */
   export function sunburst<R>(
     rows: readonly R[],
