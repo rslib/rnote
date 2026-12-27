@@ -18,7 +18,7 @@ Press Cmd+Shift+P in a note, pick a look and click **Export**.
 1. Open the note and press Cmd+Shift+P, or choose **Pages and PDF...** in **File**.
    The pages show in a tab beside the note and follow each edit.
 2. Pick a look: **Book**, **Clean** or **Two columns**.
-3. Click **Page setup** to choose the paper (A4, Letter, Legal or A5) and to show or hide page numbers.
+3. Click **Page setup** to choose the paper (A4, Letter, Legal or A5), the page numbers and the style of the citations.
    rnote keeps the look and the setup for all notes of the vault.
 4. Click a line on a page to go to it in the note.
    A small bar on the page marks the line of the caret.
@@ -35,6 +35,7 @@ Press Cmd+Shift+P in a note, pick a look and click **Export**.
 | `[[#Heading]]` | A link to that heading |
 | `[[Other note]]` | Its words |
 | `![[Other note]]` | The text of that note |
+| `[@smith2024, p. 3]` | A citation, with its paper in the [list of references](papers.md#cite-on-the-pages-of-a-note) |
 | A plot or a Mermaid diagram | A sharp drawing in the colors of paper |
 | A `query` table | Its rows, up to 500 |
 | A `query` with lanes | A table with one column for each lane, up to 500 cards in each |
@@ -50,6 +51,7 @@ The line under the pages counts these parts, and a click on it goes to the next 
 |---|---|
 | A script block | It waits for **Run** in the note, or it has an error |
 | A `typst` block | It has an error |
+| A citation | The entry of its paper has an error |
 | HTML | Only a few tags have a meaning on paper, such as `<sub>` and `<br>` |
 
 A picture or a note that is not there shows as "Not shown" with its name.
@@ -65,6 +67,7 @@ Scripts do not run in a secret note, so the pages say so in place of a plot.
 
 ## What's next
 
+- [Cite papers](papers.md)
 - [Draw a plot in a note](canvas.md)
 - [Live tables](tables.md)
 - [What a secret note keeps private](secret-privacy.md)

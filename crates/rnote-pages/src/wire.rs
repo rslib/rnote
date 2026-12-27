@@ -17,6 +17,22 @@ pub struct Job {
     /// The lines of the parts that show their Markdown in any case, from 0.
     #[serde(skip)]
     pub failed: Vec<usize>,
+    /// The line of the first citation of each paper that no `.bib` file has.
+    #[serde(skip)]
+    pub unknown_papers: Vec<usize>,
+    /// The file of the citation style is not there, or it only names another style.
+    #[serde(skip)]
+    pub no_style: bool,
+}
+
+/// A place in [`Job::files`] and what is there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum File {
+    Picture(usize),
+    /// One entry in BibLaTeX.
+    Paper(usize),
+    /// A citation style in CSL.
+    Style(usize),
 }
 
 /// A part of the source that draws its Markdown when its number is in the list `bad`.
@@ -26,8 +42,8 @@ pub struct Item {
     pub range: Range<usize>,
     /// The line of the note, from 0.
     pub line: usize,
-    /// The picture that this part shows, as a place in [`Job::files`].
-    pub file: Option<usize>,
+    /// The part shows its Markdown when the program cannot read this file.
+    pub file: Option<File>,
 }
 
 /// The answer to a [`Job`].

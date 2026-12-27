@@ -2,13 +2,19 @@ use super::*;
 use crate::pages_view::PagesView;
 use crate::pages_view::tests::STOPS;
 use crate::vault::{PathChange, VaultEvent};
-use rnote_pages::{Look as PageLook, Paper};
+use rnote_client::proto::PaperEntry;
+use rnote_pages::{Citations, Look as PageLook, Paper};
 
 const TAB: &str = "@pages/A.md";
 const NOTE: &str = "# One\n\nfirst\n\nsecond\n\nthird\n";
 
 fn open(notes: &[(&str, &str)], cx: &mut TestAppContext) -> Dir {
     let d = dir_vault(notes, cx);
+    open_in(&d, cx);
+    d
+}
+
+fn open_in(d: &Dir, cx: &mut TestAppContext) {
     d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
     draw(d.w, cx);
     let action = Box::new(crate::actions::OpenPages);
@@ -16,8 +22,7 @@ fn open(notes: &[(&str, &str)], cx: &mut TestAppContext) -> Dir {
         window.dispatch_action(action, cx)
     })
     .unwrap();
-    settle(&d, cx);
-    d
+    settle(d, cx);
 }
 
 fn view(d: &Dir, cx: &mut TestAppContext) -> Option<Entity<PagesView>> {
@@ -299,4 +304,70 @@ fn a_notice_stays_in_its_pane_while_that_pane_is_drawn(cx: &mut TestAppContext) 
     vcx.simulate_resize(gpui_kit::size(px(400.), px(300.)));
     assert!(left(cx).is_some(), "only the pages are drawn now");
     assert_eq!(d.ws.read_with(cx, |w, _| w.lines_in), Some(pages));
+}
+
+#[gpui_kit::test]
+fn citations_find_their_papers_and_the_foot_names_those_with_none(cx: &mut TestAppContext) {
+    let text = "# One\n\n[@smith2024]\n\nand [@gone]\n";
+    let d = dir_vault(&[("A.md", text)], cx);
+    set_papers(&d, Vec::new(), cx);
+    open_in(&d, cx);
+    assert!(source(&d, cx).contains("#lost(\"smith2024\")"));
+    set_papers(&d, vec![paper_row("Smith2024", None)], cx);
+    let give = |text: &str, cx: &mut TestAppContext| {
+        let entry = PaperEntry {
+            key: "Smith2024".into(),
+            text: text.into(),
+        };
+        d.vault.update(cx, |v, cx| {
+            v.set_entries(vec!["Smith2024".into()], vec![entry]);
+            cx.notify();
+        });
+        settle(&d, cx);
+        let pages = view(&d, cx).unwrap();
+        pages.read_with(cx, |v, cx| v.job(cx).files.concat())
+    };
+    assert_eq!(give("@book{Smith2024}", cx), b"@book{Smith2024}");
+    assert!(source(&d, cx).contains("cite(label(\"Smith2024\"))"));
+    d.vault.update(cx, |v, cx| v.forget_entries(cx));
+    draw(d.w, cx);
+    let pages = view(&d, cx).unwrap();
+    pages.read_with(cx, |v, _| assert!(!v.is_settled(), "an export waits"));
+    assert_eq!(
+        give("@book{Smith2024, a = 1}", cx),
+        b"@book{Smith2024, a = 1}"
+    );
+
+    assert!(!shows("pages-failed", &d, cx));
+    click("pages-unknown", &d, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    assert_eq!(ed.read_with(cx, |e, _| e.caret_line()), 4);
+    ed.update(cx, |e, cx| e.set_text("# One\n\n[@smith2024]\n", cx));
+    settle(&d, cx);
+    assert!(!shows("pages-unknown", &d, cx));
+}
+
+#[gpui_kit::test]
+fn the_page_setup_lists_the_citation_styles_and_those_of_the_vault(cx: &mut TestAppContext) {
+    let d = open(&[("A.md", NOTE), ("styles/own.csl", "<style/>")], cx);
+    let now = |cx: &mut TestAppContext| {
+        d.vault
+            .read_with(cx, |v, _| v.state.pages.citations.clone())
+    };
+    assert_eq!(now(cx), Citations::Ieee);
+    click("pages-setup", &d, cx);
+    assert!(!shows("pages-styles", &d, cx));
+    click("pages-citations", &d, cx);
+    click("pages-style-APA", &d, cx);
+    assert_eq!(now(cx), Citations::Apa);
+    assert!(!shows("pages-styles", &d, cx) && shows("pages-setup-card", &d, cx));
+    click("pages-citations", &d, cx);
+    click("pages-style-own.csl", &d, cx);
+    let own = Citations::File("styles/own.csl".into());
+    assert_eq!(now(cx), own);
+    let kept = d
+        .vault
+        .read_with(cx, |v, _| serde_json::to_string(&v.state.pages).unwrap());
+    let kept: rnote_pages::Setup = serde_json::from_str(&kept).unwrap();
+    assert_eq!(kept.citations, own);
 }

@@ -1163,6 +1163,7 @@ impl Vault {
             !papers::bib_files(&self.files).eq(papers::bib_files(&files))
         };
         if bibs_changed {
+            self.forget_entries(cx);
             self.refresh_papers(cx);
         }
         if *self.files != files {
@@ -1687,6 +1688,9 @@ impl Vault {
         let note = !replay
             && !self.papers().papers.is_empty()
             && (is_note_path(&record.path) || matches!(record.kind.as_str(), "move" | "delete"));
+        if bib {
+            self.forget_entries(cx);
+        }
         if bib || note {
             self.refresh_papers(cx);
         }
@@ -1828,6 +1832,7 @@ impl Vault {
         self.refresh_tree(cx);
         // A lag can hide an edit inside a `.bib` file, which changes no file list.
         if papers::bib_files(&self.files).next().is_some() {
+            self.forget_entries(cx);
             self.refresh_papers(cx);
         }
         let open: Vec<String> = self.notes.keys().cloned().collect();

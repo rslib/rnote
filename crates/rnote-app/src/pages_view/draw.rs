@@ -1,10 +1,10 @@
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, CursorStyle, Div, MouseButton, MouseDownEvent, ObjectFit, Pixels, Render,
     ScrollEvent, SharedString, Stateful, Window, canvas, deferred, div, img, px, white,
 };
-use rnote_pages::{Look as PageLook, Paper};
+use rnote_pages::{Citations, Look as PageLook, Paper};
 
 use super::{DESK_PAD, Doc, Export, PAGE_GAP, PagesEvent, PagesView};
 use crate::settings_view::{Tones, boxed, segment, segments};
@@ -30,6 +30,24 @@ const PAPERS: [(Paper, &str); 4] = [
     (Paper::Legal, "Legal"),
     (Paper::A5, "A5"),
 ];
+/// Each style with a sample of it.
+const STYLES: [(Citations, &str, &str); 5] = [
+    (Citations::Ieee, "IEEE", "[2], in order of use"),
+    (Citations::Acm, "ACM", "[1], by author"),
+    (Citations::Apa, "APA", "(Daly, 2006)"),
+    (Citations::Chicago, "Chicago", "(Daly 2006)"),
+    (Citations::Nature, "Nature", "word\u{b2}"),
+];
+const STYLE_FILES: usize = 100;
+
+fn style_name(style: &Citations) -> SharedString {
+    if let Citations::File(path) = style {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        return name.to_string().into();
+    }
+    let known = STYLES.iter().find(|(known, ..)| known == style);
+    known.map_or("", |(_, name, _)| name).into()
+}
 
 impl PagesView {
     fn button(
@@ -104,6 +122,7 @@ impl PagesView {
             .child(
                 self.button("pages-setup", "Page setup", p, cx, |this, cx| {
                     this.setup_open = !this.setup_open;
+                    this.styles_open = false;
                     cx.notify();
                 })
                 .when(self.setup_open, |d| d.border_color(fill(p.muted))),
@@ -165,8 +184,99 @@ impl PagesView {
                 cx.stop_propagation();
             }))
             .child(row("Paper", segments(p, tones).children(papers)))
-            .child(row("Page numbers", segments(p, tones).children(numbers)));
+            .child(row("Page numbers", segments(p, tones).children(numbers)))
+            .child(row(
+                "Citations",
+                div().child(self.style_button(&setup.citations, p, cx)),
+            ))
+            .children(
+                self.styles_open
+                    .then(|| self.style_list(&setup.citations, p, tones, cx)),
+            );
         deferred(card).into_any_element()
+    }
+
+    fn style_button(&self, now: &Citations, p: Skin, cx: &mut Context<Self>) -> Stateful<Div> {
+        h_flex()
+            .id("pages-citations")
+            .debug_selector(|| "pages-citations".into())
+            .w(px(200.))
+            .h(px(28.))
+            .px(px(10.))
+            .gap(px(8.))
+            .items_center()
+            .justify_between()
+            .rounded(px(p.sizes.corner(7.)))
+            .border_1()
+            .border_color(fill(if self.styles_open { p.muted } else { p.line }))
+            .tab_stop(true)
+            .focusable()
+            .focus_visible(|d| d.border_color(fill(p.text)))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.styles_open = !this.styles_open;
+                cx.notify();
+            }))
+            .child(div().min_w_0().truncate().child(style_name(now)))
+            .child(
+                Icon::new(IconName::ChevronDown)
+                    .size(px(12.))
+                    .text_color(fill(p.muted)),
+            )
+    }
+
+    fn style_list(
+        &self,
+        now: &Citations,
+        p: Skin,
+        tones: Tones,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let files = self.live.iter().flat_map(|l| l.files.iter());
+        let is_style = |path: &&str| {
+            let ext = path.rsplit_once('.').map(|(_, ext)| ext);
+            ext.is_some_and(|ext| ext.eq_ignore_ascii_case("csl"))
+        };
+        let files = files.filter(is_style).take(STYLE_FILES);
+        let files = files.map(|path| (Citations::File(path.into()), "a style file in your vault"));
+        let known = STYLES.map(|(style, _, sample)| (style, sample));
+        let rows = known.into_iter().chain(files).enumerate();
+        let rows = rows.map(|(i, (style, sample))| {
+            let name = style_name(&style);
+            let id = format!("pages-style-{name}");
+            h_flex()
+                .id(("pages-style", i))
+                .debug_selector(move || id)
+                .flex_none()
+                .h(px(28.))
+                .px(px(8.))
+                .gap(px(18.))
+                .items_center()
+                .justify_between()
+                .rounded(px(p.sizes.corner(5.)))
+                .tab_stop(true)
+                .focusable()
+                .cursor_pointer()
+                .when(style == *now, |d| d.bg(fill(tones.on)))
+                .hover(|d| d.bg(fill(tones.on)))
+                .focus_visible(|d| d.bg(fill(tones.on)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.styles_open = false;
+                    this.change_setup(|s| s.citations = style.clone(), cx);
+                }))
+                .child(div().min_w_0().truncate().child(name))
+                .child(div().flex_none().text_color(fill(p.muted)).child(sample))
+        });
+        v_flex()
+            .id("pages-styles")
+            .debug_selector(|| "pages-styles".into())
+            .max_h(px(260.))
+            .overflow_y_scroll()
+            .p(px(4.))
+            .rounded(px(p.sizes.corner(7.)))
+            .border_1()
+            .border_color(fill(p.line))
+            .children(rows)
     }
 
     /// A line under the bar that waits for an answer.
@@ -308,6 +418,16 @@ impl PagesView {
                 this.go_to_failed(cx)
             })
         });
+        let unknown = self.laid.as_ref().map_or(0, |l| l.unknown.len());
+        let unknown = (unknown > 0).then(|| {
+            let text = match unknown {
+                1 => "1 paper is not in a .bib file".to_string(),
+                n => format!("{n} papers are not in a .bib file"),
+            };
+            self.link("pages-unknown", text, p, cx, |this, cx| {
+                this.go_to_unknown(cx)
+            })
+        });
         let say = |text: SharedString| {
             div()
                 .min_w_0()
@@ -329,6 +449,12 @@ impl PagesView {
                 Some(saved.child(say(format!("Saved {name}").into())).child(link))
             }
         };
+        let style = self.live.as_ref().map(|l| &l.setup.citations);
+        let style = style.filter(|_| self.laid.as_ref().is_some_and(|l| l.has_bad_style));
+        let style = style.map(|style| {
+            let text = format!("rnote cannot use {}", style_name(style));
+            say(text.into()).debug_selector(|| "pages-bad-style".into())
+        });
         let error = self.error.clone().filter(|_| count > 0);
         let error = error.map(|e| say(e).text_color(fill(p.error)));
         let is_beside = self.live.as_ref().is_some_and(|l| l.is_beside);
@@ -357,6 +483,8 @@ impl PagesView {
                     .child(at),
             )
             .children(failed)
+            .children(unknown)
+            .children(style)
             .children(error)
             .children(export)
             .child(div().flex_1())

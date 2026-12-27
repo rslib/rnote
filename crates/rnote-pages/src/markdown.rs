@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::ops::Range;
+use std::sync::Arc;
 
 use comrak::nodes::{ListType, NodeValue, TableAlignment};
 use comrak::{Arena, Node, parse_document};
@@ -11,7 +12,7 @@ use rnote_core::{fold, markdown_options};
 use serde::{Deserialize, Serialize};
 
 use crate::math::math;
-use crate::wire::{Item, Job};
+use crate::wire::{File, Item, Job};
 
 const PRELUDE: &str = include_str!("prelude.typ");
 /// Notes in notes.
@@ -27,6 +28,14 @@ const MAX_STYLES: usize = 12;
 /// A table of more rows than this one goes on over the end of a page.
 const WHOLE_ROWS: usize = 12;
 const WHOLE_CALLOUT: usize = 900;
+/// A last heading with one of these names is the one of the list of papers.
+const LIST_HEADINGS: [&str; 5] = [
+    "references",
+    "reference list",
+    "bibliography",
+    "works cited",
+    "literature",
+];
 
 /// The look of the pages.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,12 +81,40 @@ impl Paper {
     }
 }
 
+/// How a citation and the list of papers look.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Citations {
+    #[default]
+    Ieee,
+    Acm,
+    Apa,
+    Chicago,
+    Nature,
+    /// The path of a CSL file in the vault.
+    File(String),
+}
+
+impl Citations {
+    /// The name that Typst has for it.
+    fn name(&self) -> &'static str {
+        match self {
+            Citations::Ieee | Citations::File(_) => "ieee",
+            Citations::Acm => "association-for-computing-machinery",
+            Citations::Apa => "apa",
+            Citations::Chicago => "chicago-author-date",
+            Citations::Nature => "nature",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Setup {
     pub look: Look,
     pub paper: Paper,
     pub page_numbers: bool,
+    pub citations: Citations,
     /// The fonts of [`Look::Clean`], the first one that the computer has.
     #[serde(skip)]
     pub fonts: Vec<String>,
@@ -89,6 +126,7 @@ impl Default for Setup {
             look: Look::default(),
             paper: Paper::default(),
             page_numbers: true,
+            citations: Citations::default(),
             fonts: Vec::new(),
         }
     }
@@ -201,6 +239,19 @@ pub enum Embed {
     Missing,
 }
 
+/// What a `.bib` file of the vault has for a key.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cited {
+    /// It is not read yet.
+    Loading,
+    /// The key as its file writes it, and the entry in BibLaTeX.
+    Found {
+        key: Arc<str>,
+        entry: Arc<str>,
+    },
+    Missing,
+}
+
 /// What the text of a note names and does not hold. `place` is the one of the [`Embed::Note`]
 /// around the name, or nothing in the first note.
 pub trait Parts {
@@ -209,6 +260,9 @@ pub trait Parts {
     fn embed(&mut self, place: &str, target: &str) -> Embed;
     /// The picture at `path` of `![](path)`.
     fn picture(&mut self, place: &str, path: &str) -> Option<Vec<u8>>;
+    fn paper(&mut self, key: &str) -> Cited;
+    /// The CSL file at `path` of the vault.
+    fn style(&mut self, path: &str) -> Option<Vec<u8>>;
 }
 
 /// `text` as a Typst string.
@@ -249,13 +303,17 @@ pub fn to_typst(title: &str, text: &str, setup: &Setup, parts: &mut dyn Parts) -
         last_mark: None,
         places: Vec::new(),
         failed: Vec::new(),
+        cites: Cites::default(),
     };
     writer.note(text, None, Some(title));
+    writer.references();
     Job {
         source: writer.out,
         items: writer.items,
         files: writer.files,
         failed: writer.failed,
+        unknown_papers: writer.cites.unknown,
+        no_style: writer.cites.no_style,
     }
 }
 
@@ -277,6 +335,91 @@ struct Writer<'p> {
     /// The notes around this place.
     places: Vec<String>,
     failed: Vec<usize>,
+    cites: Cites,
+}
+
+/// The papers of all citations and how these look.
+#[derive(Default)]
+struct Cites {
+    /// By the key in the note.
+    papers: HashMap<String, CitedAs>,
+    /// By the key of its file.
+    listed: HashMap<Arc<str>, Listed>,
+    /// In the order of the note.
+    list: Vec<Listed>,
+    style: Option<Style>,
+    unknown: Vec<usize>,
+    no_style: bool,
+    /// The note has a heading for the list.
+    has_heading: bool,
+    /// The level of the heading that the list gets else.
+    level: u8,
+}
+
+/// A paper of the list, as the numbers of its item and its file.
+#[derive(Clone, Copy)]
+struct Listed {
+    item: usize,
+    file: usize,
+}
+
+#[derive(Clone)]
+enum CitedAs {
+    Loading,
+    Unknown,
+    Listed { key: Arc<str>, item: usize },
+}
+
+struct Style {
+    /// As Typst source.
+    source: String,
+    /// It names a paper by its author and year.
+    by_author: bool,
+    /// It writes a page with no `p.` before it.
+    has_bare_pages: bool,
+    /// Its citations are small raised numbers, which have no space before them.
+    is_raised: bool,
+}
+
+/// One citation of a group.
+struct Cite {
+    prefix: String,
+    key: String,
+    /// `-@key`, for a text that says the author.
+    year_only: bool,
+    /// The page or another place in the paper.
+    place: String,
+}
+
+/// The citations of a note by the text of their group.
+fn cite_groups(text: &str) -> HashMap<String, Vec<Cite>> {
+    let mut groups: HashMap<String, Vec<Cite>> = HashMap::new();
+    if !text.contains('@') {
+        return groups;
+    }
+    let mut last = 0..0;
+    let mut is_known = false;
+    for cite in rnote_core::parse(text).citations {
+        let group = &text[cite.group.clone()];
+        if last != cite.group {
+            is_known = groups.contains_key(group);
+            last = cite.group.clone();
+        }
+        if is_known {
+            continue;
+        }
+        let before = &text[cite.range.start..cite.key_range.start];
+        let before = before.trim_end_matches('{').trim_end_matches('@');
+        let after = &text[cite.key_range.end..cite.range.end];
+        let after = after.strip_prefix('}').unwrap_or(after);
+        groups.entry(group.into()).or_default().push(Cite {
+            prefix: before.trim_end_matches('-').trim().into(),
+            key: cite.key,
+            year_only: before.ends_with('-'),
+            place: after.trim_start_matches([',', ' ']).trim_end().into(),
+        });
+    }
+    groups
 }
 
 /// A cell of a table before it is in its place.
@@ -300,9 +443,25 @@ struct Doc<'a> {
     footnotes: HashMap<String, Node<'a>>,
     /// The number of each footnote that has a place.
     placed: std::cell::RefCell<HashMap<String, usize>>,
+    cites: HashMap<String, Vec<Cite>>,
 }
 
 impl Doc<'_> {
+    /// The first citation group of `words`, with the text before and after it.
+    fn next_group<'w>(&self, words: &'w str) -> Option<(&'w str, &[Cite], &'w str)> {
+        if self.cites.is_empty() {
+            return None;
+        }
+        words.match_indices('[').find_map(|(open, _)| {
+            // A key in braces can have a bracket.
+            let ends = words[open..].match_indices(']').take(4);
+            ends.map(|(i, _)| open + i + 1).find_map(|end| {
+                let cites = self.cites.get(&words[open..end])?;
+                Some((&words[..open], cites.as_slice(), &words[end..]))
+            })
+        })
+    }
+
     fn line(&self, node: Node) -> usize {
         let line = node.data().sourcepos.start.line;
         self.line.unwrap_or(line.saturating_sub(1))
@@ -409,10 +568,13 @@ impl Writer<'_> {
             headings: Vec::new(),
             footnotes: HashMap::new(),
             placed: Default::default(),
+            cites: cite_groups(text),
         };
+        let mut levels = Vec::new();
         for node in root.descendants() {
             match &node.data().value {
-                NodeValue::Heading(_) => {
+                NodeValue::Heading(head) => {
+                    levels.push(head.level);
                     let name = fold(plain(node).trim()).into_owned();
                     doc.headings.push((name, node.data().sourcepos.start.line));
                 }
@@ -430,9 +592,14 @@ impl Writer<'_> {
         };
         let mut blocks = root.children().filter(|n| !is_hidden(n)).peekable();
         if let Some(title) = title {
+            let last = doc.headings.last();
+            self.cites.has_heading = last.is_some_and(|h| LIST_HEADINGS.contains(&h.0.as_str()));
             let is_title =
                 |n: &Node| matches!(&n.data().value, NodeValue::Heading(h) if h.level == 1);
-            if let Some(first) = blocks.next_if(is_title) {
+            let first = blocks.next_if(is_title);
+            let own = levels.iter().skip(usize::from(first.is_some())).min();
+            self.cites.level = own.copied().unwrap_or(2);
+            if let Some(first) = first {
                 let line = doc.line(first);
                 self.item(line, None, &doc.source(first), |w| {
                     w.out.push_str("#title[");
@@ -456,7 +623,7 @@ impl Writer<'_> {
     fn item(
         &mut self,
         line: usize,
-        file: Option<usize>,
+        file: Option<File>,
         source: &str,
         write: impl FnOnce(&mut Self),
     ) {
@@ -498,6 +665,187 @@ impl Writer<'_> {
         if !text.is_empty() {
             let _ = write!(self.out, "#{};", quoted(text));
         }
+    }
+
+    /// Text with its citations.
+    fn words(&mut self, doc: &Doc, line: usize, words: &str) {
+        let mut rest = words;
+        while let Some((before, cites, after)) = doc.next_group(rest) {
+            let is_listed = |cite: &Cite| {
+                let paper = self.paper(&cite.key, line);
+                cite.prefix.is_empty() && matches!(paper, CitedAs::Listed { .. })
+            };
+            let is_listed = cites.first().is_some_and(is_listed);
+            let is_raised = self.cites.style.as_ref().is_some_and(|s| s.is_raised);
+            let is_tight = is_listed && is_raised;
+            self.text(if is_tight { before.trim_end() } else { before });
+            self.cite(cites, line);
+            rest = after;
+        }
+        self.text(rest);
+    }
+
+    fn cite(&mut self, cites: &[Cite], line: usize) {
+        // Typst joins citations with nothing between them.
+        let mut was_cite = true;
+        for (i, cite) in cites.iter().enumerate() {
+            let paper = self.paper(&cite.key, line);
+            let style = self.cites.style.as_ref();
+            let (by_author, has_bare_pages) =
+                style.map_or((false, false), |s| (s.by_author, s.has_bare_pages));
+            let is_year = cite.year_only && by_author;
+            let is_cite = matches!(paper, CitedAs::Listed { .. }) && !is_year;
+            if !cite.prefix.is_empty() {
+                let gap = if i > 0 { "; " } else { "" };
+                self.text(&format!("{gap}{} ", cite.prefix));
+            } else if i > 0 && !(is_cite && was_cite) {
+                self.text(" ");
+            }
+            was_cite = is_cite;
+            let (key, item) = match paper {
+                CitedAs::Listed { key, item } => (key, item),
+                CitedAs::Loading => {
+                    self.text(&format!("[@{}]", cite.key));
+                    continue;
+                }
+                CitedAs::Unknown => {
+                    let _ = write!(self.out, "#lost({});", quoted(&cite.key));
+                    continue;
+                }
+            };
+            let label = format!("label({})", quoted(&key));
+            let mut place = cite.place.as_str();
+            if has_bare_pages {
+                let page = place.strip_prefix("pp.").or(place.strip_prefix("p."));
+                place = page.map_or(place, str::trim_start);
+            }
+            let _ = write!(
+                self.out,
+                "#if {item} in bad {{ lost({}) }} else ",
+                quoted(&cite.key)
+            );
+            let _ = if is_year {
+                let gap = if place.is_empty() { "" } else { ", " };
+                write!(
+                    self.out,
+                    "{{ \"(\"; cite({label}, form: \"year\"); {} }};",
+                    quoted(&format!("{gap}{place})"))
+                )
+            } else if place.is_empty() {
+                write!(self.out, "{{ cite({label}) }};")
+            } else {
+                write!(
+                    self.out,
+                    "{{ cite({label}, supplement: {}) }};",
+                    quoted(place)
+                )
+            };
+        }
+    }
+
+    /// Finds the paper of `key` and puts it in the list.
+    fn paper(&mut self, key: &str, line: usize) -> CitedAs {
+        if let Some(paper) = self.cites.papers.get(key) {
+            return paper.clone();
+        }
+        let paper = match self.parts.paper(key) {
+            Cited::Loading => CitedAs::Loading,
+            Cited::Missing => {
+                self.cites.unknown.push(line);
+                CitedAs::Unknown
+            }
+            Cited::Found { key, entry } => {
+                self.read_style();
+                let listed = self.cites.listed.get(&key).copied();
+                let listed = listed.unwrap_or_else(|| {
+                    let file = self.file(entry.as_bytes().to_vec());
+                    let listed = Listed {
+                        item: self.items.len(),
+                        file,
+                    };
+                    self.items.push(Item {
+                        range: 0..0,
+                        line,
+                        file: Some(File::Paper(file)),
+                    });
+                    self.cites.listed.insert(key.clone(), listed);
+                    self.cites.list.push(listed);
+                    listed
+                });
+                CitedAs::Listed {
+                    key,
+                    item: listed.item,
+                }
+            }
+        };
+        self.cites.papers.insert(key.into(), paper.clone());
+        paper
+    }
+
+    fn read_style(&mut self) {
+        if self.cites.style.is_some() {
+            return;
+        }
+        let citations = &self.setup.citations;
+        let mut style = Style {
+            source: quoted(citations.name()),
+            by_author: matches!(citations, Citations::Apa | Citations::Chicago),
+            has_bare_pages: matches!(citations, Citations::Acm | Citations::Chicago),
+            is_raised: *citations == Citations::Nature,
+        };
+        if let Citations::File(path) = citations {
+            let bytes = self.parts.style(path);
+            // A file with no `<citation>` only names another style.
+            let has_cite = |bytes: &Vec<u8>| bytes.windows(9).any(|w| w == b"<citation");
+            match bytes.filter(has_cite) {
+                Some(bytes) => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    style.by_author = text.contains("citation-format=\"author-date\"");
+                    let cite = text.split("<citation").nth(1);
+                    let cite = cite.and_then(|rest| rest.split("</citation>").next());
+                    style.is_raised = cite.is_some_and(|c| c.contains("vertical-align=\"sup\""));
+                    let mut labels = text.split("<label").skip(1);
+                    let is_locator = |label: &str| {
+                        let tag = label.split('>').next().unwrap_or_default();
+                        tag.contains("\"locator\"")
+                    };
+                    style.has_bare_pages = !labels.any(is_locator);
+                    let (item, file) = (self.items.len(), self.file(bytes));
+                    self.items.push(Item {
+                        range: 0..0,
+                        line: 0,
+                        file: Some(File::Style(file)),
+                    });
+                    style.source = format!(
+                        "if {item} in bad {{ {} }} else {{ read(\"/{file}\", encoding: none) }}",
+                        style.source
+                    );
+                }
+                None => self.cites.no_style = true,
+            }
+        }
+        self.cites.style = Some(style);
+    }
+
+    /// The list of the cited papers.
+    fn references(&mut self) {
+        let Some(style) = &self.cites.style else {
+            return;
+        };
+        self.out.push_str("#references((");
+        for paper in &self.cites.list {
+            let _ = write!(self.out, "({}, {}), ", paper.item, paper.file);
+        }
+        self.out.push_str("), ");
+        let _ = match self.cites.has_heading {
+            true => write!(self.out, "none"),
+            false => write!(
+                self.out,
+                "heading(level: {}, \"References\")",
+                self.cites.level
+            ),
+        };
+        let _ = writeln!(self.out, ", {});", style.source);
     }
 
     fn source(&mut self, text: &str) {
@@ -684,6 +1032,10 @@ impl Writer<'_> {
         self.out.push('[');
         let to = self.out.len();
         for item in &mut self.items[cell.items.clone()] {
+            if item.range.is_empty() {
+                // A paper is in the list, not here.
+                continue;
+            }
             let place = |at: usize| at - cell.at + to;
             item.range = place(item.range.start)..place(item.range.end);
         }
@@ -846,7 +1198,7 @@ impl Writer<'_> {
         // Typst counts 96 pixels in an inch of an SVG and 72 in one of other pictures.
         let is_svg = self.files[file].trim_ascii_start().starts_with(b"<");
         let dot = if is_svg { 1.0 } else { 0.75 };
-        self.item(line, Some(file), source, |w| {
+        self.item(line, Some(File::Picture(file)), source, |w| {
             let name = if inline { "inline-picture" } else { "picture" };
             let width = width.map_or("none".into(), |w| w.to_string());
             let _ = write!(
@@ -970,16 +1322,25 @@ impl Writer<'_> {
 
     fn run<'a>(&mut self, doc: &Doc<'a>, nodes: &[Node<'a>]) {
         let mut words = String::new();
+        let mut line = 0;
         let mut at = 0;
         let ends = tag_ends(nodes);
         while let Some(&node) = nodes.get(at) {
             at += 1;
             let value = &node.data().value;
             match value {
-                NodeValue::Text(text) => words.push_str(text),
-                NodeValue::SoftBreak => words.push(' '),
+                NodeValue::Text(text) => {
+                    line = doc.line(node);
+                    words.push_str(text);
+                }
+                NodeValue::SoftBreak => {
+                    if !doc.cites.is_empty() {
+                        self.words(doc, line, &std::mem::take(&mut words));
+                    }
+                    words.push(' ');
+                }
                 _ => {
-                    self.text(&std::mem::take(&mut words));
+                    self.words(doc, line, &std::mem::take(&mut words));
                     let NodeValue::HtmlInline(html) = value else {
                         self.inline(doc, node);
                         continue;
@@ -1000,7 +1361,7 @@ impl Writer<'_> {
                 }
             }
         }
-        self.text(&words);
+        self.words(doc, line, &words);
     }
 
     /// Writes `#call[...]`, or only the words when too many styles are around them.

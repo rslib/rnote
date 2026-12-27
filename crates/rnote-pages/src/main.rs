@@ -1,11 +1,12 @@
 //! Lays out the pages of a note. It reads jobs from the socket on stdin until the app closes
 //! it, and opens no file but the fonts of the computer.
 
+use std::collections::HashMap;
 use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 
-use rnote_pages::{Job, Mark, Page, Pages, read_job, write_pages};
+use rnote_pages::{File, Job, Mark, Page, Pages, read_job, write_pages};
 use typst::diag::{FileError, FileResult, SourceDiagnostic};
 use typst::foundations::{Array, Bytes, Datetime, Duration, IntoValue, Label, Selector, Value};
 use typst::introspection::{Introspector, MetadataElem};
@@ -103,8 +104,13 @@ fn lay_out(job: Job, fonts: &FontStore) -> Pages {
         ..
     } = job;
     let files: Vec<Bytes> = files.into_iter().map(Bytes::new).collect();
-    let is_broken = |file: usize| {
-        let world = Note::new(format!("#image(\"/{file}\")"), &[], fonts, &files);
+    let is_broken = |file: File| {
+        let source = match file {
+            File::Picture(n) => format!("#image(\"/{n}\")"),
+            File::Paper(n) => format!("#bibliography(read(\"/{n}\", encoding: none), full: true)"),
+            File::Style(n) => format!("#set bibliography(style: read(\"/{n}\", encoding: none))"),
+        };
+        let world = Note::new(source, &[], fonts, &files);
         typst::compile::<PagedDocument>(&world).output.is_err()
     };
     let mut bad: Vec<usize> = Vec::new();
@@ -120,9 +126,9 @@ fn lay_out(job: Job, fonts: &FontStore) -> Pages {
         };
         let known = bad.len();
         if round == 0 {
-            let broken: Vec<bool> = (0..files.len()).map(is_broken).collect();
-            let is_bad = |file: usize| broken.get(file).copied().unwrap_or(true);
-            bad.extend((0..items.len()).filter(|&i| items[i].file.is_some_and(is_bad)));
+            let mut broken = HashMap::new();
+            let mut is_bad = |file| *broken.entry(file).or_insert_with(|| is_broken(file));
+            bad.extend((0..items.len()).filter(|&i| items[i].file.is_some_and(&mut is_bad)));
         }
         if round == MAX_ROUNDS / 2 {
             let is_code = |i: &usize| {

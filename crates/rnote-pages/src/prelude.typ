@@ -42,6 +42,8 @@
 #set super(typographic: false, size: 0.65em, baseline: -0.42em)
 #set sub(typographic: false, size: 0.65em, baseline: 0.18em)
 #set enum(indent: 0.2em, body-indent: 0.6em)
+#show bibliography: set text(size: 0.9em)
+#show bibliography: set par(leading: 0.55em, justify: false)
 #set footnote.entry(separator: line(length: 25%, stroke: 0.5pt + rule))
 
 #let mark(line) = [#metadata(line)<rnote-line>]
@@ -56,6 +58,15 @@
     place(top + center, scope: "parent", float: true, clearance: 7mm, align(center, par(justify: false, it)))
   } else {
     block(below: 1.6em, it)
+  }
+}
+#let lost(key) = text(fill: rgb("#a8502a"), "[" + key + "?]")
+// Each paper has the number of its part and the number of its file.
+#let references(papers, head, style) = {
+  let papers = papers.filter(it => it.first() not in bad)
+  if papers.len() > 0 {
+    head
+    bibliography(papers.map(it => read("/" + str(it.last()), encoding: none)), title: none, style: style)
   }
 }
 #let quiet(body) = block(text(fill: muted, style: "italic", body))

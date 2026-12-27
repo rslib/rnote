@@ -1,14 +1,15 @@
 //! The papers of the vault's `.bib` files and their notes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::{Context, Task};
-use rnote_client::proto::{BibProblem, Op, PaperPdfReply, PaperRow, PapersReply};
+use rnote_client::proto::{BibProblem, Op, PaperEntry, PaperPdfReply, PaperRow, PapersReply};
 use rnote_core::{
     Paper, PropNode, PropScalar, PropStep, is_bib_path, paper_file_stem, paper_note,
     refresh_paper_note, set_prop_at,
 };
+use rnote_pages::Cited;
 
 use super::{Read, Refresh, Save, Vault};
 use crate::engine::EngineError;
@@ -24,6 +25,20 @@ pub(super) struct Papers {
     refresh: Refresh,
     /// The notes on the way, by key, so a second click makes no second one.
     making: HashMap<String, String>,
+    /// The engine gave the papers once.
+    is_read: bool,
+    entries: Entries,
+}
+
+/// The whole entries of the papers that pages cite, by key.
+#[derive(Default)]
+struct Entries {
+    /// `None` for a paper that has no entry now.
+    known: HashMap<String, Option<Arc<str>>>,
+    wanted: HashSet<String>,
+    reading: bool,
+    /// Counts the changes of the `.bib` files.
+    rev: u64,
 }
 
 /// What a refresh did to one paper note.
@@ -148,6 +163,7 @@ impl Vault {
     }
 
     pub(crate) fn set_papers(&mut self, reply: PapersReply, cx: &mut Context<Self>) {
+        self.papers.is_read = true;
         if *self.papers.reply == reply {
             return;
         }
@@ -156,6 +172,87 @@ impl Vault {
         }
         self.papers.reply = Arc::new(reply);
         cx.notify();
+    }
+
+    /// The entry of the paper `key` for a list of references. It notifies when one that was
+    /// not read yet is there.
+    pub fn paper_entry(&mut self, key: &str, cx: &mut Context<Self>) -> Cited {
+        let Some(key) = self.paper(key).map(|row| row.paper.key.clone()) else {
+            let has_files = !self.fresh || bib_files(&self.files).next().is_some();
+            return if has_files && !self.papers.is_read {
+                Cited::Loading
+            } else {
+                Cited::Missing
+            };
+        };
+        match self.papers.entries.known.get(&key) {
+            Some(Some(entry)) => Cited::Found {
+                key: key.into(),
+                entry: entry.clone(),
+            },
+            Some(None) => Cited::Missing,
+            None => {
+                self.papers.entries.wanted.insert(key);
+                self.read_entries(cx);
+                Cited::Loading
+            }
+        }
+    }
+
+    pub(crate) fn forget_entries(&mut self, cx: &mut Context<Self>) {
+        let entries = &mut self.papers.entries;
+        entries.known.clear();
+        entries.wanted.clear();
+        entries.rev += 1;
+        cx.notify();
+    }
+
+    fn read_entries(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.papers.entries.reading, true) {
+            return;
+        }
+        // The task starts after all papers of a note are asked for.
+        cx.spawn(async move |this, cx| {
+            loop {
+                let next = this.update(cx, |v, _| {
+                    let wanted = std::mem::take(&mut v.papers.entries.wanted);
+                    if wanted.is_empty() {
+                        v.papers.entries.reading = false;
+                        return None;
+                    }
+                    let keys: Vec<String> = wanted.into_iter().collect();
+                    let op = Op::PaperEntries { keys: keys.clone() };
+                    let call = v.call::<Vec<PaperEntry>>(op);
+                    Some((keys, v.papers.entries.rev, call))
+                });
+                let Ok(Some((keys, rev, call))) = next else {
+                    return;
+                };
+                let reply = call.await;
+                let done = this.update(cx, |v, cx| {
+                    let entries = &mut v.papers.entries;
+                    match reply {
+                        Ok(found) if entries.rev == rev => {
+                            v.set_entries(keys, found);
+                        }
+                        Ok(_) => {}
+                        // The next frame asks again.
+                        Err(_) => return entries.reading = false,
+                    }
+                    cx.notify();
+                });
+                if done.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_entries(&mut self, keys: Vec<String>, found: Vec<PaperEntry>) {
+        let known = &mut self.papers.entries.known;
+        known.extend(keys.into_iter().map(|key| (key, None)));
+        known.extend(found.into_iter().map(|e| (e.key, Some(e.text.into()))));
     }
 
     /// `papers/name` as the vault spells the folder and an existing file of that name.
