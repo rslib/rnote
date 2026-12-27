@@ -48,6 +48,27 @@ enum Watched {
     Detached,
 }
 
+/// A file that is there while a vault starts, so it stays when the start ends the engine.
+struct StartMark(PathBuf);
+
+impl StartMark {
+    fn path(data: &Path, vault_id: &str) -> PathBuf {
+        data.join(vault_id).join("starting")
+    }
+
+    fn new(data: &Path, vault_id: &str) -> io::Result<Self> {
+        let path = Self::path(data, vault_id);
+        fs::write(&path, "")?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for StartMark {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 struct Slot {
     vault: Arc<Vault>,
     /// Requests wait while this is `Starting`, which ends with the quick pass.
@@ -195,7 +216,8 @@ impl Engine {
         }))
     }
 
-    /// Opens every vault in `vaults.json`. Each one runs its start in the background.
+    /// Opens every vault in `vaults.json`. Each one runs its start in the background. One that
+    /// ended the engine the last time starts with its first request, so the others stay usable.
     pub async fn open_registered(self: &Arc<Self>) {
         let entries: Vec<(String, Entry)> = {
             let r = self.registry.lock().unwrap();
@@ -203,6 +225,10 @@ impl Engine {
         };
         let _one = self.starting.lock().await;
         for (name, entry) in entries {
+            if StartMark::path(&self.data, &entry.id).exists() {
+                eprintln!("rnote-engine: vault {name}: the last start did not end, so it waits");
+                continue;
+            }
             if entry.path.is_dir()
                 && let Err(e) = self.start_locked(name.clone(), entry).await
             {
@@ -356,6 +382,7 @@ impl Engine {
     ) -> Result<()> {
         let v = s.vault.clone();
         let guard = s.enter(&self.stopping).await?;
+        let mark = StartMark::new(&self.data, &s.vault_id)?;
         blocking(move || {
             let _guard = guard;
             v.recover()?;
@@ -372,6 +399,7 @@ impl Engine {
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             let r = v.pass_hash(&pool, &stop);
+            drop(mark);
             let _ = done_tx.send(r);
         });
         let mut hashing = true;
@@ -435,15 +463,35 @@ impl Engine {
         Ok(())
     }
 
-    async fn slot(&self, name: Option<&str>) -> Result<Arc<Slot>> {
+    fn started(&self, name: &str) -> Option<Arc<Slot>> {
+        self.vaults.lock().unwrap().get(name).cloned()
+    }
+
+    /// Starts a vault that [`Engine::open_registered`] left out.
+    async fn start_waiting(self: &Arc<Self>, name: &str) -> Result<Arc<Slot>> {
+        let _one = self.starting.lock().await;
+        if let Some(s) = self.started(name) {
+            return Ok(s);
+        }
+        let entry = {
+            let r = self.registry.lock().unwrap();
+            let found = r.vaults().find(|(n, _)| *n == name);
+            found.map(|(_, e)| e.clone())
+        };
+        match entry.filter(|e| StartMark::path(&self.data, &e.id).exists() && e.path.is_dir()) {
+            Some(entry) if !self.stopping.load(Ordering::Acquire) => {
+                self.start_locked(name.into(), entry).await
+            }
+            _ => Err(Error::NotFound(format!("vault {name}"))),
+        }
+    }
+
+    async fn slot(self: &Arc<Self>, name: Option<&str>) -> Result<Arc<Slot>> {
         let name = name.ok_or_else(|| Error::Bad("the request names no vault".into()))?;
-        let s = self
-            .vaults
-            .lock()
-            .unwrap()
-            .get(name)
-            .cloned()
-            .ok_or_else(|| Error::NotFound(format!("vault {name}")))?;
+        let s = match self.started(name) {
+            Some(s) => s,
+            None => self.start_waiting(name).await?,
+        };
         let mut rx = s.state.subscribe();
         let state = rx
             .wait_for(|st| *st != State::Starting)
@@ -1009,7 +1057,7 @@ const KEEP_BUF: usize = 1 << 20;
 
 /// Drops the agent of a connection from `agents` when the connection ends.
 struct ConnAgent<'a> {
-    engine: &'a Engine,
+    engine: &'a Arc<Engine>,
     conn: u64,
 }
 
@@ -1571,6 +1619,43 @@ mod tests {
         drop(input);
         task.await.unwrap();
         s.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_vault_whose_last_start_did_not_end_waits_for_a_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let mut names = Vec::new();
+        {
+            let e = Engine::new(data.clone()).unwrap();
+            for name in ["good", "bad"] {
+                let root = dir.path().join(name);
+                fs::create_dir(&root).unwrap();
+                fs::write(root.join("a.md"), name).unwrap();
+                let (name, entry) = e.registry.lock().unwrap().open(&root).unwrap();
+                fs::create_dir_all(data.join(&entry.id)).unwrap();
+                names.push((name, StartMark::path(&data, &entry.id)));
+            }
+        }
+        let [(good, _), (bad, mark)] = &names[..] else {
+            panic!()
+        };
+        fs::write(mark, "").unwrap();
+        let e = Engine::new(data).unwrap();
+        e.open_registered().await;
+        assert!(e.started(good).is_some() && e.started(bad).is_none());
+        let s = e.slot(Some(bad)).await.unwrap();
+        assert!(s.vault.index.file("a.md").unwrap().is_some());
+        while !s.hashed.load(Ordering::Acquire) {
+            e.worked.notified().await;
+        }
+        assert!(!mark.exists());
+        assert!(matches!(
+            e.slot(Some("none")).await,
+            Err(Error::NotFound(_))
+        ));
+        s.close().await;
+        e.started(good).unwrap().close().await;
     }
 
     async fn start_resume(
