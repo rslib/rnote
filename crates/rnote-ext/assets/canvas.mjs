@@ -196,6 +196,20 @@ function encode({ kind, rows, options }) {
   return out;
 }
 
+/** The rows of a flamegraph as columns. */
+function encodeFlame({ rows, options }) {
+  const { path, value, fill, tips } = options;
+  const valueOf = marks.read(value);
+  return {
+    rows: rows.length,
+    unit: typeof value === "string" ? value : "value",
+    path: column(rows, "path", marks.read(path)),
+    value: column(rows, "value", (row, i) => Number(valueOf(row, i))),
+    fill: fill === undefined ? undefined : column(rows, "fill", fill),
+    tips: tips.map((name) => ({ name, values: column(rows, "tip", name) })),
+  };
+}
+
 function show(block, drawn, settings) {
   let own = {};
   let list = drawn;
@@ -206,20 +220,25 @@ function show(block, drawn, settings) {
     throw new TypeError("draw must give marks at once, so use yield* before canvas.plot");
   }
   const flat = flatten(list, []);
+  const flame = flat.find((m) => m.kind === "flame");
+  if (flame && flat.length > 1) {
+    throw new TypeError("a flamegraph fills its plot, so it can not be there with other marks");
+  }
   const rows = flat.reduce((sum, m) => sum + m.rows.length, 0);
-  if (rows > native.maxMarks) {
-    throw new RangeError(
-      `this plot has ${rows} marks and the most is ${native.maxMarks}. Group or filter the rows`,
-    );
+  const most = flame ? native.maxFlameRows : native.maxMarks;
+  if (rows > most) {
+    const what = flame ? "stacks" : "marks";
+    throw new RangeError(`this plot has ${rows} ${what} and the most is ${most}. Group or filter the rows`);
   }
   const time = (v) => (v instanceof Date ? v.getTime() : v);
   const plain = (axis) => (axis.domain ? { ...axis, domain: axis.domain.map(time) } : axis);
-  const all = { ...settings, ...own };
+  const all = { ...flame?.settings, ...settings, ...own };
   for (const name of ["x", "y", "color"]) if (all[name]) all[name] = plain(all[name]);
   const seq = native.nextDraw();
   block.drawn.set(seq, flat);
   if (block.drawn.size > 3) block.drawn.delete(block.drawn.keys().next().value);
-  native.plot(block.id, seq, flat.map(encode), JSON.stringify(all));
+  const columns = flame ? [] : flat.map(encode);
+  native.plot(block.id, seq, columns, JSON.stringify(all), flame ? encodeFlame(flame) : null);
 }
 
 const hex = (rgb) => `#${rgb.toString(16).padStart(6, "0")}`;
@@ -335,7 +354,7 @@ function canvasOf(block) {
     // The clean-up of a stopped block still runs, but its place belongs to the next one.
     if (block.dead) return;
     if (block.drawing) throw new Error("a draw generator can not call canvas.plot");
-    // A plot from a function can bring its own state, as `flamegraph` does.
+    // A plot from a function can bring its own state, as `sunburst` does.
     if (typeof source?.draw === "function" && !refOf(source)) {
       const { state: own, draw: fn, ...settings } = source;
       return plot(own, fn, { ...settings, ...rest[0] });

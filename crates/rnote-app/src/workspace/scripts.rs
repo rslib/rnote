@@ -156,7 +156,7 @@ impl Workspace {
                     if run == self.ext.canvas_stops
                         && let Some(all) = &self.ext.blocks.canvases
                     {
-                        all.on_event(event);
+                        all.on_event(event, cx);
                         self.redraw_blocks(cx);
                     }
                 }
@@ -518,6 +518,12 @@ impl Workspace {
     }
 
     pub(super) fn on_canvas_ask(&mut self, ask: CanvasAsk, cx: &mut Context<Self>) {
+        if let CanvasAsk::Full(flame) = ask {
+            if let Some(flame) = flame.upgrade() {
+                cx.emit(WorkspaceEvent::FullFlame(Some(flame)));
+            }
+            return;
+        }
         // The first read of the scripts asks for each block again, but not for its layout.
         let is_layout = matches!(ask, CanvasAsk::Layout(_));
         if self.ext.left || (!self.ext.code_read && !is_layout) {
@@ -529,6 +535,7 @@ impl Workspace {
         let (id, shown) = match ask {
             CanvasAsk::Open(id) => (id, None),
             CanvasAsk::Allow(id, hash) => (id, Some(hash)),
+            CanvasAsk::Full(_) => return,
             CanvasAsk::Layout(job) => {
                 let work = cx.background_executor().clone();
                 cx.spawn(async move |this, cx| {

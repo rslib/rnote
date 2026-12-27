@@ -1,13 +1,16 @@
 //! Plots: marks over columns of data, laid out into flat shapes for one width.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::f64::consts::TAU;
+use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
 pub use self::own::{Drawing, OwnShape, Region, Slot};
 use crate::task::{from_days, to_days};
 
+pub mod flame;
 mod own;
 
 /// The most rows that the marks of one plot have together.
@@ -95,9 +98,21 @@ impl Column {
 
     /// The value as text, also for a number.
     fn text(&self, row: usize) -> Option<String> {
+        self.words(row).map(Cow::into_owned)
+    }
+
+    fn words(&self, row: usize) -> Option<Cow<'_, str>> {
         match self {
-            Column::Text { .. } => self.name(row).map(String::from),
-            Column::Num { time, .. } => self.num(row).map(|v| label(v, *time)),
+            Column::Text { .. } => self.name(row).map(Cow::Borrowed),
+            Column::Num { time, .. } => self.num(row).map(|v| label(v, *time).into()),
+        }
+    }
+
+    /// The place of the text of `row` in the names.
+    fn name_at(&self, row: usize) -> Option<usize> {
+        match self {
+            Column::Text { index, .. } => index.get(row).map(|i| *i as usize),
+            Column::Num { .. } => None,
         }
     }
 }
@@ -229,13 +244,21 @@ pub struct PlotSettings {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Plot {
     pub marks: Vec<Mark>,
+    /// Shows in place of the marks.
+    pub flame: Option<Arc<flame::Flame>>,
     pub settings: PlotSettings,
 }
 
 impl Plot {
     pub fn height(&self) -> f32 {
-        let height = self.settings.height.unwrap_or(DEFAULT_HEIGHT);
+        let own = || self.flame.as_ref().map_or(DEFAULT_HEIGHT, |f| f.height());
+        let height = self.settings.height.unwrap_or_else(own);
         height.clamp(MIN_SIZE, MAX_SIZE)
+    }
+
+    /// The px that it takes of `room`.
+    pub fn width(&self, room: f32) -> f32 {
+        self.settings.width.unwrap_or(room).min(room).max(MIN_SIZE)
     }
 }
 
@@ -337,6 +360,8 @@ pub struct Shape {
     pub width: f32,
     /// The radius of the corners of a box.
     pub round: f32,
+    /// The color of thin lines over a box. Paper leaves them out.
+    pub hatch: Option<u32>,
 }
 
 /// The end of a gradient. An angle of 0 goes up and one of 90 goes right.
@@ -355,6 +380,7 @@ impl Shape {
             stroke,
             width: 1.0,
             round: 0.0,
+            hatch: None,
         }
     }
 }
@@ -1098,9 +1124,14 @@ impl ColorScale {
         if name.starts_with('#') {
             return named(&self.theme, name);
         }
+        Ok(self.of_name(name))
+    }
+
+    /// The color of a name that is no color.
+    fn of_name(&self, name: &str) -> u32 {
         let at = self.names.at.get(name).copied().unwrap_or(NONE);
         // A color never stands for two names, so the names past the list share one gray.
-        Ok(*self.series.get(at as usize).unwrap_or(&self.other))
+        *self.series.get(at as usize).unwrap_or(&self.other)
     }
 
     fn of(&self, v: f64) -> Option<u32> {
@@ -1259,11 +1290,14 @@ pub fn layout_plot(
     look: &PlotLook,
 ) -> Result<Scene, String> {
     let set = &plot.settings;
-    let width = set.width.unwrap_or(width).min(width).max(MIN_SIZE);
+    let width = plot.width(width);
     let height = match (set.height, height) {
         (None, Some(height)) => height.clamp(MIN_SIZE, MAX_SIZE),
         _ => plot.height(),
     };
+    if let Some(flame) = &plot.flame {
+        return flame::paper(flame, set, [width, height], look);
+    }
     let colors = ColorScale::new(plot, look)?;
 
     let mut axes = Vec::with_capacity(2);
@@ -1994,6 +2028,7 @@ mod tests {
 
     fn scene(mark: Mark, set: &str) -> Scene {
         let plot = Plot {
+            flame: None,
             marks: vec![mark],
             settings: serde_json::from_str(set).unwrap(),
         };
@@ -2033,6 +2068,7 @@ mod tests {
     fn a_named_domain_reserves_each_slot_for_one_typed_value() {
         let positions = |domain: &[&str], columns: Vec<Column>| {
             let mut plot = Plot {
+                flame: None,
                 settings: PlotSettings::default(),
                 marks: vec![],
             };
@@ -2100,6 +2136,7 @@ mod tests {
             assert_eq!(bars[1][1], bars[2][1]);
         }
         let mut plot = Plot {
+            flame: None,
             marks: vec![],
             settings: serde_json::from_str(BARE).unwrap(),
         };
@@ -2288,6 +2325,7 @@ mod tests {
         assert_eq!(fills, [l.text, l.muted, l.line, l.page]);
         mark.fill = text(&["#nope", "#abc", "#abc", "#abc"]);
         let plot = Plot {
+            flame: None,
             marks: vec![mark],
             settings: PlotSettings::default(),
         };
@@ -2429,6 +2467,7 @@ mod tests {
     #[test]
     fn wrong_settings_give_a_plain_error() {
         let plot = |mark, set: &str| Plot {
+            flame: None,
             marks: vec![mark],
             settings: serde_json::from_str(set).unwrap(),
         };

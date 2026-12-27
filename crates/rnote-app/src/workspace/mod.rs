@@ -48,6 +48,7 @@ use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
 use crate::board_view::{BoardView, DROP_STEP};
 use crate::editor::canvas::{CanvasAsk, Canvases, source_hash};
 use crate::editor::custom_blocks::{BlockConfig, ScriptRequest, Scripts};
+use crate::editor::flame::FlamePlot;
 use crate::editor::highlights::Highlights;
 use crate::editor::papers::PaperItem;
 use crate::editor::{EditorEvent, EditorStyle, EditorView, NoteChoice, PeekNote};
@@ -202,6 +203,8 @@ pub enum WorkspaceEvent {
     Theme,
     /// Show this suggested theme in the settings.
     LookAtOffer(u64),
+    /// Show this flamegraph over the whole window, or none.
+    FullFlame(Option<Entity<FlamePlot>>),
 }
 
 /// One window's panes on a vault. Each window has its own layout; the vault's main
@@ -757,6 +760,11 @@ impl Workspace {
     /// The note of the focused pane's open tab.
     pub fn current(&self) -> Option<&str> {
         self.layout.current()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn canvases(&self) -> Option<&Canvases> {
+        self.ext.blocks.canvases.as_ref()
     }
 
     /// The pane area of the last frame, for the split rule; none before the first frame.

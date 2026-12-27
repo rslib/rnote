@@ -1,6 +1,5 @@
 //! Lays out notes with the real program.
 
-use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
@@ -250,7 +249,7 @@ impl Program {
 
 impl Drop for Program {
     fn drop(&mut self) {
-        self.0.shutdown(std::net::Shutdown::Both).ok();
+        self.1.kill().ok();
         self.1.wait().ok();
     }
 }
@@ -424,8 +423,8 @@ fn a_note_in_a_note_finds_what_is_near_it() {
 fn the_program_ends_with_the_app() {
     let mut program = Program::start();
     all_drawn(&mut program, "x");
-    program.0.shutdown(std::net::Shutdown::Write).unwrap();
-    assert_eq!(program.0.read(&mut [0]).unwrap(), 0);
+    // The socket of an app that ended is closed.
+    program.0 = UnixStream::pair().unwrap().0;
     assert!(program.1.wait().unwrap().success());
 }
 

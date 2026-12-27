@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::MockHost;
+use rnote_core::plot::flame::FlameTree;
 use rnote_core::plot::{Column, Form, MarkKind, Paint, Plot, PlotLook, Scene, layout_plot};
 use rnote_ext::{
     CanvasEvent, CanvasRuntime, DrawAsk, ExtRuntime, ModuleFiles, ModuleSource, NoopHost, PlotSpot,
@@ -768,6 +769,89 @@ async fn a_block_that_draws_nothing_says_so() {
     assert_eq!(c.next().await, CanvasEvent::Quiet { block: 3 });
 }
 
+fn flame(plot: &Plot) -> FlameTree {
+    FlameTree::new(plot.flame.clone().expect("no flamegraph")).unwrap()
+}
+
+/// The stack, the value and the texts of each box.
+fn boxes(t: &FlameTree) -> Vec<String> {
+    let facts = |i| {
+        t.facts(i)
+            .into_iter()
+            .map(|(name, text)| format!("{name}={text}"))
+    };
+    let one = |i| {
+        format!(
+            "{} {}",
+            t.stack_text(i),
+            facts(i).collect::<Vec<_>>().join(", ")
+        )
+    };
+    (0..t.count() as u32).map(one).collect()
+}
+
+#[tokio::test]
+async fn a_flamegraph_sends_its_tree_once_and_is_alone_in_its_plot() {
+    let mut c = canvas(&[]);
+    c.rt.run(
+        1,
+        r#"const s = state({ least: 0 });
+        const rows = [
+          { stack: "main;read", ms: 3, kind: "io", file: "a.rs", calls: 2 },
+          { stack: "main;solve", ms: "1", kind: "cpu", file: "b.rs", calls: 5 },
+        ];
+        canvas.plot(s, (now) => flamegraph(rows.filter((r) => r.ms > now.least), {
+          path: "stack", value: "ms", fill: "kind", tip: ["file", "calls"], height: 90,
+          color: { range: ['#111111', '#222222'] },
+        }));"#
+            .into(),
+    );
+    let (_, plot) = c.plot().await;
+    assert_eq!((plot.marks.len(), plot.height()), (0, 90.0));
+    let t = flame(&plot);
+    assert_eq!(
+        boxes(&t),
+        [
+            " ms=4 \u{b7} 100.0%, own=0 \u{b7} 0%, file=a.rs \u{b7} 75.0%, calls=7",
+            "main ms=4 \u{b7} 100.0%, own=0 \u{b7} 0%, file=a.rs \u{b7} 75.0%, calls=7",
+            "main;read ms=3 \u{b7} 75.0%, own=3 \u{b7} 75.0%, file=a.rs, calls=2",
+            "main;solve ms=1 \u{b7} 25.0%, own=1 \u{b7} 25.0%, file=b.rs, calls=5",
+        ]
+    );
+    let look = PlotLook::new(true, 0, 0xffffff, 0x888888, 0x333333);
+    assert_eq!(
+        t.colors(&plot.settings, &look).unwrap().of(Some(1)),
+        0x222222
+    );
+
+    for (call, why) in [
+        (
+            "flamegraph([{ a: 1 }], { path: \"a\", value: \"b\" })",
+            "no column \"b\"",
+        ),
+        (
+            "flamegraph([{ a: 1 }], { path: \"a\", value: \"a\", tip: \"c\" })",
+            "no column \"c\"",
+        ),
+        ("flamegraph([], { path: \"a\" })", "needs path, value"),
+        (
+            "flamegraph([], { path: \"a\", value: \"b\", polar: true })",
+            "no option \"polar\"",
+        ),
+        (
+            "[flamegraph([], { path: \"a\", value: \"b\" }), dot([], { x: \"a\", y: \"b\" })]",
+            "with other marks",
+        ),
+        (
+            "flamegraph(Array.from({ length: 100001 }, (_, i) => i), { path: String, value: () => 1 })",
+            "over 100000 boxes",
+        ),
+    ] {
+        let e = c.error_of(&format!("canvas.plot({call});")).await;
+        assert!(e.contains(why), "{call}: {e}");
+    }
+}
+
 #[tokio::test]
 async fn tree_channels_get_the_row_index_for_boxes_and_colors() {
     let mut c = canvas(&[]);
@@ -776,17 +860,15 @@ async fn tree_channels_get_the_row_index_for_boxes_and_colors() {
         r#"canvas.plot(flamegraph([{}, {}], {
         path: (_, i) => ["first", "second"][i],
         value: (_, i) => i + 1,
-        fill: (_, i) => ["red", "blue"][i],
     }));"#
             .into(),
     );
-    let (_, plot) = c.plot().await;
-    let mark = &plot.marks[0];
-    assert_eq!(names(&mark.fill), ["blue", "blue", "red"]);
+    let t = flame(&c.plot().await.1);
     assert_eq!(
-        names(&mark.text),
-        ["all  100.0%", "second  66.7%", "first  33.3%"]
+        [1, 2].map(|i| (t.name(i), t.value(i))),
+        [("second", 2.0), ("first", 1.0)]
     );
+    assert_eq!(t.flame().unit, "value");
 }
 
 #[tokio::test]
@@ -851,68 +933,6 @@ fn row_of(plot: &Plot, text: &str) -> u32 {
 }
 
 #[tokio::test]
-async fn a_flamegraph_zooms_to_a_box_and_back_and_keeps_its_colors() {
-    let mut c = canvas(&[]);
-    let call = r#"flamegraph(stacks, { path: "stack", value: "n", fill: "kind" })"#;
-    c.rt.run(1, format!("{STACKS}canvas.plot({call});"));
-    let (seq, plot) = c.plot().await;
-    let fills = names(&plot.marks[0].fill);
-    let fill =
-        |plot: &Plot, text: &str| names(&plot.marks[0].fill)[row_of(plot, text) as usize].clone();
-    assert_eq!(fills.len(), 6);
-    // Of the 100 samples, 70 are `cpu`. In `read`, 30 of 40 are `io`.
-    assert_eq!(
-        ["all", "main", "read", "copy", "solve"].map(|n| fill(&plot, n)),
-        ["cpu", "cpu", "io", "io", "cpu"]
-    );
-    assert_eq!(plot.settings.height, Some(100.0));
-    let domain = |plot: &Plot| format!("{:?} {:?}", plot.settings.x.domain, plot.settings.y.domain);
-    assert_eq!(
-        domain(&plot),
-        "Some(Range([0.0, 1.0])) Some(Range([4.0, 0.0]))"
-    );
-
-    let row = row_of(&plot, "read");
-    c.rt.click(1, PlotSpot { seq, mark: 0, row });
-    let (seq, zoomed) = c.plot().await;
-    assert_eq!(
-        domain(&zoomed),
-        "Some(Range([0.6, 1.0])) Some(Range([4.0, 0.0]))"
-    );
-    assert_eq!(
-        ["all", "main", "read"].map(|n| fill(&zoomed, n)),
-        ["#line", "#line", "io"]
-    );
-    assert_eq!(zoomed.settings.color, plot.settings.color);
-    let spot = PlotSpot {
-        seq,
-        mark: 0,
-        row: row_of(&zoomed, "copy"),
-    };
-    c.rt.tip(1, spot);
-    match c.next().await {
-        CanvasEvent::Tip { text, .. } => {
-            assert_eq!(text.unwrap(), "copy\n30, 30.0% of all\n75.0% of read");
-        }
-        other => panic!("{other:?}"),
-    }
-    c.rt.click(
-        1,
-        PlotSpot {
-            seq,
-            mark: 0,
-            row: row_of(&zoomed, "all"),
-        },
-    );
-    let (seq, whole) = c.plot().await;
-    assert_eq!(domain(&whole), domain(&plot));
-    let row = row_of(&whole, "solve");
-    c.rt.click(1, PlotSpot { seq, mark: 0, row });
-    let shallow = c.plot().await.1;
-    assert_eq!(shallow.settings.height, plot.settings.height);
-}
-
-#[tokio::test]
 async fn zoom_shows_thin_rings_and_keeps_their_way_back_out() {
     let mut c = canvas(&[]);
     c.rt.run(
@@ -971,7 +991,7 @@ async fn a_sunburst_goes_in_by_a_part_and_out_by_the_middle() {
     assert_eq!(names(&out.marks[0].text).len(), 5, "main and all under it");
     let none = r#"canvas.plot(flamegraph([], { path: "stack", value: "n" }));"#;
     c.rt.run(2, none.into());
-    assert_eq!(c.plot().await.1.marks.len(), 0);
+    assert!(flame(&c.plot().await.1).is_empty());
 }
 
 #[tokio::test]
@@ -1046,17 +1066,22 @@ async fn the_examples_of_the_docs_draw() {
         .collect();
     let mut blocks = fences(guide, "canvas");
     blocks.extend(fences(reference, "canvas"));
+    blocks.extend(fences(
+        include_str!("../../../docs/flamegraph.md"),
+        "canvas",
+    ));
     let view = r#"import view from "lib/scores";
         canvas.plot(view([{ path: "a.md", title: "a", score: 2 }]));"#;
     blocks.push((String::new(), view.into()));
-    assert_eq!((lib.len(), blocks.len()), (2, 11));
+    assert_eq!((lib.len(), blocks.len()), (2, 12));
     let mut c = canvas(&lib);
     let notes = [("a.md".to_string(), "one two".to_string())];
     c.host.notes.lock().unwrap().extend(notes);
     for (i, (_, source)) in blocks.iter().enumerate() {
         c.rt.run(i as u64, source.clone());
         let (seq, plot) = c.plot().await;
-        assert!(plot.marks.iter().any(|m| m.rows > 0), "{source}");
+        let has_rows = plot.marks.iter().any(|m| m.rows > 0);
+        assert!(has_rows || plot.flame.is_some(), "{source}");
         let look = PlotLook::new(false, 0, 0, 0, 0);
         let mut scene = layout_plot(&plot, 400.0, None, &look).unwrap();
         if !scene.slots.is_empty() {
@@ -1166,6 +1191,23 @@ async fn a_huge_count_of_rows_is_an_error() {
         )
         .await;
     assert!(e.contains("20001 marks"), "{e}");
+    let e = c
+        .error_of(
+            "const rows = 200000;
+            const values = { num: new Float64Array(rows), time: false };
+            const path = { names: ['a'], index: new Uint32Array(rows) };
+            const tips = new Array(5000).fill({ name: 'a', values });
+            globalThis.__rnote_canvas.plot(1, 1, [], '{}', { rows, unit: 'n', path, value: values, tips });",
+        )
+        .await;
+    assert!(e.contains("over 64 MB"), "{e}");
+    let e = c
+        .error_of(
+            "const tip = new Array(5000).fill('x'.repeat(1e6));
+            canvas.plot(flamegraph([], { path: 'a', value: 'b', tip }));",
+        )
+        .await;
+    assert!(e.contains("over 64 MB"), "{e}");
 }
 
 impl Canvas {

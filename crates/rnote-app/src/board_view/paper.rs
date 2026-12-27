@@ -93,6 +93,7 @@ impl Sketch {
             stroke,
             width: 0.0,
             round: 0.0,
+            hatch: None,
         });
     }
 

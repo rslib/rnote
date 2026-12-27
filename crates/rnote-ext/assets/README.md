@@ -4,7 +4,7 @@
 - `rnote.mjs`: embedded SDK module exposed as `"rnote"`.
 - `marks.mjs`: the marks of a plot, such as `bar`. Both runtimes load it.
 - `state.mjs`: `state`. Both runtimes load it.
-- `views.mjs`: `flamegraph` and `sunburst`, made from `partition`, `rect` and `state`.
+- `views.mjs`: `flamegraph`, which rnote draws by itself, and `sunburst`, made from `partition`, `rect` and `state`.
 - `canvas.mjs`: the script side of canvas blocks: their fibers and `canvas.plot`.
 - `rnote.d.ts`: TypeScript declarations for `"rnote"`.
 - `effect.d.ts.zst`: TypeScript declarations for `"effect"`, only of what `effect-entry.js` exports.

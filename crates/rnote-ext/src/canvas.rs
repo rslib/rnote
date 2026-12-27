@@ -10,9 +10,11 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use rnote_client::script::{CanvasEvent, DrawAsk, ExtError, PlotSpot};
+use rnote_core::plot::flame::{Flame, FlameRows};
 use rnote_core::plot::{
     Column, Drawing, MAX_PLOT_MARKS, Mark, MarkKind, OwnShape, Plot, PlotSettings, Region, Tree,
 };
+use rquickjs::function::Opt;
 use rquickjs::runtime::RejectionTracker;
 use rquickjs::{
     Array, AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Ctx, Exception, Function,
@@ -43,6 +45,10 @@ const QUEUE_WAIT: Duration = Duration::from_secs(10);
 static RUNS: AtomicU64 = AtomicU64::new(1);
 static DRAWS: AtomicU32 = AtomicU32::new(1);
 const MAX_PLOT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FLAME_ROWS: usize = 200_000;
+const MAX_FLAME_BYTES: usize = 8 * 1024 * 1024;
+/// The most bytes that the rows of a flamegraph take before they are boxes.
+const MAX_FLAME_INPUT: usize = 64 * 1024 * 1024;
 const MAX_PLOT_NUMBERS: usize = MAX_PLOT_BYTES / 8;
 const MAX_SOURCE_BYTES: usize = 256 * 1024;
 /// How long a change of a note waits for the next one before its readers run again.
@@ -945,6 +951,7 @@ fn install_canvas<'js>(
 ) -> rquickjs::Result<()> {
     let native = Object::new(ctx.clone())?;
     native.set("maxMarks", MAX_PLOT_MARKS)?;
+    native.set("maxFlameRows", MAX_FLAME_ROWS)?;
     native.set("maxNumbers", MAX_PLOT_NUMBERS)?;
     // One count for all runtimes, so a click on an old picture never finds newer rows.
     let next = || DRAWS.fetch_add(1, Ordering::Relaxed);
@@ -970,8 +977,13 @@ fn install_canvas<'js>(
         }
     };
     native.set("error", Function::new(ctx.clone(), on_error)?)?;
-    let on_plot = move |ctx: Ctx<'js>, block: f64, seq: u32, marks: Array<'js>, set: String| {
-        let plot = read_plot(&marks, &set).map_err(|e| match e {
+    let on_plot = move |ctx: Ctx<'js>,
+                        block: f64,
+                        seq: u32,
+                        marks: Array<'js>,
+                        set: String,
+                        flame: Opt<Option<Object<'js>>>| {
+        let plot = read_plot(&marks, &set, flame.0.flatten().as_ref()).map_err(|e| match e {
             ReadError::Js(e) => e,
             ReadError::Plot(text) => Exception::throw_type(&ctx, &text),
         })?;
@@ -1036,7 +1048,54 @@ impl From<rquickjs::Error> for ReadError {
     }
 }
 
-fn read_plot(marks: &Array, settings: &str) -> Result<Plot, ReadError> {
+fn fits(bytes: usize) -> Result<(), ReadError> {
+    if bytes <= MAX_FLAME_INPUT {
+        return Ok(());
+    }
+    let mb = MAX_FLAME_INPUT / (1024 * 1024);
+    Err(ReadError::Plot(format!("the rows are over {mb} MB")))
+}
+
+fn read_flame(from: &Object) -> Result<Arc<Flame>, ReadError> {
+    let rows: usize = from.get("rows")?;
+    if rows > MAX_FLAME_ROWS {
+        return Err(ReadError::Plot(format!("the plot has {rows} stacks")));
+    }
+    let mut bytes = 0;
+    let mut read = |of: &Object, name: &str| {
+        let column = read_column(of, name, rows, &mut bytes)?;
+        fits(bytes).map(|()| column)
+    };
+    let missing = |name: &str| ReadError::Plot(format!("flamegraph has no {name}"));
+    let paths = read(from, "path")?.ok_or_else(|| missing("path"))?;
+    let values = read(from, "value")?.ok_or_else(|| missing("value"))?;
+    let kinds = read(from, "fill")?;
+    let mut tips = Vec::new();
+    for tip in from.get::<_, Array>("tips")?.iter::<Object>() {
+        let tip = tip?;
+        let name: String = tip.get("name")?;
+        bytes += name.len() + 64;
+        fits(bytes)?;
+        let values = read_column(&tip, "values", rows, &mut bytes)?;
+        fits(bytes)?;
+        tips.push((name, values.ok_or_else(|| missing("values"))?));
+    }
+    let flame = Flame::new(&FlameRows {
+        paths,
+        values,
+        kinds,
+        tips,
+        unit: from.get("unit")?,
+    })
+    .map_err(ReadError::Plot)?;
+    if flame.bytes() > MAX_FLAME_BYTES {
+        let mb = MAX_FLAME_BYTES / (1024 * 1024);
+        return Err(ReadError::Plot(format!("the flamegraph is over {mb} MB")));
+    }
+    Ok(Arc::new(flame))
+}
+
+fn read_plot(marks: &Array, settings: &str, flame: Option<&Object>) -> Result<Plot, ReadError> {
     let settings: PlotSettings = serde_json::from_str(settings).map_err(|e| {
         let text = e.to_string();
         let text = text.split(" at line ").next().unwrap_or_default();
@@ -1059,6 +1118,7 @@ fn read_plot(marks: &Array, settings: &str) -> Result<Plot, ReadError> {
     }
     Ok(Plot {
         marks: out,
+        flame: flame.map(read_flame).transpose()?,
         settings,
     })
 }

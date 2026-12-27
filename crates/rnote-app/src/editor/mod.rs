@@ -9,6 +9,7 @@ mod commands;
 mod completion;
 pub(crate) mod custom_blocks;
 mod find;
+pub(crate) mod flame;
 pub(crate) mod highlights;
 mod ime;
 mod keys;

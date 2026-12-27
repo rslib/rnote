@@ -353,6 +353,7 @@ mod tests {
             stroke,
             width: 2.0,
             round: 0.0,
+            hatch: None,
         };
         let rect = Form::Rect {
             x: 1.0,

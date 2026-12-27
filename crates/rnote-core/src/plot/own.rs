@@ -189,6 +189,7 @@ impl OwnShape {
             region => region.form()?,
         };
         Some(Shape {
+            hatch: None,
             form,
             fill,
             fade: self.fade.map(|(to, angle)| Fade {

@@ -8,10 +8,10 @@ use std::sync::Arc;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Background, BorderStyle, Bounds, CursorStyle, Hitbox, HitboxBehavior, Hsla,
-    MouseButton, MouseMoveEvent, PathBuilder, Pixels, Point, ShapedLine, SharedString, TextAlign,
-    TextRun, Window, canvas, div, font, linear_color_stop, linear_gradient, point, px, quad, rgb,
-    size, transparent_black,
+    AnyElement, App, Background, BorderStyle, Bounds, CursorStyle, Entity, Hitbox, HitboxBehavior,
+    Hsla, MouseButton, MouseMoveEvent, PathBuilder, Pixels, Point, ShapedLine, SharedString,
+    TextAlign, TextRun, WeakEntity, Window, canvas, div, font, linear_color_stop, linear_gradient,
+    pattern_slash, point, px, quad, rgb, size, transparent_black,
 };
 use rnote_client::script::{CanvasAct, CanvasEvent, DrawAsk, PlotSpot, Script, ToScript};
 use rnote_core::plot::{Anchor, Drawing, Form, Paint, Plot, PlotLook, Scene, Shape, layout_plot};
@@ -19,8 +19,9 @@ use rnote_core::{Hash, QueryRow};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::custom_blocks::{
-    BlockStyle, CELL_PAD, ERROR_H, EditSource, LOADING, ROW_H, empty_row, wrap,
+    BlockStyle, CELL_PAD, ERROR_H, EditSource, LOADING, Press, ROW_H, empty_row, wrap,
 };
+use super::flame::{self, FlamePlot};
 use crate::theme::{Skin, fill, tint, window_font};
 use crate::workspace::{Approval, escaped};
 
@@ -36,6 +37,8 @@ const TIP_GAP: f32 = 12.0;
 const TIP_PAD: f32 = 6.0;
 const TIP_LINES: usize = 12;
 const OUTLINE: f32 = 1.5;
+const HATCH_LINE: f32 = 1.0;
+const HATCH_GAP: f32 = 5.0;
 const TEXT_LEADING: f32 = 1.3;
 /// Under this text size a plot on a board shows no text.
 const MIN_TEXT: f32 = 4.0;
@@ -67,6 +70,8 @@ pub enum CanvasAsk {
     /// The user pressed Run.
     Allow(u64, Hash),
     Layout(LayoutJob),
+    /// The user wants a flamegraph over the whole window.
+    Full(WeakEntity<FlamePlot>),
 }
 
 /// A plot to lay out off the UI thread.
@@ -168,6 +173,7 @@ struct Drawn {
     /// The number of this draw in the runtime.
     seq: u32,
     plot: Arc<Plot>,
+    height: f32,
 }
 
 /// Where the pointer is over a block.
@@ -188,6 +194,8 @@ struct Block {
     view: Option<String>,
     face: Face,
     drawn: Option<Drawn>,
+    /// Shows in place of the scenes, which are for the pages of a note.
+    flame: Option<Entity<FlamePlot>>,
     scenes: Vec<(SceneKey, Picture)>,
     /// Pictures of this draw and of those before it must not show again.
     forgot: u64,
@@ -355,6 +363,7 @@ impl Canvases {
                     view,
                     face,
                     drawn: None,
+                    flame: None,
                     scenes: Vec::new(),
                     forgot: 0,
                     rerun: 0,
@@ -516,7 +525,7 @@ impl Canvases {
     }
 
     pub fn fail(&self, id: u64, message: String) {
-        self.with(id, |b| b.face = Face::Error(message));
+        self.with(id, |b| b.show(Face::Error(message)));
     }
 
     /// The notes `paths` changed.
@@ -524,7 +533,7 @@ impl Canvases {
         self.act(CanvasAct::Changed(paths));
     }
 
-    pub fn on_event(&self, event: CanvasEvent) {
+    pub fn on_event(&self, event: CanvasEvent, cx: &mut App) {
         match event {
             CanvasEvent::Plot { block, seq, plot } => {
                 let draw = {
@@ -534,8 +543,17 @@ impl Canvases {
                 };
                 let plot = Arc::new(plot);
                 self.with(block, |b| {
-                    b.drawn = Some(Drawn { draw, seq, plot });
-                    b.face = Face::Plot;
+                    b.face = match b.take_flame(&plot, &self.send, cx) {
+                        Ok(()) => Face::Plot,
+                        Err(e) => Face::Error(e),
+                    };
+                    let height = plot.height();
+                    b.drawn = Some(Drawn {
+                        draw,
+                        seq,
+                        plot,
+                        height,
+                    });
                 });
             }
             CanvasEvent::Again { block, starts } => {
@@ -543,14 +561,14 @@ impl Canvases {
                 self.with(block, |b| b.rerun = if starts { draws } else { u64::MAX });
             }
             CanvasEvent::Quiet { block } => {
-                self.with(block, |b| b.face = Face::Quiet);
+                self.with(block, |b| b.show(Face::Quiet));
             }
             CanvasEvent::Error { block, message } => {
                 self.with(block, |b| {
                     // The lines of a view's script are not in the note.
                     let own = b.view.as_ref().and_then(|_| message.strip_prefix("line "));
                     let text = own.and_then(|m| m.split_once(": ")).map(|(_, m)| m.into());
-                    b.face = Face::Error(text.unwrap_or(message));
+                    b.show(Face::Error(text.unwrap_or(message)));
                 });
             }
             CanvasEvent::Tip { block, spot, text } => {
@@ -625,6 +643,28 @@ impl Canvases {
         inner.blocks.iter().filter_map(last).collect()
     }
 
+    /// The keyboard is in the search of a flamegraph.
+    pub fn types(&self, window: &Window, cx: &App) -> bool {
+        let inner = self.inner.borrow();
+        let mut flames = inner.blocks.iter().filter_map(|b| b.flame.as_ref());
+        flames.any(|f| f.read(cx).types(window, cx))
+    }
+
+    #[cfg(test)]
+    pub fn ids(&self) -> Vec<u64> {
+        self.inner.borrow().blocks.iter().map(|b| b.id).collect()
+    }
+
+    #[cfg(test)]
+    pub fn flames(&self) -> Vec<Entity<FlamePlot>> {
+        let inner = self.inner.borrow();
+        inner
+            .blocks
+            .iter()
+            .filter_map(|b| b.flame.clone())
+            .collect()
+    }
+
     #[cfg(test)]
     pub fn tips(&self) -> Vec<String> {
         let inner = self.inner.borrow();
@@ -640,7 +680,7 @@ impl Canvases {
             Face::Asks => "asks".into(),
             Face::Quiet => "quiet".into(),
             Face::Error(e) => format!("error: {e}"),
-            Face::Plot if b.scenes.is_empty() => "plot".into(),
+            Face::Plot if b.scenes.is_empty() && b.flame.is_none() => "plot".into(),
             Face::Plot => "drawn".into(),
         };
         inner.blocks.iter().map(face).collect()
@@ -659,8 +699,34 @@ impl Face {
 }
 
 impl Block {
+    /// Keeps the zoom of a flamegraph that the script draws again.
+    fn take_flame(
+        &mut self,
+        plot: &Arc<Plot>,
+        send: &UnboundedSender<CanvasAsk>,
+        cx: &mut App,
+    ) -> Result<(), String> {
+        let old = self.flame.take().filter(|_| plot.flame.is_some());
+        self.flame = match old {
+            _ if plot.flame.is_none() => None,
+            Some(old) => {
+                old.update(cx, |f, cx| f.take(plot.clone(), cx))?;
+                Some(old)
+            }
+            None => Some(FlamePlot::new(send.clone(), plot.clone(), cx)?),
+        };
+        Ok(())
+    }
+
+    /// Shows `face` in place of a plot.
+    fn show(&mut self, face: Face) {
+        self.face = face;
+        self.flame = None;
+    }
+
     fn forget(&mut self, draws: u64) {
         self.drawn = None;
+        self.flame = None;
         self.scenes.clear();
         self.hover = None;
         self.forgot = draws;
@@ -726,7 +792,7 @@ impl CanvasBlock {
     pub fn height(&self, cols: usize) -> f32 {
         let line = self.all.inner.borrow().line_height;
         let height = self.all.with(self.id, |b| match (&b.face, &b.drawn) {
-            (Face::Plot, Some(d)) => d.plot.height(),
+            (Face::Plot, Some(d)) => d.height,
             (Face::Asks, _) => Approval::text_height(line, Some(&b.source)) + ASK_SPACE,
             (Face::Quiet, _) => ROW_H,
             (Face::Error(e), _) => {
@@ -743,6 +809,8 @@ impl CanvasBlock {
         frame: gpui_kit::Stateful<gpui_kit::Div>,
         st: &BlockStyle,
         edit: EditSource,
+        window: &Window,
+        cx: &mut App,
     ) -> AnyElement {
         self.all.inner.borrow_mut().see(self.id);
         let face = self
@@ -750,7 +818,13 @@ impl CanvasBlock {
             .with(self.id, |b| (b.face.clone(), b.source.clone()));
         let (face, source) = face.unwrap_or((Face::Loading, "".into()));
         match face {
-            Face::Plot => self.plot_el(frame, st, edit),
+            Face::Plot => {
+                let Some(flame) = self.all.with(self.id, |b| b.flame.clone()).flatten() else {
+                    return self.plot_el(frame, st, edit);
+                };
+                let height = self.plot_height(st);
+                flame::element(&flame, frame, height, st, edit, window, cx)
+            }
             Face::Asks => self.ask_el(frame, &source, st),
             Face::Quiet => frame
                 .child(empty_row(st, "This canvas draws nothing"))
@@ -922,6 +996,11 @@ impl CanvasBlock {
         }
     }
 
+    fn plot_height(&self, st: &BlockStyle) -> f32 {
+        let own = || self.height(st.cols()) * st.zoom;
+        st.height.unwrap_or_else(own)
+    }
+
     fn plot_el(
         &self,
         frame: gpui_kit::Stateful<gpui_kit::Div>,
@@ -931,13 +1010,8 @@ impl CanvasBlock {
         let p = st.p;
         let zoom = st.zoom;
         let width = st.width.as_f32() / zoom;
-        let dark = {
-            let c = p.page.0;
-            (c >> 16 & 0xff) + (c >> 8 & 0xff) + (c & 0xff) < 3 * 128
-        };
-        let look = PlotLook::new(dark, p.page.0, p.text.0, p.muted.0, p.line.0);
-        let picture = self.picture(width, st.height.map(|h| h / zoom), look);
-        let height = st.height.unwrap_or_else(|| self.height(st.cols()) * zoom);
+        let picture = self.picture(width, st.height.map(|h| h / zoom), plot_look(p));
+        let height = self.plot_height(st);
 
         let seen: Rc<Cell<Bounds<Pixels>>> = Rc::default();
         let find = {
@@ -990,7 +1064,7 @@ impl CanvasBlock {
             .on_mouse_down(MouseButton::Left, move |e, window, cx| {
                 match find_down(e.position).filter(|s| clicks_down(*s)) {
                     Some(spot) => pressed.all.act(CanvasAct::Click(pressed.id, spot)),
-                    None => edit(window, cx),
+                    None => edit(Press::Source, window, cx),
                 }
                 cx.stop_propagation();
             })
@@ -1060,6 +1134,12 @@ fn boxed(
         .text_color(fill(st.p.muted))
 }
 
+pub(super) fn plot_look(p: Skin) -> PlotLook {
+    let c = p.page.0;
+    let dark = (c >> 16 & 0xff) + (c >> 8 & 0xff) + (c & 0xff) < 3 * 128;
+    PlotLook::new(dark, p.page.0, p.text.0, p.muted.0, p.line.0)
+}
+
 fn hsla(p: Paint) -> Hsla {
     let mut color: Hsla = rgb(p.rgb).into();
     color.a = p.alpha;
@@ -1084,7 +1164,13 @@ fn straight(points: &[[f32; 2]]) -> Option<([f32; 2], [f32; 2])> {
     }
 }
 
-fn paint_scene(scene: &Scene, origin: Point<Pixels>, zoom: f32, window: &mut Window, cx: &mut App) {
+pub(super) fn paint_scene(
+    scene: &Scene,
+    origin: Point<Pixels>,
+    zoom: f32,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let bounds = Bounds::new(
         origin,
         size(px(scene.width * zoom), px(scene.height * zoom)),
@@ -1124,6 +1210,10 @@ fn paint_shape(shape: &Shape, origin: Point<Pixels>, zoom: f32, window: &mut Win
         Form::Rect { x, y, w, h } => {
             let bounds = Bounds::new(at(*x, *y), size(px(w * zoom), px(h * zoom)));
             window.paint_quad(boxy(bounds, shape.round * zoom, ground, edge));
+            if let Some(rgb) = shape.hatch {
+                let lines = pattern_slash(hsla(Paint { rgb, alpha: 1.0 }), HATCH_LINE, HATCH_GAP);
+                window.paint_quad(boxy(bounds, 0.0, lines, None));
+            }
         }
         Form::Dot { x, y, r } => {
             let bounds = Bounds::new(
@@ -1252,7 +1342,13 @@ fn path(
     }
 }
 
-fn outline(form: &Form, origin: Point<Pixels>, zoom: f32, color: Hsla, window: &mut Window) {
+pub(super) fn outline(
+    form: &Form,
+    origin: Point<Pixels>,
+    zoom: f32,
+    color: Hsla,
+    window: &mut Window,
+) {
     let at = |x: f32, y: f32| origin + point(px(x * zoom), px(y * zoom));
     let line = || PathBuilder::stroke(px(OUTLINE));
     match form {
