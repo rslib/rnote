@@ -1805,7 +1805,7 @@ fn recover_step(op: &str, change: &str, stop: usize, case: &str) -> bool {
     let t = t.reopen();
     t.v.recover().unwrap();
     let dir = if change == "folder" { "moved" } else { "sub" };
-    let names = crate::vault::walk(&t.v.root);
+    let names: Vec<_> = crate::vault::walk(&t.v.root).collect();
     assert_eq!(
         names.len(),
         fs::read_dir(t.path(dir)).unwrap().count(),
@@ -1882,7 +1882,7 @@ fn recover_step(op: &str, change: &str, stop: usize, case: &str) -> bool {
         crate::recover::Recovered::default(),
         "{case}"
     );
-    assert_eq!(crate::vault::walk(&t.v.root).len(), names.len(), "{case}");
+    assert_eq!(crate::vault::walk(&t.v.root).count(), names.len(), "{case}");
     assert_eq!(t.v.history(None, 100, &app).unwrap(), records, "{case}");
     true
 }

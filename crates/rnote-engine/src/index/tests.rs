@@ -42,10 +42,7 @@ impl Fixture {
     }
 
     fn sync_all(&self) {
-        let ups = walk(&self.root())
-            .iter()
-            .map(|e| self.update(&e.path))
-            .collect();
+        let ups = walk(&self.root()).map(|e| self.update(&e.path)).collect();
         self.index.apply(ups).unwrap();
     }
 

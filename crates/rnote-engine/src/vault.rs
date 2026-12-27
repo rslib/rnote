@@ -128,43 +128,61 @@ pub(crate) fn named_files(root: &Path, wanted: impl Fn(&str) -> bool) -> Vec<Pat
     out
 }
 
-/// Every file in the vault that is not ignored.
+/// Every file in the vault that is not ignored, in byte order of its path. It holds the names
+/// of the open folders only, so its memory does not grow with the vault.
 ///
 /// Symlinks are skipped, files and folders alike: a link to a file inside the
 /// vault would index that file twice, and a target outside the vault is not
 /// part of it. The real file inside the vault is found by the walk itself.
-pub fn walk(root: &Path) -> Vec<Entry> {
-    let mut out = Vec::new();
-    let mut stack = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, prefix)) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
-            let Some(name) = e.file_name().to_str().map(str::to_string) else {
+pub fn walk(root: &Path) -> impl Iterator<Item = Entry> {
+    let mut open = vec![Folder::open(root, String::new())];
+    std::iter::from_fn(move || {
+        loop {
+            let folder = open.last_mut()?;
+            let Some((name, e)) = folder.rest.next() else {
+                open.pop();
                 continue;
             };
-            let rel = if prefix.is_empty() {
-                name
-            } else {
-                format!("{prefix}/{name}")
-            };
-            if is_ignored(&rel) {
+            let path = format!("{}{name}", folder.prefix);
+            if is_ignored(path.trim_end_matches('/')) {
                 continue;
             }
-            let Ok(ft) = e.file_type() else { continue };
-            if ft.is_dir() {
-                stack.push((e.path(), rel));
-            } else if ft.is_file()
-                && let Ok(m) = e.metadata()
-            {
-                out.push(Entry {
-                    path: rel,
-                    meta: FileMeta::of(&m),
-                });
+            if name.ends_with('/') {
+                open.push(Folder::open(&e.path(), path));
+            } else if let Ok(m) = e.metadata() {
+                let meta = FileMeta::of(&m);
+                return Some(Entry { path, meta });
             }
         }
+    })
+}
+
+struct Folder {
+    /// Empty, or the path with a `/` at its end.
+    prefix: String,
+    rest: std::vec::IntoIter<(String, fs::DirEntry)>,
+}
+
+impl Folder {
+    fn open(dir: &Path, prefix: String) -> Folder {
+        let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+        let mut all: Vec<_> = entries
+            .filter_map(|e| {
+                let mut name = e.file_name().into_string().ok()?;
+                let kind = e.file_type().ok()?;
+                if kind.is_dir() {
+                    // Puts `a.md` before the files of `a`, as in their whole paths.
+                    name.push('/');
+                }
+                (kind.is_dir() || kind.is_file()).then_some((name, e))
+            })
+            .collect();
+        all.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Folder {
+            prefix,
+            rest: all.into_iter(),
+        }
     }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
-    out
 }
 
 impl Vault {
@@ -172,6 +190,7 @@ impl Vault {
     /// been indexed yet. Stops cleanly between files and pages when `stop` is set.
     pub fn index_pending_pdfs(&self, stop: &AtomicBool) -> Result<usize> {
         let pending = self.index.pdfs_needing_index()?;
+        self.index.shrink_memory();
         let mut done = 0;
         for row in pending {
             if stop.load(Ordering::Acquire) {
@@ -278,8 +297,35 @@ mod tests {
         }
         std::os::unix::fs::symlink(r.join("a.md"), r.join("link.md")).unwrap();
         std::os::unix::fs::symlink(r.join("f"), r.join("linkdir")).unwrap();
-        let paths: Vec<_> = walk(r).into_iter().map(|e| e.path).collect();
+        let paths: Vec<_> = walk(r).map(|e| e.path).collect();
         assert_eq!(paths, ["a.md", "f/b.md", "p.pdf"]);
+    }
+
+    #[test]
+    fn walk_goes_in_byte_order_of_the_paths() {
+        let d = tempfile::tempdir().unwrap();
+        let mut want = [
+            "a.md",
+            "a/b.md",
+            "a/b/c.md",
+            "a/b-c.md",
+            "a-b/x.md",
+            "a0.md",
+            "a b.md",
+            "B/z.md",
+            "a/\u{e9}.md",
+            "z/y/x/w.md",
+        ];
+        for f in want {
+            let p = d.path().join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "x").unwrap();
+        }
+        fs::create_dir(d.path().join("empty")).unwrap();
+        want.sort_unstable();
+        let paths: Vec<_> = walk(d.path()).map(|e| e.path).collect();
+        assert_eq!(paths, want);
+        assert_eq!(walk(&d.path().join("gone")).count(), 0);
     }
 
     #[test]
