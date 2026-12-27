@@ -4,13 +4,13 @@
 mod secret;
 mod settings;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use notify::Watcher;
@@ -49,7 +49,11 @@ enum Watched {
 }
 
 /// A file that is there while a vault starts, so it stays when the start ends the engine.
-struct StartMark(PathBuf);
+struct StartMark {
+    path: PathBuf,
+    /// The hash pass and the first pass over the PDF files.
+    left: AtomicU8,
+}
 
 impl StartMark {
     fn path(data: &Path, vault_id: &str) -> PathBuf {
@@ -58,14 +62,32 @@ impl StartMark {
 
     fn new(data: &Path, vault_id: &str) -> io::Result<Self> {
         let path = Self::path(data, vault_id);
+        fs::create_dir_all(data.join(vault_id))?;
         fs::write(&path, "")?;
-        Ok(Self(path))
+        let left = AtomicU8::new(2);
+        Ok(Self { path, left })
+    }
+
+    fn end_pass(&self) {
+        let less = |left: u8| left.checked_sub(1);
+        if self
+            .left
+            .try_update(Ordering::AcqRel, Ordering::Acquire, less)
+            == Ok(1)
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    fn end(&self) {
+        self.end_pass();
+        self.end_pass();
     }
 }
 
 impl Drop for StartMark {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        self.end();
     }
 }
 
@@ -91,6 +113,7 @@ struct Slot {
     gate_of_agents: Gate,
     relay: secret::Relay,
     settings: Mutex<Queue>,
+    mark: StartMark,
 }
 
 pub(crate) fn closing() -> Error {
@@ -154,6 +177,7 @@ impl Slot {
             .take();
         self.gate_of_agents.close().await;
         self.script.lock().await.stop().await;
+        self.mark.end();
     }
 }
 
@@ -258,6 +282,7 @@ impl Engine {
         let data = self.data.join(&entry.id);
         let root = entry.path.clone();
         let trash = self.trash.clone();
+        let mark = StartMark::new(&self.data, &entry.id)?;
         let v = Arc::new(blocking(move || Vault::open_with_trash(&root, &data, trash)).await?);
         let (tx, rx) = mpsc::unbounded_channel::<Watched>();
         let root = v.root.clone();
@@ -288,6 +313,7 @@ impl Engine {
         let slot = Arc::new(Slot {
             relay: secret::Relay::default(),
             settings: Mutex::default(),
+            mark,
             gate_of_agents: Gate::new(v.clone(), closed.subscribe()),
             vault: v,
             script: tokio::sync::Mutex::new(script),
@@ -311,6 +337,7 @@ impl Engine {
             if let Err(e) = me.run_start(&s, rx).await {
                 eprintln!("rnote-engine: vault {name}: {e}");
                 s.watcher.lock().unwrap().take();
+                s.mark.end();
                 s.state.send_replace(State::Failed(e.to_string()));
             }
         });
@@ -353,6 +380,7 @@ impl Engine {
     }
 
     async fn run_pdf_indexer(self: Arc<Self>, s: Arc<Slot>) {
+        let mut is_first = true;
         loop {
             s.pdf_notify.notified().await;
             if s.stop.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire) {
@@ -371,6 +399,9 @@ impl Engine {
             if let Err(e) = r {
                 eprintln!("rnote-engine: pdf index: {e}");
             }
+            if std::mem::take(&mut is_first) {
+                s.mark.end_pass();
+            }
             self.worked.notify_one();
         }
     }
@@ -382,7 +413,6 @@ impl Engine {
     ) -> Result<()> {
         let v = s.vault.clone();
         let guard = s.enter(&self.stopping).await?;
-        let mark = StartMark::new(&self.data, &s.vault_id)?;
         blocking(move || {
             let _guard = guard;
             v.recover()?;
@@ -395,11 +425,12 @@ impl Engine {
         let pool = self.hash_pool.clone();
         let stop = s.stop.clone();
         let guard = s.enter(&self.stopping).await?;
+        let slot = s.clone();
         let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             let r = v.pass_hash(&pool, &stop);
-            drop(mark);
+            slot.mark.end_pass();
             let _ = done_tx.send(r);
         });
         let mut hashing = true;
@@ -463,6 +494,14 @@ impl Engine {
         Ok(())
     }
 
+    /// The vaults whose last start did not end.
+    fn waiting(&self) -> BTreeMap<String, Entry> {
+        let r = self.registry.lock().unwrap();
+        let is_waiting = |e: &Entry| StartMark::path(&self.data, &e.id).exists() && e.path.is_dir();
+        let waiting = r.vaults().filter(|(_, e)| is_waiting(e));
+        waiting.map(|(n, e)| (n.clone(), e.clone())).collect()
+    }
+
     fn started(&self, name: &str) -> Option<Arc<Slot>> {
         self.vaults.lock().unwrap().get(name).cloned()
     }
@@ -473,12 +512,7 @@ impl Engine {
         if let Some(s) = self.started(name) {
             return Ok(s);
         }
-        let entry = {
-            let r = self.registry.lock().unwrap();
-            let found = r.vaults().find(|(n, _)| *n == name);
-            found.map(|(_, e)| e.clone())
-        };
-        match entry.filter(|e| StartMark::path(&self.data, &e.id).exists() && e.path.is_dir()) {
+        match self.waiting().remove(name) {
             Some(entry) if !self.stopping.load(Ordering::Acquire) => {
                 self.start_locked(name.into(), entry).await
             }
@@ -539,8 +573,9 @@ impl Engine {
                 )
             }
             Op::Status => {
+                let waiting = self.waiting();
                 let vaults = self.vaults.lock().unwrap();
-                let list: Vec<Value> = vaults
+                let mut list: Vec<Value> = vaults
                     .iter()
                     .map(|(n, s)| {
                         json!({
@@ -551,6 +586,10 @@ impl Engine {
                         })
                     })
                     .collect();
+                let waiting = waiting.iter().filter(|(n, _)| !vaults.contains_key(*n));
+                list.extend(waiting.map(
+                    |(n, e)| json!({ "name": n, "path": e.path, "ready": false, "hashed": false }),
+                ));
                 put(
                     out,
                     json!({
@@ -1644,12 +1683,16 @@ mod tests {
         let e = Engine::new(data).unwrap();
         e.open_registered().await;
         assert!(e.started(good).is_some() && e.started(bad).is_none());
+        let mut status = Vec::new();
+        let ask: Request = serde_json::from_value(json!({ "id": 1, "op": "status" })).unwrap();
+        e.handle(ask, &mut status).await.unwrap();
+        let status: Value = serde_json::from_slice(&status).unwrap();
+        assert_eq!(status["vaults"].as_array().unwrap().len(), 2);
         let s = e.slot(Some(bad)).await.unwrap();
         assert!(s.vault.index.file("a.md").unwrap().is_some());
-        while !s.hashed.load(Ordering::Acquire) {
+        while mark.exists() {
             e.worked.notified().await;
         }
-        assert!(!mark.exists());
         assert!(matches!(
             e.slot(Some("none")).await,
             Err(Error::NotFound(_))
