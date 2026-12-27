@@ -376,12 +376,22 @@ fn a_card_stops_between_two_blocks_of_its_note() {
         assert!(source.contains("uno") && source.len() < 60_000, "{inside}");
         assert!(!source.contains("#\"hush"), "{inside}");
     }
-    let hidden = "> hush\n".repeat(200);
-    let source = card(&format!(
-        "uno\n\n> <!--\n{hidden}> -->\n{lines}{}",
-        "> end\n".repeat(900)
-    ));
-    assert!(!source.contains("#\"hush") && source.len() < 60_000);
+    let (hidden, end) = ("> hush\n".repeat(200), "> end\n".repeat(900));
+    let hidden = format!("> <!--\n{hidden}> -->\n");
+    let source = card(&format!("uno\n\n{hidden}{end}"));
+    assert!(source.contains("#\"uno\"") && !source.contains("#\"end"));
+    for before in [
+        "> Use %% to hide.\n",
+        "> ```\n> ```text\n> ```\n",
+        "> $$ and `%%`\n",
+    ] {
+        let hidden = hidden.replacen("hush", "50%% $$ hush", 1);
+        let source = card(&format!("uno\n\n{before}{hidden}{end}"));
+        assert!(
+            !source.contains("#\"hush") && !source.contains("50%% $$ hush\";"),
+            "{before}"
+        );
+    }
 }
 
 #[test]

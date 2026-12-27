@@ -229,36 +229,43 @@ impl Gather<'_> {
 }
 
 /// The end of the first line of a quote or a list at `limit` or after it that is in no code,
-/// math or comment, as a cut there would show or break it.
+/// math or comment, as a cut there would show or break it. When in doubt it is the end.
 fn cut_of(block: &str, limit: usize) -> usize {
-    // What ends the code, the math or the comment around this place.
-    let mut end: Option<&str> = None;
+    let is_mark = |c: char| c.is_whitespace() || c.is_ascii_digit() || ">-*+.)".contains(c);
+    // The fence of the code around this place, and what ends the math or the `%%`.
+    let (mut code, mut pair) = (None::<&str>, None::<&str>);
+    let mut in_comment = false;
     let mut at = 0;
     for line in block.split_inclusive('\n') {
         at += line.len();
-        let is_mark = |c: char| c.is_whitespace() || c.is_ascii_digit() || ">-*+.)".contains(c);
-        let mut rest = line.trim_start_matches(is_mark);
-        let first = if rest.starts_with('`') { '`' } else { '~' };
-        let fence = &rest[..rest.len() - rest.trim_start_matches(first).len()];
-        let in_code = end.is_some_and(|end| end.starts_with(['`', '~']));
-        if in_code || (end.is_none() && fence.len() >= 3) {
-            end = match end {
-                None => Some(fence),
-                Some(end) => (!fence.starts_with(end)).then_some(end),
+        let text = line.trim_start_matches(is_mark);
+        let first = if text.starts_with('`') { '`' } else { '~' };
+        let info = text.trim_start_matches(first);
+        let fence = &text[..text.len() - info.len()];
+        if let Some(open) = code {
+            if fence.starts_with(open) && info.trim().is_empty() {
+                code = None;
+            }
+        } else if fence.len() >= 3 && !info.contains('`') && !in_comment && pair.is_none() {
+            code = Some(fence);
+        } else {
+            in_comment = match (line.rfind("<!--"), line.rfind("-->")) {
+                (None, None) => in_comment,
+                (open, close) => open > close,
             };
-            rest = "";
+            let mut rest = line;
+            while let Some((next, end)) = match pair {
+                Some(end) => rest.find(end).map(|i| (i + end.len(), None)),
+                None => ["$$", "%%"]
+                    .into_iter()
+                    .filter_map(|mark| Some((rest.find(mark)? + mark.len(), Some(mark))))
+                    .min(),
+            } {
+                rest = &rest[next..];
+                pair = end;
+            }
         }
-        while let Some((next, close)) = match end {
-            Some(end) => rest.find(end).map(|i| (i + end.len(), None)),
-            None => [("<!--", "-->"), ("$$", "$$"), ("%%", "%%")]
-                .into_iter()
-                .filter_map(|(open, close)| Some((rest.find(open)? + open.len(), Some(close))))
-                .min(),
-        } {
-            rest = &rest[next..];
-            end = close;
-        }
-        if at >= limit && end.is_none() {
+        if at >= limit && code.is_none() && pair.is_none() && !in_comment {
             return at;
         }
     }
