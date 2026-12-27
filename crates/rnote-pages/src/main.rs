@@ -108,7 +108,10 @@ fn lay_out(job: Job, fonts: &FontStore) -> Pages {
         let source = match file {
             File::Picture(n) => format!("#image(\"/{n}\")"),
             File::Paper(n) => format!("#bibliography(read(\"/{n}\", encoding: none), full: true)"),
-            File::Style(n) => format!("#set bibliography(style: read(\"/{n}\", encoding: none))"),
+            File::Style(n) => format!(
+                "#cite(label(\"a\"))#bibliography(bytes(\"@book{{a, title={{A}}, author={{B, C}}, \
+                 date={{2000}}}}\"), style: read(\"/{n}\", encoding: none))"
+            ),
         };
         let world = Note::new(source, &[], fonts, &files);
         typst::compile::<PagedDocument>(&world).output.is_err()
@@ -175,7 +178,7 @@ fn places(e: &SourceDiagnostic, world: &Note) -> Vec<usize> {
 }
 
 fn pages(doc: &PagedDocument, pdf: Vec<u8>, bad: Vec<usize>) -> Pages {
-    let label = Label::new(PicoStr::constant("rnote-line")).expect("the label has letters");
+    let label = Label::new(PicoStr::intern("rnote,line")).expect("the label has letters");
     let introspector = doc.introspector();
     let found = introspector.query(&Selector::Label(label));
     let marks = found.iter().filter_map(|content| {

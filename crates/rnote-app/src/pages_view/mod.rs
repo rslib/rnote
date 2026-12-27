@@ -23,7 +23,7 @@ use gpui_kit::{
 };
 use rnote_core::CustomBlockOutput;
 use rnote_core::plot::Scene;
-use rnote_pages::{Cited, File as JobFile, Mark, Page, Setup};
+use rnote_pages::{Citations, Cited, File as JobFile, Mark, Page, Setup};
 use rnote_pdf::{PdfService, TintMode, render_from_bytes};
 
 use crate::editor::canvas::{CanvasBlock, Paper};
@@ -170,8 +170,8 @@ struct Laid {
     failed: Vec<usize>,
     /// A line for each paper that is not in a `.bib` file.
     unknown: Vec<usize>,
-    /// The file of the citation style is of no use.
-    has_bad_style: bool,
+    /// The path of a citation style that is of no use.
+    bad_style: Option<String>,
     /// Of the job.
     hash: rnote_core::Hash,
     columns: usize,
@@ -630,9 +630,9 @@ impl PagesView {
                 let Ok((press, last)) = last else {
                     return;
                 };
-                let columns = stamp.setup.columns();
+                let setup = stamp.setup.clone();
                 let reads_files = made.reads_files;
-                let laid = work.spawn(async move { lay_out(&press, made, last, columns) });
+                let laid = work.spawn(async move { lay_out(&press, made, last, &setup) });
                 let laid = laid.await;
                 let is_done = this.update(cx, |this, cx| {
                     this.reads_files = reads_files;
@@ -983,12 +983,14 @@ fn lay_out(
     press: &Press,
     made: Made,
     last: Option<rnote_core::Hash>,
-    columns: usize,
+    setup: &Setup,
 ) -> Result<Option<Laid>, String> {
     let job = made.job;
     let files = job.files.iter().map(|file| rnote_core::hash(file));
     let files: String = files.map(|hash| hash.to_string()).collect();
-    let hash = rnote_core::hash(format!("{files}{}{}", job.no_style, job.source).as_bytes());
+    let lines: Vec<usize> = job.items.iter().map(|item| item.line).collect();
+    let own = (&setup.citations, lines, &job.failed, &job.unknown_papers);
+    let hash = rnote_core::hash(format!("{files}{own:?}{}", job.source).as_bytes());
     if last == Some(hash) {
         return Ok(None);
     }
@@ -1003,16 +1005,21 @@ fn lay_out(
     let mut failed: Vec<usize> = bad.chain(job.failed).collect();
     failed.sort_unstable();
     failed.dedup();
+    let mut unknown = job.unknown_papers;
+    unknown.sort_unstable();
     let mut laid = Laid {
         pdf: Arc::new(made.pdf),
         widest: made.pages.iter().map(|p| p.width).fold(1.0, f32::max),
         pages: made.pages,
         marks: made.marks,
         failed,
-        unknown: job.unknown_papers,
-        has_bad_style: job.no_style || !styles.is_empty(),
+        unknown,
+        bad_style: match &setup.citations {
+            Citations::File(path) if job.no_style || !styles.is_empty() => Some(path.clone()),
+            _ => None,
+        },
         hash,
-        columns,
+        columns: setup.columns(),
         lefts: HashMap::new(),
     };
     for mark in &laid.marks {

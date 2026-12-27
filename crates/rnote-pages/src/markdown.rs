@@ -341,7 +341,7 @@ struct Writer<'p> {
 /// The papers of all citations and how these look.
 #[derive(Default)]
 struct Cites {
-    /// By the key in the note.
+    /// By the key in the note, in small letters.
     papers: HashMap<String, CitedAs>,
     /// By the key of its file.
     listed: HashMap<Arc<str>, Listed>,
@@ -391,35 +391,80 @@ struct Cite {
     place: String,
 }
 
-/// The citations of a note by the text of their group.
-fn cite_groups(text: &str) -> HashMap<String, Vec<Cite>> {
-    let mut groups: HashMap<String, Vec<Cite>> = HashMap::new();
-    if !text.contains('@') {
-        return groups;
-    }
-    let mut last = 0..0;
-    let mut is_known = false;
-    for cite in rnote_core::parse(text).citations {
-        let group = &text[cite.group.clone()];
-        if last != cite.group {
-            is_known = groups.contains_key(group);
-            last = cite.group.clone();
-        }
-        if is_known {
+/// Around the number of a citation group in the text that is parsed. They are no characters, so
+/// the Markdown around them stays as it is.
+const GROUP: char = '\u{fdd0}';
+const GROUP_END: char = '\u{fdd1}';
+
+/// One bracket of citations.
+struct Group {
+    source: String,
+    cites: Vec<Cite>,
+}
+
+/// `text` with a number in place of each citation group, and the groups.
+fn take_groups(text: &str) -> (String, Vec<Group>) {
+    let mut groups: Vec<Group> = Vec::new();
+    let mut out = String::new();
+    let citations = match text.contains('@') {
+        true => rnote_core::parse(text).citations,
+        false => Vec::new(),
+    };
+    let mut at = 0;
+    for same in citations.chunk_by(|a, b| a.group == b.group) {
+        let range = same[0].group.clone();
+        let source = &text[range.clone()];
+        // A `|` can be the end of a cell.
+        if range.start < at || source.contains('|') {
             continue;
         }
+        out.push_str(&text[at..range.start]);
+        let _ = write!(out, "{GROUP}{}{GROUP_END}", groups.len());
+        at = range.end;
+        groups.push(Group {
+            source: source.into(),
+            cites: same.iter().map(|cite| Cite::read(text, cite)).collect(),
+        });
+    }
+    out.push_str(&text[at..]);
+    (out, groups)
+}
+
+impl Cite {
+    fn read(text: &str, cite: &rnote_core::Citation) -> Cite {
         let before = &text[cite.range.start..cite.key_range.start];
         let before = before.trim_end_matches('{').trim_end_matches('@');
         let after = &text[cite.key_range.end..cite.range.end];
         let after = after.strip_prefix('}').unwrap_or(after);
-        groups.entry(group.into()).or_default().push(Cite {
-            prefix: before.trim_end_matches('-').trim().into(),
-            key: cite.key,
+        Cite {
+            prefix: words_of(before.trim_end_matches('-').trim()),
+            key: cite.key.clone(),
             year_only: before.ends_with('-'),
-            place: after.trim_start_matches([',', ' ']).trim_end().into(),
-        });
+            place: words_of(after.trim_start_matches([',', ' ']).trim_end()),
+        }
     }
-    groups
+
+    /// The Typst call for a paper that is not in the list.
+    fn lost(&self) -> String {
+        let gap = if self.place.is_empty() { "" } else { ", " };
+        let place = quoted(&format!("{gap}{}", self.place));
+        format!("lost({}, {place})", quoted(&self.key))
+    }
+}
+
+/// Some files only name another style, or have no list of papers.
+fn is_whole_style(csl: &[u8]) -> bool {
+    let has = |tag: &str| csl.windows(tag.len()).any(|w| w == tag.as_bytes());
+    has("<citation") && has("<bibliography") && csl.trim_ascii_end().ends_with(b"</style>")
+}
+
+/// Markdown with no style.
+fn words_of(markdown: &str) -> String {
+    if !markdown.contains(['&', '\\', '*', '_', '~', '=', '$', '<', '`']) {
+        return markdown.into();
+    }
+    let arena = Arena::new();
+    plain(parse_document(&arena, markdown, &markdown_options()))
 }
 
 /// A cell of a table before it is in its place.
@@ -443,23 +488,53 @@ struct Doc<'a> {
     footnotes: HashMap<String, Node<'a>>,
     /// The number of each footnote that has a place.
     placed: std::cell::RefCell<HashMap<String, usize>>,
-    cites: HashMap<String, Vec<Cite>>,
+    groups: Vec<Group>,
 }
 
 impl Doc<'_> {
     /// The first citation group of `words`, with the text before and after it.
-    fn next_group<'w>(&self, words: &'w str) -> Option<(&'w str, &[Cite], &'w str)> {
-        if self.cites.is_empty() {
-            return None;
-        }
-        words.match_indices('[').find_map(|(open, _)| {
-            // A key in braces can have a bracket.
-            let ends = words[open..].match_indices(']').take(4);
-            ends.map(|(i, _)| open + i + 1).find_map(|end| {
-                let cites = self.cites.get(&words[open..end])?;
-                Some((&words[..open], cites.as_slice(), &words[end..]))
-            })
+    fn next_group<'w>(&self, words: &'w str) -> Option<(&'w str, &Group, &'w str)> {
+        words.match_indices(GROUP).find_map(|(start, _)| {
+            let rest = &words[start + GROUP.len_utf8()..];
+            let (number, after) = rest.split_once(GROUP_END)?;
+            let group = self.groups.get(number.parse::<usize>().ok()?)?;
+            Some((&words[..start], group, after))
         })
+    }
+
+    /// `text` with the Markdown of its citation groups.
+    fn restore(&self, text: &mut String) {
+        while let Some((before, group, after)) = self.next_group(text) {
+            *text = format!("{before}{}{after}", group.source);
+        }
+    }
+
+    /// The words of a node with no style.
+    fn plain(&self, node: Node) -> String {
+        let mut words = plain(node);
+        self.restore(&mut words);
+        words
+    }
+
+    /// Puts the Markdown of citations back where it is no text, such as in a formula.
+    fn restore_code(&self, node: Node) {
+        if self.groups.is_empty() {
+            return;
+        }
+        match &mut node.data_mut().value {
+            NodeValue::Code(code) => self.restore(&mut code.literal),
+            NodeValue::CodeBlock(code) => {
+                self.restore(&mut code.info);
+                self.restore(&mut code.literal);
+            }
+            NodeValue::Math(math) => self.restore(&mut math.literal),
+            NodeValue::MathBlock(math) => self.restore(&mut math.literal),
+            NodeValue::HtmlBlock(html) => self.restore(&mut html.literal),
+            NodeValue::HtmlInline(html) => self.restore(html),
+            NodeValue::Link(link) | NodeValue::Image(link) => self.restore(&mut link.url),
+            NodeValue::WikiLink(link) => self.restore(&mut link.url),
+            _ => {}
+        }
     }
 
     fn line(&self, node: Node) -> usize {
@@ -489,7 +564,7 @@ impl Doc<'_> {
     }
 }
 
-/// The words of a node with no style.
+/// The words of a node, with a number in place of each citation group.
 fn plain(node: Node) -> String {
     let mut out = String::new();
     for n in node.descendants() {
@@ -558,7 +633,8 @@ fn html_style(tag: &str) -> Option<&'static str> {
 impl Writer<'_> {
     fn note(&mut self, text: &str, line: Option<usize>, title: Option<&str>) {
         let arena = Arena::new();
-        let root = parse_document(&arena, text, &markdown_options());
+        let (marked, groups) = take_groups(text);
+        let root = parse_document(&arena, &marked, &markdown_options());
         let mut doc = Doc {
             text,
             lines: std::iter::once(0)
@@ -568,14 +644,13 @@ impl Writer<'_> {
             headings: Vec::new(),
             footnotes: HashMap::new(),
             placed: Default::default(),
-            cites: cite_groups(text),
+            groups,
         };
-        let mut levels = Vec::new();
         for node in root.descendants() {
+            doc.restore_code(node);
             match &node.data().value {
-                NodeValue::Heading(head) => {
-                    levels.push(head.level);
-                    let name = fold(plain(node).trim()).into_owned();
+                NodeValue::Heading(_) => {
+                    let name = fold(doc.plain(node).trim()).into_owned();
                     doc.headings.push((name, node.data().sourcepos.start.line));
                 }
                 NodeValue::FootnoteDefinition(def) => {
@@ -592,13 +667,22 @@ impl Writer<'_> {
         };
         let mut blocks = root.children().filter(|n| !is_hidden(n)).peekable();
         if let Some(title) = title {
-            let last = doc.headings.last();
-            self.cites.has_heading = last.is_some_and(|h| LIST_HEADINGS.contains(&h.0.as_str()));
             let is_title =
                 |n: &Node| matches!(&n.data().value, NodeValue::Heading(h) if h.level == 1);
             let first = blocks.next_if(is_title);
-            let own = levels.iter().skip(usize::from(first.is_some())).min();
-            self.cites.level = own.copied().unwrap_or(2);
+            let mut heads = Vec::new();
+            for node in root.children() {
+                if let NodeValue::Heading(head) = &node.data().value {
+                    heads.push((head.level, node));
+                }
+            }
+            let is_list = |(_, node): &(u8, Node)| {
+                let name = doc.plain(node);
+                LIST_HEADINGS.contains(&&*fold(name.trim()))
+            };
+            self.cites.has_heading = heads.last().is_some_and(is_list);
+            let own = heads.iter().skip(usize::from(first.is_some()));
+            self.cites.level = own.map(|head| head.0).min().unwrap_or(2);
             if let Some(first) = first {
                 let line = doc.line(first);
                 self.item(line, None, &doc.source(first), |w| {
@@ -657,7 +741,7 @@ impl Writer<'_> {
         }
         if let NodeValue::Heading(_) = node.data().value {
             let line = node.data().sourcepos.start.line;
-            let _ = write!(self.out, "#[#metadata(none)<head-{line}>];");
+            let _ = write!(self.out, "#[#metadata(none)#label(\"head,{line}\")];");
         }
     }
 
@@ -670,7 +754,8 @@ impl Writer<'_> {
     /// Text with its citations.
     fn words(&mut self, doc: &Doc, line: usize, words: &str) {
         let mut rest = words;
-        while let Some((before, cites, after)) = doc.next_group(rest) {
+        while let Some((before, group, after)) = doc.next_group(rest) {
+            let cites = &group.cites;
             let is_listed = |cite: &Cite| {
                 let paper = self.paper(&cite.key, line);
                 cite.prefix.is_empty() && matches!(paper, CitedAs::Listed { .. })
@@ -709,7 +794,7 @@ impl Writer<'_> {
                     continue;
                 }
                 CitedAs::Unknown => {
-                    let _ = write!(self.out, "#lost({});", quoted(&cite.key));
+                    let _ = write!(self.out, "#{};", cite.lost());
                     continue;
                 }
             };
@@ -719,11 +804,7 @@ impl Writer<'_> {
                 let page = place.strip_prefix("pp.").or(place.strip_prefix("p."));
                 place = page.map_or(place, str::trim_start);
             }
-            let _ = write!(
-                self.out,
-                "#if {item} in bad {{ lost({}) }} else ",
-                quoted(&cite.key)
-            );
+            let _ = write!(self.out, "#if {item} in bad {{ {} }} else ", cite.lost());
             let _ = if is_year {
                 let gap = if place.is_empty() { "" } else { ", " };
                 write!(
@@ -745,7 +826,8 @@ impl Writer<'_> {
 
     /// Finds the paper of `key` and puts it in the list.
     fn paper(&mut self, key: &str, line: usize) -> CitedAs {
-        if let Some(paper) = self.cites.papers.get(key) {
+        let folded = key.to_lowercase();
+        if let Some(paper) = self.cites.papers.get(&folded) {
             return paper.clone();
         }
         let paper = match self.parts.paper(key) {
@@ -778,7 +860,7 @@ impl Writer<'_> {
                 }
             }
         };
-        self.cites.papers.insert(key.into(), paper.clone());
+        self.cites.papers.insert(folded, paper.clone());
         paper
     }
 
@@ -795,9 +877,7 @@ impl Writer<'_> {
         };
         if let Citations::File(path) = citations {
             let bytes = self.parts.style(path);
-            // A file with no `<citation>` only names another style.
-            let has_cite = |bytes: &Vec<u8>| bytes.windows(9).any(|w| w == b"<citation");
-            match bytes.filter(has_cite) {
+            match bytes.filter(|bytes| is_whole_style(bytes)) {
                 Some(bytes) => {
                     let text = String::from_utf8_lossy(&bytes);
                     style.by_author = text.contains("citation-format=\"author-date\"");
@@ -952,7 +1032,7 @@ impl Writer<'_> {
         let head = blocks.next_if(|n| matches!(n.data().value, NodeValue::CalloutTitle));
         let whole = doc.source(node).len() <= WHOLE_CALLOUT;
         let _ = write!(self.out, "#callout(rgb(\"{color}\"), [");
-        match head.filter(|n| !plain(n).trim().is_empty()) {
+        match head.filter(|n| !doc.plain(n).trim().is_empty()) {
             Some(head) => self.inlines(doc, head),
             None => self.text(name),
         }
@@ -1016,7 +1096,7 @@ impl Writer<'_> {
                     w.inlines(doc, cell);
                     Cell {
                         source: w.out.split_off(at),
-                        letters: plain(cell).chars().count(),
+                        letters: doc.plain(cell).chars().count(),
                         items: first..w.items.len(),
                         at,
                     }
@@ -1233,7 +1313,7 @@ impl Writer<'_> {
 
     fn embed<'a>(&mut self, doc: &Doc<'a>, node: Node<'a>, inline: bool) {
         let line = doc.line(node);
-        let words = plain(node);
+        let words = doc.plain(node);
         let value = &node.data().value;
         let place = self.places.last().cloned().unwrap_or_default();
         let (target, is_image) = match value {
@@ -1334,7 +1414,7 @@ impl Writer<'_> {
                     words.push_str(text);
                 }
                 NodeValue::SoftBreak => {
-                    if !doc.cites.is_empty() {
+                    if !doc.groups.is_empty() {
                         self.words(doc, line, &std::mem::take(&mut words));
                     }
                     words.push(' ');
@@ -1354,7 +1434,7 @@ impl Writer<'_> {
                     };
                     if let Some(&end) = ends.get(&(at - 1)) {
                         let inner = &nodes[at..end];
-                        let words = || inner.iter().map(|n| plain(n)).collect();
+                        let words = || inner.iter().map(|n| doc.plain(n)).collect();
                         self.styled(style, |w| w.run(doc, inner), words);
                         at = end + 1;
                     }
@@ -1394,7 +1474,7 @@ impl Writer<'_> {
                     .and_then(|h| h.rsplit('#').next());
                 let name = name.map(|h| fold(h.trim()));
                 let at = name.and_then(|name| doc.headings.iter().find(|h| h.0 == name));
-                let words = plain(node);
+                let words = doc.plain(node);
                 let words = if words == link.url {
                     words.trim_start_matches('#').replace('#', " > ")
                 } else {
@@ -1402,7 +1482,7 @@ impl Writer<'_> {
                 };
                 match at.filter(|_| doc.line.is_none()) {
                     Some((_, line)) => {
-                        let call = format!("go-to(\"head-{line}\")");
+                        let call = format!("go-to(\"head,{line}\")");
                         self.styled(&call, |w| w.text(&words), || words.clone());
                     }
                     None => self.text(&words),
@@ -1432,13 +1512,13 @@ impl Writer<'_> {
             NodeValue::CommentInline(_) | NodeValue::BlockId(_) => return,
             _ => return self.inlines(doc, node),
         };
-        self.styled(call, |w| w.inlines(doc, node), || plain(node));
+        self.styled(call, |w| w.inlines(doc, node), || doc.plain(node));
     }
 
     fn footnote(&mut self, doc: &Doc, name: &str) {
         let placed = doc.placed.borrow().get(name).copied();
         if let Some(number) = placed {
-            let _ = write!(self.out, "#footnote(<foot-{number}>);");
+            let _ = write!(self.out, "#footnote(label(\"foot,{number}\"));");
         } else if let Some(&note) = doc.footnotes.get(name) {
             let number = self.footnotes;
             self.footnotes += 1;
@@ -1447,7 +1527,7 @@ impl Writer<'_> {
             let outer = std::mem::replace(&mut self.in_footnote, true);
             self.children(doc, note);
             self.in_footnote = outer;
-            let _ = write!(self.out, "]<foot-{number}>");
+            let _ = write!(self.out, "]#label(\"foot,{number}\");");
         }
     }
 }

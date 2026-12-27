@@ -9,6 +9,7 @@ use rnote_pages::{Citations, Look as PageLook, Paper};
 use super::{DESK_PAD, Doc, Export, PAGE_GAP, PagesEvent, PagesView};
 use crate::settings_view::{Tones, boxed, segment, segments};
 use crate::theme::{Look, Skin, fill, window_font};
+use crate::vault::is_style_path;
 
 const BAR_H: f32 = 44.0;
 const FOOT_H: f32 = 32.0;
@@ -40,10 +41,13 @@ const STYLES: [(Citations, &str, &str); 5] = [
 ];
 const STYLE_FILES: usize = 100;
 
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
 fn style_name(style: &Citations) -> SharedString {
     if let Citations::File(path) = style {
-        let name = path.rsplit('/').next().unwrap_or(path);
-        return name.to_string().into();
+        return file_name(path).to_string().into();
     }
     let known = STYLES.iter().find(|(known, ..)| known == style);
     known.map_or("", |(_, name, _)| name).into()
@@ -233,16 +237,21 @@ impl PagesView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let files = self.live.iter().flat_map(|l| l.files.iter());
-        let is_style = |path: &&str| {
-            let ext = path.rsplit_once('.').map(|(_, ext)| ext);
-            ext.is_some_and(|ext| ext.eq_ignore_ascii_case("csl"))
-        };
-        let files = files.filter(is_style).take(STYLE_FILES);
-        let files = files.map(|path| (Citations::File(path.into()), "a style file in your vault"));
-        let known = STYLES.map(|(style, _, sample)| (style, sample));
-        let rows = known.into_iter().chain(files).enumerate();
-        let rows = rows.map(|(i, (style, sample))| {
-            let name = style_name(&style);
+        let files = files.filter(|path| is_style_path(path)).take(STYLE_FILES);
+        let files: Vec<&str> = files.collect();
+        let files = files.iter().map(|path| {
+            let same = files.iter().filter(|p| file_name(p) == file_name(path));
+            let name = if same.count() > 1 {
+                path
+            } else {
+                file_name(path)
+            };
+            let style = Citations::File(path.to_string());
+            (style, name, "a style file in your vault")
+        });
+        let rows = STYLES.into_iter().chain(files).enumerate();
+        let rows = rows.map(|(i, (style, name, sample))| {
+            let name = SharedString::from(name.to_string());
             let id = format!("pages-style-{name}");
             h_flex()
                 .id(("pages-style", i))
@@ -449,10 +458,9 @@ impl PagesView {
                 Some(saved.child(say(format!("Saved {name}").into())).child(link))
             }
         };
-        let style = self.live.as_ref().map(|l| &l.setup.citations);
-        let style = style.filter(|_| self.laid.as_ref().is_some_and(|l| l.has_bad_style));
-        let style = style.map(|style| {
-            let text = format!("rnote cannot use {}", style_name(style));
+        let style = self.laid.as_ref().and_then(|l| l.bad_style.as_ref());
+        let style = style.map(|path| {
+            let text = format!("rnote cannot use {}", file_name(path));
             say(text.into()).debug_selector(|| "pages-bad-style".into())
         });
         let error = self.error.clone().filter(|_| count > 0);

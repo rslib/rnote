@@ -33,7 +33,7 @@ mod papers;
 pub(crate) mod remember;
 mod sealing;
 pub(crate) use offers::offer_title;
-pub use papers::{PaperRefresh, refreshed_paper};
+pub use papers::{PaperRefresh, is_style_path, refreshed_paper};
 
 #[cfg(test)]
 thread_local! { static FOLDER_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
@@ -1165,6 +1165,8 @@ impl Vault {
         if bibs_changed {
             self.forget_entries(cx);
             self.refresh_papers(cx);
+        } else if first {
+            self.has_no_papers();
         }
         if *self.files != files {
             self.files = Arc::new(files);
@@ -1736,7 +1738,8 @@ impl Vault {
             }
             "write"
                 if rnote_pdf::is_pdf_path(&record.path)
-                    || rnote_pdf::is_highlights_sidecar(&record.path) =>
+                    || rnote_pdf::is_highlights_sidecar(&record.path)
+                    || papers::is_style_path(&record.path) =>
             {
                 self.content_rev = self.content_rev.wrapping_add(1);
                 cx.notify();

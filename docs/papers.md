@@ -94,7 +94,7 @@ Change it to `reading` or `read`.
 | `@smith2024` with no brackets | It stays plain text, because it can also be a person's name. |
 | The key has characters that a file name cannot hold | The file gets a safe name, and `citekey` keeps the real key. |
 | The front matter of a paper note cannot be edited | The refresh skips the note and counts it as skipped. |
-| A `.csl` file only names another style | rnote cannot use it. Take the style that it names. |
+| A `.csl` file only names another style, or it has no list of papers | rnote uses IEEE and says so under the pages. |
 | The note is on a board | The `highlights` block shows as code. |
 
 ## What's next

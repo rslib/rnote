@@ -46,7 +46,8 @@
 #show bibliography: set par(leading: 0.55em, justify: false)
 #set footnote.entry(separator: line(length: 25%, stroke: 0.5pt + rule))
 
-#let mark(line) = [#metadata(line)<rnote-line>]
+// The key of a paper is a label too. It never has a comma.
+#let mark(line) = [#metadata(line)#label("rnote,line")]
 // The heading can be in a part that is not on the pages.
 #let go-to(name, body) = context {
   let found = query(label(name))
@@ -60,7 +61,7 @@
     block(below: 1.6em, it)
   }
 }
-#let lost(key) = text(fill: rgb("#a8502a"), "[" + key + "?]")
+#let lost(key, place) = text(fill: rgb("#a8502a"), "[" + key + "?" + place + "]")
 // Each paper has the number of its part and the number of its file.
 #let references(papers, head, style) = {
   let papers = papers.filter(it => it.first() not in bad)

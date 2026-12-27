@@ -5009,6 +5009,14 @@ pub(crate) fn fake_engine(
                     }
                 }
                 "paper_pdf" => Ok(json!({"path": pdf})),
+                "paper_entries" if std::fs::remove_file(root.join("entries-fail")).is_ok() => {
+                    fail("io")
+                }
+                "paper_entries" => {
+                    let text = std::fs::read_to_string(root.join("entry")).unwrap();
+                    let keys = req["keys"].as_array().unwrap().iter();
+                    Ok(keys.map(|key| json!({"key": key, "text": text})).collect())
+                }
                 // The backlinks of a note fail, for the test of that case.
                 "backlinks" if !arg("path").ends_with(".md") => {
                     let link = format!("[[{}]]", arg("path"));

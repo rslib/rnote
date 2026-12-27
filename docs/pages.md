@@ -51,10 +51,10 @@ The line under the pages counts these parts, and a click on it goes to the next 
 |---|---|
 | A script block | It waits for **Run** in the note, or it has an error |
 | A `typst` block | It has an error |
-| A citation | The entry of its paper has an error |
 | HTML | Only a few tags have a meaning on paper, such as `<sub>` and `<br>` |
 
 A picture or a note that is not there shows as "Not shown" with its name.
+A citation shows the key of its paper in red when the entry in the `.bib` file has an error.
 The pages take at most 200 notes in notes, three deep, and 256 MB of pictures, and the next one also shows as "Not shown".
 A LaTeX command that rnote does not know shows as its name in the formula.
 
