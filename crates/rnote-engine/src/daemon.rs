@@ -497,11 +497,22 @@ impl Engine {
         Ok(())
     }
 
-    /// The registered vaults that are there, also those that did not start.
-    fn known(&self) -> BTreeMap<String, Entry> {
-        let r = self.registry.lock().unwrap();
-        let known = r.vaults().filter(|(_, e)| e.path.is_dir());
-        known.map(|(n, e)| (n.clone(), e.clone())).collect()
+    /// The vaults that are there but did not start, all or the one with this name.
+    async fn waiting(&self, name: Option<&str>) -> BTreeMap<String, Entry> {
+        let started: Vec<String> = self.vaults.lock().unwrap().keys().cloned().collect();
+        let mut waiting: BTreeMap<String, Entry> = {
+            let r = self.registry.lock().unwrap();
+            let all = r.vaults().filter(|(n, _)| !started.contains(n));
+            let asked = all.filter(|(n, _)| name.is_none_or(|name| name == n.as_str()));
+            asked.map(|(n, e)| (n.clone(), e.clone())).collect()
+        };
+        let there = blocking(move || {
+            waiting.retain(|_, e| e.path.is_dir());
+            Ok(waiting)
+        });
+        // A disk that does not answer must not stop the other vaults.
+        let there = tokio::time::timeout(std::time::Duration::from_secs(2), there).await;
+        there.ok().and_then(Result::ok).unwrap_or_default()
     }
 
     fn started(&self, name: &str) -> Option<Arc<Slot>> {
@@ -514,7 +525,7 @@ impl Engine {
         if let Some(s) = self.started(name) {
             return Ok(s);
         }
-        match self.known().remove(name) {
+        match self.waiting(Some(name)).await.remove(name) {
             Some(entry) if !self.stopping.load(Ordering::Acquire) => {
                 self.start_locked(name.into(), entry).await
             }
@@ -575,7 +586,7 @@ impl Engine {
                 )
             }
             Op::Status => {
-                let known = self.known();
+                let waiting = self.waiting(None).await;
                 let vaults = self.vaults.lock().unwrap();
                 let mut list: Vec<Value> = vaults
                     .iter()
@@ -588,7 +599,7 @@ impl Engine {
                         })
                     })
                     .collect();
-                let waiting = known.iter().filter(|(n, _)| !vaults.contains_key(*n));
+                let waiting = waiting.iter().filter(|(n, _)| !vaults.contains_key(*n));
                 list.extend(waiting.map(
                     |(n, e)| json!({ "name": n, "path": e.path, "ready": false, "hashed": false }),
                 ));
