@@ -35,6 +35,7 @@ Two rows with the same stack add up.
 | `value` | The column with the time or the count |
 | `fill` | The column with the kind, for the colors |
 | `tip` | More columns to show while you point at a box |
+| `before` | The rows of an older run to [compare with](flamegraph-compare.md) |
 | `color`, `width`, `height` | The [settings of a plot](canvas-reference.md#settings) |
 
 A box has the color of the kind with the most in it.
@@ -87,6 +88,7 @@ Click one of those to pick it, or press Return to show the function in the graph
 
 ## What's next
 
+- [Compare two profiles](flamegraph-compare.md)
 - [Draw a plot in a note](canvas.md)
 - [Marks and settings of a canvas block](canvas-reference.md)
 - [Whiteboards](boards.md)

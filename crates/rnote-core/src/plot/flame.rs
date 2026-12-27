@@ -1,5 +1,7 @@
 //! A flamegraph: a tree of boxes that the app lays out again for each zoom.
 
+mod compare;
+
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
@@ -11,6 +13,8 @@ use super::{
     Anchor, ColorScale, Column, Domain, FONT, Form, LEGEND_MAX, NONE, PAD, Paint, Plot, PlotLook,
     PlotSettings, SWATCH, Scene, Shape, Spot, fit, ink_on, label, mix, text_width,
 };
+
+pub use self::compare::{Change, FLAME_HEAD, Run, Versus};
 
 /// The most boxes of one flamegraph.
 pub const MAX_FLAME_BOXES: usize = 100_000;
@@ -54,6 +58,16 @@ pub struct Flame {
     tips: Vec<Tip>,
     /// The kinds are those of the script and not only the branches.
     has_kinds: bool,
+    old: Option<Old>,
+}
+
+/// What the boxes were in the run of before.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Old {
+    /// The value and the own value of each box.
+    cells: Vec<(f64, f64)>,
+    /// One for each of [`Flame::tips`].
+    tips: Vec<TipValues>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -138,85 +152,95 @@ fn most(ups: &[u32], ends: &[(u32, u32, f64)]) -> Vec<Option<(u32, f64)>> {
     boxes.into_iter().map(|b| b.best).collect()
 }
 
+/// The places of the runs in a pair of values.
+const BEFORE: usize = 0;
+const AFTER: usize = 1;
+
 impl Flame {
-    /// The tree of `rows`. A row with no value over 0 is left out.
-    pub fn new(rows: &FlameRows) -> Result<Self, String> {
+    /// The tree of `rows`, which can have the rows of a run before it to compare with. A row with
+    /// no value over 0 is left out.
+    pub fn new(rows: &FlameRows, before: Option<&FlameRows>) -> Result<Self, String> {
         struct Node {
             name: u32,
             up: u32,
-            value: f64,
-            own: f64,
+            value: [f64; 2],
+            own: [f64; 2],
             depth: usize,
             kids: Vec<u32>,
         }
-        let count = rows.paths.len();
-        let sign = match &rows.paths {
-            Column::Text { names, .. } if names.iter().any(|p| p.contains(';')) => ';',
-            _ => '/',
-        };
-        // Many rows can share one long text, which is read once.
-        let mut known: HashMap<usize, u32> = HashMap::new();
+        let has_sign = |rows: &FlameRows| matches!(&rows.paths, Column::Text { names, .. } if names.iter().any(|p| p.contains(';')));
+        let is_list = has_sign(rows) || before.is_some_and(has_sign);
+        let sign = if is_list { ';' } else { '/' };
         let mut names = Names::default();
         let mut nodes = vec![Node {
             name: names.add("all"),
             up: 0,
-            value: 0.0,
-            own: 0.0,
+            value: [0.0; 2],
+            own: [0.0; 2],
             depth: 0,
             kids: Vec::new(),
         }];
         let mut at: HashMap<(u32, u32), u32> = HashMap::new();
-        let mut ends = Vec::with_capacity(count);
-        for i in 0..count {
-            let value = rows.values.num(i).filter(|v| *v > 0.0 && *v < 1e300);
-            let Some(value) = value else {
+        let mut ends = [Vec::new(), Vec::new()];
+        for (run, run_rows) in [(AFTER, Some(rows)), (BEFORE, before)] {
+            let Some(run_rows) = run_rows else {
                 continue;
             };
-            let text = rows.paths.name_at(i);
-            let end = text.and_then(|t| known.get(&t).copied());
-            let mut here = end.unwrap_or(0);
-            let path = match end {
-                Some(_) => Cow::default(),
-                None => rows.paths.words(i).unwrap_or_default(),
-            };
-            for part in path.split(sign).filter(|p| !p.is_empty()) {
-                let name = names.add(part);
-                let next = *at.entry((here, name)).or_insert_with(|| {
-                    nodes.push(Node {
-                        name,
-                        up: here,
-                        value: 0.0,
-                        own: 0.0,
-                        depth: nodes[here as usize].depth + 1,
-                        kids: Vec::new(),
+            // Many rows can share one long text, which is read once.
+            let mut known: HashMap<usize, u32> = HashMap::new();
+            for i in 0..run_rows.paths.len() {
+                let value = run_rows.values.num(i).filter(|v| *v > 0.0 && *v < 1e300);
+                let Some(value) = value else {
+                    continue;
+                };
+                let text = run_rows.paths.name_at(i);
+                let end = text.and_then(|t| known.get(&t).copied());
+                let mut here = end.unwrap_or(0);
+                let path = match end {
+                    Some(_) => Cow::default(),
+                    None => run_rows.paths.words(i).unwrap_or_default(),
+                };
+                for part in path.split(sign).filter(|p| !p.is_empty()) {
+                    let name = names.add(part);
+                    let next = *at.entry((here, name)).or_insert_with(|| {
+                        nodes.push(Node {
+                            name,
+                            up: here,
+                            value: [0.0; 2],
+                            own: [0.0; 2],
+                            depth: nodes[here as usize].depth + 1,
+                            kids: Vec::new(),
+                        });
+                        let next = nodes.len() as u32 - 1;
+                        nodes[here as usize].kids.push(next);
+                        next
                     });
-                    let next = nodes.len() as u32 - 1;
-                    nodes[here as usize].kids.push(next);
-                    next
-                });
-                here = next;
-                if nodes[here as usize].depth > MAX_DEPTH {
-                    return Err(format!("flamegraph: a stack has over {MAX_DEPTH} names"));
+                    here = next;
+                    if nodes[here as usize].depth > MAX_DEPTH {
+                        return Err(format!("flamegraph: a stack has over {MAX_DEPTH} names"));
+                    }
                 }
+                if nodes.len() > MAX_FLAME_BOXES {
+                    return Err(format!(
+                        "flamegraph: the stacks have over {MAX_FLAME_BOXES} boxes. Group or filter the rows"
+                    ));
+                }
+                known.extend(text.map(|t| (t, here)));
+                nodes[here as usize].own[run] += value;
+                ends[run].push((i, here, value));
             }
-            if nodes.len() > MAX_FLAME_BOXES {
-                return Err(format!(
-                    "flamegraph: the stacks have over {MAX_FLAME_BOXES} boxes. Group or filter the rows"
-                ));
-            }
-            known.extend(text.map(|t| (t, here)));
-            nodes[here as usize].own += value;
-            ends.push((i, here, value));
         }
         // A box comes after the one it is in.
         for i in (0..nodes.len()).rev() {
-            nodes[i].value += nodes[i].own;
-            if i > 0 {
-                let (value, up) = (nodes[i].value, nodes[i].up);
-                nodes[up as usize].value += value;
+            for run in [BEFORE, AFTER] {
+                nodes[i].value[run] += nodes[i].own[run];
+                if i > 0 {
+                    let (value, up) = (nodes[i].value[run], nodes[i].up);
+                    nodes[up as usize].value[run] += value;
+                }
             }
         }
-        if ends.is_empty() {
+        if ends.iter().all(Vec::is_empty) {
             return Ok(Self {
                 unit: rows.unit.clone(),
                 ..Self::default()
@@ -228,11 +252,9 @@ impl Flame {
         while let Some(&n) = order.get(i) {
             place[n as usize] = i as u32;
             let mut kids = std::mem::take(&mut nodes[n as usize].kids);
-            kids.sort_by(|a, b| {
-                nodes[*b as usize]
-                    .value
-                    .total_cmp(&nodes[*a as usize].value)
-            });
+            // The same order for both runs, so a box stays beside its neighbors.
+            let weight = |n: &u32| weight(nodes[*n as usize].value);
+            kids.sort_by(|a, b| weight(b).total_cmp(&weight(a)));
             order.extend(kids);
             i += 1;
         }
@@ -240,7 +262,7 @@ impl Flame {
             .iter()
             .map(|n| place[nodes[*n as usize].up as usize])
             .collect();
-        let texts = |c: &Column| {
+        let texts = |c: &Column, ends: &[(usize, u32, f64)]| {
             let mut texts = Names::default();
             let mut known: HashMap<usize, u32> = HashMap::new();
             let of = |&(row, end, value): &(usize, u32, f64)| {
@@ -261,8 +283,10 @@ impl Flame {
             (texts.list, ends)
         };
         let (kinds, kind) = match &rows.kinds {
+            // The colors are for what changed.
+            _ if before.is_some() => (Vec::new(), vec![NONE; order.len()]),
             Some(c) => {
-                let (names, ends) = texts(c);
+                let (names, ends) = texts(c, &ends[AFTER]);
                 let mut sums = vec![0.0; names.len()];
                 ends.iter().for_each(|(_, k, v)| sums[*k as usize] += v);
                 let mut by: Vec<u32> = (0..names.len() as u32).collect();
@@ -301,34 +325,45 @@ impl Flame {
                 (tops.iter().map(name).collect(), kind)
             }
         };
-        let tips = rows.tips.iter().map(|(name, c)| {
-            let values = if c.is_text() || matches!(c, Column::Num { time: true, .. }) {
-                let (names, ends) = texts(c);
-                TipValues::Most(names, most(&ups, &ends))
-            } else {
-                let mut sums = vec![None; order.len()];
-                for (row, end, _) in &ends {
-                    if let Some(v) = c.num(*row).filter(|v| v.abs() < 1e300) {
-                        *sums[place[*end as usize] as usize].get_or_insert(0.0) += v;
-                    }
-                }
-                for i in (1..sums.len()).rev() {
-                    if let Some(v) = sums[i] {
-                        *sums[ups[i] as usize].get_or_insert(0.0) += v;
-                    }
-                }
-                TipValues::Sum(sums)
-            };
-            Tip {
-                name: name.clone(),
-                values,
+        let tips_of = |c: &Column, ends: &[(usize, u32, f64)]| {
+            if c.is_text() || matches!(c, Column::Num { time: true, .. }) {
+                let (names, ends) = texts(c, ends);
+                return TipValues::Most(names, most(&ups, &ends));
             }
+            let mut sums = vec![None; order.len()];
+            for (row, end, _) in ends {
+                if let Some(v) = c.num(*row).filter(|v| v.abs() < 1e300) {
+                    *sums[place[*end as usize] as usize].get_or_insert(0.0) += v;
+                }
+            }
+            for i in (1..sums.len()).rev() {
+                if let Some(v) = sums[i] {
+                    *sums[ups[i] as usize].get_or_insert(0.0) += v;
+                }
+            }
+            TipValues::Sum(sums)
+        };
+        let tips = rows.tips.iter().map(|(name, c)| Tip {
+            name: name.clone(),
+            values: tips_of(c, &ends[AFTER]),
         });
         let tips = tips.collect();
+        let old = before.map(|before| Old {
+            cells: order
+                .iter()
+                .map(|n| &nodes[*n as usize])
+                .map(|n| (n.value[BEFORE], n.own[BEFORE]))
+                .collect(),
+            tips: before
+                .tips
+                .iter()
+                .map(|(_, c)| tips_of(c, &ends[BEFORE]))
+                .collect(),
+        });
         let cells = order.iter().zip(&ups).zip(kind);
         let cells = cells.map(|((n, up), kind): ((&u32, &u32), u32)| {
             let n = &nodes[*n as usize];
-            Cell(n.name, *up, kind, n.value, n.own)
+            Cell(n.name, *up, kind, n.value[AFTER], n.own[AFTER])
         });
         Ok(Self {
             unit: rows.unit.clone(),
@@ -336,8 +371,49 @@ impl Flame {
             names: names.list,
             kinds,
             tips,
-            has_kinds: rows.kinds.is_some(),
+            has_kinds: rows.kinds.is_some() && before.is_none(),
+            old,
         })
+    }
+
+    /// The value of a box before and after.
+    fn both(&self, i: u32) -> Option<[f64; 2]> {
+        let old = self.old.as_ref()?.cells.get(i as usize)?;
+        Some([old.0, self.cells[i as usize].3])
+    }
+
+    /// The value and the own value of a box in a run.
+    fn value(&self, run: Run, i: u32) -> (f64, f64) {
+        match (run, &self.old) {
+            (Run::Before, Some(old)) => old.cells[i as usize],
+            _ => {
+                let c = &self.cells[i as usize];
+                (c.3, c.4)
+            }
+        }
+    }
+
+    /// Where each box is from left to right, from 0 to 1.
+    fn places(&self, run: Run) -> Vec<[f64; 2]> {
+        let mut out: Vec<[f64; 2]> = Vec::with_capacity(self.cells.len());
+        let whole = self.cells.first().map_or(0.0, |_| self.value(run, 0).0);
+        let mut end = 0.0;
+        for (i, c) in self.cells.iter().enumerate() {
+            if i == 0 {
+                out.push([0.0, 1.0]);
+                continue;
+            }
+            let up = out[c.1 as usize];
+            if i == 1 || self.cells[i - 1].1 != c.1 {
+                end = up[0];
+            }
+            let from = end;
+            if whole > 0.0 {
+                end = (from + self.value(run, i as u32).0 / whole).min(up[1]);
+            }
+            out.push([from, end]);
+        }
+        out
     }
 
     pub fn is_empty(&self) -> bool {
@@ -352,18 +428,20 @@ impl Flame {
     /// About how many bytes it takes on its way to the app.
     pub fn bytes(&self) -> usize {
         let text = |list: &[String]| list.iter().map(|n| n.len() + 24).sum::<usize>();
-        let tips = self.tips.iter().map(|t| {
-            let values = match &t.values {
-                TipValues::Sum(v) => v.len() * 8,
-                TipValues::Most(names, v) => text(names) + v.len() * 12,
-            };
-            t.name.len() + values
+        let values = |v: &TipValues| match v {
+            TipValues::Sum(v) => v.len() * 8,
+            TipValues::Most(names, v) => text(names) + v.len() * 12,
+        };
+        let tips = self.tips.iter().map(|t| t.name.len() + values(&t.values));
+        let old = self.old.as_ref().map_or(0, |old| {
+            old.cells.len() * 16 + old.tips.iter().map(values).sum::<usize>()
         });
         self.unit.len()
             + self.cells.len() * size_of::<Cell>()
             + text(&self.names)
             + text(&self.kinds)
             + tips.sum::<usize>()
+            + old
     }
 
     fn rows(&self) -> usize {
@@ -378,7 +456,8 @@ impl Flame {
     /// The px of the plot when it sets none.
     pub(super) fn height(&self) -> f32 {
         let rows = self.rows().clamp(1, MAX_ROWS);
-        rows as f32 * FLAME_ROW + FLAME_FOOT
+        let head = if self.old.is_some() { FLAME_HEAD } else { 0.0 };
+        rows as f32 * FLAME_ROW + FLAME_FOOT + head
     }
 
     /// The settings with the names of the kinds, which a script can put in its own order.
@@ -437,8 +516,10 @@ pub struct Function {
     pub total: f64,
     /// The kind of its widest box.
     pub kind: Option<u32>,
-    /// Its widest box.
+    /// Its widest box, or the one that changed the most.
     pub widest: u32,
+    /// How `own` and `total` changed.
+    pub change: Option<[Change; 2]>,
 }
 
 /// What of a flamegraph shows.
@@ -463,6 +544,8 @@ pub struct Joined {
     pub count: usize,
     pub value: f64,
     pub range: [f64; 2],
+    /// The value before and after, for two runs.
+    pub both: [f64; 2],
 }
 
 /// The thin boxes at work: what they are, their px and whether one is a match.
@@ -477,6 +560,9 @@ pub struct Found {
     /// What they have of the whole. A box inside another one does not count again.
     pub share: f64,
 }
+
+/// Boxes with their values before and after.
+type Parts = Vec<(u32, [f64; 2])>;
 
 /// What the pointer can be on.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -501,12 +587,21 @@ impl FlameScene {
     }
 }
 
+/// A function over or under another one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AroundCell {
+    /// Its place in [`Flame::names`].
+    pub name: u32,
+    /// What it has there.
+    pub value: f64,
+    pub change: Option<Change>,
+}
+
 /// The callers and the callees of one function. A hit in `scene` gives a row of `cells`.
 #[derive(Debug, Clone, Default)]
 pub struct Around {
     pub scene: Scene,
-    /// The function of each box, and the value that it has there.
-    pub cells: Vec<(u32, f64)>,
+    pub cells: Vec<AroundCell>,
 }
 
 /// A flamegraph with the place of each box.
@@ -520,6 +615,7 @@ pub struct FlameTree {
     rows: Vec<u32>,
     /// The box is inside one of the same name.
     nested: Vec<bool>,
+    versus: Versus,
 }
 
 impl FlameTree {
@@ -528,46 +624,50 @@ impl FlameTree {
         let bad = || "the flamegraph is damaged".to_string();
         let cells = &flame.cells;
         let count = cells.len();
-        let tips = flame.tips.iter().all(|t| match &t.values {
+        let old = flame.old.as_ref();
+        let mut tips = flame.tips.iter().map(|t| &t.values);
+        let mut tips = tips
+            .by_ref()
+            .chain(old.into_iter().flat_map(|old| &old.tips));
+        let tips = tips.all(|t| match t {
             TipValues::Sum(v) => v.len() == count,
             TipValues::Most(names, v) => {
                 v.len() == count && v.iter().flatten().all(|(i, _)| names.len() > *i as usize)
             }
         });
+        let is_value = |v: f64| v.is_finite() && v >= 0.0;
+        let is_old = old.is_none_or(|old| {
+            old.tips.len() == flame.tips.len()
+                && old.cells.len() == count
+                && old.cells.iter().all(|c| is_value(c.0) && is_value(c.1))
+        });
+        if !is_old {
+            return Err(bad());
+        }
         let fits = |(i, c): (usize, &Cell)| {
             let is_in = i == 0 && c.1 == 0 || i > 0 && (c.1 as usize) < i;
             is_in
                 && (c.0 as usize) < flame.names.len()
                 && (c.2 == NONE || (c.2 as usize) < flame.kinds.len())
-                && c.3.is_finite()
-                && c.3 > 0.0
+                && is_value(c.3)
+                && is_value(c.4)
+                && (c.3 > 0.0 || old.is_some_and(|old| old.cells[i].0 > 0.0))
         };
         let is_sorted = cells.windows(2).skip(1).all(|w| w[0].1 <= w[1].1);
         if !tips || !is_sorted || !cells.iter().enumerate().all(fits) {
             return Err(bad());
         }
-        let whole = cells.first().map_or(1.0, |c| c.3);
-        let mut x: Vec<[f64; 2]> = Vec::with_capacity(count);
         let mut kids = Vec::with_capacity(count + 1);
         let mut rows = vec![0u32];
-        let mut end = 0.0;
-        for (i, c) in cells.iter().enumerate() {
-            if i == 0 {
-                x.push([0.0, 1.0]);
-                continue;
-            }
+        for (i, c) in cells.iter().enumerate().skip(1) {
             let is_first = i == 1 || cells[i - 1].1 != c.1;
             if is_first {
-                end = x[c.1 as usize][0];
                 kids.resize(c.1 as usize + 1, i as u32);
                 // The first box that is in a box of the last row starts a new one.
                 if c.1 >= *rows.last().expect("starts with one") {
                     rows.push(i as u32);
                 }
             }
-            let from = end;
-            end = (from + c.3 / whole).min(x[c.1 as usize][1]);
-            x.push([from, end]);
         }
         kids.resize(count + 1, count as u32);
         if count > 0 {
@@ -575,8 +675,9 @@ impl FlameTree {
         }
         let mut tree = Self {
             nested: vec![false; count],
+            x: flame.places(Run::After),
+            versus: Versus::default(),
             flame,
-            x,
             kids,
             rows,
         };
@@ -634,11 +735,24 @@ impl FlameTree {
     }
 
     pub fn value(&self, i: u32) -> f64 {
-        self.cell(i).3
+        self.flame.value(self.versus.run, i).0
     }
 
+    fn own(&self, i: u32) -> f64 {
+        self.flame.value(self.versus.run, i).1
+    }
+
+    /// The value of a box before and after, which are the same with only one run.
+    fn both(&self, i: u32) -> [f64; 2] {
+        self.flame.both(i).unwrap_or([self.value(i); 2])
+    }
+
+    /// Over 0, also for a run with no rows.
     pub fn whole(&self) -> f64 {
-        self.flame.cells.first().map_or(1.0, |c| c.3)
+        match self.is_empty() {
+            true => 1.0,
+            false => Some(self.value(0)).filter(|v| *v > 0.0).unwrap_or(1.0),
+        }
     }
 
     /// Its part of the whole, from 0 to 1.
@@ -685,14 +799,27 @@ impl FlameTree {
 
     /// What a tip or the side says about a box, each as its name and its text.
     pub fn facts(&self, i: u32) -> Vec<(String, String)> {
-        let &Cell(_, _, _, value, own) = self.cell(i);
+        let (value, own) = (self.value(i), self.own(i));
         let of_all = |v: f64| format!("{} \u{00b7} {}", amount(v), percent(v / self.whole()));
-        let mut out = vec![
-            (self.flame.unit.clone(), of_all(value)),
-            ("own".into(), of_all(own)),
-        ];
-        for tip in &self.flame.tips {
-            let text = match &tip.values {
+        let mut out = match &self.flame.old {
+            Some(old) => {
+                let own = self.change_of([old.cells[i as usize].1, self.cell(i).4]);
+                let own = own.filter(|c| c.before > 0.0 || c.after > 0.0);
+                let text =
+                    own.map(|c| format!("{} \u{2192} {}", c.text(c.before), c.text(c.after)));
+                text.map(|text| ("own".into(), text)).into_iter().collect()
+            }
+            None => vec![
+                (self.flame.unit.clone(), of_all(value)),
+                ("own".into(), of_all(own)),
+            ],
+        };
+        for (at, tip) in self.flame.tips.iter().enumerate() {
+            let values = match (self.versus.run, &self.flame.old) {
+                (Run::Before, Some(old)) => &old.tips[at],
+                _ => &tip.values,
+            };
+            let text = match values {
                 TipValues::Sum(v) => v[i as usize].map(amount),
                 TipValues::Most(names, v) => v[i as usize].map(|(at, weight)| {
                     let name = &names[at as usize];
@@ -714,10 +841,12 @@ impl FlameTree {
         for (i, c) in self.flame.cells.iter().enumerate().skip(1) {
             let is_found = names[c.0 as usize];
             covered[i] = covered[c.1 as usize] || is_found;
-            if is_found {
-                boxes.push(i as u32);
+            // A box that is only in the other run is not here to go to.
+            let i = i as u32;
+            if is_found && self.seen(i) == i {
+                boxes.push(i);
                 if !covered[c.1 as usize] {
-                    sum += c.3;
+                    sum += self.value(i);
                 }
             }
         }
@@ -729,31 +858,63 @@ impl FlameTree {
     }
 
     pub fn functions(&self) -> Vec<Function> {
-        let mut out: Vec<Option<Function>> = vec![None; self.flame.names.len()];
+        #[derive(Clone)]
+        struct Sums {
+            widest: u32,
+            most: f64,
+            own: [f64; 2],
+            total: [f64; 2],
+        }
+        let mut sums: Vec<Option<Sums>> = vec![None; self.flame.names.len()];
+        let is_after = self.versus.run == Run::After;
         for (i, c) in self.flame.cells.iter().enumerate().skip(1) {
-            let &Cell(name, _, kind, value, own) = c;
-            let kind = (kind != NONE).then_some(kind);
-            let f = out[name as usize].get_or_insert(Function {
-                name,
-                own: 0.0,
-                total: 0.0,
-                kind,
-                widest: i as u32,
+            let i = i as u32;
+            let (both, own) = (self.both(i), [self.flame.value(Run::Before, i).1, c.4]);
+            let most = match self.change_of(both) {
+                Some(change) => change.delta().abs(),
+                None => c.3,
+            };
+            let f = sums[c.0 as usize].get_or_insert(Sums {
+                widest: i,
+                most,
+                own: [0.0; 2],
+                total: [0.0; 2],
             });
-            f.own += own;
-            if !self.nested[i] {
-                f.total += value;
+            for run in [BEFORE, AFTER] {
+                f.own[run] += own[run];
+                if !self.nested[i as usize] {
+                    f.total[run] += both[run];
+                }
             }
-            if value > self.value(f.widest) {
-                (f.widest, f.kind) = (i as u32, kind);
+            if most > f.most {
+                (f.widest, f.most) = (i, most);
             }
         }
-        out.into_iter().flatten().collect()
+        let functions = sums.into_iter().enumerate().filter_map(|(name, f)| {
+            let f = f?;
+            let now = usize::from(is_after);
+            let kind = self.cell(f.widest).2;
+            let change = self.change_of(f.own).zip(self.change_of(f.total));
+            let change = change.map(|(mut own, total)| {
+                own.is_part = !total.is_new() && !total.is_gone();
+                [own, total]
+            });
+            Some(Function {
+                name: name as u32,
+                own: f.own[now],
+                total: f.total[now],
+                kind: (kind != NONE).then_some(kind),
+                widest: f.widest,
+                change,
+            })
+        });
+        functions.collect()
     }
 
     /// The same boxes with each function that calls itself as one box.
     pub fn joined(&self) -> Self {
         let mut cells: Vec<Cell> = Vec::new();
+        let mut old_cells = Vec::new();
         // The box of each new one that has the most, for its texts.
         let mut from: Vec<Vec<u32>> = Vec::new();
         let mut open: VecDeque<(u32, Vec<u32>)> = VecDeque::new();
@@ -763,11 +924,12 @@ impl FlameTree {
         while let Some((up, tops)) = open.pop_front() {
             let name = self.cell(tops[0]).0;
             let at = cells.len() as u32;
-            let mut own = 0.0;
+            let (mut own, mut old_own) = (0.0, 0.0);
             let mut kids: HashMap<u32, Vec<u32>> = HashMap::new();
             let mut inner = tops.clone();
             while let Some(i) = inner.pop() {
                 own += self.cell(i).4;
+                old_own += self.flame.value(Run::Before, i).1;
                 for k in self.kids(i) {
                     match self.cell(k).0 {
                         same if same == name && i != 0 => inner.push(k),
@@ -775,44 +937,55 @@ impl FlameTree {
                     }
                 }
             }
-            let sum = |boxes: &[u32]| boxes.iter().map(|b| self.value(*b)).sum::<f64>();
+            let sum = |boxes: &[u32]| {
+                let add = |[a, b]: [f64; 2], [c, d]: [f64; 2]| [a + c, b + d];
+                boxes.iter().map(|b| self.both(*b)).fold([0.0; 2], add)
+            };
             let widest = tops
                 .iter()
-                .max_by(|a, b| self.value(**a).total_cmp(&self.value(**b)));
+                .max_by(|a, b| weight(self.both(**a)).total_cmp(&weight(self.both(**b))));
             let kind = widest.map_or(NONE, |b| self.cell(*b).2);
-            cells.push(Cell(name, up, kind, sum(&tops), own));
+            let [before, after] = sum(&tops);
+            cells.push(Cell(name, up, kind, after, own));
+            old_cells.push((before, old_own));
             from.push(tops);
-            let mut kids: Vec<(f64, Vec<u32>)> = kids.into_values().map(|k| (sum(&k), k)).collect();
+            let mut kids: Vec<(f64, Vec<u32>)> =
+                kids.into_values().map(|k| (weight(sum(&k)), k)).collect();
             kids.iter_mut().for_each(|(_, k)| k.sort_unstable());
             kids.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1[0].cmp(&b.1[0])));
             open.extend(kids.into_iter().map(|(_, k)| (at, k)));
         }
+        let join = |values: &TipValues| match values {
+            TipValues::Sum(v) => TipValues::Sum(
+                from.iter()
+                    .map(|b| {
+                        let mut some = b.iter().filter_map(|b| v[*b as usize]).peekable();
+                        some.peek().is_some().then_some(())?;
+                        Some(some.sum())
+                    })
+                    .collect(),
+            ),
+            // Only the first text of each box is known, so boxes that differ give none.
+            TipValues::Most(names, v) => TipValues::Most(
+                names.clone(),
+                from.iter()
+                    .map(|b| {
+                        let mut all = b.iter().filter_map(|b| v[*b as usize]);
+                        let first = all.next()?;
+                        all.try_fold(first, |(text, sum), (other, weight)| {
+                            (text == other).then_some((text, sum + weight))
+                        })
+                    })
+                    .collect(),
+            ),
+        };
         let tips = self.flame.tips.iter().map(|t| Tip {
             name: t.name.clone(),
-            values: match &t.values {
-                TipValues::Sum(v) => TipValues::Sum(
-                    from.iter()
-                        .map(|b| {
-                            let mut some = b.iter().filter_map(|b| v[*b as usize]).peekable();
-                            some.peek().is_some().then_some(())?;
-                            Some(some.sum())
-                        })
-                        .collect(),
-                ),
-                // Only the first text of each box is known, so boxes that differ give none.
-                TipValues::Most(names, v) => TipValues::Most(
-                    names.clone(),
-                    from.iter()
-                        .map(|b| {
-                            let mut all = b.iter().filter_map(|b| v[*b as usize]);
-                            let first = all.next()?;
-                            all.try_fold(first, |(text, sum), (other, weight)| {
-                                (text == other).then_some((text, sum + weight))
-                            })
-                        })
-                        .collect(),
-                ),
-            },
+            values: join(&t.values),
+        });
+        let old = self.flame.old.as_ref().map(|old| Old {
+            cells: old_cells,
+            tips: old.tips.iter().map(join).collect(),
         });
         let flame = Flame {
             tips: tips.collect(),
@@ -821,8 +994,16 @@ impl FlameTree {
             names: self.flame.names.clone(),
             kinds: self.flame.kinds.clone(),
             has_kinds: self.flame.has_kinds,
+            old,
         };
-        Self::new(Arc::new(flame)).expect("made level by level")
+        // Only sums that are too large for a number fail.
+        let Ok(out) = Self::new(Arc::new(flame)) else {
+            return self.clone();
+        };
+        match self.versus == Versus::default() {
+            true => out,
+            false => out.seen_as(self.versus),
+        }
     }
 
     pub fn colors(&self, set: &PlotSettings, look: &PlotLook) -> Result<FlameColors, String> {
@@ -854,9 +1035,14 @@ impl FlameTree {
         out.scene.shapes.append(&mut texts);
         if view.foot {
             let below = self.rows_below(view.range, view.top + bottom);
-            draw_foot(&mut out.scene, &self.flame, colors, below);
+            draw_foot(&mut out.scene, self, colors, below);
         }
         out
+    }
+
+    /// How many rows it takes to show the boxes in `range`.
+    pub fn rows_in(&self, range: [f64; 2]) -> usize {
+        self.rows_below(range, 0.0)
     }
 
     /// How many rows with a box in `range` start under `bottom`.
@@ -873,7 +1059,8 @@ impl FlameTree {
         let first = start + self.x[start..end].partition_point(|x| x[1] <= from);
         let rest = &self.x[first..end];
         let count = rest.partition_point(|x| x[0] < to);
-        first as u32..(first + count) as u32
+        let all = first as u32..(first + count) as u32;
+        all.filter(|i| self.x[*i as usize][1] > self.x[*i as usize][0])
     }
 
     fn scene_row(
@@ -910,9 +1097,18 @@ impl FlameTree {
                 w,
                 h,
             };
-            let gray = solid(colors.gray(JOINED));
+            let change = self.change_of(joined.both).map_or(0.0, |c| c.strength());
+            let is_plain = change == 0.0 || view.found.is_some() && !is_found;
+            let (rgb, line) = match is_plain {
+                true => (colors.gray(JOINED), colors.gray(HATCH)),
+                false => {
+                    let rgb = colors.change(change);
+                    (rgb, mix(rgb, look.page, HATCH))
+                }
+            };
+            let gray = solid(rgb);
             let mut shape = Shape::new(form(top, h), gray, None);
-            shape.hatch = (w > 4.0).then(|| colors.gray(HATCH));
+            shape.hatch = (w > 4.0).then_some(line);
             out.scene.shapes.push(shape);
             if is_found && y + FLAME_ROW - 1.0 <= bottom {
                 let line = form(y + FLAME_ROW - 4.0, 3.0);
@@ -930,7 +1126,8 @@ impl FlameTree {
                     h: FLAME_ROW - 5.0,
                 };
                 out.scene.shapes.push(Shape::new(ground, gray, None));
-                texts.push(words_at(a as f32 + 6.0, y, words, look.muted));
+                let ink = if is_plain { look.muted } else { ink_on(rgb) };
+                texts.push(words_at(a as f32 + 6.0, y, words, ink));
             }
             out.scene.spots.push(Spot {
                 form: form(top, h),
@@ -940,7 +1137,8 @@ impl FlameTree {
             out.joined.push(joined);
         };
         for i in self.in_view(row, view.range) {
-            let Cell(name, _, kind, value, _) = *self.cell(i);
+            let Cell(name, _, kind, _, _) = *self.cell(i);
+            let (value, both) = (self.value(i), self.both(i));
             let [x1, x2] = self.range(i);
             let (a, b) = (px(x1), px(x2));
             let is_found = view.found.is_none_or(|f| f[name as usize]);
@@ -954,12 +1152,15 @@ impl FlameTree {
                         count: 0,
                         value: 0.0,
                         range: [x1, x2],
+                        both: [0.0; 2],
                     },
                     [a, b],
                     false,
                 ));
                 joined.count += 1;
                 joined.value += value;
+                joined.both[BEFORE] += both[BEFORE];
+                joined.both[AFTER] += both[AFTER];
                 joined.range[1] = x2;
                 at[1] = b.max(at[1]);
                 *has_found |= view.found.is_some() && is_found;
@@ -968,10 +1169,12 @@ impl FlameTree {
             end_group(&mut group, out, texts);
             // The boxes over the ones in view say where they are.
             let is_over = to - from < 1.0 && x1 <= from && x2 >= to && !self.kids(i).is_empty();
-            let is_gray = i == 0 || !is_found || is_over;
-            let rgb = match is_gray {
-                true => colors.gray(REST),
-                false => colors.of((kind != NONE).then_some(kind)),
+            let change = self.change_of(both);
+            let is_gray = !is_found || change.is_none() && (i == 0 || is_over);
+            let rgb = match change {
+                _ if is_gray => colors.gray(REST),
+                Some(change) => colors.change(change.strength()),
+                None => colors.of((kind != NONE).then_some(kind)),
             };
             let form = Form::Rect {
                 x: a as f32,
@@ -988,7 +1191,12 @@ impl FlameTree {
             out.scene.shapes.push(shape);
             let text = self.name(i);
             let w = (b - a) as f32 - 9.0;
-            let share = format!("{text}  {}", percent(value / self.whole()));
+            let share = match change {
+                Some(change) => change.ratio(),
+                None => percent(value / self.whole()),
+            };
+            let share = format!("{text}  {share}");
+            let share = share.trim_end().to_string();
             let words = match text_width(&share, FONT) <= w {
                 true => Some(share),
                 false => fit(text, w, FONT),
@@ -1010,7 +1218,14 @@ impl FlameTree {
     pub fn around(&self, name: u32, width: f32, colors: &FlameColors) -> Around {
         let is_top = |i: &u32| self.cell(*i).0 == name && !self.nested[*i as usize];
         let tops: Vec<u32> = (1..self.count() as u32).filter(is_top).collect();
-        let total: f64 = tops.iter().map(|i| self.value(*i)).sum();
+        let tops: Parts = tops.iter().map(|i| (*i, self.both(*i))).collect();
+        let add = |[a, b]: [f64; 2], [c, d]: [f64; 2]| [a + c, b + d];
+        let total = tops.iter().map(|(_, v)| *v).fold([0.0; 2], add);
+        // A share has its width by the whole of its run.
+        let size = |both: [f64; 2]| match self.change_of(both) {
+            Some(change) => weight([change.before, change.after]),
+            None => weight(both),
+        };
         let mut out = Around::default();
         let middle = CALLERS as f32 * FLAME_ROW + AROUND_GAP;
         (out.scene.width, out.scene.height) = (width, AROUND_H);
@@ -1030,23 +1245,38 @@ impl FlameTree {
             shape.hatch = (w > 5.0).then(|| colors.gray(HATCH));
             shape
         };
-        let mut draw = |out: &mut Around, x: f64, w: f64, y: f32, row: (u32, u32, f64, bool)| {
-            let (name, kind, value, is_middle) = row;
+        #[derive(Clone, Copy, PartialEq)]
+        enum Is {
+            Middle,
+            Caller,
+            Callee,
+        }
+        let mut draw = |out: &mut Around, x: f64, w: f64, y: f32, row: (u32, u32, [f64; 2], Is)| {
+            let (name, kind, both, is) = row;
             let form = Form::Rect {
                 x: x as f32,
                 y,
                 w: (w - 1.0) as f32,
                 h: FLAME_ROW - 1.0,
             };
-            let rgb = match is_middle {
-                true => colors.look.text,
-                false => colors.of((kind != NONE).then_some(kind)),
+            let change = self.change_of(both);
+            let rgb = match change {
+                Some(change) => colors.change(change.strength()),
+                None if is == Is::Middle => colors.look.text,
+                None => colors.of((kind != NONE).then_some(kind)),
             };
             out.scene
                 .shapes
                 .push(Shape::new(form.clone(), solid(rgb), None));
             let text = &self.flame.names[name as usize];
-            let share = format!("{text}  {:.0}%", value / total * 100.0);
+            let share = match change {
+                // Only a part of the caller is here, so it is not the caller that is new.
+                Some(_) if is == Is::Caller => String::new(),
+                Some(change) => change.ratio(),
+                None => format!("{:.0}%", both[AFTER] / total[AFTER] * 100.0),
+            };
+            let share = format!("{text}  {share}");
+            let share = share.trim_end().to_string();
             let room = w as f32 - 9.0;
             let words = match text_width(&share, FONT) <= room {
                 true => Some(share),
@@ -1058,53 +1288,61 @@ impl FlameTree {
                 mark: 0,
                 row: out.cells.len() as u32,
             });
-            out.cells.push((name, value));
+            let value = match self.versus.run {
+                Run::Before => both[BEFORE],
+                Run::After => both[AFTER],
+            };
+            out.cells.push(AroundCell {
+                name,
+                value,
+                change,
+            });
         };
-        draw(
-            &mut out,
-            0.0,
-            f64::from(width),
-            middle,
-            (name, NONE, total, true),
-        );
-        // Each part of the top has the value that it brings to the function.
-        let tops: Vec<(u32, f64)> = tops.iter().map(|i| (*i, self.value(*i))).collect();
-        for is_up in [true, false] {
-            let mut open = vec![(tops.clone(), 0.0, 1usize)];
-            while let Some((parts, x, row)) = open.pop() {
+        let row = (name, NONE, total, Is::Middle);
+        draw(&mut out, 0.0, f64::from(width), middle, row);
+        for is in [Is::Caller, Is::Callee] {
+            let is_up = is == Is::Caller;
+            // Each part of the top has the value that it brings to the function.
+            let mut open = vec![(tops.clone(), size(total), 0.0, f64::from(width), 1usize)];
+            while let Some((parts, most, x, room, row)) = open.pop() {
                 if row > if is_up { CALLERS } else { CALLEES } {
                     continue;
                 }
-                let mut next: HashMap<u32, (f64, Vec<(u32, f64)>)> = HashMap::new();
-                let mut add = |i: u32, v: f64| {
+                let mut next: HashMap<u32, ([f64; 2], Parts)> = HashMap::new();
+                let mut give = |i: u32, v: [f64; 2]| {
                     let (sum, list) = next.entry(self.cell(i).0).or_default();
-                    *sum += v;
+                    *sum = add(*sum, v);
                     list.push((i, v));
                 };
                 for (i, v) in parts {
                     if !is_up {
-                        self.kids(i).for_each(|k| add(k, self.value(k)));
+                        self.kids(i).for_each(|k| give(k, self.both(k)));
                     } else if self.cell(i).1 != 0 {
-                        add(self.cell(i).1, v);
+                        give(self.cell(i).1, v);
                     }
                 }
                 let mut next: Vec<_> = next.into_iter().collect();
-                next.sort_by(|a, b| b.1.0.total_cmp(&a.1.0).then(a.0.cmp(&b.0)));
+                next.sort_by(|a, b| {
+                    let by = size(b.1.0).total_cmp(&size(a.1.0));
+                    by.then(a.0.cmp(&b.0))
+                });
                 let mut x = x;
                 let y = match is_up {
                     true => middle - AROUND_GAP - row as f32 * FLAME_ROW,
                     false => middle + AROUND_GAP + row as f32 * FLAME_ROW,
                 };
-                let px = |sum: f64| sum / total * f64::from(width);
+                // Time that went from one part to the other is in both, so they can need more.
+                let all: f64 = next.iter().map(|(_, (sum, _))| size(*sum)).sum();
+                let px = |sum: f64| sum / all.max(most) * room;
                 // The widest go first, so all after the first thin one are thin.
-                let wide = next.partition_point(|(_, (sum, _))| px(*sum) >= THIN);
-                let rest: f64 = next.drain(wide..).map(|(_, (sum, _))| sum).sum();
+                let wide = next.partition_point(|(_, (sum, _))| px(size(*sum)) >= THIN);
+                let rest: f64 = next.drain(wide..).map(|(_, (sum, _))| size(sum)).sum();
                 for (name, (sum, list)) in next {
-                    let w = px(sum);
-                    let widest = list.iter().max_by(|a, b| a.1.total_cmp(&b.1));
+                    let w = px(size(sum));
+                    let widest = list.iter().max_by(|a, b| size(a.1).total_cmp(&size(b.1)));
                     let kind = widest.map_or(NONE, |(i, _)| self.cell(*i).2);
-                    draw(&mut out, x, w, y, (name, kind, sum, false));
-                    open.push((list, x, row + 1));
+                    draw(&mut out, x, w, y, (name, kind, sum, is));
+                    open.push((list, size(sum), x, w, row + 1));
                     x += w;
                 }
                 if rest > 0.0 {
@@ -1115,6 +1353,11 @@ impl FlameTree {
         out.scene.shapes.append(&mut texts);
         out
     }
+}
+
+/// What a pair of values is worth in a layout for both runs.
+fn weight([before, after]: [f64; 2]) -> f64 {
+    before.max(after)
 }
 
 fn solid(rgb: u32) -> Option<Paint> {
@@ -1133,7 +1376,7 @@ fn words_at(x: f32, y: f32, text: String, rgb: u32) -> Shape {
 }
 
 /// The names of the colors, and at the right how many rows are `below`.
-fn draw_foot(scene: &mut Scene, flame: &Flame, colors: &FlameColors, below: usize) {
+fn draw_foot(scene: &mut Scene, tree: &FlameTree, colors: &FlameColors, below: usize) {
     let muted = solid(colors.look.muted);
     let mid = scene.height - FLAME_FOOT / 2.0 + 1.0;
     let words = |x, text, anchor| {
@@ -1157,11 +1400,14 @@ fn draw_foot(scene: &mut Scene, flame: &Flame, colors: &FlameColors, below: usiz
             .shapes
             .push(words(scene.width - PAD, text, Anchor::End));
     }
+    if tree.compares() {
+        return compare::draw_key(scene, colors, room);
+    }
     if !colors.legend {
         return;
     }
     let mut x = 0.0;
-    for (name, rgb) in flame.kinds.iter().zip(&colors.kinds).take(LEGEND_MAX) {
+    for (name, rgb) in tree.flame.kinds.iter().zip(&colors.kinds).take(LEGEND_MAX) {
         let text = fit(name, scene.width / 2.0, FONT).unwrap_or_default();
         let w = SWATCH + 4.0 + text_width(&text, FONT) + 2.0 * PAD;
         if x + w > room {
@@ -1222,23 +1468,30 @@ pub(super) fn paper(
     look: &PlotLook,
 ) -> Result<Scene, String> {
     let tree = FlameTree::new(flame.clone())?;
+    let has_head = tree.has_head(height);
     let view = FlameView {
         width,
         height,
         range: [0.0, 1.0],
-        top: 0.0,
+        // A row over the top leaves room for the words.
+        top: if has_head { -FLAME_HEAD } else { 0.0 },
         found: None,
         picked: None,
         foot: true,
     };
-    Ok(tree.scene(&view, &tree.colors(set, look)?).scene)
+    let colors = tree.colors(set, look)?;
+    let mut scene = tree.scene(&view, &colors).scene;
+    if has_head {
+        compare::draw_head(&mut scene, &tree, &colors);
+    }
+    Ok(scene)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn texts(list: &[&str]) -> Column {
+    pub(super) fn texts(list: &[&str]) -> Column {
         let mut names = Names::default();
         let index = list.iter().map(|t| names.add(t)).collect();
         Column::Text {
@@ -1247,14 +1500,14 @@ mod tests {
         }
     }
 
-    fn nums(list: &[f64]) -> Column {
+    pub(super) fn nums(list: &[f64]) -> Column {
         Column::Num {
             values: list.into(),
             time: false,
         }
     }
 
-    fn rows(list: &[(&str, f64)]) -> FlameRows {
+    pub(super) fn rows(list: &[(&str, f64)]) -> FlameRows {
         let paths: Vec<&str> = list.iter().map(|(p, _)| *p).collect();
         let values: Vec<f64> = list.iter().map(|(_, v)| *v).collect();
         FlameRows {
@@ -1267,15 +1520,15 @@ mod tests {
     }
 
     fn tree(rows: &FlameRows) -> FlameTree {
-        FlameTree::new(Arc::new(Flame::new(rows).unwrap())).unwrap()
+        FlameTree::new(Arc::new(Flame::new(rows, None).unwrap())).unwrap()
     }
 
-    fn at(t: &FlameTree, stack: &str) -> u32 {
+    pub(super) fn at(t: &FlameTree, stack: &str) -> u32 {
         let found = (1..t.count() as u32).find(|i| t.stack_text(*i) == stack);
         found.unwrap_or_else(|| panic!("no {stack}"))
     }
 
-    fn view(width: f32) -> FlameView<'static> {
+    pub(super) fn view(width: f32) -> FlameView<'static> {
         FlameView {
             width,
             height: 200.0,
@@ -1287,11 +1540,11 @@ mod tests {
         }
     }
 
-    fn look() -> PlotLook {
+    pub(super) fn look() -> PlotLook {
         PlotLook::new(true, 0, 0xffffff, 0x888888, 0x333333)
     }
 
-    fn words(s: &Scene) -> Vec<&str> {
+    pub(super) fn words(s: &Scene) -> Vec<&str> {
         let text = |s: &Shape| matches!(s.form, Form::Text { .. });
         s.shapes
             .iter()
@@ -1489,13 +1742,13 @@ mod tests {
         let mut cells: Vec<String> = around
             .cells
             .iter()
-            .map(|(n, v)| format!("{}{v}", names[*n as usize]))
+            .map(|c| format!("{}{}", names[c.name as usize], c.value))
             .collect();
         assert_eq!(cells.remove(0), "f8");
         cells.sort();
         assert_eq!(cells, ["a3", "b5", "f4", "x3", "x4", "y1"]);
         let (_, row) = around.scene.hit(10.0, 7.0 * FLAME_ROW - 25.0).unwrap();
-        assert_eq!(names[around.cells[row].0 as usize], "b");
+        assert_eq!(names[around.cells[row].name as usize], "b");
     }
 
     #[test]
@@ -1581,7 +1834,7 @@ mod tests {
 
     #[test]
     fn a_damaged_tree_is_refused() {
-        let good = Flame::new(&rows(&[("a;b", 1.0), ("a;c", 2.0)])).unwrap();
+        let good = Flame::new(&rows(&[("a;b", 1.0), ("a;c", 2.0)]), None).unwrap();
         assert!(FlameTree::new(Arc::new(good.clone())).is_ok());
         let spoil: [fn(&mut Flame); 5] = [
             |f| f.cells[1].0 = 99,
@@ -1600,11 +1853,11 @@ mod tests {
             spoil(&mut bad);
             assert!(FlameTree::new(Arc::new(bad)).is_err(), "{i}");
         }
-        let none = Flame::new(&rows(&[])).unwrap();
+        let none = Flame::new(&rows(&[]), None).unwrap();
         let t = FlameTree::new(Arc::new(none)).unwrap();
         assert!(t.is_empty() && t.functions().is_empty() && t.joined().is_empty());
         let deep = vec!["x"; MAX_DEPTH + 1].join(";");
-        assert!(Flame::new(&rows(&[(&deep, 1.0)])).is_err());
+        assert!(Flame::new(&rows(&[(&deep, 1.0)]), None).is_err());
     }
 
     #[test]

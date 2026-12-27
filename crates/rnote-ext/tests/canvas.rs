@@ -843,6 +843,26 @@ async fn a_flamegraph_sends_its_tree_once_and_is_alone_in_its_plot() {
             "with other marks",
         ),
         (
+            "flamegraph([], { path: \"a\", value: \"b\", before: [{ a: 1 }] })",
+            "no column \"b\"",
+        ),
+        (
+            "flamegraph([], { path: \"a\", value: \"b\", before: 1 })",
+            "flamegraph.before needs a list of rows",
+        ),
+        (
+            "flamegraph([], { path: \"a\", value: \"b\", fill: \"c\", before: [] })",
+            "leave out fill and color",
+        ),
+        (
+            "flamegraph([], { path: \"a\", value: \"b\", before: [] }), { color: { legend: true } }",
+            "leave out fill and color",
+        ),
+        (
+            "flamegraph(Array(150000).fill(1), { path: String, value: () => 1, before: Array(150000).fill(1) })",
+            "300000 stacks and the most is 200000",
+        ),
+        (
             "flamegraph(Array.from({ length: 100001 }, (_, i) => i), { path: String, value: () => 1 })",
             "over 100000 boxes",
         ),
@@ -850,6 +870,28 @@ async fn a_flamegraph_sends_its_tree_once_and_is_alone_in_its_plot() {
         let e = c.error_of(&format!("canvas.plot({call});")).await;
         assert!(e.contains(why), "{call}: {e}");
     }
+}
+
+#[tokio::test]
+async fn a_flamegraph_can_have_the_run_before_it() {
+    let mut c = canvas(&[]);
+    c.rt.run(
+        1,
+        r#"const before = [{ stack: "main;read", ms: 3, calls: 2 }, { stack: "main;old", ms: 1, calls: 1 }];
+        const after = [{ stack: "main;read", ms: 2, calls: 9 }];
+        canvas.plot(flamegraph(after, { path: "stack", value: "ms", tip: "calls", before }));"#
+            .into(),
+    );
+    let t = flame(&c.plot().await.1);
+    assert_eq!(t.sums().unwrap().0, "4 \u{2192} 2 ms");
+    assert_eq!(
+        boxes(&t)[1..],
+        [
+            "main calls=9",
+            "main;read own=3 \u{2192} 2, calls=9",
+            "main;old own=1 \u{2192} 0",
+        ]
+    );
 }
 
 #[tokio::test]
@@ -1066,14 +1108,16 @@ async fn the_examples_of_the_docs_draw() {
         .collect();
     let mut blocks = fences(guide, "canvas");
     blocks.extend(fences(reference, "canvas"));
-    blocks.extend(fences(
+    for guide in [
         include_str!("../../../docs/flamegraph.md"),
-        "canvas",
-    ));
+        include_str!("../../../docs/flamegraph-compare.md"),
+    ] {
+        blocks.extend(fences(guide, "canvas"));
+    }
     let view = r#"import view from "lib/scores";
         canvas.plot(view([{ path: "a.md", title: "a", score: 2 }]));"#;
     blocks.push((String::new(), view.into()));
-    assert_eq!((lib.len(), blocks.len()), (2, 12));
+    assert_eq!((lib.len(), blocks.len()), (2, 13));
     let mut c = canvas(&lib);
     let notes = [("a.md".to_string(), "one two".to_string())];
     c.host.notes.lock().unwrap().extend(notes);

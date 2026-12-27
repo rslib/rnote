@@ -18,6 +18,7 @@ Pick the thing you want to do.
 | [Cite papers](papers.md) | `.bib` files and a note for each paper |
 | [Draw a plot in a note](canvas.md) | Charts in TypeScript, with [all marks and settings](canvas-reference.md) |
 | [Read a flamegraph](flamegraph.md) | Zoom, search, full screen and a list of functions |
+| [Compare two profiles](flamegraph-compare.md) | What got faster and slower between two runs |
 | [Get a deleted file back](trash.md) | Trash, Recent and the highlights of a PDF |
 
 ## Keep text secret

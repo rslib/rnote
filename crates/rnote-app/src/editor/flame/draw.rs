@@ -10,8 +10,11 @@ use gpui_kit::{
     MouseUpEvent, PinchEvent, Pixels, Point, ScrollEvent, Stateful, Window, anchored, canvas,
     deferred, div, point, px,
 };
-use rnote_core::plot::flame::{FlameScene, FlameSpot, FlameView, amount, percent};
+use rnote_core::plot::flame::{
+    Change, FLAME_HEAD, FlameScene, FlameSpot, FlameView, amount, percent,
+};
 
+use super::compare::{CHANGE_W, change_el, head_el};
 use super::{CLICK_SLOP, Drag, Drawn, FlamePlot, Hover, STEP, Seen, Under, WHOLE};
 use crate::editor::canvas::{CanvasAsk, outline, paint_scene};
 use crate::editor::custom_blocks::{BlockStyle, EditSource, Press};
@@ -30,6 +33,10 @@ const TIP_W: f32 = 300.0;
 const FIND_W: f32 = 110.0;
 /// How far the buttons are over the top of the plot, so they hide less of it.
 const TOOLS_UP: f32 = 14.0;
+/// About the px of the buttons, with the search shut and open, and of the switch of two runs.
+const TOOLS_W: f32 = 160.0;
+const TOOLS_FIND_W: f32 = 330.0;
+const HEAD_W: f32 = 190.0;
 
 /// Where a plot shows.
 #[derive(Clone)]
@@ -39,6 +46,15 @@ pub(super) enum Place {
     /// A press and a drag are for the board, which has its own zoom.
     Board(EditSource),
     Full,
+}
+
+/// What shows beside the pointer.
+pub(super) struct Tip {
+    pub name: String,
+    pub change: Option<Change>,
+    /// What the values of `change` count.
+    pub unit: String,
+    pub facts: Vec<(String, String)>,
 }
 
 impl FlamePlot {
@@ -212,24 +228,34 @@ impl FlamePlot {
             Some("-") => self.zoom_at(0.5, 1.0 / STEP),
             Some("0") => self.show_all(),
             Some("f") => self.toggle_full(cx),
+            Some("b") if self.tree.compares() => self.flip_run(),
             _ => return false,
         }
         true
     }
 
-    /// The name of what is under the pointer and its facts.
-    fn tip(&self, hover: &Hover) -> (String, Vec<(String, String)>) {
+    fn tip(&self, hover: &Hover) -> Tip {
+        let unit = self.tree.flame().unit.clone();
         match hover.on {
-            Under::Box(i) => (self.tree.name(i).into(), self.tree.facts(i)),
+            Under::Box(i) => Tip {
+                name: self.tree.name(i).into(),
+                change: self.tree.change(i),
+                unit,
+                facts: self.tree.facts(i),
+            },
             Under::Joined(joined) => {
                 let boxes = if joined.count == 1 { "box" } else { "boxes" };
                 let share = percent(joined.value / self.tree.whole());
-                let unit = self.tree.flame().unit.clone();
                 let text = format!("{} \u{b7} {share}", amount(joined.value));
-                (
-                    format!("{} small {boxes}", joined.count),
-                    vec![(unit, text), ("Click to zoom in".into(), String::new())],
-                )
+                let change = self.tree.change_of(joined.both);
+                let fact = change.is_none().then(|| (unit.clone(), text));
+                let click = ("Click to zoom in".into(), String::new());
+                Tip {
+                    name: format!("{} small {boxes}", joined.count),
+                    change,
+                    unit,
+                    facts: fact.into_iter().chain([click]).collect(),
+                }
             }
         }
     }
@@ -470,6 +496,7 @@ pub(in crate::editor) fn element(
 ) -> AnyElement {
     let p = st.p;
     let is_board = st.height.is_some();
+    let press = edit.clone();
     let place = match is_board {
         true => Place::Board(edit),
         false => Place::Note(edit),
@@ -479,7 +506,22 @@ pub(in crate::editor) fn element(
     let v = this.read(cx);
     let focus = v.focus.clone();
     let width = (!is_board).then(|| px(v.plot.width(st.width.as_f32())));
-    let shows = v.over[0] || v.over[1] || v.find.is_some();
+    let has_head = v.tree.has_head(height / st.zoom);
+    let is_over = v.over[0] || v.over[1] || v.over[2] && has_head;
+    let shows = is_over || v.find.is_some();
+    // The buttons go under a head that has no room for them beside its own.
+    let tools_w = if v.find.is_some() {
+        TOOLS_FIND_W
+    } else {
+        TOOLS_W
+    };
+    let is_narrow = v.size[0] * st.zoom < HEAD_W * st.zoom + tools_w;
+    let tools_top = match has_head {
+        true if is_narrow => FLAME_HEAD * st.zoom + 4.,
+        true => 4.,
+        false if is_board => 4.,
+        false => -TOOLS_UP,
+    };
     let shows = shows && v.drag.is_none_or(|d| !d.moved);
     let tools = shows.then(|| this.update(cx, |v, cx| v.tools(p, cx)));
     let tools = tools.map(|tools| {
@@ -488,7 +530,7 @@ pub(in crate::editor) fn element(
             .debug_selector(|| "flame-tools".into())
             .absolute()
             .right(px(8.))
-            .top(px(if is_board { 4. } else { -TOOLS_UP }))
+            .top(px(tools_top))
             .p(px(2.))
             .rounded(px(p.sizes.corner(7.)))
             .border_1()
@@ -524,18 +566,27 @@ pub(in crate::editor) fn element(
         .on_action(move |_: &Escape, window, cx| {
             escapes.update(cx, |v, cx| v.close_find(window, cx));
         });
-    boxes(frame, this, place, st.zoom, p, (window, cx))
+    let dark = cx.global::<crate::theme::Look>().is_dark();
+    let head = has_head.then(|| head_el(this, Some((press, is_board)), st.zoom, p, dark, cx));
+    let Some(head) = head.flatten() else {
+        let frame = boxes(frame, this, place, st.zoom, p, (window, cx));
+        return frame.children(tools).into_any_element();
+    };
+    let room = div()
+        .id("flame-boxes")
+        .debug_selector(|| "flame-boxes".into());
+    let room = room.relative().flex_1().min_h_0().w_full();
+    frame
+        .flex()
+        .flex_col()
+        .child(head)
+        .child(boxes(room, this, place, st.zoom, p, (window, cx)))
         .children(tools)
         .into_any_element()
 }
 
 /// The name of a box and its facts, beside the pointer.
-pub(super) fn tip_el(
-    at: Point<Pixels>,
-    (name, facts): (String, Vec<(String, String)>),
-    p: Skin,
-    window: &Window,
-) -> AnyElement {
+pub(super) fn tip_el(at: Point<Pixels>, tip: Tip, p: Skin, window: &Window) -> AnyElement {
     let is_low = at.y > window.viewport_size().height * 0.6;
     let (anchor, by) = match is_low {
         true => (Anchor::BottomLeft, point(px(14.), px(-10.))),
@@ -554,8 +605,10 @@ pub(super) fn tip_el(
         .shadow_md()
         .text_size(px(p.sizes.ui(12.)))
         .text_color(fill(p.text))
-        .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
-        .children(facts.into_iter().map(|f| fact_el(f, p)));
+        .when(tip.change.is_some(), |d| d.w(px(CHANGE_W)))
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(tip.name))
+        .children(tip.change.map(|c| change_el(&c, &tip.unit, p)))
+        .children(tip.facts.into_iter().map(|f| fact_el(f, p)));
     let card = anchored().anchor(anchor).position(at + by).child(card);
     deferred(card.snap_to_window_with_margin(px(8.))).into_any_element()
 }

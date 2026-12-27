@@ -1,3 +1,4 @@
+mod compare;
 #[cfg(target_os = "macos")]
 mod pictures;
 
@@ -314,8 +315,8 @@ fn the_full_window_closes_with_its_note(cx: &mut TestAppContext) {
     }
 }
 
-fn data(rows: &[(&str, f64)]) -> Arc<Plot> {
-    let flame = Flame::new(&FlameRows {
+fn stacks(rows: &[(&str, f64)]) -> FlameRows {
+    FlameRows {
         paths: Column::Text {
             names: rows.iter().map(|r| r.0.into()).collect(),
             index: (0..rows.len() as u32).collect(),
@@ -327,7 +328,11 @@ fn data(rows: &[(&str, f64)]) -> Arc<Plot> {
         kinds: None,
         tips: Vec::new(),
         unit: "n".into(),
-    });
+    }
+}
+
+fn data(rows: &[(&str, f64)]) -> Arc<Plot> {
+    let flame = Flame::new(&stacks(rows), None);
     Arc::new(Plot {
         flame: Some(Arc::new(flame.unwrap())),
         ..Plot::default()

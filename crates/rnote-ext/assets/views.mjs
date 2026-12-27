@@ -61,13 +61,16 @@ function branches(boxes) {
   return { names, of: (box) => tops.find((t) => isIn(box, t))?.id ?? MIXED };
 }
 
+export const HAS_COLORS =
+  "flamegraph: before gives each box the color of its change, so leave out fill and color";
+
 /** What a flamegraph is made of. rnote lays it out again for each zoom, with no script. */
 export function flamegraph(rows, options) {
   const list = rowsOf("flamegraph", rows);
-  const { path, value, fill, tip, color, width, height, ...rest } = options ?? {};
+  const { path, value, fill, tip, before, color, width, height, ...rest } = options ?? {};
   for (const name of Object.keys(rest)) {
     throw new TypeError(
-      `flamegraph has no option "${name}". It has path, value, fill, tip, color, width, height`,
+      `flamegraph has no option "${name}". It has path, value, fill, tip, before, color, width, height`,
     );
   }
   if (path === undefined || value === undefined) throw new TypeError("flamegraph needs path, value");
@@ -75,13 +78,20 @@ export function flamegraph(rows, options) {
   if (tips.some((name) => typeof name !== "string")) {
     throw new TypeError('flamegraph: tip must be the names of columns, such as ["file", "bytes"]');
   }
-  for (const [name, column] of Object.entries({ path, value, fill })) {
-    if (!isColor(name, column)) checkColumn(`flamegraph.${name}`, list, column);
+  if (before !== undefined && (fill !== undefined || color !== undefined)) {
+    throw new TypeError(HAS_COLORS);
   }
-  for (const name of tips) checkColumn("flamegraph.tip", list, name);
+  const old = before === undefined ? undefined : rowsOf("flamegraph.before", before);
+  for (const rows of old ? [list, old] : [list]) {
+    for (const [name, column] of Object.entries({ path, value, fill })) {
+      if (!isColor(name, column)) checkColumn(`flamegraph.${name}`, rows, column);
+    }
+    for (const name of tips) checkColumn("flamegraph.tip", rows, name);
+  }
   return Object.freeze({
     kind: "flame",
     rows: list,
+    before: old,
     options: Object.freeze({ path, value, fill, tips }),
     settings: Object.freeze({ color, width, height }),
   });
