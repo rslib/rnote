@@ -478,7 +478,7 @@ pub(in crate::editor) fn element(
         (this.clone(), this.clone(), this.clone(), this.clone());
     let v = this.read(cx);
     let focus = v.focus.clone();
-    let width = v.plot.settings.width.filter(|_| !is_board);
+    let width = (!is_board).then(|| px(v.plot.width(st.width.as_f32())));
     let shows = v.over[0] || v.over[1] || v.find.is_some();
     let shows = shows && v.drag.is_none_or(|d| !d.moved);
     let tools = shows.then(|| this.update(cx, |v, cx| v.tools(p, cx)));
@@ -508,7 +508,7 @@ pub(in crate::editor) fn element(
         .debug_selector(|| "canvas-flame".into())
         .relative()
         .h(px(height))
-        .when_some(width, |d, width| d.w(px(width).min(st.width)))
+        .when_some(width, |d, width| d.w(width))
         .font_family(st.ui.clone())
         .track_focus(&focus)
         .on_key_down(move |e, window, cx| {

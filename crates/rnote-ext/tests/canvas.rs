@@ -1201,6 +1201,13 @@ async fn a_huge_count_of_rows_is_an_error() {
         )
         .await;
     assert!(e.contains("over 64 MB"), "{e}");
+    let e = c
+        .error_of(
+            "const tip = new Array(5000).fill('x'.repeat(1e6));
+            canvas.plot(flamegraph([], { path: 'a', value: 'b', tip }));",
+        )
+        .await;
+    assert!(e.contains("over 64 MB"), "{e}");
 }
 
 impl Canvas {

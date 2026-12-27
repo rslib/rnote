@@ -563,7 +563,7 @@ impl FlamePlot {
         let whole = self.tree.whole();
         let shown = full.functions.get(range).unwrap_or_default();
         let row = |f: &Function| {
-            let name = f.name;
+            let (name, tree) = (f.name, self.tree.clone());
             let is_on = full.chosen == Some(name);
             let color = Color(colors.of(f.kind));
             let number = |v: f64, most: f64| {
@@ -617,6 +617,9 @@ impl FlamePlot {
                 .child(number(f.total, full.most[1]))
                 .on_click(
                     cx.listener(move |this, e: &gpui_kit::ClickEvent, window, cx| {
+                        if !Rc::ptr_eq(&tree, &this.tree) {
+                            return;
+                        }
                         this.choose(name, window, cx);
                         window.focus(&this.focus, cx);
                         if e.click_count() == 2 {

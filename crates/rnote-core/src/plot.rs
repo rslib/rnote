@@ -255,6 +255,11 @@ impl Plot {
         let height = self.settings.height.unwrap_or_else(own);
         height.clamp(MIN_SIZE, MAX_SIZE)
     }
+
+    /// The px that it takes of `room`.
+    pub fn width(&self, room: f32) -> f32 {
+        self.settings.width.unwrap_or(room).min(room).max(MIN_SIZE)
+    }
 }
 
 /// `0xRRGGBB` and an opacity from 0 to 1.
@@ -1285,7 +1290,7 @@ pub fn layout_plot(
     look: &PlotLook,
 ) -> Result<Scene, String> {
     let set = &plot.settings;
-    let width = set.width.unwrap_or(width).min(width).max(MIN_SIZE);
+    let width = plot.width(width);
     let height = match (set.height, height) {
         (None, Some(height)) => height.clamp(MIN_SIZE, MAX_SIZE),
         _ => plot.height(),

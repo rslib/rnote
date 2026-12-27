@@ -1048,6 +1048,14 @@ impl From<rquickjs::Error> for ReadError {
     }
 }
 
+fn fits(bytes: usize) -> Result<(), ReadError> {
+    if bytes <= MAX_FLAME_INPUT {
+        return Ok(());
+    }
+    let mb = MAX_FLAME_INPUT / (1024 * 1024);
+    Err(ReadError::Plot(format!("the rows are over {mb} MB")))
+}
+
 fn read_flame(from: &Object) -> Result<Arc<Flame>, ReadError> {
     let rows: usize = from.get("rows")?;
     if rows > MAX_FLAME_ROWS {
@@ -1056,11 +1064,7 @@ fn read_flame(from: &Object) -> Result<Arc<Flame>, ReadError> {
     let mut bytes = 0;
     let mut read = |of: &Object, name: &str| {
         let column = read_column(of, name, rows, &mut bytes)?;
-        if bytes > MAX_FLAME_INPUT {
-            let mb = MAX_FLAME_INPUT / (1024 * 1024);
-            return Err(ReadError::Plot(format!("the rows are over {mb} MB")));
-        }
-        Ok(column)
+        fits(bytes).map(|()| column)
     };
     let missing = |name: &str| ReadError::Plot(format!("flamegraph has no {name}"));
     let paths = read(from, "path")?.ok_or_else(|| missing("path"))?;
@@ -1069,8 +1073,12 @@ fn read_flame(from: &Object) -> Result<Arc<Flame>, ReadError> {
     let mut tips = Vec::new();
     for tip in from.get::<_, Array>("tips")?.iter::<Object>() {
         let tip = tip?;
-        let values = read(&tip, "values")?.ok_or_else(|| missing("values"))?;
-        tips.push((tip.get("name")?, values));
+        let name: String = tip.get("name")?;
+        bytes += name.len() + 64;
+        fits(bytes)?;
+        let values = read_column(&tip, "values", rows, &mut bytes)?;
+        fits(bytes)?;
+        tips.push((name, values.ok_or_else(|| missing("values"))?));
     }
     let flame = Flame::new(&FlameRows {
         paths,

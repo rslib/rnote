@@ -206,13 +206,15 @@ impl Flame {
             }
             known.extend(text.map(|t| (t, here)));
             nodes[here as usize].own += value;
-            let mut up = here;
-            while up != 0 {
-                nodes[up as usize].value += value;
-                up = nodes[up as usize].up;
-            }
-            nodes[0].value += value;
             ends.push((i, here, value));
+        }
+        // A box comes after the one it is in.
+        for i in (0..nodes.len()).rev() {
+            nodes[i].value += nodes[i].own;
+            if i > 0 {
+                let (value, up) = (nodes[i].value, nodes[i].up);
+                nodes[up as usize].value += value;
+            }
         }
         if ends.is_empty() {
             return Ok(Self {
@@ -350,11 +352,15 @@ impl Flame {
     /// About how many bytes it takes on its way to the app.
     pub fn bytes(&self) -> usize {
         let text = |list: &[String]| list.iter().map(|n| n.len() + 24).sum::<usize>();
-        let tips = self.tips.iter().map(|t| match &t.values {
-            TipValues::Sum(v) => v.len() * 8,
-            TipValues::Most(names, v) => text(names) + v.len() * 12,
+        let tips = self.tips.iter().map(|t| {
+            let values = match &t.values {
+                TipValues::Sum(v) => v.len() * 8,
+                TipValues::Most(names, v) => text(names) + v.len() * 12,
+            };
+            t.name.len() + values
         });
-        self.cells.len() * size_of::<Cell>()
+        self.unit.len()
+            + self.cells.len() * size_of::<Cell>()
             + text(&self.names)
             + text(&self.kinds)
             + tips.sum::<usize>()
