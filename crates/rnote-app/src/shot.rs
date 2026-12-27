@@ -337,7 +337,6 @@ mod tests {
         assert_eq!(size_from(Some("800")), None);
         assert_eq!(size_from(Some("0x820")), None);
         assert_eq!(size_from(None), None);
-        let pointer = pointer_from;
         assert_eq!(pointer_from("10, 20"), Some((10.0, 20.0, false)));
         assert_eq!(pointer_from("10,20,click"), Some((10.0, 20.0, true)));
         assert_eq!(pointer_from("10"), None);
