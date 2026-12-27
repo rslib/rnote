@@ -7,6 +7,7 @@
 //! new window, and `start` leaves one pane with no note.
 //! `RNOTE_SHOT_SIDEBAR=open` also opens the sidebar over the page, as on a narrow window.
 //! `RNOTE_SHOT_POINTER=x,y` holds the pointer there, and `x,y,click` clicks there first.
+//! A `;` is between two points.
 //! When the notes are drawn it prints `ready`, then it stays open until `LIMIT` passes or
 //! a SIGTERM comes. Either way it stops its private engine before it exits, unless
 //! `RNOTE_SHOT_KEEP_ENGINE=1` keeps it for the next shot.
@@ -279,7 +280,8 @@ pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, cx: &mut App) {
             });
         }
         exec.timer(SETTLE).await;
-        if let Some((x, y, clicks)) = pointer_from(std::env::var("RNOTE_SHOT_POINTER").ok()) {
+        let points = std::env::var("RNOTE_SHOT_POINTER").unwrap_or_default();
+        for (x, y, clicks) in points.split(';').filter_map(pointer_from) {
             let at = point(px(x), px(y));
             cx.update(|cx| {
                 for w in cx.windows() {
@@ -305,8 +307,7 @@ pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, cx: &mut App) {
 }
 
 /// The point of `x,y`, and whether `click` follows it.
-fn pointer_from(text: Option<String>) -> Option<(f32, f32, bool)> {
-    let text = text?;
+fn pointer_from(text: &str) -> Option<(f32, f32, bool)> {
     let mut parts = text.split(',').map(str::trim);
     let (x, y) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
     Some((x, y, parts.next() == Some("click")))
@@ -336,9 +337,9 @@ mod tests {
         assert_eq!(size_from(Some("800")), None);
         assert_eq!(size_from(Some("0x820")), None);
         assert_eq!(size_from(None), None);
-        let pointer = |s: &str| pointer_from(Some(s.into()));
-        assert_eq!(pointer("10, 20"), Some((10.0, 20.0, false)));
-        assert_eq!(pointer("10,20,click"), Some((10.0, 20.0, true)));
-        assert_eq!(pointer("10"), None);
+        let pointer = pointer_from;
+        assert_eq!(pointer_from("10, 20"), Some((10.0, 20.0, false)));
+        assert_eq!(pointer_from("10,20,click"), Some((10.0, 20.0, true)));
+        assert_eq!(pointer_from("10"), None);
     }
 }
