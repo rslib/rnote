@@ -11,11 +11,11 @@ use gpui_kit::SharedString;
 use rnote_core::plot::Scene;
 use rnote_core::svg::{DiagramInk, mermaid_svg, scene_svg};
 use rnote_core::{
-    CustomBlockOutput, PREVIEW_COLUMN, QuerySpec, evaluate_query, layout_mermaid, parse_query_spec,
-    query_matches,
+    CustomBlockOutput, PREVIEW_COLUMN, QuerySpec, evaluate_query, is_board_path, layout_mermaid,
+    parse_board, parse_query_spec, query_matches,
 };
-use rnote_pages::{Cited, Drawn, Embed, Job, Parts, Setup, to_typst};
-use rnote_pdf::{HighlightKind, PdfHighlight, PdfService, PdfTarget, TintMode};
+use rnote_pages::{Cited, Drawn, Embed, Job, Parts, Setup, board_to_typst, to_typst};
+use rnote_pdf::{HighlightKind, PdfHighlight, PdfService, PdfTarget, RenderedPage, TintMode};
 
 use crate::board_view::{PDF_CROP_SCALE, crop_around};
 use crate::editor::QueryNotes;
@@ -26,6 +26,7 @@ use crate::editor::highlights::HighlightsData;
 use crate::editor::{LaneBoard, Shown, grouped, subpath_key};
 use crate::paths::Paths;
 use crate::sidebar::tree;
+use crate::theme::{Color, Skin};
 use crate::vault::resolve_in;
 use crate::workspace::vault_files::read_in_vault;
 use crate::workspace::{find_highlight, is_note_path, resolve_vault_pdf};
@@ -48,6 +49,15 @@ const LINE: u32 = 0xdc_dcde;
 /// The colors of a plot on white paper.
 pub fn plot_look() -> rnote_core::plot::PlotLook {
     rnote_core::plot::PlotLook::new(false, PAGE, TEXT, MUTED, LINE)
+}
+
+/// The colors of a board on white paper.
+pub(super) fn skin() -> Skin {
+    let mut skin = Skin::default();
+    let colors = &mut skin.palette;
+    (colors.page, colors.text) = (Color(PAGE), Color(TEXT));
+    (colors.muted, colors.line) = (Color(MUTED), Color(LINE));
+    skin
 }
 
 /// What only the UI thread knows.
@@ -106,6 +116,10 @@ pub struct Made {
     pub asks: Vec<Ask>,
     /// It shows something of another file.
     pub reads_files: bool,
+    pub is_board: bool,
+    pub has_groups: bool,
+    /// Why there can be no pages.
+    pub error: Option<String>,
 }
 
 pub fn job(sources: &Sources, known: &HashMap<Ask, Answer>) -> Made {
@@ -115,16 +129,36 @@ pub fn job(sources: &Sources, known: &HashMap<Ask, Answer>) -> Made {
         asks: Vec::new(),
         reads_files: false,
     };
-    let job = to_typst(&sources.title, &sources.text, &sources.setup, &mut gather);
+    let setup = &sources.setup;
+    let is_board = is_board_path(&sources.note);
+    let mut has_groups = false;
+    let (job, error) = if !is_board {
+        let job = to_typst(&sources.title, &sources.text, setup, &mut gather);
+        (job, None)
+    } else {
+        // Its cards name other files.
+        gather.reads_files = true;
+        match parse_board(&sources.text) {
+            Ok(board) => {
+                let sheet = gather.sheet(&board, &sources.note);
+                has_groups = !sheet.groups.is_empty();
+                (board_to_typst(&sheet, setup, &mut gather), None)
+            }
+            Err(e) => (Job::default(), Some(e)),
+        }
+    };
     Made {
         job,
+        is_board,
+        has_groups,
+        error,
         asks: gather.asks,
         reads_files: gather.reads_files,
     }
 }
 
-struct Gather<'a> {
-    s: &'a Sources,
+pub(super) struct Gather<'a> {
+    pub(super) s: &'a Sources,
     known: &'a HashMap<Ask, Answer>,
     asks: Vec<Ask>,
     reads_files: bool,
@@ -138,11 +172,22 @@ impl Gather<'_> {
         self.known.get(&ask)
     }
 
-    fn drawn(&mut self, ask: Ask) -> Drawn {
+    /// The fonts of the text at `place` as CSS has them.
+    fn families(&self, place: &str) -> String {
         let setup = &self.s.setup;
+        let names = match is_board_path(self.note_at(place)) {
+            true => setup.fonts.as_slice(),
+            false => setup.families(),
+        };
+        let quoted = |name: &String| format!("'{}'", name.replace('\'', ""));
+        names.iter().map(quoted).collect::<Vec<_>>().join(", ")
+    }
+
+    fn drawn(&mut self, place: &str, ask: Ask) -> Drawn {
+        let families = self.families(place);
         match self.ask(ask) {
             Some(Answer::Drawn(drawn)) => (**drawn).clone(),
-            Some(Answer::Plot(scene)) => Drawn::Picture(scene_svg(scene, &families(setup)).into()),
+            Some(Answer::Plot(scene)) => Drawn::Picture(scene_svg(scene, &families).into()),
             _ => Drawn::Quiet(LOADING.into()),
         }
     }
@@ -169,11 +214,14 @@ impl Gather<'_> {
             return match canvas::view_script(view, &spec.columns, &rows) {
                 Ok(script) => {
                     let note = self.note_at(place).to_string();
-                    self.drawn(Ask::Canvas {
-                        note,
-                        source: source.into(),
-                        script: Some(script),
-                    })
+                    self.drawn(
+                        place,
+                        Ask::Canvas {
+                            note,
+                            source: source.into(),
+                            script: Some(script),
+                        },
+                    )
                 }
                 Err(_) => Drawn::Source,
             };
@@ -238,15 +286,24 @@ impl Gather<'_> {
         let page = service
             .render_crop(&file, found.page, rect, PDF_CROP_SCALE, TintMode::Paper)
             .ok()?;
-        let mut rgba = page.bgra;
-        for px in rgba.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-        }
-        let image = image::RgbaImage::from_raw(page.width, page.height, rgba)?;
-        png(&image.into()).map(Embed::Picture)
+        png_of(page).map(Embed::Picture)
     }
 
-    fn find_picture(&self, place: &str, path: &str) -> Option<Vec<u8>> {
+    /// The text of the note or the board at `path`.
+    pub(super) fn text_of(&self, path: &str) -> Option<String> {
+        if path == self.s.note {
+            return Some(self.s.text.to_string());
+        }
+        if !is_note_path(path) && !is_board_path(path) {
+            return None;
+        }
+        match self.s.open.get(path) {
+            Some(text) => Some(text.to_string()),
+            None => read_in_vault(&self.s.root, path, NOTE_BYTES).ok(),
+        }
+    }
+
+    pub(super) fn find_picture(&self, place: &str, path: &str) -> Option<Vec<u8>> {
         let root = &self.s.root;
         let file = resolve_vault_image(root, self.note_at(place), path).or_else(|| {
             let found = resolve_in(&self.s.files, path)?;
@@ -276,19 +333,15 @@ impl Gather<'_> {
             };
             return self.highlight(&path, &id);
         }
+        if is_board_path(&path) {
+            let board = parse_board(&self.text_of(&path)?).ok()?;
+            return Some(Embed::Board(Box::new(self.sheet(&board, &path))));
+        }
         if path == self.s.note && part.is_empty() {
             // It would hold itself.
             return None;
         }
-        let text = if path == self.s.note {
-            self.s.text.to_string()
-        } else if !is_note_path(&path) {
-            return None;
-        } else if let Some(text) = self.s.open.get(&path) {
-            text.to_string()
-        } else {
-            read_in_vault(&self.s.root, &path, NOTE_BYTES).ok()?
-        };
+        let text = self.text_of(&path)?;
         let title = tree::title(&path);
         let (title, text) = match part.trim_start_matches('#') {
             "" => (title.to_string(), text),
@@ -318,20 +371,23 @@ impl Parts for Gather<'_> {
                         muted: MUTED,
                         line: LINE,
                     };
-                    Drawn::Picture(mermaid_svg(&layout, ink, &families(&self.s.setup)).into())
+                    Drawn::Picture(mermaid_svg(&layout, ink, &self.families(place)).into())
                 }
                 Err(_) => Drawn::Source,
             },
             "query" | "base" => self.query(place, &source),
             "highlights" if self.s.is_secret => Drawn::Source,
-            "highlights" => self.drawn(Ask::Highlights { note, source }),
+            "highlights" => self.drawn(place, Ask::Highlights { note, source }),
             _ if is_script && self.s.is_secret => Drawn::Quiet(NO_SCRIPTS.into()),
-            "canvas" => self.drawn(Ask::Canvas {
-                note,
-                source,
-                script: None,
-            }),
-            _ if is_script => self.drawn(Ask::Block { note, lang, source }),
+            "canvas" => self.drawn(
+                place,
+                Ask::Canvas {
+                    note,
+                    source,
+                    script: None,
+                },
+            ),
+            _ if is_script => self.drawn(place, Ask::Block { note, lang, source }),
             _ => Drawn::Code,
         }
     }
@@ -360,11 +416,14 @@ impl Parts for Gather<'_> {
     }
 }
 
-/// The fonts of the text as CSS has them.
-fn families(setup: &Setup) -> String {
-    let quoted = |name: &String| format!("'{}'", name.replace('\'', ""));
-    let names: Vec<String> = setup.families().iter().map(quoted).collect();
-    names.join(", ")
+/// The page of a PDF as a picture file.
+pub(super) fn png_of(page: RenderedPage) -> Option<Vec<u8>> {
+    let mut rgba = page.bgra;
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    let image = image::RgbaImage::from_raw(page.width, page.height, rgba)?;
+    png(&image.into())
 }
 
 fn png(image: &image::DynamicImage) -> Option<Vec<u8>> {
@@ -388,7 +447,7 @@ fn read_picture(file: &Path) -> Option<Vec<u8>> {
 }
 
 /// The part of `text` under the heading `part`, or the block `^part`.
-fn section(text: &str, part: &str) -> Option<String> {
+pub(super) fn section(text: &str, part: &str) -> Option<String> {
     let note = rnote_core::parse(text);
     if let Some(id) = part.strip_prefix('^') {
         let (_, block) = note.block_ids.iter().find(|(name, _)| name == id)?;

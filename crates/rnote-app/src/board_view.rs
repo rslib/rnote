@@ -4,6 +4,7 @@
 mod edit;
 mod geometry;
 mod paint;
+pub mod paper;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -29,7 +30,7 @@ use rnote_core::{
 use rnote_pdf::{PdfService, PdfTarget, TintMode, parse_pdf_subpath};
 
 use crate::board_markdown;
-use crate::board_rough::{parse_color, seed_of};
+use crate::board_rough::parse_color;
 use crate::editor::blocks::resolve_vault_image;
 use crate::editor::custom_blocks::{
     self, BlockCache, BlockConfig, BlockContext, BlockRegistry, BlockStyle, EditSource, OpenRow,
@@ -54,9 +55,7 @@ use geometry::{
 };
 pub use paint::paint_miniature;
 use paint::{
-    Pen, box_outline, card_pen, color_of, edge_pen, faded, fill_color, hatch_el, hatch_lines,
-    node_outline, over, paint_filled, paint_polyline, paint_styled, paint_world_polylines,
-    shape_pen, to_px,
+    Screen, Surface, card_fill, card_pen, color_of, draw_over, draw_under, hatch_color, hatch_el,
 };
 
 pub const ZOOM_MIN: f32 = 0.25;
@@ -469,7 +468,7 @@ fn note_excerpt(text: &str, subpath: Option<&str>) -> Vec<String> {
 }
 
 /// True when `line` is a `# Title` heading that repeats the card's `title`.
-fn is_title_line(line: &str, title: &str) -> bool {
+pub(crate) fn is_title_line(line: &str, title: &str) -> bool {
     heading_of(line).is_some_and(|(level, text)| level == 1 && text.eq_ignore_ascii_case(title))
 }
 
@@ -728,6 +727,8 @@ pub struct BoardView {
     origin: Point<Pixels>,
     viewport: [f32; 2],
     fitted: bool,
+    /// Counts the changes of the board.
+    edit_gen: u64,
     /// Edits not yet sent to save.
     pending: bool,
     /// A save was sent and has not answered.
@@ -793,6 +794,7 @@ impl BoardView {
             origin: point(px(0.0), px(0.0)),
             viewport: [0.0, 0.0],
             fitted: false,
+            edit_gen: 0,
             pending: false,
             inflight: false,
             base: hash.to_string(),
@@ -940,6 +942,16 @@ impl BoardView {
         rnote_core::serialize_board(&self.board).unwrap_or_default()
     }
 
+    /// Changes with the board.
+    pub fn edit_gen(&self) -> u64 {
+        self.edit_gen
+    }
+
+    /// Why the file is not a board that can show.
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
     /// The text of the board file changed on disk.
     pub fn disk_changed(&mut self, text: &str, hash: &str, cx: &mut Context<Self>) {
         if hash == self.base {
@@ -963,6 +975,7 @@ impl BoardView {
 
     /// Shows the board of `text`, which is now on disk.
     fn adopt(&mut self, text: &str) {
+        self.edit_gen += 1;
         match parse_board(text) {
             Ok(b) => {
                 self.board = b;
@@ -1125,6 +1138,7 @@ impl BoardView {
         if self.error.is_some() {
             return;
         }
+        self.edit_gen += 1;
         self.pending = true;
         self.stopped = false;
         if self.conflict.is_none() {
@@ -2797,18 +2811,12 @@ impl BoardView {
                 if st.rounded {
                     el = el.rounded(px(CORNER_RADIUS * z));
                 }
-                let color = fill_color(st);
-                if fillable(n) && st.fill_style != FillStyle::Solid && color.is_some() {
-                    el = el.child(hatch_el(n, color.unwrap_or(pen.color), z));
+                if let Some(color) = hatch_color(n) {
+                    el = el.child(hatch_el(n, color, z));
                 }
-                let tint = color
-                    .filter(|_| st.fill_style == FillStyle::Solid)
-                    .map(|c| faded(c, Some(SOLID_FILL_ALPHA)));
-                match (is_group(n), tint) {
-                    (true, Some(t)) => el.bg(t),
-                    (true, None) => el,
-                    (false, Some(t)) => el.bg(over(t, fill(p.page))),
-                    (false, None) => el.bg(fill(p.page)),
+                match card_fill(n, p) {
+                    Some(color) => el.bg(color),
+                    None => el,
                 }
             }
         };
@@ -3162,59 +3170,35 @@ impl Render for BoardView {
 }
 
 impl BoardView {
+    fn screen<'a>(&self, bounds: Bounds<Pixels>, window: &'a mut Window) -> Screen<'a> {
+        Screen {
+            window,
+            origin: bounds.origin,
+            pan: self.pan,
+            zoom: self.zoom,
+        }
+    }
+
     fn paint_under(&self, bounds: Bounds<Pixels>, p: Skin, window: &mut Window) {
-        let (o, pan, z) = (bounds.origin, self.pan, self.zoom);
-        let hair = fill(p.line);
+        let mut screen = self.screen(bounds, window);
+        let picked = self.selected.as_ref();
+        draw_under(&self.board, picked, p, self.zoom, &mut screen);
         let muted = fill(p.muted);
-        for e in &self.board.edges {
-            let Some(g) = edge_geometry(&self.board, e, ARROW_HEAD) else {
-                continue;
-            };
-            let selected = self.selected == Some(BoardSel::Edge(e.id.clone()));
-            let pen = edge_pen(e, selected, p, z);
-            paint_styled(window, o, pan, z, &g.route, seed_of(&e.id), &pen);
-            paint_world_polylines(window, o, pan, z, &g.heads, pen.px, pen.color);
-        }
-        for n in &self.board.nodes {
-            let Some(shape) = shape_of(n) else {
-                continue;
-            };
-            let selected = self.selected == Some(BoardSel::Node(n.id.clone()));
-            let lines = node_outline(n);
-            if fillable(n)
-                && let Some(c) = fill_color(&n.style)
-            {
-                if n.style.fill_style == FillStyle::Solid {
-                    let tint = faded(c, Some(SOLID_FILL_ALPHA));
-                    paint_filled(window, o, pan, z, &lines[0], tint);
-                } else {
-                    let hatch = hatch_lines(n);
-                    let hatch_color = faded(c, Some(HATCH_FILL_ALPHA));
-                    paint_world_polylines(window, o, pan, z, &hatch, HATCH_PX, hatch_color);
-                }
-            }
-            let unlabeled_text = matches!(&n.kind, BoardNodeKind::Shape { label: None, .. })
-                && shape == ShapeKind::Text;
-            if unlabeled_text {
-                paint_world_polylines(window, o, pan, z, &lines, 1.0, hair);
-            } else if shape != ShapeKind::Text {
-                let pen = shape_pen(n, selected, p, z);
-                paint_styled(window, o, pan, z, &lines[0], seed_of(&n.id), &pen);
-                paint_world_polylines(window, o, pan, z, &lines[1..], pen.px, pen.color);
-            }
-        }
         match &self.drag {
             Some(Drag::Draw { tool, start, cur }) => {
                 let kind = tool.shape().unwrap_or(ShapeKind::Rect);
                 let (dx, dy) = (cur[0] - start[0], cur[1] - start[1]);
-                let lines = shape_polylines(kind, start[0], start[1], dx, dy);
-                paint_world_polylines(window, o, pan, z, &lines, 1.0, muted);
+                screen.lines(
+                    &shape_polylines(kind, start[0], start[1], dx, dy),
+                    1.0,
+                    muted,
+                );
             }
             Some(Drag::Connect { from, cur }) => {
                 if let Some(n) = self.board.nodes.iter().find(|n| n.id == *from) {
                     let a = node_center(n);
                     let lines = [vec![a, *cur], arrow_head(a, *cur, ARROW_HEAD)];
-                    paint_world_polylines(window, o, pan, z, &lines, 1.0, muted);
+                    screen.lines(&lines, 1.0, muted);
                 }
             }
             _ => {}
@@ -3222,24 +3206,11 @@ impl BoardView {
     }
 
     fn paint_over(&self, bounds: Bounds<Pixels>, p: Skin, window: &mut Window) {
-        let (o, pan, z) = (bounds.origin, self.pan, self.zoom);
-        let ink = fill(p.text);
-        for n in &self.board.nodes {
-            if shape_of(n).is_some() {
-                continue;
-            }
-            let pen = card_pen(n, self.selected == Some(BoardSel::Node(n.id.clone())), p, z);
-            if pen.is_custom() {
-                paint_styled(window, o, pan, z, &box_outline(n), seed_of(&n.id), &pen);
-            }
-        }
-        for s in &self.board.strokes {
-            let pen = Pen::of(&s.style, &s.color, ink, s.width, true, z);
-            paint_styled(window, o, pan, z, &s.points, seed_of(&s.id), &pen);
-        }
+        let z = self.zoom;
+        let mut screen = self.screen(bounds, window);
+        draw_over(&self.board, self.selected.as_ref(), p, z, &mut screen);
         if let Some(Drag::Pen { points }) = &self.drag {
-            let pts: Vec<_> = points.iter().map(|&w| to_px(o, pan, z, w)).collect();
-            paint_polyline(window, &pts, (2.0 * z).max(STROKE_MIN_PX), ink);
+            screen.line(points, (2.0 * z).max(STROKE_MIN_PX), fill(p.text));
         }
         if let Some([x0, y0, x1, y1]) = self.selection_box() {
             let m = HIT_SLOP_PX / z.max(ZOOM_MIN);
@@ -3250,7 +3221,7 @@ impl BoardView {
                 x1 - x0 + 2.0 * m,
                 y1 - y0 + 2.0 * m,
             );
-            paint_world_polylines(window, o, pan, z, &lines, 1.0, tint(p.text, 0.5));
+            screen.lines(&lines, 1.0, tint(p.text, 0.5));
         }
     }
 }

@@ -30,7 +30,7 @@ To open a vault folder named `ctl`, run `rnote ./ctl`.
 | Cmd+Shift+T | Open the Tasks view |
 | Cmd+Shift+S | Hide or show the sidebar |
 | Cmd+Shift+E | Show the raw Markdown of the note, or the rendered note again |
-| Cmd+Shift+P | Show the note as [pages of a PDF](pages.md), beside it |
+| Cmd+Shift+P | Show the note or the board as [pages of a PDF](pages.md), beside it |
 | Cmd+Shift+F | Search the vault: open the sidebar's Search tab with the keyboard in its field |
 | Cmd+Option+\ | Show or hide the right panel (Outline, Links, Tags, Graph; a PDF has Highlights and no Graph) |
 | Cmd+Option+1 | Give the keyboard to the sidebar |

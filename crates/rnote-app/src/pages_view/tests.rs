@@ -26,12 +26,19 @@ pub fn fake_pages(job: &Job) -> Option<Result<Pages, String>> {
         width: SIZE[0],
         height: SIZE[1],
     };
+    // Its line is the third argument.
+    let sheet = job.source.split("#sheet-alone(").nth(1);
+    let sheet = sheet.map(|rest| SheetPage {
+        line: rest.split(", ").nth(2).unwrap().parse().unwrap(),
+        page: 1,
+        is_turned: true,
+    });
     Some(Ok(Pages {
+        sheets: sheet.into_iter().collect(),
         pdf: sample_pdf(),
         pages: vec![page(), page()],
         marks: marks.collect(),
-        bad: Vec::new(),
-        error: None,
+        ..Pages::default()
     }))
 }
 
@@ -57,6 +64,11 @@ impl PagesView {
             Export::Failed(e) => Some(e.to_string()),
             _ => None,
         }
+    }
+
+    /// Where a click on this page goes to.
+    pub fn line_of_page(&self, page: usize) -> Option<usize> {
+        self.line_at(page, [10.0, 10.0])
     }
 
     pub fn images(&self) -> usize {
@@ -197,4 +209,102 @@ fn a_query_is_a_table_with_the_lanes_of_its_board_as_columns() {
         .job
         .source;
     assert!(!source.contains("n59") && source.contains("of each lane, 60 cards"));
+}
+
+/// Each kind of node, from the left to the right.
+const BOARD: &str = r##"{"version": 1, "nodes": [
+  {"id": "g", "x": 0, "y": 0, "w": 900, "h": 300, "type": "group", "label": "All"},
+  {"id": "n", "x": 10, "y": 30, "w": 200, "h": 100, "type": "note", "path": "Card.md"},
+  {"id": "p", "x": 10, "y": 150, "w": 200, "h": 100, "type": "note", "path": "Card.md", "subpath": "#Part"},
+  {"id": "s", "x": 220, "y": 30, "w": 100, "h": 100, "type": "note", "path": "Mine.md.enc"},
+  {"id": "m", "x": 220, "y": 150, "w": 100, "h": 100, "type": "note", "path": "Gone.md"},
+  {"id": "f", "x": 330, "y": 30, "w": 100, "h": 100, "type": "file", "path": "dot.svg"},
+  {"id": "b", "x": 330, "y": 150, "w": 100, "h": 100, "type": "board", "path": "Me.rboard"},
+  {"id": "t", "x": 440, "y": 30, "w": 100, "h": 100, "type": "text", "text": "**bold** #1"},
+  {"id": "q", "x": 440, "y": 150, "w": 100, "h": 100, "type": "block", "lang": "mermaid", "source": "graph LR\n A-->B"},
+  {"id": "h", "x": 550, "y": 30, "w": 100, "h": 100, "type": "shape", "shape": "ellipse", "label": "Oval",
+   "style": {"stroke": "#ffffff", "fill": "#00ff00", "fill_style": "hachure"}},
+  {"id": "e", "x": 550, "y": 150, "w": 100, "h": 100, "type": "shape", "shape": "text"}],
+ "edges": [{"id": "e1", "from": "n", "to": "h", "label": "to it"}],
+ "strokes": [{"id": "k", "points": [[950, 10], [950, 90]], "width": 4}]}"##;
+
+fn board_vault() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let card = "---\na: b\n---\n\n# Card\n\nuno\n\n```secret\nhush\n```\n\n## Part\n\ndos\n";
+    let dot = "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'/>";
+    for (name, text) in [("Card.md", card), ("dot.svg", dot), ("Me.rboard", BOARD)] {
+        std::fs::write(root.join(name), text).unwrap();
+    }
+    (dir, root)
+}
+
+const BOARD_FILES: [&str; 4] = ["Card.md", "Me.rboard", "Mine.md.enc", "dot.svg"];
+
+#[test]
+fn a_board_shows_what_its_cards_name() {
+    let (_dir, root) = board_vault();
+    let made = gather::job(
+        &sources("![[Me.rboard]]", &root, &BOARD_FILES),
+        &HashMap::new(),
+    );
+    assert!(made.reads_files && !made.is_board);
+    assert_eq!(made.job.failed, [0; 0]);
+    let source = made.job.source;
+    let count = |text: &str| source.matches(text).count();
+    assert_eq!(count("#card-title(\"Card\")"), 2);
+    assert_eq!(count("[#\"uno\""), 1, "a part has only its own text");
+    assert_eq!(count("[#\"dos\""), 2);
+    assert_eq!(count("#heading("), 1, "the title is not there again");
+    assert_eq!(count("[#raw("), 0);
+    // One in each of the notes, and one for the note that is secret.
+    assert_eq!(count("A secret part"), 2);
+    for part in [
+        "\"Me\"",
+        "\"All\"",
+        "\"#Part\"",
+        "Note not found",
+        "#strong[#\"bold\"",
+        "#card-label(\"Oval\")",
+        "#card-label(\"to it\")",
+    ] {
+        assert!(source.contains(part), "{part}: {source}");
+    }
+    let files = made.job.files.iter();
+    let files: Vec<_> = files
+        .map(|f| String::from_utf8_lossy(f).into_owned())
+        .collect();
+    let has = |text: &str| files.iter().any(|f| f.contains(text));
+    assert!(
+        has("#00ff00") && !has("stroke=\"#ffffff"),
+        "white lines are dark"
+    );
+    assert_eq!(
+        files.len(),
+        5,
+        "the lines, the picture, the small board and the diagram"
+    );
+}
+
+#[test]
+fn a_board_of_its_own_has_a_page_for_each_group() {
+    let (_dir, root) = board_vault();
+    let mut sources = sources(BOARD, &root, &BOARD_FILES);
+    sources.note = "Me.rboard".into();
+    let pages = |sources: &Sources| {
+        let made = gather::job(sources, &HashMap::new());
+        assert!(made.is_board && made.has_groups);
+        made.job.source.matches("#sheet-page(").count()
+    };
+    assert_eq!(pages(&sources), 1);
+    sources.setup.board_groups = true;
+    assert_eq!(pages(&sources), 2);
+
+    sources.text = "{}x".into();
+    assert!(gather::job(&sources, &HashMap::new()).error.is_some());
+    let empty = rnote_core::serialize_board(&rnote_core::Board::default()).unwrap();
+    sources.text = empty.into();
+    let made = gather::job(&sources, &HashMap::new());
+    assert!(made.error.is_none() && !made.has_groups);
+    assert!(made.job.source.contains("This board is empty"));
 }

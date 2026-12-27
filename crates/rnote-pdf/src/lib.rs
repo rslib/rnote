@@ -930,6 +930,21 @@ pub fn render_from_bytes(
     render_region(&pdf_page, bounds, scale, tint)
 }
 
+/// Turns pages of a PDF that is in memory, from 1, a quarter to the right.
+pub fn turn_pages(bytes: &[u8], pages: &[usize]) -> Result<Vec<u8>, String> {
+    let turn = || -> Result<Vec<u8>, mupdf::Error> {
+        let doc = PdfDocument::from_bytes(bytes)?;
+        for &page in pages {
+            let page = i32::try_from(page.saturating_sub(1)).unwrap_or(i32::MAX);
+            doc.load_pdf_page(page)?.set_rotation(90)?;
+        }
+        let mut out = Vec::with_capacity(bytes.len());
+        doc.write_to(&mut out)?;
+        Ok(out)
+    };
+    turn().map_err(|e| format!("failed to turn a page: {e}"))
+}
+
 fn handle_render_page(
     docs: &mut Vec<CachedDoc>,
     path: &Path,
@@ -1186,6 +1201,26 @@ mod tests {
         assert!(one.bgra.chunks(4).any(|px| px[0] < 128), "it has text");
         assert_ne!(one.bgra, drawn(2).unwrap().bgra);
         assert!(drawn(3).is_err());
+    }
+
+    #[test]
+    fn a_page_in_memory_turns_to_the_right() {
+        let page = |text| TestPageSpec { text, rotate: None };
+        let pdf = build_test_pdf(&[page("a"), page("b")]);
+        let turned = turn_pages(&pdf, &[2]).unwrap();
+        let drawn = |pdf: &[u8], page| render_from_bytes(pdf, page, 1.0, TintMode::Paper).unwrap();
+        assert_eq!(drawn(&turned, 1), drawn(&pdf, 1));
+        let (old, new) = (drawn(&pdf, 2), drawn(&turned, 2));
+        assert_eq!((new.width, new.height), (old.height, old.width));
+        let is_dark =
+            |p: &RenderedPage, x: u32, y: u32| p.bgra[((y * p.width + x) * 4) as usize] < 128;
+        let dark = (0..old.height).flat_map(|y| (0..old.width).map(move |x| (x, y)));
+        let (x, y) = dark
+            .into_iter()
+            .find(|&(x, y)| is_dark(&old, x, y))
+            .unwrap();
+        assert!(is_dark(&new, old.height - 1 - y, x));
+        assert!(turn_pages(&pdf, &[3]).is_err());
     }
 
     #[test]

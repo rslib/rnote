@@ -36,11 +36,29 @@ Press Cmd+Shift+P in a note, pick a look and click **Export**.
 | `[[Other note]]` | Its words |
 | `![[Other note]]` | The text of that note |
 | `[@smith2024, p. 3]` | A citation, with its paper in the [list of references](papers.md#cite-on-the-pages-of-a-note) |
+| `![[Name.rboard]]` | [The board](#a-board), with the text in its cards |
 | A plot or a Mermaid diagram | A sharp drawing in the colors of paper |
 | A `query` table | Its rows, up to 500 |
 | A `query` with lanes | A table with one column for each lane, up to 500 cards in each |
 | A `secret` block | The words "A secret part" |
 | `<div style="page-break-after: always"></div>` | A new page, or a new column in **Two columns** |
+
+## A board
+
+A board in a note takes the width of the text, with its name below.
+When its words would be too small to read, the board gets a page of its own.
+A wide board lies sideways there, and a line in the text names the page.
+
+Press Cmd+Shift+P in a [board](boards.md) to make a PDF of that board alone.
+
+| In the bar | What you get |
+|---|---|
+| **One page** | All of the board on one page |
+| **Groups** | That page, and then a larger page for each group |
+
+**Groups** shows only when the board has a group.
+A long note stops at the edge of its card, as on the screen.
+A secret note on a board shows only the words "A secret part".
 
 ## When a part is not drawn
 
@@ -55,7 +73,7 @@ The line under the pages counts these parts, and a click on it goes to the next 
 
 A picture or a note that is not there shows as "Not shown" with its name.
 A citation shows the key of its paper in red when the entry in the `.bib` file has an error.
-The pages take at most 200 notes in notes, three deep, and 256 MB of pictures, and the next one also shows as "Not shown".
+The pages take at most 200 notes and boards in notes, three deep, and 256 MB of pictures, and the next one also shows as "Not shown".
 A LaTeX command that rnote does not know shows as its name in the formula.
 
 ## A secret note

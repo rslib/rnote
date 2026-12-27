@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 use crate::math::math;
 use crate::wire::{File, Item, Job};
 
+mod sheet;
+pub use sheet::{Card, CardPart, Sheet, board_to_typst};
+
 const PRELUDE: &str = include_str!("prelude.typ");
 /// Notes in notes.
 const MAX_EMBEDS: usize = 3;
@@ -115,7 +118,9 @@ pub struct Setup {
     pub paper: Paper,
     pub page_numbers: bool,
     pub citations: Citations,
-    /// The fonts of [`Look::Clean`], the first one that the computer has.
+    /// A board has a page for each of its groups too.
+    pub board_groups: bool,
+    /// The fonts of [`Look::Clean`] and of boards, the first one that the computer has.
     #[serde(skip)]
     pub fonts: Vec<String>,
 }
@@ -127,6 +132,7 @@ impl Default for Setup {
             paper: Paper::default(),
             page_numbers: true,
             citations: Citations::default(),
+            board_groups: false,
             fonts: Vec::new(),
         }
     }
@@ -174,22 +180,21 @@ impl Setup {
             Look::Clean => 10.5,
             Look::Columns => 9.5,
         };
-        let families = self.families().iter();
-        let fonts = families.fold(String::new(), |mut all, name| {
-            let _ = write!(all, "{}, ", quoted(name));
-            all
-        });
+        let list = |names: &[String]| {
+            let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
+            match names.is_empty() {
+                true => "none".into(),
+                false => format!("({},)", names.join(", ")),
+            }
+        };
         let _ = writeln!(
             out,
             "#let look = (paper: \"{}\", columns: {}, side: {side}mm, top: {top}mm, size: {size}pt, \
-             font: {}, numbers: {}, tall: {tall}pt, wide: {}pt)",
+             font: {}, board-font: {}, numbers: {}, tall: {tall}pt, wide: {}pt)",
             self.paper.name(),
             self.columns(),
-            if fonts.is_empty() {
-                "none".into()
-            } else {
-                format!("({fonts})")
-            },
+            list(self.families()),
+            list(&self.fonts),
             self.page_numbers,
             self.text_width(),
         );
@@ -230,6 +235,7 @@ pub enum Embed {
         place: String,
         text: String,
     },
+    Board(Box<Sheet>),
     /// The text of a highlight and where it is from.
     Quote {
         text: String,
@@ -285,36 +291,10 @@ pub(crate) fn quoted(text: &str) -> String {
 
 /// The pages of the note `text` with the title `title`, unless its first line is one.
 pub fn to_typst(title: &str, text: &str, setup: &Setup, parts: &mut dyn Parts) -> Job {
-    let mut out = String::new();
-    setup.write(&mut out);
-    let _ = writeln!(out, "#set document(title: {})", quoted(title));
-    let mut writer = Writer {
-        out,
-        items: Vec::new(),
-        files: Vec::new(),
-        found: HashMap::new(),
-        parts,
-        setup,
-        blocks: 0,
-        styles: 0,
-        footnotes: 0,
-        in_footnote: false,
-        embeds: 0,
-        last_mark: None,
-        places: Vec::new(),
-        failed: Vec::new(),
-        cites: Cites::default(),
-    };
+    let mut writer = Writer::start(title, setup, parts);
     writer.note(text, None, Some(title));
     writer.references();
-    Job {
-        source: writer.out,
-        items: writer.items,
-        files: writer.files,
-        failed: writer.failed,
-        unknown_papers: writer.cites.unknown,
-        no_style: writer.cites.no_style,
-    }
+    writer.job()
 }
 
 struct Writer<'p> {
@@ -330,6 +310,14 @@ struct Writer<'p> {
     footnotes: usize,
     /// Around this place. The lines of a footnote are not in the order of the pages.
     in_footnote: bool,
+    /// On a board.
+    in_card: bool,
+    /// The height in pt that a picture of a block can take, when it is not that of a page.
+    tall: Option<f32>,
+    /// The number of the boards that are not in the text.
+    sheets: usize,
+    /// Those of them that have no place yet.
+    later: Vec<Piece>,
     embeds: usize,
     last_mark: Option<usize>,
     /// The notes around this place.
@@ -470,13 +458,17 @@ fn words_of(markdown: &str) -> String {
     words.strip_prefix("a ").unwrap_or(markdown).into()
 }
 
-/// A cell of a table before it is in its place.
-struct Cell {
+/// Source that is not in its place yet.
+struct Piece {
     source: String,
-    letters: usize,
     /// Its parts, with ranges that count from `at`.
     items: Range<usize>,
     at: usize,
+}
+
+struct Cell {
+    piece: Piece,
+    letters: usize,
 }
 
 /// The note that a node is from.
@@ -641,6 +633,46 @@ fn html_style(tag: &str) -> Option<&'static str> {
     })
 }
 
+impl<'p> Writer<'p> {
+    fn start(title: &str, setup: &'p Setup, parts: &'p mut dyn Parts) -> Self {
+        let mut out = String::new();
+        setup.write(&mut out);
+        let _ = writeln!(out, "#set document(title: {})", quoted(title));
+        Writer {
+            out,
+            items: Vec::new(),
+            files: Vec::new(),
+            found: HashMap::new(),
+            parts,
+            setup,
+            blocks: 0,
+            styles: 0,
+            footnotes: 0,
+            in_footnote: false,
+            in_card: false,
+            tall: None,
+            sheets: 0,
+            later: Vec::new(),
+            embeds: 0,
+            last_mark: None,
+            places: Vec::new(),
+            failed: Vec::new(),
+            cites: Cites::default(),
+        }
+    }
+
+    fn job(self) -> Job {
+        Job {
+            source: self.out,
+            items: self.items,
+            files: self.files,
+            failed: self.failed,
+            unknown_papers: self.cites.unknown,
+            no_style: self.cites.no_style,
+        }
+    }
+}
+
 impl Writer<'_> {
     fn note(&mut self, text: &str, line: Option<usize>, title: Option<&str>) {
         let arena = Arena::new();
@@ -711,6 +743,9 @@ impl Writer<'_> {
             let line = doc.line(block);
             self.item(line, None, &doc.source(block), |w| w.block(&doc, block));
             self.out.push_str("\n\n");
+            if title.is_some() {
+                self.put_sheets();
+            }
         }
     }
 
@@ -1024,7 +1059,10 @@ impl Writer<'_> {
         .iter()
         .any(|rule| folded.contains(rule))
         {
-            self.out.push_str("#colbreak(weak: true);");
+            // Typst has none in a block.
+            if self.places.is_empty() && self.blocks == 0 {
+                self.out.push_str("#colbreak(weak: true);");
+            }
         } else if !is_comment {
             self.failed.push(line);
             self.source(html);
@@ -1102,15 +1140,9 @@ impl Writer<'_> {
         let mut rows = node.children();
         let cells = |w: &mut Self, row: Node<'a>| -> Vec<Cell> {
             row.children()
-                .map(|cell| {
-                    let (at, first) = (w.out.len(), w.items.len());
-                    w.inlines(doc, cell);
-                    Cell {
-                        source: w.out.split_off(at),
-                        letters: doc.plain(cell).chars().count(),
-                        items: first..w.items.len(),
-                        at,
-                    }
+                .map(|cell| Cell {
+                    piece: w.apart(|w| w.inlines(doc, cell)),
+                    letters: doc.plain(cell).chars().count(),
                 })
                 .collect()
         };
@@ -1121,16 +1153,7 @@ impl Writer<'_> {
 
     fn cell(&mut self, cell: &Cell) {
         self.out.push('[');
-        let to = self.out.len();
-        for item in &mut self.items[cell.items.clone()] {
-            if item.range.is_empty() {
-                // A paper is in the list, not here.
-                continue;
-            }
-            let place = |at: usize| at - cell.at + to;
-            item.range = place(item.range.start)..place(item.range.end);
-        }
-        self.out.push_str(&cell.source);
+        self.put(&cell.piece);
         self.out.push_str("], ");
     }
 
@@ -1222,10 +1245,12 @@ impl Writer<'_> {
             }
             Drawn::Table { head, rows, foot } => {
                 let cell = |text: &String| Cell {
-                    source: format!("#{};", quoted(text)),
+                    piece: Piece {
+                        source: format!("#{};", quoted(text)),
+                        items: 0..0,
+                        at: 0,
+                    },
                     letters: text.chars().count(),
-                    items: 0..0,
-                    at: 0,
                 };
                 let head: Vec<_> = head.iter().map(cell).collect();
                 let rows: Vec<Vec<_>> = rows.iter().map(|r| r.iter().map(cell).collect()).collect();
@@ -1289,12 +1314,17 @@ impl Writer<'_> {
         // Typst counts 96 pixels in an inch of an SVG and 72 in one of other pictures.
         let is_svg = self.files[file].trim_ascii_start().starts_with(b"<");
         let dot = if is_svg { 1.0 } else { 0.75 };
+        // A px of a board is a pt until the board gets its scale.
+        let px = if self.in_card { 4.0 / 3.0 } else { 1.0 };
+        let dot = dot * px;
+        let width = width.map(|w| w as f32 * px);
         self.item(line, Some(File::Picture(file)), source, |w| {
             let name = if inline { "inline-picture" } else { "picture" };
             let width = width.map_or("none".into(), |w| w.to_string());
+            let tall = w.tall.map_or("look.tall".into(), |h| format!("{h}pt"));
             let _ = write!(
                 w.out,
-                "#{name}(\"/{file}\", {dot}, {width}, {});",
+                "#{name}(\"/{file}\", {dot}, {width}, {}, tall: {tall});",
                 quoted(alt)
             );
         });
@@ -1347,7 +1377,7 @@ impl Writer<'_> {
             },
             None => {
                 let found = self.parts.embed(&key.0, &target);
-                self.embeds += usize::from(matches!(found, Embed::Note { .. }));
+                self.embeds += usize::from(matches!(found, Embed::Note { .. } | Embed::Board(_)));
                 found
             }
         };
@@ -1388,7 +1418,8 @@ impl Writer<'_> {
                     quoted(&text)
                 );
             }
-            Embed::Note { .. } | Embed::Quote { .. } => self.text(&words),
+            Embed::Board(sheet) if !inline => self.board(line, &sheet),
+            Embed::Note { .. } | Embed::Board(_) | Embed::Quote { .. } => self.text(&words),
             Embed::Missing if inline => {
                 self.failed.push(line);
                 self.text(&words);
@@ -1527,6 +1558,10 @@ impl Writer<'_> {
     }
 
     fn footnote(&mut self, doc: &Doc, name: &str) {
+        if self.in_card {
+            // A card has no foot, and a board can show twice.
+            return self.text(&format!("[^{name}]"));
+        }
         let placed = doc.placed.borrow().get(name).copied();
         if let Some(number) = placed {
             let _ = write!(self.out, "#footnote(label(\"foot,{number}\"));");

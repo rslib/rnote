@@ -103,11 +103,24 @@ impl Workspace {
         ed.map(|ed| ed.view.clone())
     }
 
+    /// The view of the board `path` in any pane, first one with an edit that is not saved.
+    fn board_of(&self, path: &str, cx: &App) -> Option<Entity<BoardView>> {
+        let boards = self.boards.iter().filter(|(key, _)| key.1 == path);
+        let board = boards
+            .max_by_key(|(key, b)| (b.view.read(cx).is_dirty(), key.0 == self.layout.focused));
+        board.map(|(_, b)| b.view.clone())
+    }
+
     fn live_pages(&mut self, v: &PaneView, note: &str, cx: &mut Context<Self>) -> Live {
         let is_secret = rnote_core::is_sealed_path(note);
         let vault = self.vault.read(cx);
         let body = vault.notes.get(note);
+        let board = self.board_of(note, cx);
         let doc = match self.editor_of(note, cx) {
+            None if let Some(view) = board => match view.read(cx).error() {
+                Some(e) => Doc::None(format!("This board has no pages: {e}").into()),
+                None => Doc::Board(view),
+            },
             _ if vault.sealing.contains(note) => Doc::Locked,
             Some(view) => Doc::Editor(view),
             None if is_secret => Doc::Locked,
@@ -134,6 +147,7 @@ impl Workspace {
             .collect();
         let (root, files) = (PathBuf::from(&vault.path), vault.files.clone());
         let files_rev = (vault.tree_rev, vault.content_rev());
+        let last_change = vault.last_change();
         Live {
             doc,
             setup,
@@ -141,6 +155,7 @@ impl Workspace {
             files,
             open,
             files_rev,
+            last_change,
             pdf: self.pdf_service.clone(),
             blocks: self.ext.blocks.clone(),
             query: self.query_provider(cx),
@@ -173,6 +188,9 @@ impl Workspace {
         match event {
             PagesEvent::GoTo(line) => {
                 self.show_note_of(pane, &tab, &note, cx);
+                if rnote_core::is_board_path(&note) {
+                    return;
+                }
                 match self.editor_of(&note, cx) {
                     Some(editor) if self.layout.current() == Some(&note) => {
                         editor.update(cx, |e, cx| e.go_to_line(*line, cx));
@@ -219,12 +237,14 @@ impl Workspace {
         self.open_note(note, cx);
     }
 
-    /// Opens the pages of the note in the focused pane beside it.
+    /// Opens the pages of the note or the board in the focused pane beside it.
     pub fn open_current_pages(&mut self, cx: &mut Context<Self>) {
         let note = self.layout.current().map(note_tabs::note_of);
-        let note = note.filter(|p| is_note_path(p) || rnote_core::is_sealed_path(p));
+        let note = note.filter(|p| {
+            is_note_path(p) || rnote_core::is_board_path(p) || rnote_core::is_sealed_path(p)
+        });
         let Some(note) = note.map(str::to_string) else {
-            return self.set_notice("Open a note to see its pages.".into(), cx);
+            return self.set_notice("Open a note or a board to see its pages.".into(), cx);
         };
         let tab = NoteTab::Pages.path(&note);
         let has_tab = |p: &&layout::Pane| p.tabs.contains(&tab);

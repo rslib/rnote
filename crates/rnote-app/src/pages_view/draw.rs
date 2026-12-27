@@ -4,7 +4,7 @@ use gpui_kit::{
     AnyElement, Context, CursorStyle, Div, MouseButton, MouseDownEvent, ObjectFit, Pixels, Render,
     ScrollEvent, SharedString, Stateful, Window, canvas, deferred, div, img, px, white,
 };
-use rnote_pages::{Citations, Look as PageLook, Paper};
+use rnote_pages::{Citations, Look as PageLook, Paper, Setup};
 
 use super::{DESK_PAD, Doc, Export, PAGE_GAP, PagesEvent, PagesView};
 use crate::settings_view::{Tones, boxed, segment, segments};
@@ -20,11 +20,6 @@ const MARK_H: f32 = 12.0;
 /// From the text to that bar, in pt.
 const MARK_GAP: f32 = 10.0;
 
-const LOOKS: [(PageLook, &str); 3] = [
-    (PageLook::Book, "Book"),
-    (PageLook::Clean, "Clean"),
-    (PageLook::Columns, "Two columns"),
-];
 const PAPERS: [(Paper, &str); 4] = [
     (Paper::A4, "A4"),
     (Paper::Letter, "Letter"),
@@ -99,13 +94,40 @@ impl PagesView {
     fn bar(&self, p: Skin, tones: Tones, cx: &mut Context<Self>) -> Div {
         let setup = self.live.as_ref().map(|l| l.setup.clone());
         let setup = setup.unwrap_or_default();
-        let looks = LOOKS.map(|(look, name)| {
-            segment(name, move || format!("pages-{name}"), setup.look == look, p)
+        let choice = |name: &'static str, is_on, change: fn(&mut Setup), cx: &mut Context<Self>| {
+            segment(name, move || format!("pages-{name}"), is_on, p)
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.change_setup(|s| s.look = look, cx);
-                }))
-        });
+                .on_click(cx.listener(move |this, _, _, cx| this.change_setup(change, cx)))
+        };
+        let (all, look) = (!setup.board_groups, setup.look);
+        let choices = match &self.laid {
+            _ if !self.is_board() => vec![
+                choice(
+                    "Book",
+                    look == PageLook::Book,
+                    |s| s.look = PageLook::Book,
+                    cx,
+                ),
+                choice(
+                    "Clean",
+                    look == PageLook::Clean,
+                    |s| s.look = PageLook::Clean,
+                    cx,
+                ),
+                choice(
+                    "Two columns",
+                    look == PageLook::Columns,
+                    |s| s.look = PageLook::Columns,
+                    cx,
+                ),
+            ],
+            Some(laid) if laid.has_groups => vec![
+                choice("One page", all, |s| s.board_groups = false, cx),
+                choice("Groups", !all, |s| s.board_groups = true, cx),
+            ],
+            _ => Vec::new(),
+        };
+        let has_choices = !choices.is_empty();
         let export = self.button("pages-export", "Export", p, cx, |this, cx| {
             this.export(false, cx)
         });
@@ -121,7 +143,7 @@ impl PagesView {
             .items_center()
             .border_b_1()
             .border_color(fill(p.line))
-            .child(segments(p, tones).children(looks))
+            .children(has_choices.then(|| segments(p, tones).children(choices)))
             .child(div().flex_1())
             .child(
                 self.button("pages-setup", "Page setup", p, cx, |this, cx| {
@@ -319,9 +341,10 @@ impl PagesView {
         })
     }
 
-    fn page(&self, i: usize, zoom: f32, p: Skin, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    fn page(&self, i: usize, p: Skin, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let laid = self.laid.as_ref()?;
         let size = laid.pages.get(i)?;
+        let zoom = self.zoom(size);
         let mark = self.caret.and_then(|line| self.mark_of(line));
         let mark = mark.filter(|m| m.page == i).map(|m| {
             div()
@@ -359,7 +382,6 @@ impl PagesView {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                        let zoom = this.zoom();
                         let origin = this.bounds.borrow().get(&i).map(|b| b.origin);
                         let Some(at) = origin.map(|o| e.position - o) else {
                             return;
@@ -378,9 +400,9 @@ impl PagesView {
     }
 
     fn desk(&self, tops: &[f32], p: Skin, tones: Tones, cx: &mut Context<Self>) -> AnyElement {
-        let zoom = self.zoom();
         let heights = self.laid.iter().flat_map(|l| &l.pages);
-        let heights: Vec<f32> = heights.map(|page| page.height * zoom).collect();
+        let heights = heights.map(|page| page.height * self.zoom(page));
+        let heights: Vec<f32> = heights.collect();
         let (top, height) = (self.view_top(), self.view_height());
         let is_near =
             |&i: &usize| tops[i] + heights[i] > top - height && tops[i] < top + 2.0 * height;
@@ -388,7 +410,7 @@ impl PagesView {
         let first = near.first().map_or(0.0, |&i| tops[i]);
         let end = tops.last().zip(heights.last());
         let end = end.map_or(0.0, |(top, height)| top + height + DESK_PAD);
-        let pages = near.iter().filter_map(|&i| self.page(i, zoom, p, cx));
+        let pages = near.iter().filter_map(|&i| self.page(i, p, cx));
         let pages: Vec<_> = pages.collect();
         div()
             .id("pages-desk")
@@ -468,7 +490,12 @@ impl PagesView {
         let is_beside = self.live.as_ref().is_some_and(|l| l.is_beside);
         // The pages of a secret note go away with its tab.
         let note = (!is_beside || !self.is_secret).then(|| {
-            let text = if is_beside { "Hide note" } else { "Show note" };
+            let text = match (is_beside, self.is_board()) {
+                (true, false) => "Hide note",
+                (false, false) => "Show note",
+                (true, true) => "Hide board",
+                (false, true) => "Show board",
+            };
             self.link("pages-note", text, p, cx, move |_, cx| {
                 cx.emit(PagesEvent::ShowNote(!is_beside));
             })

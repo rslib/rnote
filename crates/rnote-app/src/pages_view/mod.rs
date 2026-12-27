@@ -1,7 +1,8 @@
-//! The `@pages/<note>` tab: the pages of a note as its PDF will have them, beside the note.
+//! The `@pages/<note>` tab: the pages of a note or a board as its PDF will have them, beside it.
 //! They follow each edit. A click on a page goes to its line in the note, and the pages
 //! follow the caret of the note.
 
+mod board;
 mod draw;
 mod gather;
 mod printer;
@@ -21,11 +22,12 @@ use gpui_kit::{
     App, Bounds, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable, Pixels,
     RenderImage, ScrollHandle, SharedString, Task, point, px,
 };
-use rnote_core::CustomBlockOutput;
 use rnote_core::plot::Scene;
-use rnote_pages::{Citations, Cited, File as JobFile, Mark, Page, Setup};
-use rnote_pdf::{PdfService, TintMode, render_from_bytes};
+use rnote_core::{CustomBlockOutput, is_board_path};
+use rnote_pages::{Citations, Cited, File as JobFile, Mark, Page, Setup, SheetPage};
+use rnote_pdf::{PdfService, TintMode, render_from_bytes, turn_pages};
 
+use crate::board_view::BoardView;
 use crate::editor::canvas::{CanvasBlock, Paper};
 use crate::editor::custom_blocks::{BlockConfig, RenderedBlock};
 use crate::editor::highlights::{Highlights, HighlightsData};
@@ -59,6 +61,7 @@ const LINE_TOP: f32 = 0.3;
 /// Where the text of the note comes from now.
 pub enum Doc {
     Editor(Entity<EditorView>),
+    Board(Entity<BoardView>),
     /// The text and its hash.
     Text(SharedString, SharedString),
     /// It is not read yet.
@@ -77,6 +80,8 @@ pub struct Live {
     pub open: HashMap<String, SharedString>,
     /// Changes with the files of the vault.
     pub files_rev: (u64, u64),
+    /// Moves with each change of any file, also one that no window reads.
+    pub last_change: Option<i64>,
     pub pdf: PdfService,
     pub blocks: BlockConfig,
     pub query: QueryProvider,
@@ -91,7 +96,8 @@ pub struct Live {
 
 #[derive(Debug, Clone, PartialEq)]
 enum DocStamp {
-    Editor(EntityId, u64),
+    /// Of an editor or a board.
+    View(EntityId, u64),
     Text(SharedString),
 }
 
@@ -101,6 +107,7 @@ struct Stamp {
     doc: DocStamp,
     setup: Setup,
     files_rev: (u64, u64),
+    last_change: Option<i64>,
     config_rev: u64,
     parts: u64,
 }
@@ -166,6 +173,10 @@ struct Laid {
     pages: Vec<Page>,
     /// In the order of the pages.
     marks: Vec<Mark>,
+    /// The boards that have a page of their own.
+    sheets: Vec<SheetPage>,
+    /// The board of these pages has a group.
+    has_groups: bool,
     /// The lines of the parts that show their Markdown.
     failed: Vec<usize>,
     /// A line for each paper that is not in a `.bib` file.
@@ -177,7 +188,6 @@ struct Laid {
     columns: usize,
     /// The left edge of the marks of each page and column, in pt.
     lefts: HashMap<(usize, usize), f32>,
-    widest: f32,
 }
 
 impl Laid {
@@ -273,7 +283,7 @@ impl PagesView {
     pub fn new(note: &str, printer: Arc<Printer>, cx: &mut Context<Self>) -> Self {
         PagesView {
             note: note.into(),
-            title: crate::sidebar::tree::title(note).to_string().into(),
+            title: board::title_of(note).to_string().into(),
             is_secret: rnote_core::is_sealed_path(note),
             focus: cx.focus_handle(),
             printer,
@@ -318,7 +328,11 @@ impl PagesView {
                 if self.caret.replace(line) != Some(line) {
                     self.follow = true;
                 }
-                Some(DocStamp::Editor(view.entity_id(), editor.edit_gen()))
+                Some(DocStamp::View(view.entity_id(), editor.edit_gen()))
+            }
+            Doc::Board(view) => {
+                let edits = view.read(cx).edit_gen();
+                Some(DocStamp::View(view.entity_id(), edits))
             }
             Doc::Text(_, hash) => Some(DocStamp::Text(hash.clone())),
             Doc::Waiting => None,
@@ -338,15 +352,16 @@ impl PagesView {
         let is_stale = std::mem::take(&mut self.stale);
         self.look_at_parts(is_new_setup || is_stale, cx);
         let live = self.live.as_ref().expect("set above");
-        let files_rev = match &self.wanted {
+        let (files_rev, last_change) = match &self.wanted {
             // The files say nothing to these pages.
-            Some(old) if !self.reads_files => old.files_rev,
-            _ => live.files_rev,
+            Some(old) if !self.reads_files => (old.files_rev, old.last_change),
+            _ => (live.files_rev, live.last_change),
         };
         let stamp = Stamp {
             doc,
             setup: live.setup.clone(),
             files_rev,
+            last_change,
             config_rev: live.blocks.config_rev,
             parts: self.parts_rev,
         };
@@ -368,7 +383,7 @@ impl PagesView {
     /// The note is at `note` now.
     pub fn rename(&mut self, note: &str, cx: &mut Context<Self>) {
         self.note = note.into();
-        self.title = crate::sidebar::tree::title(note).to_string().into();
+        self.title = board::title_of(note).to_string().into();
         self.parts.clear();
         self.wanted = None;
         cx.notify();
@@ -564,6 +579,7 @@ impl PagesView {
         let live = self.live.as_ref()?;
         let text = match &live.doc {
             Doc::Editor(view) => view.read(cx).text().into(),
+            Doc::Board(view) => view.read(cx).text().into(),
             Doc::Text(text, _) => text.clone(),
             Doc::Waiting | Doc::Locked | Doc::None(_) => return None,
         };
@@ -702,22 +718,24 @@ impl PagesView {
         self.work.is_none() && self.done.is_some() && self.done == self.wanted
     }
 
-    /// Px of the window for a pt of a page.
-    fn zoom(&self) -> f32 {
-        let widest = self.laid.as_ref().map_or(1.0, |l| l.widest);
+    fn is_board(&self) -> bool {
+        is_board_path(&self.note)
+    }
+
+    /// Px of the window for a pt of this page. All pages are as wide as the room.
+    fn zoom(&self, page: &Page) -> f32 {
         let pane = self.live.as_ref().map_or(MAX_PAGE_W, |l| l.width);
-        (pane - 2.0 * DESK_PAD).clamp(120.0, MAX_PAGE_W) / widest
+        (pane - 2.0 * DESK_PAD).clamp(120.0, MAX_PAGE_W) / page.width.max(1.0)
     }
 
     /// The top of each page in px.
     fn tops(&self) -> Vec<f32> {
-        let zoom = self.zoom();
         let mut at = DESK_PAD;
         let pages = self.laid.iter().flat_map(|l| &l.pages);
         pages
             .map(|page| {
                 let top = at;
-                at += page.height * zoom + PAGE_GAP;
+                at += page.height * self.zoom(page) + PAGE_GAP;
                 top
             })
             .collect()
@@ -745,11 +763,9 @@ impl PagesView {
         let Some(laid) = &self.laid else {
             return;
         };
-        let zoom = self.zoom();
-        let scale = (zoom * self.dpr * 100.0).round() as u32;
         let (top, height) = (self.view_top(), self.view_height());
         let is_near = |i: usize| {
-            let end = tops[i] + laid.pages[i].height * zoom;
+            let end = tops[i] + laid.pages[i].height * self.zoom(&laid.pages[i]);
             end > top - height / 2.0 && tops[i] < top + 1.5 * height
         };
         let near: Vec<usize> = (0..tops.len())
@@ -757,6 +773,8 @@ impl PagesView {
             .take(MAX_IMAGES)
             .collect();
         for &page in &near {
+            let scale = self.zoom(&laid.pages[page]) * self.dpr;
+            let scale = (scale * 100.0).round() as u32;
             let key = (self.number, page, scale);
             let has = self.images.get(&page).is_some_and(|(k, _)| *k == key);
             if has || self.broken.contains(&key) || !self.drawing.insert(key) {
@@ -828,7 +846,11 @@ impl PagesView {
         let Some(mark) = self.caret.and_then(|line| self.mark_of(line)) else {
             return;
         };
-        let (page, y) = (mark.page, mark.y * self.zoom());
+        let page = mark.page;
+        let sizes = self.laid.as_ref().map(|l| &l.pages);
+        let y = sizes
+            .and_then(|pages| pages.get(page))
+            .map_or(0.0, |p| mark.y * self.zoom(p));
         self.follow = false;
         let Some(top) = tops.get(page) else {
             return;
@@ -844,9 +866,15 @@ impl PagesView {
         self.scroll.set_offset(point(px(0.0), px(-top.max(0.0))));
     }
 
-    /// The line at a place of a page, in pt.
+    /// The line at a place of a page, in pt. A board has only the first one.
     fn line_at(&self, page: usize, [x, y]: [f32; 2]) -> Option<usize> {
         let laid = self.laid.as_ref()?;
+        if self.is_board() {
+            return Some(0);
+        }
+        if let Some(sheet) = laid.sheets.iter().find(|s| s.page == page) {
+            return Some(sheet.line);
+        }
         let place = |m: &Mark| laid.place(m.page, m.x);
         let here = laid.place(page, x);
         // The mark is at the top of the large letters of its line.
@@ -936,7 +964,10 @@ impl PagesView {
     /// The PDF once it shows the note as it is now, or why there is none.
     fn ready_pdf(&self, is_late: bool) -> Option<Result<Arc<Vec<u8>>, String>> {
         if self.stale || !self.is_current() || self.is_waiting() {
-            let why = "a part of the note takes too long";
+            let why = match self.is_board() {
+                true => "a part of the board takes too long",
+                false => "a part of the note takes too long",
+            };
             return is_late.then(|| Err(why.into()));
         }
         Some(match (&self.error, &self.laid) {
@@ -985,7 +1016,10 @@ fn lay_out(
     last: Option<rnote_core::Hash>,
     setup: &Setup,
 ) -> Result<Option<Laid>, String> {
-    let job = made.job;
+    if let Some(e) = made.error {
+        return Err(format!("This board has no pages: {e}"));
+    }
+    let (job, is_board, has_groups) = (made.job, made.is_board, made.has_groups);
     let files = job.files.iter().map(|file| rnote_core::hash(file));
     let files: String = files.map(|hash| hash.to_string()).collect();
     let lines: Vec<usize> = job.items.iter().map(|item| item.line).collect();
@@ -994,9 +1028,25 @@ fn lay_out(
     if last == Some(hash) {
         return Ok(None);
     }
-    let made = press.lay_out(&job)?;
+    let mut made = press.lay_out(&job)?;
     if let Some(e) = made.error {
-        return Err(format!("This note has no pages: {e}"));
+        let what = if is_board { "board" } else { "note" };
+        return Err(format!("This {what} has no pages: {e}"));
+    }
+    let turned: Vec<usize> = made
+        .sheets
+        .iter()
+        .filter(|s| s.is_turned)
+        .map(|s| s.page)
+        .collect();
+    if !turned.is_empty() {
+        let numbers: Vec<usize> = turned.iter().map(|page| page + 1).collect();
+        made.pdf = turn_pages(&made.pdf, &numbers)?;
+        for page in turned {
+            if let Some(page) = made.pages.get_mut(page) {
+                (page.width, page.height) = (page.height, page.width);
+            }
+        }
     }
     let bad = made.bad.iter().filter_map(|&i| job.items.get(i));
     let (styles, bad): (Vec<_>, Vec<_>) =
@@ -1009,9 +1059,10 @@ fn lay_out(
     unknown.sort_unstable();
     let mut laid = Laid {
         pdf: Arc::new(made.pdf),
-        widest: made.pages.iter().map(|p| p.width).fold(1.0, f32::max),
         pages: made.pages,
         marks: made.marks,
+        sheets: made.sheets,
+        has_groups,
         failed,
         unknown,
         bad_style: match &setup.citations {

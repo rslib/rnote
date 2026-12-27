@@ -6,8 +6,8 @@ use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 
 use rnote_pages::{
-    Citations, Cited, Drawn, Embed, File, Job, Look, Pages, Paper, Parts, Setup, read_pages,
-    to_typst, write_job,
+    Card, CardPart, Citations, Cited, Drawn, Embed, File, Job, Look, Pages, Paper, Parts, Setup,
+    Sheet, board_to_typst, read_pages, to_typst, write_job,
 };
 
 const DOT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="red"/></svg>"#;
@@ -18,6 +18,68 @@ const OWN_STYLE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
   <citation><layout prefix="{" suffix="}"><names variable="author"><name form="short"/></names><text variable="locator" prefix=" "/></layout></citation>
   <bibliography><layout><text variable="title" prefix="OWN "/></layout></bibliography>
 </style>"#;
+
+/// A board of the size in its name, such as `800x600.rboard`.
+fn board(name: &str) -> Sheet {
+    let size = name.trim_end_matches(".rboard").split_once('x').unwrap();
+    let [w, h] = [size.0, size.1].map(|n| n.parse::<f32>().unwrap());
+    let lines = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">\
+         <path d=\"M0 0L{w} {h}\" stroke=\"red\"/></svg>"
+    );
+    let card = |at, parts| Card {
+        at,
+        pad: 8.0,
+        parts,
+        ..Card::default()
+    };
+    let text = "**Card** words $x^2$ [@daly]\n\n![[dot.svg]]\n\n![[800x600.rboard]]\n\n\
+                <div style=\"page-break-after: always\"></div>";
+    let markdown = CardPart::Markdown {
+        place: "Card.md".into(),
+        text: text.into(),
+        size: 11.0,
+    };
+    let fence = CardPart::Fence {
+        lang: "query".into(),
+        source: String::new(),
+    };
+    Sheet {
+        title: format!("Board {w}"),
+        place: name.into(),
+        size: [w, h],
+        under: lines.clone().into(),
+        over: lines.into(),
+        cards: vec![
+            card(
+                [0.0, 0.0, w / 2.0, h / 2.0],
+                vec![CardPart::Title("Head".into()), markdown],
+            ),
+            card([w / 2.0, 0.0, w / 2.0, h / 2.0], vec![fence]),
+            card(
+                [0.0, h / 2.0, w / 2.0, h / 2.0],
+                vec![
+                    CardPart::Picture(DOT.into(), "dot.svg".into()),
+                    CardPart::Small("under".into()),
+                ],
+            ),
+            Card {
+                is_centered: true,
+                ..card(
+                    [w / 2.0, h / 2.0, w / 2.0, h / 2.0],
+                    vec![
+                        CardPart::Label("#panic()".into()),
+                        CardPart::Link("https://a.b".into()),
+                    ],
+                )
+            },
+        ],
+        groups: vec![
+            ("Left".into(), [0.0, 0.0, w / 2.0, h]),
+            ("Top".into(), [0.0, 0.0, w, h / 4.0]),
+        ],
+    }
+}
 
 struct Vault;
 
@@ -56,6 +118,7 @@ impl Parts for Vault {
                 place: format!("Fan.md {place}"),
                 text: format!("{}\n\n", "![[Fan]]\n\n".repeat(100)),
             },
+            _ if target.ends_with(".rboard") => Embed::Board(Box::new(board(target))),
             "near.svg" if place == "Near.md" => Embed::Picture(DOT.into()),
             "Near" => Embed::Note {
                 title: "Near".into(),
@@ -171,6 +234,7 @@ fn each_kind_of_block_goes_on_paper_in_each_look() {
                 page_numbers: true,
                 citations: Citations::default(),
                 fonts: vec!["No such font".into(), "Libertinus Serif".into()],
+                board_groups: true,
             };
             let job = to_typst("Name", text, &setup, &mut Vault);
             let pages = program.lay_out(&job);
@@ -573,4 +637,73 @@ fn a_bad_entry_or_style_does_not_take_the_others_away() {
         let (job, _, words) = cited(&mut program, "[@daly, p. 3]", Citations::File(path.into()));
         assert!(job.no_style && words.contains("Name [1, p. 3] "), "{words}");
     }
+}
+
+#[test]
+fn a_board_goes_in_the_text_or_on_a_page_of_its_own() {
+    let mut program = Program::start();
+    let mut lay = |board: &str, look| {
+        let long = "Words of the note. ".repeat(60);
+        let text = format!("# T\n\none\n\n![[{board}.rboard]]\n\n{long}\n\nlast");
+        let setup = Setup {
+            look,
+            ..Setup::default()
+        };
+        let job = to_typst("T", &text, &setup, &mut Vault);
+        let pages = program.lay_out(&job);
+        assert_eq!(pages.error, None);
+        assert_eq!(pages.bad, [0; 0]);
+        assert_eq!(job.failed, [4], "a board is not in itself");
+        let words = words(&pages);
+        for part in ["Head Card words", "[1]", "#panic()", "under", "a.b"] {
+            assert!(words.contains(part), "{part}: {words}");
+        }
+        (pages, words)
+    };
+    let (pages, words) = lay("800x600", Look::Book);
+    assert!(pages.sheets.is_empty() && !words.contains("is on page"));
+
+    let (pages, words) = lay("1600x900", Look::Book);
+    let [sheet] = pages.sheets[..] else {
+        panic!("{:?}", pages.sheets);
+    };
+    assert_eq!((sheet.line, sheet.page, sheet.is_turned), (4, 1, true));
+    assert!(
+        words.contains("The board Board 1600 is on page 2."),
+        "{words}"
+    );
+    let last = pages.marks.iter().find(|m| m.line == 8).unwrap();
+    assert_eq!(last.page, 0, "the text goes on before the board");
+
+    let (pages, _) = lay("700x2400", Look::Clean);
+    assert!(!pages.sheets[0].is_turned, "a tall board does not turn");
+    let (pages, words) = lay("1000x600", Look::Columns);
+    assert!(pages.sheets.is_empty(), "it goes over both columns");
+    assert!(
+        words.contains("The board Board 1000 is on page 1."),
+        "{words}"
+    );
+}
+
+#[test]
+fn a_board_on_its_own_has_one_page_and_one_for_each_group() {
+    let mut program = Program::start();
+    let mut lay = |board_groups| {
+        let setup = Setup {
+            board_groups,
+            ..Setup::default()
+        };
+        let job = board_to_typst(&board("1600x900.rboard"), &setup, &mut Vault);
+        let pages = program.lay_out(&job);
+        assert_eq!(pages.error, None);
+        assert_eq!(pages.bad, [0; 0]);
+        let is_wide: Vec<bool> = pages.pages.iter().map(|p| p.width > p.height).collect();
+        (is_wide, words(&pages))
+    };
+    let (is_wide, words) = lay(false);
+    // The last page has the list of papers.
+    assert_eq!(is_wide, [true, false], "{words}");
+    let (is_wide, words) = lay(true);
+    assert_eq!(is_wide, [true, false, true, false], "{words}");
+    assert!(words.contains("Left") && words.contains("Top"));
 }
