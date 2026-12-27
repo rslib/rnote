@@ -191,7 +191,7 @@ struct Block {
     scenes: Vec<(SceneKey, Picture)>,
     /// Pictures of this draw and of those before it must not show again.
     forgot: u64,
-    /// The script started again after this draw, so newer ones are of the new run.
+    /// The script starts again after this draw, so newer ones are of the new run.
     rerun: u64,
     /// A layout is on its way.
     laying: bool,
@@ -537,6 +537,10 @@ impl Canvases {
                     b.drawn = Some(Drawn { draw, seq, plot });
                     b.face = Face::Plot;
                 });
+            }
+            CanvasEvent::Again { block } => {
+                let draws = self.inner.borrow().draws;
+                self.with(block, |b| b.rerun = draws);
             }
             CanvasEvent::Quiet { block } => {
                 self.with(block, |b| b.face = Face::Quiet);

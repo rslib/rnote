@@ -1,6 +1,6 @@
 // Plots of a tree that zoom. They use only what a block can use too.
 
-import { partition, read, rect, rowsOf } from "rnote:marks";
+import { read, rect, rowsOf, treeOf } from "rnote:marks";
 import { state } from "rnote:state";
 
 const ROW = 20;
@@ -65,7 +65,8 @@ function branches(boxes) {
 function tree(what, rows, options, draw) {
   const { path, value, fill, ...settings } = options ?? {};
   const list = rowsOf(what, rows);
-  const all = partition(list, { path, value });
+  const boxesOf = treeOf(list, { path, value });
+  const all = boxesOf([0, 1]);
   const root = all.find((b) => b.depth === 0);
   const depthOf = (boxes) => boxes.reduce((most, b) => Math.max(most, b.depth), 0);
   // The plot keeps its height when a shallow box is the view.
@@ -83,7 +84,7 @@ function tree(what, rows, options, draw) {
     state: s,
     draw: (now) => {
       if (root === undefined) return [];
-      const boxes = partition(list, { path, value, view: now.view });
+      const boxes = boxesOf(now.view);
       const deep = Math.max(least, depthOf(boxes));
       return draw(boxes, { now, deep, zoom, tip, colors });
     },

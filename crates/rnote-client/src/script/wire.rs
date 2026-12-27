@@ -257,6 +257,11 @@ pub enum CanvasEvent {
         block: u64,
         message: String,
     },
+    /// The script runs again soon: a note that it read changed, or another script used all the
+    /// time or memory.
+    Again {
+        block: u64,
+    },
     /// The answer to [`CanvasAct::Tip`].
     Tip {
         block: u64,

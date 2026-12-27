@@ -590,7 +590,7 @@ impl PagesView {
         }
     }
 
-    fn is_waiting(&self) -> bool {
+    pub fn is_waiting(&self) -> bool {
         self.parts.values().any(Part::is_loading)
     }
 

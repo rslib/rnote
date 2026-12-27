@@ -2,6 +2,7 @@ use super::*;
 use crate::pages_view::PagesView;
 use crate::pages_view::tests::STOPS;
 use crate::vault::{PathChange, VaultEvent};
+use rnote_client::script::CanvasEvent;
 use rnote_pages::{Citations, Look as PageLook, Paper};
 
 const TAB: &str = "@pages/A.md";
@@ -241,6 +242,26 @@ fn a_plot_is_on_the_page_once_it_may_run(cx: &mut TestAppContext) {
         book.is_some()
     });
     assert!(!book.unwrap().contains("Helvetica"));
+
+    let waits = |cx: &mut TestAppContext| {
+        d.ws.update(cx, |_, cx| cx.notify());
+        draw(d.w, cx);
+        let view = view(&d, cx).unwrap();
+        view.read_with(cx, |v, _| v.is_waiting())
+    };
+    assert!(!waits(cx));
+    d.ws.read_with(cx, |w, _| {
+        let all = w.ext.blocks.canvases.as_ref().unwrap();
+        all.on_event(CanvasEvent::Again { block: 1 });
+    });
+    assert!(waits(cx), "an export must not take the plot of before");
+    d.ws.update(cx, |w, _| {
+        w.ext.blocks.canvases.as_ref().unwrap().reopen(false)
+    });
+    wait(&d, cx, "the plot of the new run", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(400));
+        !waits(cx)
+    });
     click("pages-Clean", &d, cx);
     let clean = svg(cx).unwrap();
     assert!(clean.contains("Helvetica"));

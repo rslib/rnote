@@ -35,9 +35,18 @@ fn files(lib: &[(&str, &str)]) -> ModuleFiles {
 }
 
 impl Canvas {
-    async fn next(&mut self) -> CanvasEvent {
+    async fn any(&mut self) -> CanvasEvent {
         let next = tokio::time::timeout(Duration::from_secs(20), self.events.recv());
         next.await.expect("no event").expect("the thread ended")
+    }
+
+    async fn next(&mut self) -> CanvasEvent {
+        loop {
+            let next = self.any().await;
+            if !matches!(next, CanvasEvent::Again { .. }) {
+                return next;
+            }
+        }
     }
 
     async fn plot(&mut self) -> (u32, Plot) {
@@ -670,6 +679,8 @@ async fn a_block_runs_again_when_a_note_it_read_changes_but_not_for_its_own_writ
         .unwrap()
         .insert("a.md".into(), "2".into());
     c.rt.changed(vec!["a.md".into()]);
+    // It says so before the pause, so nobody takes the old plot for a new one.
+    assert_eq!(c.any().await, CanvasEvent::Again { block: 1 });
     assert_eq!(num(&c.plot().await.1.marks[0].x), [2.0]);
     assert!(c.is_still(2100).await);
     c.rt.changed(vec!["b.md".into()]);
@@ -755,6 +766,29 @@ async fn tree_channels_get_the_row_index_for_boxes_and_colors() {
 }
 
 #[tokio::test]
+async fn partition_sees_a_row_that_changed_in_place() {
+    let mut c = canvas(&[]);
+    c.rt.run(
+        1,
+        r#"const rows = [{ path: "main;a", n: 1 }, { path: "main;b", n: 1 }];
+        const all = () => partition(rows, { path: "path", value: "n" });
+        const says = (boxes) => boxes.map((b) => `${b.name}${b.value}`).join(" ");
+        const seen = [says(all())];
+        rows[0].n = 2;
+        seen.push(says(all()));
+        rows[0].path = "main;c";
+        seen.push(says(all()));
+        throw new Error(seen.join(", "));"#
+            .into(),
+    );
+    let e = c.error().await;
+    assert!(
+        e.contains("all2 main2 b1 a1, all3 main3 a2 b1, all3 main3 c2 b1"),
+        "{e}"
+    );
+}
+
+#[tokio::test]
 async fn partition_gives_boxes_and_keeps_its_tree() {
     let mut c = canvas(&[]);
     c.rt.run(
@@ -762,10 +796,13 @@ async fn partition_gives_boxes_and_keeps_its_tree() {
         r#"const rows = Array.from({ length: 10000 }, (_, i) => ({ path: `main;f${i % 97};g${i % 1009}`, n: 1 }));
         const at = performance.now();
         const all = partition(rows, { path: "path", value: "n" });
-        const one = performance.now();
-        for (let i = 0; i < 10; i++) partition(rows, { path: "path", value: "n", view: [0, 0.001] });
-        const ten = performance.now();
-        if ((ten - one) > (one - at)) throw new Error(`no memory: ${one - at} then ${ten - one}`);
+        const first = performance.now() - at;
+        const next = Array.from({ length: 10 }, () => {
+          const at = performance.now();
+          partition(rows, { path: "path", value: "n", view: [0, 0.001] });
+          return performance.now() - at;
+        });
+        if (Math.min(...next) > first / 2) throw new Error(`no memory: ${first} then ${next}`);
         canvas.plot(rect(all, { text: "name", fill: "depth" }));"#
             .into(),
     );

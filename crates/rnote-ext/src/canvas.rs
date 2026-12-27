@@ -194,13 +194,18 @@ impl Worker {
                         if changed.is_empty() {
                             due = tokio::time::Instant::now() + SETTLE;
                         }
+                        for block in self.readers(paths.clone()).await {
+                            self.send(block, CanvasEvent::Again { block }).await;
+                        }
                         changed.extend(paths);
                     }
                     Some(command) => self.on_command(command).await,
                     None => return,
                 },
                 () = tokio::time::sleep_until(due), if !changed.is_empty() => {
-                    self.run_readers(changed.drain().collect()).await;
+                    for block in self.readers(changed.drain().collect()).await {
+                        self.start(block).await;
+                    }
                 }
                 () = async { self.engine.as_mut().unwrap().drive.as_mut().await }, if self.engine.is_some() => {}
             }
@@ -286,11 +291,12 @@ impl Worker {
         }
     }
 
-    async fn run_readers(&mut self, paths: Vec<String>) {
+    /// The blocks that read one of the notes `paths` and may run again.
+    async fn readers(&mut self, paths: Vec<String>) -> Vec<u64> {
         let readers = move |f: Function| f.call::<_, Vec<f64>>((paths,));
-        for block in self.call(0, "readers", readers).await.unwrap_or_default() {
-            self.start(block as u64).await;
-        }
+        let readers = self.call(0, "readers", readers).await.unwrap_or_default();
+        let runs = |id: &u64| self.blocks.get(id).is_some_and(|b| !b.failed);
+        readers.into_iter().map(|b| b as u64).filter(runs).collect()
     }
 
     /// Calls `name` of the script side and sends an error as the one of `block`.
@@ -396,7 +402,11 @@ impl Worker {
                 .await;
             }
         }
-        let blocks: Vec<u64> = self.blocks.keys().copied().collect();
+        let blocks = self.blocks.iter().filter(|(_, b)| !b.failed);
+        let blocks: Vec<u64> = blocks.map(|(id, _)| *id).collect();
+        for &block in &blocks {
+            self.send(block, CanvasEvent::Again { block }).await;
+        }
         for block in blocks {
             self.start(block).await;
             let engine = self.engine.as_ref();
