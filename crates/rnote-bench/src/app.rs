@@ -20,7 +20,7 @@ pub use mac::run;
 mod mac {
     use std::io::{BufRead, BufReader, Write};
     use std::path::Path;
-    use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -37,6 +37,7 @@ mod mac {
     const AGENT_LINES: [usize; 3] = [5000, 5100, 5200];
     /// The longest that the agent edits before the keys may take.
     const AGENT_WAIT: Duration = Duration::from_secs(30);
+    const SAMPLE_WAIT: Duration = Duration::from_secs(30);
     /// The longest the app may take to exit after its last case.
     const EXIT_WAIT: Duration = Duration::from_secs(10);
 
@@ -68,7 +69,7 @@ mod mac {
     }
 
     /// Writes the calls of `pid` to `to`. An event of the system can wake an idle app, and
-    /// the calls name it. A look each 5 ms costs the app less than 1 ms of CPU time.
+    /// the calls name it. The app pays for a look only when it was awake.
     fn sample(pid: u32, secs: u64, to: &Path) -> std::io::Result<Child> {
         Command::new("sample")
             .args([&pid.to_string(), &secs.to_string(), "5", "-file"])
@@ -76,6 +77,20 @@ mod mac {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
+    }
+
+    /// Waits for the file of `sample`, but not forever.
+    fn end_sample(mut sampler: Child) -> Option<ExitStatus> {
+        let until = Instant::now() + SAMPLE_WAIT;
+        while Instant::now() < until {
+            if let Ok(Some(status)) = sampler.try_wait() {
+                return Some(status);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = sampler.kill();
+        let _ = sampler.wait();
+        None
     }
 
     /// The app of a run; killed when dropped, so a failed run leaves no window.
@@ -312,13 +327,15 @@ mod mac {
             rss(pid) as f64 / 1e6
         );
         let idle = check("app idle CPU time", (cpu1 - cpu0) as f64 / 1e6, 10.0, "ms");
-        if let Ok(mut sampler) = sampler {
-            sampler.wait().map_err(|e| e.to_string())?;
-        }
+        let ended = sampler.map(end_sample);
         if idle.value >= idle.limit {
-            let text = std::fs::read_to_string(&stacks).unwrap_or_default();
-            let calls = text.split("Binary Images:").next().unwrap_or("");
-            println!("what the app did while it was idle:\n{calls}");
+            match std::fs::read_to_string(&stacks) {
+                Ok(text) => {
+                    let calls = text.split("Binary Images:").next().unwrap_or("");
+                    println!("what the app did while it was idle:\n{calls}");
+                }
+                Err(e) => println!("`sample` gave no calls: {e}, {ended:?}"),
+            }
         }
         checks.push(idle);
         // The runtime of canvas blocks has up to 32 MB of its own.
