@@ -33,6 +33,9 @@ const LONG_LINES: usize = 10_000;
 /// The notes of the cases with no limit, written after the checks.
 const BLOCKS_NOTE: &str = "blocks.md";
 const SECRET_NOTE: &str = "secret.md";
+const MARK_NOTE: &str = "mark.md";
+/// A busy Mac can hold file events back for many seconds.
+const EVENTS_WAIT: Duration = Duration::from_secs(60);
 
 struct Args {
     notes: usize,
@@ -311,6 +314,29 @@ async fn wait_hashed(c: &mut Client) {
     }
 }
 
+/// Waits until the engine took in every file event up to now. Events come in order, so the
+/// one of a new note is the last. Late ones of the new vault are not idle work.
+async fn wait_events(c: &mut Client, name: &str, vault: &Path) {
+    let word = format!("mark{}", std::process::id());
+    std::fs::write(vault.join(MARK_NOTE), format!("{word}\n")).unwrap();
+    let op = Op::Search {
+        query: word.clone(),
+        limit: 1,
+    };
+    let t = Instant::now();
+    loop {
+        let found: Value = c.call_as(Some(name), None, &op).await.unwrap();
+        if found.to_string().contains(MARK_NOTE) {
+            break println!("file events took {:.1} s", t.elapsed().as_secs_f64());
+        }
+        assert!(
+            t.elapsed() < EVENTS_WAIT,
+            "the engine never saw {MARK_NOTE}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn stop(mut e: Engine, c: &mut Client) {
     c.call(None, None, &Op::Shutdown).await.unwrap();
     let _ = e.child.wait();
@@ -461,6 +487,7 @@ async fn run(a: &Args, env: std::sync::Arc<Env>, rows: &mut Vec<Row>) -> Vec<Che
     });
 
     wait_hashed(&mut c).await;
+    wait_events(&mut c, &name, &env.vault).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     let pid = e.child.id();
     let cpu0 = cpu_ns(pid);
@@ -560,7 +587,7 @@ fn main() {
         rnote_bench::gen_vault(&env.vault, a.notes).unwrap();
     }
     // A run before this one in the same `--dir` may have left them.
-    for note in [BLOCKS_NOTE, SECRET_NOTE] {
+    for note in [BLOCKS_NOTE, SECRET_NOTE, MARK_NOTE] {
         let _ = std::fs::remove_file(env.vault.join(note));
     }
     let long = env.vault.join(LONG_NOTE);

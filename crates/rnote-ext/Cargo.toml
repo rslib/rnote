@@ -7,7 +7,7 @@ repository.workspace = true
 
 [dependencies]
 libc = "0.2.192"
-notify = "9"
+notify = "9.0.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 rnote-client = { version = "0.1.0", path = "../rnote-client" }
 rnote-core = { version = "0.1.0", path = "../rnote-core" }
