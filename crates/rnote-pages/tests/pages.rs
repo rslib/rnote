@@ -250,7 +250,7 @@ impl Program {
 
 impl Drop for Program {
     fn drop(&mut self) {
-        self.0.shutdown(std::net::Shutdown::Both).ok();
+        self.1.kill().ok();
         self.1.wait().ok();
     }
 }
