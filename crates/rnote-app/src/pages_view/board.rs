@@ -202,28 +202,77 @@ impl Gather<'_> {
         let limit = start + limit;
         let inside = blocks.iter().filter(|b| b.range.start < limit);
         let end = inside.max_by_key(|b| b.range.end).map_or(start, |b| {
-            let is_cut = b.range.end > limit && self.may_cut(b.kind, &text[b.range.clone()]);
-            if is_cut { limit } else { b.range.end }
+            if b.range.end <= limit {
+                return b.range.end;
+            }
+            let block = &text[b.range.clone()];
+            match b.kind {
+                BlockKind::Html | BlockKind::Math => b.range.end,
+                BlockKind::Code if !self.may_cut_code(block) => b.range.end,
+                BlockKind::Code => limit,
+                _ => b.range.start + cut_of(block, limit - b.range.start),
+            }
         });
         &text[start..end.max(start)]
     }
 
-    /// A cut in a comment would show it, and a cut in a diagram would break it.
-    fn may_cut(&self, kind: BlockKind, block: &str) -> bool {
-        match kind {
-            BlockKind::Html | BlockKind::Math => false,
-            BlockKind::Code => {
-                let fence = block.trim_start().lines().next().unwrap_or("");
-                let lang = fence
-                    .trim_start_matches(['`', '~'])
-                    .split_whitespace()
-                    .next();
-                fence.len() == fence.trim_start_matches(['`', '~']).len()
-                    || lang.is_none_or(|lang| !self.is_drawn(lang))
+    /// A cut in a diagram would break it.
+    fn may_cut_code(&self, block: &str) -> bool {
+        let fence = block.trim_start().lines().next().unwrap_or("");
+        let lang = fence
+            .trim_start_matches(['`', '~'])
+            .split_whitespace()
+            .next();
+        fence.len() == fence.trim_start_matches(['`', '~']).len()
+            || lang.is_none_or(|lang| !self.is_drawn(lang))
+    }
+}
+
+/// The end of the first line of a quote or a list at `limit` or after it that is in no code,
+/// math or comment, as a cut there would show or break it. When in doubt it is the end.
+fn cut_of(block: &str, limit: usize) -> usize {
+    let is_mark = |c: char| c.is_whitespace() || c.is_ascii_digit() || ">-*+.)".contains(c);
+    // The fence of the code around this place, and what ends the math or the `%%`.
+    let (mut code, mut pair) = (None::<&str>, None::<&str>);
+    let mut in_comment = false;
+    // The last marks of a comment, also those in what looks like code.
+    let (mut open, mut close) = (None, None);
+    let mut at = 0;
+    for line in block.split_inclusive('\n') {
+        open = line.rfind("<!--").map(|i| at + i).or(open);
+        close = line.rfind("-->").map(|i| at + i).or(close);
+        at += line.len();
+        let text = line.trim_start_matches(is_mark);
+        let marks = &line[..line.len() - text.len()];
+        // In a line such as "100%% sure" it ends with the line.
+        let may_hide = text.starts_with("%%") && !marks.ends_with(|c: char| c.is_ascii_digit());
+        let first = if text.starts_with('`') { '`' } else { '~' };
+        let info = text.trim_start_matches(first);
+        let fence = &text[..text.len() - info.len()];
+        if let Some(end) = code {
+            if fence.starts_with(end) && info.trim().is_empty() {
+                code = None;
             }
-            _ => !["<!--", "```", "~~~", "$$", "%%"]
-                .iter()
-                .any(|s| block.contains(s)),
+        } else if fence.len() >= 3 && !info.contains('`') && !in_comment && pair.is_none() {
+            code = Some(fence);
+        } else {
+            in_comment = open > close;
+            let mut rest = line;
+            while let Some((next, end)) = match pair {
+                Some(end) => rest.find(end).map(|i| (i + end.len(), None)),
+                None => ["$$", "%%"]
+                    .into_iter()
+                    .filter(|mark| *mark == "$$" || may_hide)
+                    .filter_map(|mark| Some((rest.find(mark)? + mark.len(), Some(mark))))
+                    .min(),
+            } {
+                rest = &rest[next..];
+                pair = end;
+            }
+        }
+        if at >= limit && code.is_none() && pair.is_none() && open <= close {
+            return at;
         }
     }
+    block.len()
 }

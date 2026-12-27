@@ -257,6 +257,12 @@ pub enum CanvasEvent {
         block: u64,
         message: String,
     },
+    /// The script runs again, since a note that it read changed or another script used all the
+    /// time or memory. Until `starts`, its plots are of the old run.
+    Again {
+        block: u64,
+        starts: bool,
+    },
     /// The answer to [`CanvasAct::Tip`].
     Tip {
         block: u64,

@@ -10,7 +10,7 @@ use crate::settings::{Facts, check_asked, check_names, told};
 
 impl Engine {
     pub(super) async fn settings(
-        &self,
+        self: &Arc<Self>,
         req: Request,
         keyed: bool,
         out: &mut Vec<u8>,

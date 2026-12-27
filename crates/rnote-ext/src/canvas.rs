@@ -1,7 +1,7 @@
 //! The scripts of canvas blocks. They have a thread and a QuickJS runtime of their own, so a
 //! slow plot holds up no hook, command or panel.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -180,7 +180,8 @@ struct Worker {
 
 impl Worker {
     async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
-        let mut changed: HashSet<String> = HashSet::new();
+        // The blocks that read a note which changed.
+        let mut behind: BTreeSet<u64> = BTreeSet::new();
         let mut due = tokio::time::Instant::now();
         loop {
             let faults = self.engine.as_ref().map(|e| e.watch.clone());
@@ -191,16 +192,23 @@ impl Worker {
                 }
                 command = commands.recv() => match command {
                     Some(Command::Changed(paths)) => {
-                        if changed.is_empty() {
+                        let readers = self.readers(paths).await;
+                        if behind.is_empty() {
                             due = tokio::time::Instant::now() + SETTLE;
                         }
-                        changed.extend(paths);
+                        for block in readers {
+                            behind.insert(block);
+                            self.again(block, false).await;
+                        }
                     }
                     Some(command) => self.on_command(command).await,
                     None => return,
                 },
-                () = tokio::time::sleep_until(due), if !changed.is_empty() => {
-                    self.run_readers(changed.drain().collect()).await;
+                () = tokio::time::sleep_until(due), if !behind.is_empty() => {
+                    for block in std::mem::take(&mut behind) {
+                        self.again(block, true).await;
+                        self.start(block).await;
+                    }
                 }
                 () = async { self.engine.as_mut().unwrap().drive.as_mut().await }, if self.engine.is_some() => {}
             }
@@ -286,11 +294,16 @@ impl Worker {
         }
     }
 
-    async fn run_readers(&mut self, paths: Vec<String>) {
+    async fn again(&self, block: u64, starts: bool) {
+        self.send(block, CanvasEvent::Again { block, starts }).await;
+    }
+
+    /// The blocks that read one of the notes `paths` and may run again.
+    async fn readers(&mut self, paths: Vec<String>) -> Vec<u64> {
         let readers = move |f: Function| f.call::<_, Vec<f64>>((paths,));
-        for block in self.call(0, "readers", readers).await.unwrap_or_default() {
-            self.start(block as u64).await;
-        }
+        let readers = self.call(0, "readers", readers).await.unwrap_or_default();
+        let runs = |id: &u64| self.blocks.get(id).is_some_and(|b| !b.failed);
+        readers.into_iter().map(|b| b as u64).filter(runs).collect()
     }
 
     /// Calls `name` of the script side and sends an error as the one of `block`.
@@ -396,7 +409,11 @@ impl Worker {
                 .await;
             }
         }
-        let blocks: Vec<u64> = self.blocks.keys().copied().collect();
+        let blocks = self.blocks.iter().filter(|(_, b)| !b.failed);
+        let blocks: Vec<u64> = blocks.map(|(id, _)| *id).collect();
+        for &block in &blocks {
+            self.again(block, true).await;
+        }
         for block in blocks {
             self.start(block).await;
             let engine = self.engine.as_ref();

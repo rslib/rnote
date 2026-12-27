@@ -182,27 +182,39 @@ export const read = (channel) =>
 
 const trees = new WeakMap();
 
-export function partition(rows, options) {
+/** False when a row changed in place. A plain loop, as it runs for each `partition`. */
+function isSame(rows, path, value, { paths, values }) {
+  if (rows.length !== paths.length) return false;
+  for (let i = 0; i < paths.length; i++) {
+    const row = rows[i];
+    if (row?.[path] !== paths[i] || row?.[value] !== values[i]) return false;
+  }
+  return true;
+}
+
+/** The boxes of the tree of `rows` as a function of the view. */
+export function treeOf(rows, options) {
   const list = rowsOf("partition", rows);
   need("partition", options, ["path", "value"]);
-  const { path, value, view = [0, 1] } = options;
+  const { path, value } = options;
   checkColumn("partition.path", list, path);
   checkColumn("partition.value", list, value);
+  let kept = trees.get(rows);
+  if (!kept) trees.set(rows, (kept = new Map()));
   // A function can give other values the next time, so only column names keep their tree.
   const key = typeof path === "string" && typeof value === "string" ? `${path}\0${value}` : null;
-  let kept = trees.get(rows);
-  if (kept?.rows !== list.length) {
-    kept = { rows: list.length, trees: new Map() };
-    trees.set(rows, kept);
-  }
-  let tree = kept.trees.get(key);
-  if (!tree) {
-    const [p, v] = [read(path), read(value)];
-    tree = globalThis.__rnote_native.tree(
-      list.map((r, i) => String(p(r, i) ?? "")),
-      list.map((r, i) => Number(v(r, i))),
-    );
-    if (key !== null) kept.trees.set(key, tree);
-  }
-  return tree(Number(view[0]), Number(view[1]));
+  const old = kept.get(key);
+  if (old && isSame(list, path, value, old)) return old.boxes;
+  const [paths, values] = [list.map(read(path)), list.map(read(value))];
+  const tree = globalThis.__rnote_native.tree(
+    paths.map((p) => String(p ?? "")),
+    values.map(Number),
+  );
+  const boxes = (view) => tree(Number(view[0]), Number(view[1]));
+  if (key !== null) kept.set(key, { paths, values, boxes });
+  return boxes;
+}
+
+export function partition(rows, options) {
+  return treeOf(rows, options)(options.view ?? [0, 1]);
 }
