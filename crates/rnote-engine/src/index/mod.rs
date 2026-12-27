@@ -386,6 +386,14 @@ impl Index {
         f(&tx)
     }
 
+    /// Frees the page caches of the readers that nobody uses. A pass over all files fills one
+    /// with rows that no request wants.
+    pub fn shrink_memory(&self) {
+        for c in &self.readers.lock().unwrap().idle {
+            let _ = c.execute_batch("PRAGMA shrink_memory;");
+        }
+    }
+
     pub fn files(&self) -> Result<HashMap<String, FileRow>> {
         self.read(|c| {
             let mut st = c.prepare("SELECT id, path, size, mtime_ns, hash FROM files")?;

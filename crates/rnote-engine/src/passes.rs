@@ -34,13 +34,20 @@ impl Vault {
     /// its history starts at its first open. All its texts go to the hash pass,
     /// which saves the first copies that the bulk index could not.
     pub fn pass_quick(&self) -> Result<()> {
-        let entries = vault::walk(&self.root);
         if self.index.is_empty()? {
-            self.index_cold(&entries)?;
+            self.index_cold(vault::walk(&self.root))?;
         }
+        for p in self.changed_files()? {
+            self.observe(&p)?;
+        }
+        Ok(())
+    }
+
+    /// The files whose size or mtime differs from the index, the new and the gone ones too.
+    pub(crate) fn changed_files(&self) -> Result<Vec<String>> {
         // Both sides are in byte order of the path, so one merge finds every
         // change with no map of the whole vault in memory.
-        let mut entries = entries.into_iter().peekable();
+        let mut entries = vault::walk(&self.root).peekable();
         let mut changed = Vec::new();
         self.index.each_file_by_path(|row: FileRow| {
             while let Some(e) = entries.next_if(|e| e.path < row.path) {
@@ -57,10 +64,8 @@ impl Vault {
             }
         })?;
         changed.extend(entries.map(|e| e.path));
-        for p in changed {
-            self.observe(&p)?;
-        }
-        Ok(())
+        self.index.shrink_memory();
+        Ok(changed)
     }
 
     /// Hashes each indexed text file and takes in each one whose hash differs
@@ -74,6 +79,7 @@ impl Vault {
         // Each worker's compressor goes on every exit, errors included.
         pool.broadcast(|_| crate::store::Store::drop_lazy_packer());
         self.store.shrink_memory();
+        self.index.shrink_memory();
         r
     }
 
@@ -137,9 +143,13 @@ impl Vault {
         }
     }
 
-    fn index_cold(&self, entries: &[Entry]) -> Result<()> {
+    fn index_cold(&self, mut entries: impl Iterator<Item = Entry>) -> Result<()> {
         let mut stored = 0u64;
-        for chunk in entries.chunks(COLD_CHUNK) {
+        loop {
+            let chunk: Vec<Entry> = entries.by_ref().take(COLD_CHUNK).collect();
+            if chunk.is_empty() {
+                break;
+            }
             let prepared: Vec<(Update, Option<crate::store::PreparedLazy>)> = chunk
                 .par_iter()
                 .filter_map(|e| {

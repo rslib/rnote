@@ -1,7 +1,5 @@
 //! Rename: one move and the link updates in other notes, as one group with a journal entry.
 
-use std::collections::HashSet;
-
 use rnote_client::proto::SuggestedAct;
 use rnote_client::script::ChangeAction;
 use rnote_core::Resolution;
@@ -96,19 +94,8 @@ impl Vault {
     /// Takes in files that changed on disk since the index last saw them, so a
     /// link the watch has not reported yet still gets its update.
     fn refresh(&self) -> Result<()> {
-        let rows = self.index.files()?;
-        let mut seen = HashSet::new();
-        for e in vault::walk(&self.root) {
-            let same = rows
-                .get(&e.path)
-                .is_some_and(|r| r.size == e.meta.size && r.mtime_ns == e.meta.mtime_ns);
-            if !same {
-                self.observe_locked(&e.path)?;
-            }
-            seen.insert(e.path);
-        }
-        for p in rows.keys().filter(|p| !seen.contains(*p)) {
-            self.observe_locked(p)?;
+        for p in self.changed_files()? {
+            self.observe_locked(&p)?;
         }
         Ok(())
     }

@@ -1805,7 +1805,7 @@ fn recover_step(op: &str, change: &str, stop: usize, case: &str) -> bool {
     let t = t.reopen();
     t.v.recover().unwrap();
     let dir = if change == "folder" { "moved" } else { "sub" };
-    let names = crate::vault::walk(&t.v.root);
+    let names: Vec<_> = crate::vault::walk(&t.v.root).collect();
     assert_eq!(
         names.len(),
         fs::read_dir(t.path(dir)).unwrap().count(),
@@ -1882,7 +1882,7 @@ fn recover_step(op: &str, change: &str, stop: usize, case: &str) -> bool {
         crate::recover::Recovered::default(),
         "{case}"
     );
-    assert_eq!(crate::vault::walk(&t.v.root).len(), names.len(), "{case}");
+    assert_eq!(crate::vault::walk(&t.v.root).count(), names.len(), "{case}");
     assert_eq!(t.v.history(None, 100, &app).unwrap(), records, "{case}");
     true
 }
@@ -3000,6 +3000,24 @@ fn prune_drops_old_records_over_the_cap_and_keeps_used_texts() {
         }
     }
     assert!(t.v.store.has(&t.h("a.md")), "the current text must stay");
+}
+
+#[test]
+fn rename_takes_in_the_changes_that_the_watch_did_not_report() {
+    let t = T::new(&[
+        ("x.md", "x\n"),
+        ("edited.md", "no link\n"),
+        ("gone.md", "[[x]]\n"),
+    ]);
+    allow_all(&t);
+    t.put("edited.md", "now a link [[x]]\n");
+    t.put("a/new.md", "[[x]]\n");
+    fs::remove_file(t.path("gone.md")).unwrap();
+    let r = t.v.rename("x.md", "y.md", &agent()).unwrap();
+    assert_eq!(r.updated, ["a/new.md", "edited.md"]);
+    assert!(r.stale.is_empty());
+    assert_eq!(t.text("edited.md"), "now a link [[y]]\n");
+    assert!(t.v.index.file("gone.md").unwrap().is_none());
 }
 
 #[test]

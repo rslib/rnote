@@ -1083,11 +1083,7 @@ fn observe_paths(v: &Vault, paths: &BTreeSet<PathBuf>) -> Result<bool> {
             if v.index.file(rel)?.is_some() {
                 todo.insert(rel.to_string());
             }
-            todo.extend(
-                vault::walk(abs)
-                    .into_iter()
-                    .map(|e| format!("{rel}/{}", e.path)),
-            );
+            todo.extend(vault::walk(abs).map(|e| format!("{rel}/{}", e.path)));
         } else {
             todo.insert(rel.to_string());
         }
