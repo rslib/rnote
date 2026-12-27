@@ -364,6 +364,24 @@ fn a_card_stops_between_two_blocks_of_its_note() {
         let source = card(&format!("uno\n\n{block}{rows}"));
         assert!(source.contains("uno") && source.len() < 60_000, "{block}");
     }
+    let lines = "> two\n>\n".repeat(30);
+    for inside in [
+        "> ```rust\n> let a = 1; // <!-- %%\n> ```\n",
+        "> <!-- hush -->\n",
+        "> $$\n> x\n> $$\n",
+        "> %%hush%% a <!-- b\n> hush --> c\n",
+    ] {
+        let long = format!("uno\n\n{}{lines}{rows}", inside.repeat(30));
+        let source = card(&long.replace("| a", "> | a"));
+        assert!(source.contains("uno") && source.len() < 60_000, "{inside}");
+        assert!(!source.contains("#\"hush"), "{inside}");
+    }
+    let hidden = "> hush\n".repeat(200);
+    let source = card(&format!(
+        "uno\n\n> <!--\n{hidden}> -->\n{lines}{}",
+        "> end\n".repeat(900)
+    ));
+    assert!(!source.contains("#\"hush") && source.len() < 60_000);
 }
 
 #[test]

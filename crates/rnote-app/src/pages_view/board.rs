@@ -202,28 +202,65 @@ impl Gather<'_> {
         let limit = start + limit;
         let inside = blocks.iter().filter(|b| b.range.start < limit);
         let end = inside.max_by_key(|b| b.range.end).map_or(start, |b| {
-            let is_cut = b.range.end > limit && self.may_cut(b.kind, &text[b.range.clone()]);
-            if is_cut { limit } else { b.range.end }
+            if b.range.end <= limit {
+                return b.range.end;
+            }
+            let block = &text[b.range.clone()];
+            match b.kind {
+                BlockKind::Html | BlockKind::Math => b.range.end,
+                BlockKind::Code if !self.may_cut_code(block) => b.range.end,
+                BlockKind::Code => limit,
+                _ => b.range.start + cut_of(block, limit - b.range.start),
+            }
         });
         &text[start..end.max(start)]
     }
 
-    /// A cut in a comment would show it, and a cut in a diagram would break it.
-    fn may_cut(&self, kind: BlockKind, block: &str) -> bool {
-        match kind {
-            BlockKind::Html | BlockKind::Math => false,
-            BlockKind::Code => {
-                let fence = block.trim_start().lines().next().unwrap_or("");
-                let lang = fence
-                    .trim_start_matches(['`', '~'])
-                    .split_whitespace()
-                    .next();
-                fence.len() == fence.trim_start_matches(['`', '~']).len()
-                    || lang.is_none_or(|lang| !self.is_drawn(lang))
-            }
-            _ => !["<!--", "```", "~~~", "$$", "%%"]
-                .iter()
-                .any(|s| block.contains(s)),
+    /// A cut in a diagram would break it.
+    fn may_cut_code(&self, block: &str) -> bool {
+        let fence = block.trim_start().lines().next().unwrap_or("");
+        let lang = fence
+            .trim_start_matches(['`', '~'])
+            .split_whitespace()
+            .next();
+        fence.len() == fence.trim_start_matches(['`', '~']).len()
+            || lang.is_none_or(|lang| !self.is_drawn(lang))
+    }
+}
+
+/// The end of the first line of a quote or a list at `limit` or after it that is in no code,
+/// math or comment, as a cut there would show or break it.
+fn cut_of(block: &str, limit: usize) -> usize {
+    // What ends the code, the math or the comment around this place.
+    let mut end: Option<&str> = None;
+    let mut at = 0;
+    for line in block.split_inclusive('\n') {
+        at += line.len();
+        let is_mark = |c: char| c.is_whitespace() || c.is_ascii_digit() || ">-*+.)".contains(c);
+        let mut rest = line.trim_start_matches(is_mark);
+        let first = if rest.starts_with('`') { '`' } else { '~' };
+        let fence = &rest[..rest.len() - rest.trim_start_matches(first).len()];
+        let in_code = end.is_some_and(|end| end.starts_with(['`', '~']));
+        if in_code || (end.is_none() && fence.len() >= 3) {
+            end = match end {
+                None => Some(fence),
+                Some(end) => (!fence.starts_with(end)).then_some(end),
+            };
+            rest = "";
+        }
+        while let Some((next, close)) = match end {
+            Some(end) => rest.find(end).map(|i| (i + end.len(), None)),
+            None => [("<!--", "-->"), ("$$", "$$"), ("%%", "%%")]
+                .into_iter()
+                .filter_map(|(open, close)| Some((rest.find(open)? + open.len(), Some(close))))
+                .min(),
+        } {
+            rest = &rest[next..];
+            end = close;
+        }
+        if at >= limit && end.is_none() {
+            return at;
         }
     }
+    block.len()
 }
