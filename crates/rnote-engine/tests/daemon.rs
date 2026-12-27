@@ -625,7 +625,7 @@ async fn the_app_gets_whole_entries_that_need_no_other_text() {
     );
     file(
         "b.bib",
-        "@book{one, title = {Other}}\n@book{three, title = {Three}}\n",
+        "@book{one, title = {Other}}\n@book{three, title = {Three}, crossref = {gone}, xdata = {gone}}\n",
     );
     let e = d.start();
     let mut c = Client::connect_to(&e.sock).await.unwrap();
@@ -651,6 +651,7 @@ async fn the_app_gets_whole_entries_that_need_no_other_text() {
         text(1)
     );
     assert!(!text(1).contains("crossref"));
+    assert_eq!(text(2), "@book{three,\ntitle = {Three},\n}");
 
     let mut agent = Client::connect_to(&e.sock).await.unwrap();
     let denied = agent.call_as::<Value>(Some(&name), Some("bot"), &op).await;

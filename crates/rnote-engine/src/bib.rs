@@ -477,8 +477,9 @@ const UNLISTED: [&str; 9] = [
 
 fn whole_entry(e: &Entry) -> PaperEntry {
     let mut e = e.clone();
-    e.fields
-        .retain(|name, _| !UNLISTED.contains(&name.as_str()));
+    // `check_entry` puts a zero byte before the names of the links.
+    let is_listed = |name: &str| !UNLISTED.contains(&name) && !name.starts_with('\0');
+    e.fields.retain(|name, _| is_listed(name));
     PaperEntry {
         text: e.to_biblatex_string(),
         key: e.key,
