@@ -57,6 +57,7 @@ With **Amount**, a run that did twice the work makes each box red.
 | Case | What happens |
 |---|---|
 | A value changed by less than 2%, or by less than 0.08% of the run | It counts as the same |
+| Only one run has the box | It is always new or gone |
 | A value is 10 times the old one or more | The box says `12x` and not a percentage |
 | A column of `tip` | It shows the values of the run that you see |
 | `fill` or `color` is there too | The block shows an error, because the colors are for the change |

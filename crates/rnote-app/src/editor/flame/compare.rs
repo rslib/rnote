@@ -161,7 +161,10 @@ pub(super) fn change_el(change: &Change, unit: &str, p: Skin) -> Div {
         (_, ratio) => {
             let unit = if change.is_share() { "" } else { unit };
             let text = format!("{} {unit}", change.delta_text());
-            format!("{} ({ratio})", text.trim_end())
+            match ratio.is_empty() {
+                true => text.trim_end().into(),
+                false => format!("{} ({ratio})", text.trim_end()),
+            }
         }
     };
     v_flex()

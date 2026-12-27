@@ -42,6 +42,8 @@ pub struct Change {
     /// The larger of the two runs.
     whole: f64,
     by_share: bool,
+    /// It is only a part of what both runs have, so a 0 is not new or gone.
+    pub(super) is_part: bool,
 }
 
 impl Change {
@@ -50,11 +52,11 @@ impl Change {
     }
 
     pub fn is_new(&self) -> bool {
-        self.before <= 0.0 && self.after > 0.0
+        !self.is_part && self.before <= 0.0 && self.after > 0.0
     }
 
     pub fn is_gone(&self) -> bool {
-        self.after <= 0.0 && self.before > 0.0
+        !self.is_part && self.after <= 0.0 && self.before > 0.0
     }
 
     /// Its values are parts of their runs.
@@ -96,7 +98,7 @@ impl Change {
     /// The change of its own value, such as `+24%`, `12x`, `new` or `gone`. Empty for no change.
     pub fn ratio(&self) -> String {
         match self.after / self.before {
-            _ if self.is_same() => String::new(),
+            _ if self.is_same() || self.is_part && self.before <= 0.0 => String::new(),
             _ if self.is_new() => "new".into(),
             _ if self.is_gone() => "gone".into(),
             times if times >= TIMES => format!("{}x", amount(times.round())),
@@ -152,12 +154,14 @@ impl FlameTree {
                 after: part(after, new),
                 whole: 1.0,
                 by_share,
+                is_part: false,
             },
             false => Change {
                 before,
                 after,
                 whole: old.max(new),
                 by_share,
+                is_part: false,
             },
         })
     }
@@ -184,7 +188,7 @@ impl FlameTree {
 
     /// There is room for the words over the boxes in a plot of `height` px.
     pub fn has_head(&self, height: f32) -> bool {
-        self.compares() && !self.is_empty() && height >= FLAME_HEAD + FLAME_ROW + FLAME_FOOT
+        self.compares() && !self.is_empty() && height + 0.5 >= FLAME_HEAD + FLAME_ROW + FLAME_FOOT
     }
 
     /// What the two runs are, such as `3,110 -> 3,000 ms`, and how much that changed.
@@ -387,6 +391,17 @@ mod tests {
             assert_eq!((total.before, total.after), (95.0, 65.0));
             assert_eq!(t.stack_text(of("f").widest), "a;f");
             assert!(of("g").change.unwrap()[1].is_gone());
+        }
+        let after = rows(&[("f;g", 95.0), ("f", 5.0)]);
+        let t = tree(&after, &rows(&[("f;g", 100.0)]));
+        for (t, sign) in [
+            (t, "+5"),
+            (tree(&rows(&[("f;g", 1.0)]), &after), "\u{2212}5"),
+        ] {
+            let [own, _] = t.functions()[0].change.unwrap();
+            assert_eq!(own.delta_text(), sign);
+            assert!(!own.is_new() && !own.is_gone(), "both runs have it");
+            assert!(["", "\u{2212}100%"].contains(&own.ratio().as_str()));
         }
     }
 

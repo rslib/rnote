@@ -894,16 +894,18 @@ impl FlameTree {
             let f = f?;
             let now = usize::from(is_after);
             let kind = self.cell(f.widest).2;
+            let change = self.change_of(f.own).zip(self.change_of(f.total));
+            let change = change.map(|(mut own, total)| {
+                own.is_part = !total.is_new() && !total.is_gone();
+                [own, total]
+            });
             Some(Function {
                 name: name as u32,
                 own: f.own[now],
                 total: f.total[now],
                 kind: (kind != NONE).then_some(kind),
                 widest: f.widest,
-                change: self
-                    .change_of(f.own)
-                    .zip(self.change_of(f.total))
-                    .map(<[_; 2]>::from),
+                change,
             })
         });
         functions.collect()

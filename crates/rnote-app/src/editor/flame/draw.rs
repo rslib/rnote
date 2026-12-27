@@ -507,6 +507,8 @@ pub(in crate::editor) fn element(
     let focus = v.focus.clone();
     let width = (!is_board).then(|| px(v.plot.width(st.width.as_f32())));
     let has_head = v.tree.has_head(height / st.zoom);
+    let is_over = v.over[0] || v.over[1] || v.over[2] && has_head;
+    let shows = is_over || v.find.is_some();
     // The buttons go under a head that has no room for them beside its own.
     let tools_w = if v.find.is_some() {
         TOOLS_FIND_W
@@ -520,7 +522,6 @@ pub(in crate::editor) fn element(
         false if is_board => 4.,
         false => -TOOLS_UP,
     };
-    let shows = v.over.contains(&true) || v.find.is_some();
     let shows = shows && v.drag.is_none_or(|d| !d.moved);
     let tools = shows.then(|| this.update(cx, |v, cx| v.tools(p, cx)));
     let tools = tools.map(|tools| {
