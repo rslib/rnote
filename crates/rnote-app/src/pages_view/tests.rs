@@ -366,7 +366,7 @@ fn a_card_stops_between_two_blocks_of_its_note() {
     }
     let lines = "> two\n>\n".repeat(30);
     for inside in [
-        "> ```rust\n> let a = 1; // <!-- %%\n> ```\n",
+        "> ```rust\n> let a = 1; // <!-- --> %%\n> ```\n",
         "> <!-- hush -->\n",
         "> $$\n> x\n> $$\n",
         "> %%hush%% a <!-- b\n> hush --> c\n",
@@ -377,21 +377,29 @@ fn a_card_stops_between_two_blocks_of_its_note() {
         assert!(!source.contains("#\"hush"), "{inside}");
     }
     let (hidden, end) = ("> hush\n".repeat(200), "> end\n".repeat(900));
-    let hidden = format!("> <!--\n{hidden}> -->\n");
-    let source = card(&format!("uno\n\n{hidden}{end}"));
-    assert!(source.contains("#\"uno\"") && !source.contains("#\"end"));
+    let hidden = format!("> <!--\n> 50%% $$ hush\n> ```js\n> old()\n> ```\n{hidden}> -->\n");
     for before in [
+        "",
         "> Use %% to hide.\n",
         "> ```\n> ```text\n> ```\n",
         "> $$ and `%%`\n",
+        "> 100%% sure\n>\n> ```sh\n> date +%%s\n> ```\n>\n",
+        "> ... ```rust\n>\n",
+        "> - a\n>   - ```\n>\n",
     ] {
-        let hidden = hidden.replacen("hush", "50%% $$ hush", 1);
         let source = card(&format!("uno\n\n{before}{hidden}{end}"));
+        assert!(source.contains("#\"uno\""), "{before}");
         assert!(
-            !source.contains("#\"hush") && !source.contains("50%% $$ hush\";"),
+            !source.contains("#\"hush") && !source.contains("#\"50%%"),
             "{before}"
         );
     }
+    let source = card(&format!("uno\n\n{}{end}", hidden.replace("$$", "")));
+    assert!(!source.contains("#\"hush") && !source.contains("#\"end"));
+    let diagram = "> A-->B\n".repeat(200);
+    let diagram = format!("> 100%%\n> ```mermaid\n> graph LR\n> %% a\n{diagram}> ```\n");
+    let source = card(&format!("uno\n\n{diagram}{end}"));
+    assert!(!source.contains("#raw(block") && !source.contains("#\"end"));
 }
 
 #[test]

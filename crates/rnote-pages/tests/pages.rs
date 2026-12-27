@@ -200,6 +200,12 @@ impl Parts for Vault {
                 let chain = names.windows(2).map(|w| (&*w[0], &*w[1]));
                 Some(with_macros(&chain.chain([("a", "m0")]).collect::<Vec<_>>()))
             }
+            "slow.csl" => {
+                let own = String::from_utf8(with_macros(&[("a", "t"); 5000])).unwrap();
+                let titles = "<text variable=\"title\"/>".repeat(50);
+                let more = format!("<macro name=\"t\">{titles}</macro><citation>");
+                Some(own.replace("<citation>", &more).into())
+            }
             "wide.csl" => {
                 let names: Vec<String> = (0..18).map(|i| format!("m{i}")).collect();
                 let twice = names.windows(2).flat_map(|w| [(&*w[0], &*w[1]); 2]);
@@ -620,7 +626,7 @@ fn a_style_that_never_ends_gives_way_to_ieee() {
         assert_eq!(pages.bad, [0; 0], "{name}");
         assert!(words.contains("OWN A higher order estimate"), "{words}");
     }
-    for name in ["loop.csl", "deep.csl", "wide.csl", "no-xml.csl"] {
+    for name in ["loop.csl", "deep.csl", "wide.csl", "slow.csl", "no-xml.csl"] {
         let (_, pages, words) = cited(&mut program, "[@daly]", style(name));
         assert_eq!(pages.bad.len(), 1, "{name}");
         assert!(words.contains("[1] J. T. Daly"), "{name}: {words}");

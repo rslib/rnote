@@ -391,16 +391,19 @@ impl Engine {
             };
             let v = s.vault.clone();
             let stop = s.stop.clone();
+            let slot = s.clone();
+            let ends_pass = std::mem::take(&mut is_first);
             let r = blocking(move || {
                 let _guard = guard;
-                v.index_pending_pdfs(&stop)
+                let done = v.index_pending_pdfs(&stop);
+                if ends_pass {
+                    slot.mark.end_pass();
+                }
+                done
             })
             .await;
             if let Err(e) = r {
                 eprintln!("rnote-engine: pdf index: {e}");
-            }
-            if std::mem::take(&mut is_first) {
-                s.mark.end_pass();
             }
             self.worked.notify_one();
         }
@@ -494,25 +497,24 @@ impl Engine {
         Ok(())
     }
 
-    /// The vaults whose last start did not end.
-    fn waiting(&self) -> BTreeMap<String, Entry> {
+    /// The registered vaults that are there, also those that did not start.
+    fn known(&self) -> BTreeMap<String, Entry> {
         let r = self.registry.lock().unwrap();
-        let is_waiting = |e: &Entry| StartMark::path(&self.data, &e.id).exists() && e.path.is_dir();
-        let waiting = r.vaults().filter(|(_, e)| is_waiting(e));
-        waiting.map(|(n, e)| (n.clone(), e.clone())).collect()
+        let known = r.vaults().filter(|(_, e)| e.path.is_dir());
+        known.map(|(n, e)| (n.clone(), e.clone())).collect()
     }
 
     fn started(&self, name: &str) -> Option<Arc<Slot>> {
         self.vaults.lock().unwrap().get(name).cloned()
     }
 
-    /// Starts a vault that [`Engine::open_registered`] left out.
+    /// Starts a vault that [`Engine::open_registered`] left out or could not open.
     async fn start_waiting(self: &Arc<Self>, name: &str) -> Result<Arc<Slot>> {
         let _one = self.starting.lock().await;
         if let Some(s) = self.started(name) {
             return Ok(s);
         }
-        match self.waiting().remove(name) {
+        match self.known().remove(name) {
             Some(entry) if !self.stopping.load(Ordering::Acquire) => {
                 self.start_locked(name.into(), entry).await
             }
@@ -573,7 +575,7 @@ impl Engine {
                 )
             }
             Op::Status => {
-                let waiting = self.waiting();
+                let known = self.known();
                 let vaults = self.vaults.lock().unwrap();
                 let mut list: Vec<Value> = vaults
                     .iter()
@@ -586,7 +588,7 @@ impl Engine {
                         })
                     })
                     .collect();
-                let waiting = waiting.iter().filter(|(n, _)| !vaults.contains_key(*n));
+                let waiting = known.iter().filter(|(n, _)| !vaults.contains_key(*n));
                 list.extend(waiting.map(
                     |(n, e)| json!({ "name": n, "path": e.path, "ready": false, "hashed": false }),
                 ));
@@ -1667,7 +1669,7 @@ mod tests {
         let mut names = Vec::new();
         {
             let e = Engine::new(data.clone()).unwrap();
-            for name in ["good", "bad"] {
+            for name in ["good", "bad", "away"] {
                 let root = dir.path().join(name);
                 fs::create_dir(&root).unwrap();
                 fs::write(root.join("a.md"), name).unwrap();
@@ -1676,10 +1678,11 @@ mod tests {
                 names.push((name, StartMark::path(&data, &entry.id)));
             }
         }
-        let [(good, _), (bad, mark)] = &names[..] else {
+        let [(good, _), (bad, mark), (away, _)] = &names[..] else {
             panic!()
         };
         fs::write(mark, "").unwrap();
+        fs::rename(dir.path().join("away"), dir.path().join("gone")).unwrap();
         let e = Engine::new(data).unwrap();
         e.open_registered().await;
         assert!(e.started(good).is_some() && e.started(bad).is_none());
@@ -1693,6 +1696,9 @@ mod tests {
         while mark.exists() {
             e.worked.notified().await;
         }
+        assert!(e.slot(Some(away)).await.is_err());
+        fs::rename(dir.path().join("gone"), dir.path().join("away")).unwrap();
+        e.slot(Some(away)).await.unwrap().close().await;
         assert!(matches!(
             e.slot(Some("none")).await,
             Err(Error::NotFound(_))

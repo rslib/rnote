@@ -6,8 +6,8 @@ use roxmltree::{Document, Node, ParsingOptions};
 
 /// How deep the parts of a style and the macros they use can go.
 const MAX_DEPTH: usize = 200;
-/// The most macros that a style can use, each time counted. Chicago has about 3,000.
-const MAX_USES: usize = 20_000;
+/// The most parts of a style, those of a macro counted each time. Chicago has about 25,000.
+const MAX_PARTS: usize = 200_000;
 
 /// True when a macro of `csl` uses itself, when the style goes too deep and when it is no XML.
 pub fn is_endless(csl: &[u8]) -> bool {
@@ -29,11 +29,11 @@ pub fn is_endless(csl: &[u8]) -> bool {
         }
     }
     let mut known = HashMap::new();
-    uses(style.root_element(), &macros, &mut known, 0).is_none()
+    parts(style.root_element(), &macros, &mut known, 0).is_none()
 }
 
-/// How many macros `node` uses and how deep it goes, or `None` when that is too much.
-fn uses<'a>(
+/// How many parts `node` has and how deep it goes, or `None` when that is too much.
+fn parts<'a>(
     node: Node<'a, 'a>,
     macros: &HashMap<&'a str, Vec<Node<'a, 'a>>>,
     known: &mut HashMap<&'a str, (usize, usize)>,
@@ -42,26 +42,26 @@ fn uses<'a>(
     if depth > MAX_DEPTH {
         return None;
     }
-    let (mut count, mut height) = (0, 0);
+    let (mut count, mut height) = (1, 0);
     // Only one part of a choice shows.
     let is_choice = node.tag_name().name() == "choose";
-    let mut add = |(uses, high): (usize, usize)| {
+    let mut add = |(parts, high): (usize, usize)| {
         count = if is_choice {
-            count.max(uses)
+            count.max(parts)
         } else {
-            count + uses
+            count + parts
         };
         height = height.max(high + 1);
-        (count <= MAX_USES && height <= MAX_DEPTH).then_some(())
+        (count <= MAX_PARTS && height <= MAX_DEPTH).then_some(())
     };
     if let Some(name) = node.attribute("macro") {
         let of = match known.get(name) {
             Some(of) => *of,
             None => {
-                let mut of = (1, 0);
+                let mut of = (0, 0);
                 for made in macros.get(name).into_iter().flatten() {
-                    let (uses, high) = uses(*made, macros, known, depth + 1)?;
-                    of = (of.0 + uses, of.1.max(high));
+                    let (inside, high) = parts(*made, macros, known, depth + 1)?;
+                    of = (of.0 + inside, of.1.max(high));
                 }
                 known.insert(name, of);
                 of
@@ -70,7 +70,7 @@ fn uses<'a>(
         add(of)?;
     }
     for child in node.children().filter(Node::is_element) {
-        add(uses(child, macros, known, depth + 1)?)?;
+        add(parts(child, macros, known, depth + 1)?)?;
     }
     Some((count, height))
 }

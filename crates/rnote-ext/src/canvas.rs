@@ -197,9 +197,8 @@ impl Worker {
                             due = tokio::time::Instant::now() + SETTLE;
                         }
                         for block in readers {
-                            if behind.insert(block) {
-                                self.again(block, false).await;
-                            }
+                            behind.insert(block);
+                            self.again(block, false).await;
                         }
                     }
                     Some(command) => self.on_command(command).await,
