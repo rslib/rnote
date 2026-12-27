@@ -252,7 +252,8 @@ fn a_plot_is_on_the_page_once_it_may_run(cx: &mut TestAppContext) {
     assert!(!waits(cx));
     d.ws.read_with(cx, |w, _| {
         let all = w.ext.blocks.canvases.as_ref().unwrap();
-        all.on_event(CanvasEvent::Again { block: 1 });
+        let starts = false;
+        all.on_event(CanvasEvent::Again { block: 1, starts });
     });
     assert!(waits(cx), "an export must not take the plot of before");
     d.ws.update(cx, |w, _| {

@@ -680,10 +680,34 @@ async fn a_block_runs_again_when_a_note_it_read_changes_but_not_for_its_own_writ
         .insert("a.md".into(), "2".into());
     c.rt.changed(vec!["a.md".into()]);
     // It says so before the pause, so nobody takes the old plot for a new one.
-    assert_eq!(c.any().await, CanvasEvent::Again { block: 1 });
+    for starts in [false, true] {
+        assert_eq!(c.any().await, CanvasEvent::Again { block: 1, starts });
+    }
     assert_eq!(num(&c.plot().await.1.marks[0].x), [2.0]);
     assert!(c.is_still(2100).await);
     c.rt.changed(vec!["b.md".into()]);
+    c.plot().await;
+}
+
+#[tokio::test]
+async fn a_block_runs_again_when_it_writes_the_changed_note_in_the_pause() {
+    let mut c = canvas(&[]);
+    c.host
+        .notes
+        .lock()
+        .unwrap()
+        .insert("a.md".into(), "1".into());
+    c.rt.run(
+        1,
+        r#"const vault = yield* Vault;
+        yield* vault.read("a.md");
+        canvas.plot(dot([{ x: 1, y: 1 }], { x: "x", y: "y" }));
+        yield* Effect.sleep(200);
+        yield* vault.write("a.md", "3");"#
+            .into(),
+    );
+    c.plot().await;
+    c.rt.changed(vec!["a.md".into()]);
     c.plot().await;
 }
 

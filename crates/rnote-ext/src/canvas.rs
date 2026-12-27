@@ -1,7 +1,7 @@
 //! The scripts of canvas blocks. They have a thread and a QuickJS runtime of their own, so a
 //! slow plot holds up no hook, command or panel.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -180,7 +180,8 @@ struct Worker {
 
 impl Worker {
     async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
-        let mut changed: HashSet<String> = HashSet::new();
+        // The blocks that read a note which changed.
+        let mut behind: BTreeSet<u64> = BTreeSet::new();
         let mut due = tokio::time::Instant::now();
         loop {
             let faults = self.engine.as_ref().map(|e| e.watch.clone());
@@ -191,19 +192,22 @@ impl Worker {
                 }
                 command = commands.recv() => match command {
                     Some(Command::Changed(paths)) => {
-                        if changed.is_empty() {
+                        let readers = self.readers(paths).await;
+                        if behind.is_empty() {
                             due = tokio::time::Instant::now() + SETTLE;
                         }
-                        for block in self.readers(paths.clone()).await {
-                            self.send(block, CanvasEvent::Again { block }).await;
+                        for block in readers {
+                            if behind.insert(block) {
+                                self.again(block, false).await;
+                            }
                         }
-                        changed.extend(paths);
                     }
                     Some(command) => self.on_command(command).await,
                     None => return,
                 },
-                () = tokio::time::sleep_until(due), if !changed.is_empty() => {
-                    for block in self.readers(changed.drain().collect()).await {
+                () = tokio::time::sleep_until(due), if !behind.is_empty() => {
+                    for block in std::mem::take(&mut behind) {
+                        self.again(block, true).await;
                         self.start(block).await;
                     }
                 }
@@ -289,6 +293,10 @@ impl Worker {
             }
             Command::Changed(_) => {}
         }
+    }
+
+    async fn again(&self, block: u64, starts: bool) {
+        self.send(block, CanvasEvent::Again { block, starts }).await;
     }
 
     /// The blocks that read one of the notes `paths` and may run again.
@@ -405,7 +413,7 @@ impl Worker {
         let blocks = self.blocks.iter().filter(|(_, b)| !b.failed);
         let blocks: Vec<u64> = blocks.map(|(id, _)| *id).collect();
         for &block in &blocks {
-            self.send(block, CanvasEvent::Again { block }).await;
+            self.again(block, true).await;
         }
         for block in blocks {
             self.start(block).await;

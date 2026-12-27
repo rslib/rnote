@@ -538,9 +538,9 @@ impl Canvases {
                     b.face = Face::Plot;
                 });
             }
-            CanvasEvent::Again { block } => {
+            CanvasEvent::Again { block, starts } => {
                 let draws = self.inner.borrow().draws;
-                self.with(block, |b| b.rerun = draws);
+                self.with(block, |b| b.rerun = if starts { draws } else { u64::MAX });
             }
             CanvasEvent::Quiet { block } => {
                 self.with(block, |b| b.face = Face::Quiet);
