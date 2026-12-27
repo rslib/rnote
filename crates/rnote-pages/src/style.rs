@@ -6,11 +6,10 @@ use roxmltree::{Document, Node, ParsingOptions};
 
 /// How deep the parts of a style and the macros they use can go.
 const MAX_DEPTH: usize = 200;
-/// The most macros that a style can use, each time counted. Chicago has 323,522 on paper, as
-/// most of them stand in a choice.
-const MAX_USES: usize = 100_000_000;
+/// The most macros that a style can use, each time counted. Chicago has about 3,000.
+const MAX_USES: usize = 20_000;
 
-/// True when a macro of `csl` uses itself, or when the style goes too deep.
+/// True when a macro of `csl` uses itself, when the style goes too deep and when it is no XML.
 pub fn is_endless(csl: &[u8]) -> bool {
     let options = ParsingOptions {
         allow_dtd: true,
@@ -18,8 +17,8 @@ pub fn is_endless(csl: &[u8]) -> bool {
     };
     let text = str::from_utf8(csl).ok();
     let Some(style) = text.and_then(|t| Document::parse_with_options(t, options).ok()) else {
-        // A test draw finds out what is wrong with it.
-        return false;
+        // The program reads some files that are no XML, such as one with a loop.
+        return true;
     };
     let mut macros: HashMap<&str, Vec<Node>> = HashMap::new();
     for node in style.root_element().children() {
@@ -44,8 +43,14 @@ fn uses<'a>(
         return None;
     }
     let (mut count, mut height) = (0, 0);
+    // Only one part of a choice shows.
+    let is_choice = node.tag_name().name() == "choose";
     let mut add = |(uses, high): (usize, usize)| {
-        count += uses;
+        count = if is_choice {
+            count.max(uses)
+        } else {
+            count + uses
+        };
         height = height.max(high + 1);
         (count <= MAX_USES && height <= MAX_DEPTH).then_some(())
     };

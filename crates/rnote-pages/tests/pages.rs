@@ -201,9 +201,20 @@ impl Parts for Vault {
                 Some(with_macros(&chain.chain([("a", "m0")]).collect::<Vec<_>>()))
             }
             "wide.csl" => {
-                let names: Vec<String> = (0..40).map(|i| format!("m{i}")).collect();
+                let names: Vec<String> = (0..18).map(|i| format!("m{i}")).collect();
                 let twice = names.windows(2).flat_map(|w| [(&*w[0], &*w[1]); 2]);
                 Some(with_macros(&twice.chain([("a", "m0")]).collect::<Vec<_>>()))
+            }
+            "no-xml.csl" => {
+                let own = String::from_utf8(with_macros(&[("a", "a")])).unwrap();
+                Some(own.replace("<info>", "<!-- a -- b --><info>").into())
+            }
+            "choice.csl" => {
+                let own = String::from_utf8(with_macros(&[("a", "b"), ("b", "c")])).unwrap();
+                let part = "<if type=\"book\"><text macro=\"b\"/></if>";
+                let parts = part.replace("<if", "<else-if").replace("</if", "</else-if");
+                let choice = format!("<choose>{part}{}</choose>", parts.repeat(15_000));
+                Some(own.replacen("<text macro=\"b\"/>", &choice, 1).into())
             }
             "good.csl" => Some(with_macros(&[("a", "b"), ("a", "c"), ("b", "c")])),
             "names.csl" => Some(b"<style><info/></style>".into()),
@@ -604,12 +615,12 @@ fn citations_work_in_each_part_of_a_note() {
 fn a_style_that_never_ends_gives_way_to_ieee() {
     let mut program = Program::start();
     let style = |name: &str| Citations::File(name.into());
-    for name in ["good.csl", "high.csl"] {
+    for name in ["good.csl", "high.csl", "choice.csl"] {
         let (_, pages, words) = cited(&mut program, "[@daly]", style(name));
         assert_eq!(pages.bad, [0; 0], "{name}");
         assert!(words.contains("OWN A higher order estimate"), "{words}");
     }
-    for name in ["loop.csl", "deep.csl", "wide.csl"] {
+    for name in ["loop.csl", "deep.csl", "wide.csl", "no-xml.csl"] {
         let (_, pages, words) = cited(&mut program, "[@daly]", style(name));
         assert_eq!(pages.bad.len(), 1, "{name}");
         assert!(words.contains("[1] J. T. Daly"), "{name}: {words}");
