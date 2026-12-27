@@ -538,3 +538,20 @@ fn an_export_ends_while_other_files_change(cx: &mut TestAppContext) {
     }
     assert!(out.exists(), "5 seconds are enough");
 }
+
+#[gpui_kit::test]
+fn a_board_over_both_columns_has_its_own_line(cx: &mut TestAppContext) {
+    let wide = BOARD.replace("300", "1000");
+    let text = "one\n\ntwo\n\n![[arch.rboard]]\n\nend\n";
+    let d = dir_vault(&[("A.md", text), ("arch.rboard", &wide)], cx);
+    std::fs::write(d.root.join("arch.rboard"), &wide).unwrap();
+    d.vault
+        .update(cx, |v, _| v.state.pages.look = PageLook::Columns);
+    open_in(&d, cx);
+    let line = |y, cx: &mut TestAppContext| {
+        let view = view(&d, cx).unwrap();
+        view.read_with(cx, |v, _| v.line_of_place(0, y))
+    };
+    assert_eq!(line(10.0, cx), Some(4));
+    assert_ne!(line(200.0, cx), Some(4), "under it are the columns");
+}

@@ -71,6 +71,8 @@ pub enum CardPart {
     },
     /// The bytes of the picture and the name of its file. It takes the room that is left.
     Picture(Vec<u8>, String),
+    /// The name of a file that is too much for one board.
+    TooMuch(String),
 }
 
 impl CardPart {
@@ -84,7 +86,8 @@ impl CardPart {
             | CardPart::Link(text)
             | CardPart::Markdown { text, .. }
             | CardPart::Fence { source: text, .. }
-            | CardPart::Picture(_, text) => text,
+            | CardPart::Picture(_, text)
+            | CardPart::TooMuch(text) => text,
         }
     }
 
@@ -303,7 +306,7 @@ impl Writer<'_> {
             CardPart::Picture(..) => true,
             _ => false,
         };
-        if is_big && self.is_full() {
+        if matches!(part, CardPart::TooMuch(_)) || (is_big && self.is_full()) {
             self.failed.push(line);
             self.out.push_str("#card-small(\"Not shown\");");
             return;
@@ -315,7 +318,7 @@ impl Writer<'_> {
             CardPart::Title(text) => call("card-title", text),
             CardPart::Small(text) => call("card-small", text),
             CardPart::Label(text) => call("card-label", text),
-            CardPart::Text(text) => self.text(text),
+            CardPart::Text(text) | CardPart::TooMuch(text) => self.text(text),
             CardPart::Link(url) if is_outside_link(url) => call("link", url),
             CardPart::Link(url) => self.text(url),
             CardPart::Markdown { place, text, size } => {

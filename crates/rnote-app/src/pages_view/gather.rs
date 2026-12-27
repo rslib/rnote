@@ -183,6 +183,25 @@ impl Gather<'_> {
         names.iter().map(quoted).collect::<Vec<_>>().join(", ")
     }
 
+    /// A block of this kind shows something else than its code.
+    pub(super) fn is_drawn(&self, lang: &str) -> bool {
+        let lang = lang.to_lowercase();
+        let own = [
+            "secret",
+            "mermaid",
+            "query",
+            "base",
+            "highlights",
+            "math",
+            "typst",
+        ];
+        own.contains(&&*lang) || self.is_script(&lang)
+    }
+
+    fn is_script(&self, lang: &str) -> bool {
+        self.s.blocks.iter().any(|b| b == lang) || canvas::is_canvas(lang)
+    }
+
     fn drawn(&mut self, place: &str, ask: Ask) -> Drawn {
         let families = self.families(place);
         match self.ask(ask) {
@@ -360,7 +379,7 @@ impl Parts for Gather<'_> {
         let lang = lang.to_lowercase();
         let note = self.note_at(place).to_string();
         let source = source.to_string();
-        let is_script = self.s.blocks.contains(&lang) || canvas::is_canvas(&lang);
+        let is_script = self.is_script(&lang);
         match lang.as_str() {
             "secret" => Drawn::Quiet("A secret part".into()),
             "mermaid" => match layout_mermaid(&source) {

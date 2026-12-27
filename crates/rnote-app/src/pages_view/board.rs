@@ -1,6 +1,8 @@
 //! A board for the pages, with what its cards show.
 
-use rnote_core::{Board, BoardNode, BoardNodeKind, is_board_path, is_sealed_path, parse_board};
+use rnote_core::{
+    BlockKind, Board, BoardNode, BoardNodeKind, is_board_path, is_sealed_path, parse_board,
+};
 use rnote_pages::{Card, CardPart, MAX_PICTURES, Sheet};
 
 use super::gather::{Gather, PART, png_of, section, skin};
@@ -53,9 +55,15 @@ impl Gather<'_> {
         let [under, over] = paper::lines(board, area, p);
         let mut weight = 0;
         let cards = board.nodes.iter().filter_map(|n| {
-            let parts = match weight < MAX_PICTURES {
-                true => self.card_parts(n, path),
-                false => vec![small("Not shown")],
+            let parts = match &n.kind {
+                BoardNodeKind::Note { path, .. }
+                | BoardNodeKind::File { path }
+                | BoardNodeKind::Board { path }
+                    if weight >= MAX_PICTURES =>
+                {
+                    vec![CardPart::TooMuch(path.clone())]
+                }
+                _ => self.card_parts(n, path),
             };
             weight += parts.iter().map(CardPart::weight).sum::<usize>();
             let is_shape = matches!(n.kind, BoardNodeKind::Shape { .. });
@@ -104,9 +112,9 @@ impl Gather<'_> {
                     return parts;
                 }
                 let lines = (n.h.abs() / LINE_H) as usize + MORE_LINES;
-                parts.push(match self.text_of(at) {
+                parts.push(match found.as_deref().and_then(|at| self.text_of(at)) {
                     Some(text) => {
-                        let text = excerpt(&text, title, subpath, lines);
+                        let text = self.excerpt(&text, title, subpath, lines);
                         let part = subpath.unwrap_or("").trim_start_matches('#');
                         markdown(&format!("{at}{PART}{part}"), text, NOTE_TEXT)
                     }
@@ -160,42 +168,62 @@ impl Gather<'_> {
     }
 }
 
-/// The part of a note that its card on a board shows.
-fn excerpt(text: &str, title: &str, subpath: Option<&str>, lines: usize) -> String {
-    let part = subpath.map(|s| s.trim_start_matches('#'));
-    if let Some((part, text)) = part.and_then(|part| Some((part, section(text, part)?))) {
-        // The card names the heading already.
-        let skip = usize::from(!part.starts_with('^'));
-        return first_blocks(&text, skip, lines).into();
+impl Gather<'_> {
+    /// The part of a note that its card on a board shows.
+    fn excerpt(&self, text: &str, title: &str, subpath: Option<&str>, lines: usize) -> String {
+        let part = subpath.map(|s| s.trim_start_matches('#'));
+        if let Some((part, text)) = part.and_then(|part| Some((part, section(text, part)?))) {
+            // The card names the heading already.
+            let skip = usize::from(!part.starts_with('^'));
+            return self.first_lines(&text, skip, lines).into();
+        }
+        let mut body = rnote_core::strip_front_matter(text).trim_start();
+        let first = body.lines().next().unwrap_or("");
+        if is_title_line(first, title) {
+            body = &body[first.len()..];
+        }
+        self.first_lines(body, 0, lines).into()
     }
-    let mut body = rnote_core::strip_front_matter(text).trim_start();
-    let first = body.lines().next().unwrap_or("");
-    if is_title_line(first, title) {
-        body = &body[first.len()..];
-    }
-    first_blocks(body, 0, lines).into()
-}
 
-/// The first `lines` of `text` after `skip` blocks, and the rest of the last block. A cut in
-/// one could show a comment or break a diagram.
-fn first_blocks(text: &str, skip: usize, lines: usize) -> &str {
-    let blocks = rnote_core::parse(text).blocks;
-    let start = match skip.checked_sub(1).and_then(|last| blocks.get(last)) {
-        Some(last) => last.range.end,
-        None => 0,
-    };
-    let limit = text[start..]
-        .match_indices('\n')
-        .nth(lines.saturating_sub(1));
-    let Some((limit, _)) = limit else {
-        return &text[start..];
-    };
-    let limit = start + limit;
-    let inside = blocks.iter().map(|b| &b.range);
-    let end = inside
-        .filter(|b| b.start < limit)
-        .map(|b| b.end)
-        .max()
-        .unwrap_or(start);
-    &text[start..end.max(start)]
+    /// The first `lines` of `text` after `skip` blocks, and the rest of a block that is no good
+    /// when it ends early.
+    fn first_lines<'a>(&self, text: &'a str, skip: usize, lines: usize) -> &'a str {
+        let blocks = rnote_core::parse(text).blocks;
+        let start = match skip.checked_sub(1).and_then(|last| blocks.get(last)) {
+            Some(last) => last.range.end,
+            None => 0,
+        };
+        let limit = text[start..]
+            .match_indices('\n')
+            .nth(lines.saturating_sub(1));
+        let Some((limit, _)) = limit else {
+            return &text[start..];
+        };
+        let limit = start + limit;
+        let inside = blocks.iter().filter(|b| b.range.start < limit);
+        let end = inside.max_by_key(|b| b.range.end).map_or(start, |b| {
+            let is_cut = b.range.end > limit && self.may_cut(b.kind, &text[b.range.clone()]);
+            if is_cut { limit } else { b.range.end }
+        });
+        &text[start..end.max(start)]
+    }
+
+    /// A cut in a comment would show it, and a cut in a diagram would break it.
+    fn may_cut(&self, kind: BlockKind, block: &str) -> bool {
+        match kind {
+            BlockKind::Html | BlockKind::Math => false,
+            BlockKind::Code => {
+                let fence = block.trim_start().lines().next().unwrap_or("");
+                let lang = fence
+                    .trim_start_matches(['`', '~'])
+                    .split_whitespace()
+                    .next();
+                fence.len() == fence.trim_start_matches(['`', '~']).len()
+                    || lang.is_none_or(|lang| !self.is_drawn(lang))
+            }
+            _ => !["<!--", "```", "~~~", "$$", "%%"]
+                .iter()
+                .any(|s| block.contains(s)),
+        }
+    }
 }

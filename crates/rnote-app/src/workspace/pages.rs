@@ -1,5 +1,6 @@
 //! The pages tabs of a window: what each one reads and what a click in one does.
 
+use std::collections::BTreeSet;
 use std::sync::Weak;
 
 use super::*;
@@ -140,14 +141,20 @@ impl Workspace {
             Some((path.clone(), text.clone()))
         });
         let open = open.collect();
-        let boards = self.boards.iter().filter(|(_, b)| {
-            let board = b.view.read(cx);
-            board.is_dirty() && board.error().is_none()
+        let unsaved = self
+            .boards
+            .iter()
+            .filter(|(_, b)| b.view.read(cx).is_dirty());
+        let unsaved: BTreeSet<_> = unsaved.map(|((_, path), _)| path).collect();
+        let boards = unsaved.into_iter().filter_map(|path| {
+            let board = self.board_of(path, cx)?;
+            board
+                .read(cx)
+                .error()
+                .is_none()
+                .then(|| (path.clone(), board))
         });
-        let mut boards: Vec<_> = boards
-            .map(|((_, path), b)| (path.clone(), b.view.clone()))
-            .collect();
-        boards.sort_by(|a, b| (&a.0, a.1.entity_id()).cmp(&(&b.0, b.1.entity_id())));
+        let boards = boards.collect();
         let mut setup = vault.state.pages.clone();
         let own = cx.global::<Look>().fonts.text.to_string();
         setup.fonts = std::iter::once(own)

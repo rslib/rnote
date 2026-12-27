@@ -35,8 +35,16 @@ pub fn fake_pages(job: &Job) -> Option<Result<Pages, String>> {
         top: 0.0,
         bottom: SIZE[0].max(SIZE[1]),
     });
+    let wide = job.source.split("#sheet-wide(").nth(1);
+    let wide = wide.map(|rest| SheetPage {
+        line: rest.split(", ").nth(2).unwrap().parse().unwrap(),
+        page: 0,
+        is_turned: false,
+        top: 5.0,
+        bottom: 15.0,
+    });
     Some(Ok(Pages {
-        sheets: sheet.into_iter().collect(),
+        sheets: sheet.into_iter().chain(wide).collect(),
         pdf: sample_pdf(),
         pages: vec![page(), page()],
         marks: marks.collect(),
@@ -71,6 +79,10 @@ impl PagesView {
     /// Where a click on this page goes to.
     pub fn line_of_page(&self, page: usize) -> Option<usize> {
         self.line_at(page, [10.0, 10.0])
+    }
+
+    pub fn line_of_place(&self, page: usize, y: f32) -> Option<usize> {
+        self.line_at(page, [SIZE[0] - 5.0, y])
     }
 
     pub fn show_page(&mut self, page: usize) {
@@ -347,6 +359,11 @@ fn a_card_stops_between_two_blocks_of_its_note() {
     assert!(!source.contains("#\"end\""));
     let source = card(&format!("uno\n\n```mermaid\ngraph LR\n{diagram}```\n\nend"));
     assert!(source.contains("#\"uno\"") && !source.contains("#raw(block"));
+    let rows = "| a | b |\n".repeat(2000);
+    for block in ["```\n", "```rust\n", "| a | b |\n|---|---|\n", "", "> "] {
+        let source = card(&format!("uno\n\n{block}{rows}"));
+        assert!(source.contains("uno") && source.len() < 60_000, "{block}");
+    }
 }
 
 #[test]
