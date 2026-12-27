@@ -510,8 +510,9 @@ impl Engine {
             waiting.retain(|_, e| e.path.is_dir());
             Ok(waiting)
         });
-        // A disk that does not answer must not stop the other vaults.
-        let there = tokio::time::timeout(std::time::Duration::from_secs(2), there).await;
+        // A disk that may not answer. A client waits 2 s for all vaults.
+        let limit = std::time::Duration::from_millis(name.map_or(500, |_| 2000));
+        let there = tokio::time::timeout(limit, there).await;
         there.ok().and_then(Result::ok).unwrap_or_default()
     }
 
