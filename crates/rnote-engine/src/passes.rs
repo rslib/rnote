@@ -37,6 +37,14 @@ impl Vault {
         if self.index.is_empty()? {
             self.index_cold(vault::walk(&self.root))?;
         }
+        for p in self.changed_files()? {
+            self.observe(&p)?;
+        }
+        Ok(())
+    }
+
+    /// The files whose size or mtime differs from the index, the new and the gone ones too.
+    pub(crate) fn changed_files(&self) -> Result<Vec<String>> {
         // Both sides are in byte order of the path, so one merge finds every
         // change with no map of the whole vault in memory.
         let mut entries = vault::walk(&self.root).peekable();
@@ -57,10 +65,7 @@ impl Vault {
         })?;
         changed.extend(entries.map(|e| e.path));
         self.index.shrink_memory();
-        for p in changed {
-            self.observe(&p)?;
-        }
-        Ok(())
+        Ok(changed)
     }
 
     /// Hashes each indexed text file and takes in each one whose hash differs

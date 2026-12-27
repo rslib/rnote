@@ -3003,6 +3003,24 @@ fn prune_drops_old_records_over_the_cap_and_keeps_used_texts() {
 }
 
 #[test]
+fn rename_takes_in_the_changes_that_the_watch_did_not_report() {
+    let t = T::new(&[
+        ("x.md", "x\n"),
+        ("edited.md", "no link\n"),
+        ("gone.md", "[[x]]\n"),
+    ]);
+    allow_all(&t);
+    t.put("edited.md", "now a link [[x]]\n");
+    t.put("a/new.md", "[[x]]\n");
+    fs::remove_file(t.path("gone.md")).unwrap();
+    let r = t.v.rename("x.md", "y.md", &agent()).unwrap();
+    assert_eq!(r.updated, ["a/new.md", "edited.md"]);
+    assert!(r.stale.is_empty());
+    assert_eq!(t.text("edited.md"), "now a link [[y]]\n");
+    assert!(t.v.index.file("gone.md").unwrap().is_none());
+}
+
+#[test]
 fn rename_to_a_root_name_shared_with_a_subfolder_note() {
     let t = T::new(&[
         ("x.md", "x\n"),

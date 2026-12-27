@@ -128,18 +128,18 @@ pub(crate) fn named_files(root: &Path, wanted: impl Fn(&str) -> bool) -> Vec<Pat
     out
 }
 
-/// Every file in the vault that is not ignored, in byte order of its path. It holds the names
-/// of the open folders only, so its memory does not grow with the vault.
+/// Every file in the vault that is not ignored, in byte order of its path. It holds only the
+/// names in the folders on the way to the current file, and no folder stays open.
 ///
 /// Symlinks are skipped, files and folders alike: a link to a file inside the
 /// vault would index that file twice, and a target outside the vault is not
 /// part of it. The real file inside the vault is found by the walk itself.
 pub fn walk(root: &Path) -> impl Iterator<Item = Entry> {
-    let mut open = vec![Folder::open(root, String::new())];
+    let mut open = vec![Folder::open(root.to_path_buf(), String::new())];
     std::iter::from_fn(move || {
         loop {
             let folder = open.last_mut()?;
-            let Some((name, e)) = folder.rest.next() else {
+            let Some(name) = folder.rest.next() else {
                 open.pop();
                 continue;
             };
@@ -147,9 +147,12 @@ pub fn walk(root: &Path) -> impl Iterator<Item = Entry> {
             if is_ignored(path.trim_end_matches('/')) {
                 continue;
             }
+            let full = folder.dir.join(name.trim_end_matches('/'));
             if name.ends_with('/') {
-                open.push(Folder::open(&e.path(), path));
-            } else if let Ok(m) = e.metadata() {
+                open.push(Folder::open(full, path));
+            } else if let Ok(m) = fs::symlink_metadata(full)
+                && m.is_file()
+            {
                 let meta = FileMeta::of(&m);
                 return Some(Entry { path, meta });
             }
@@ -158,14 +161,15 @@ pub fn walk(root: &Path) -> impl Iterator<Item = Entry> {
 }
 
 struct Folder {
+    dir: PathBuf,
     /// Empty, or the path with a `/` at its end.
     prefix: String,
-    rest: std::vec::IntoIter<(String, fs::DirEntry)>,
+    rest: std::vec::IntoIter<String>,
 }
 
 impl Folder {
-    fn open(dir: &Path, prefix: String) -> Folder {
-        let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    fn open(dir: PathBuf, prefix: String) -> Folder {
+        let entries = fs::read_dir(&dir).into_iter().flatten().flatten();
         let mut all: Vec<_> = entries
             .filter_map(|e| {
                 let mut name = e.file_name().into_string().ok()?;
@@ -174,11 +178,12 @@ impl Folder {
                     // Puts `a.md` before the files of `a`, as in their whole paths.
                     name.push('/');
                 }
-                (kind.is_dir() || kind.is_file()).then_some((name, e))
+                (kind.is_dir() || kind.is_file()).then_some(name)
             })
             .collect();
-        all.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        all.sort_unstable();
         Folder {
+            dir,
             prefix,
             rest: all.into_iter(),
         }
@@ -326,6 +331,22 @@ mod tests {
         let paths: Vec<_> = walk(d.path()).map(|e| e.path).collect();
         assert_eq!(paths, want);
         assert_eq!(walk(&d.path().join("gone")).count(), 0);
+    }
+
+    #[test]
+    fn walk_skips_a_file_that_became_a_link_or_a_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        for f in ["a.md", "b.md", "c.md", "d.md"] {
+            fs::write(r.join(f), "x").unwrap();
+        }
+        let mut files = walk(r).map(|e| e.path);
+        assert_eq!(files.next().as_deref(), Some("a.md"));
+        fs::remove_file(r.join("b.md")).unwrap();
+        std::os::unix::fs::symlink(r.join("a.md"), r.join("b.md")).unwrap();
+        fs::remove_file(r.join("c.md")).unwrap();
+        fs::create_dir(r.join("c.md")).unwrap();
+        assert_eq!(files.collect::<Vec<_>>(), ["d.md"]);
     }
 
     #[test]
