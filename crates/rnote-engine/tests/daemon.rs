@@ -572,7 +572,7 @@ async fn a_subscriber_gets_one_event_per_write() {
 }
 
 #[tokio::test]
-async fn a_bib_change_reaches_a_subscriber_and_the_papers() {
+async fn a_change_of_papers_or_a_style_reaches_a_subscriber() {
     let d = Dirs::new();
     let bib = d.vault.path().join("lib.bib");
     std::fs::write(&bib, "@book{one, title = {One}}\n").unwrap();
@@ -603,6 +603,14 @@ async fn a_bib_change_reaches_a_subscriber_and_the_papers() {
         keys(&call(&mut c, vault, None, Op::Papers).await),
         ["one", "two"]
     );
+
+    let style = d.vault.path().join("own.csl");
+    std::fs::write(&style, "<style/>").unwrap();
+    let r = next_change(&mut s, 10).await;
+    assert_eq!((r.kind.as_str(), r.path.as_str()), ("create", "own.csl"));
+    std::fs::remove_file(&style).unwrap();
+    let r = next_change(&mut s, 10).await;
+    assert_eq!((r.kind.as_str(), r.path.as_str()), ("delete", "own.csl"));
 
     std::fs::remove_file(&bib).unwrap();
     let r = next_change(&mut s, 10).await;

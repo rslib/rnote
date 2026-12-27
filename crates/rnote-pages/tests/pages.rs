@@ -529,6 +529,14 @@ fn a_paper_that_is_not_there_shows_its_key_and_its_line() {
 }
 
 #[test]
+fn a_citation_with_a_mark_of_rnote_in_it_ends() {
+    let mut program = Program::start();
+    let text = "# T [@daly, \u{fdd0}0\u{fdd1}]\n\n[@daly, 3. \\& 4]";
+    let (_, _, words) = cited(&mut program, text, Citations::Ieee);
+    assert!(words.contains("[1, 3. & 4]"), "{words}");
+}
+
+#[test]
 fn a_key_or_a_typst_block_with_papers_of_its_own_does_no_harm() {
     let mut program = Program::start();
     let block =

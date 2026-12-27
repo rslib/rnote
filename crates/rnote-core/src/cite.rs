@@ -133,6 +133,12 @@ pub fn is_bib_path(rel: &str) -> bool {
         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("bib"))
 }
 
+/// True for the `.csl` file of a citation style, in any case.
+pub fn is_style_path(rel: &str) -> bool {
+    rel.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("csl"))
+}
+
 /// A file name stem for the note and the PDF of `key`, safe on every system. Two keys can
 /// give the same stem, so the caller checks that the name is free.
 pub fn paper_file_stem(key: &str) -> String {

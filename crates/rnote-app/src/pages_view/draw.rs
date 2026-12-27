@@ -9,7 +9,7 @@ use rnote_pages::{Citations, Look as PageLook, Paper};
 use super::{DESK_PAD, Doc, Export, PAGE_GAP, PagesEvent, PagesView};
 use crate::settings_view::{Tones, boxed, segment, segments};
 use crate::theme::{Look, Skin, fill, window_font};
-use crate::vault::is_style_path;
+use rnote_core::is_style_path;
 
 const BAR_H: f32 = 44.0;
 const FOOT_H: f32 = 32.0;

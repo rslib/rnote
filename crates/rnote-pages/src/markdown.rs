@@ -455,7 +455,7 @@ impl Cite {
 /// Some files only name another style, or have no list of papers.
 fn is_whole_style(csl: &[u8]) -> bool {
     let has = |tag: &str| csl.windows(tag.len()).any(|w| w == tag.as_bytes());
-    has("<citation") && has("<bibliography") && csl.trim_ascii_end().ends_with(b"</style>")
+    has("<citation") && has("<bibliography")
 }
 
 /// Markdown with no style.
@@ -463,8 +463,11 @@ fn words_of(markdown: &str) -> String {
     if !markdown.contains(['&', '\\', '*', '_', '~', '=', '$', '<', '`']) {
         return markdown.into();
     }
+    // After a word nothing starts a list or a quote.
+    let line = format!("a {markdown}");
     let arena = Arena::new();
-    plain(parse_document(&arena, markdown, &markdown_options()))
+    let words = plain(parse_document(&arena, &line, &markdown_options()));
+    words.strip_prefix("a ").unwrap_or(markdown).into()
 }
 
 /// A cell of a table before it is in its place.
@@ -504,8 +507,16 @@ impl Doc<'_> {
 
     /// `text` with the Markdown of its citation groups.
     fn restore(&self, text: &mut String) {
-        while let Some((before, group, after)) = self.next_group(text) {
-            *text = format!("{before}{}{after}", group.source);
+        let mut out = String::new();
+        let mut rest = text.as_str();
+        while let Some((before, group, after)) = self.next_group(rest) {
+            out.push_str(before);
+            out.push_str(&group.source);
+            rest = after;
+        }
+        if !out.is_empty() {
+            out.push_str(rest);
+            *text = out;
         }
     }
 

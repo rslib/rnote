@@ -380,3 +380,27 @@ fn the_page_setup_lists_the_citation_styles_and_those_of_the_vault(cx: &mut Test
     let kept: rnote_pages::Setup = serde_json::from_str(&kept).unwrap();
     assert_eq!(kept.citations, own);
 }
+
+#[gpui_kit::test]
+fn a_changed_style_file_gives_new_pages(cx: &mut TestAppContext) {
+    let style = |n: usize| format!("<style><citation/><bibliography/>{n}</style>");
+    let d = dir_vault(&[("A.md", "# One\n\n[@a]\n"), ("own.csl", &style(1))], cx);
+    fake_engine(&d, None, cx);
+    std::fs::write(d.root.join("entry"), "@book{a}").unwrap();
+    set_papers(&d, vec![paper_row("a", None)], cx);
+    d.vault.update(cx, |v, _| {
+        v.state.pages.citations = Citations::File("own.csl".into());
+    });
+    open_in(&d, cx);
+    settle(&d, cx);
+    let pages = view(&d, cx).unwrap();
+    let runs = |cx: &mut TestAppContext| pages.read_with(cx, |v, _| v.is_settled());
+    assert!(runs(cx));
+    std::fs::write(d.root.join("own.csl"), style(2)).unwrap();
+    record(&d, "write", "own.csl", "outside", 9, cx);
+    draw(d.w, cx);
+    assert!(!runs(cx), "the pages are made again");
+    settle(&d, cx);
+    let files = pages.read_with(cx, |v, cx| v.job(cx).files.concat());
+    assert!(String::from_utf8(files).unwrap().contains(&style(2)));
+}

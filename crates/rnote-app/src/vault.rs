@@ -14,6 +14,7 @@ use rnote_client::proto::{
 };
 use rnote_core::{
     CellRefusal, FileKind, PropNode, PropScalar, PropStep, Resolution, VaultConfig, is_bib_path,
+    is_style_path,
 };
 
 use crate::engine::{Engine, EngineError, Feed, NoteText as Read, Opened, Renamed, Watch, Written};
@@ -33,7 +34,7 @@ mod papers;
 pub(crate) mod remember;
 mod sealing;
 pub(crate) use offers::offer_title;
-pub use papers::{PaperRefresh, is_style_path, refreshed_paper};
+pub use papers::{PaperRefresh, refreshed_paper};
 
 #[cfg(test)]
 thread_local! { static FOLDER_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
@@ -1696,6 +1697,10 @@ impl Vault {
         if bib || note {
             self.refresh_papers(cx);
         }
+        if is_style_path(&record.path) || record.path2.as_deref().is_some_and(is_style_path) {
+            self.content_rev = self.content_rev.wrapping_add(1);
+            cx.notify();
+        }
         // Moves and deletes, the app's own included, take effect only here, in record
         // order: a reply could land after a later record and undo it.
         match record.kind.as_str() {
@@ -1738,8 +1743,7 @@ impl Vault {
             }
             "write"
                 if rnote_pdf::is_pdf_path(&record.path)
-                    || rnote_pdf::is_highlights_sidecar(&record.path)
-                    || papers::is_style_path(&record.path) =>
+                    || rnote_pdf::is_highlights_sidecar(&record.path) =>
             {
                 self.content_rev = self.content_rev.wrapping_add(1);
                 cx.notify();

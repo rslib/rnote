@@ -59,12 +59,6 @@ pub(super) fn bib_files(files: &Paths) -> impl Iterator<Item = &str> {
     files.iter().filter(|p| is_bib_path(p))
 }
 
-/// True for the file of a citation style.
-pub fn is_style_path(rel: &str) -> bool {
-    let ext = rel.rsplit_once('.').map(|(_, ext)| ext);
-    ext.is_some_and(|ext| ext.eq_ignore_ascii_case("csl"))
-}
-
 /// `text` with the owned fields of `p`; `None` when its front matter cannot be edited.
 pub fn refreshed_paper(text: &str, p: &Paper) -> Option<String> {
     // Core leaves front matter that it cannot edit as it is, so a probe that changes
