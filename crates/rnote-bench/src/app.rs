@@ -67,6 +67,17 @@ mod mac {
         c
     }
 
+    /// Writes the calls of `pid` to `to`. An event of the system can wake an idle app, and
+    /// the calls name it. A look each 5 ms costs the app less than 1 ms of CPU time.
+    fn sample(pid: u32, secs: u64, to: &Path) -> std::io::Result<Child> {
+        Command::new("sample")
+            .args([&pid.to_string(), &secs.to_string(), "5", "-file"])
+            .arg(to)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    }
+
     /// The app of a run; killed when dropped, so a failed run leaves no window.
     struct App {
         child: Child,
@@ -289,6 +300,8 @@ mod mac {
         println!("app key to drawn frame: {keys} ms");
 
         app.expect("idle")?;
+        let stacks = env.run.with_file_name("app-idle.txt");
+        let sampler = sample(pid, a.idle, &stacks);
         let cpu0 = cpu_ns(pid);
         std::thread::sleep(Duration::from_secs(a.idle));
         let cpu1 = cpu_ns(pid);
@@ -298,12 +311,16 @@ mod mac {
             "app idle footprint: {footprint:.1} MB, RSS {:.1} MB",
             rss(pid) as f64 / 1e6
         );
-        checks.push(check(
-            "app idle CPU time",
-            (cpu1 - cpu0) as f64 / 1e6,
-            10.0,
-            "ms",
-        ));
+        let idle = check("app idle CPU time", (cpu1 - cpu0) as f64 / 1e6, 10.0, "ms");
+        if let Ok(mut sampler) = sampler {
+            sampler.wait().map_err(|e| e.to_string())?;
+        }
+        if idle.value >= idle.limit {
+            let text = std::fs::read_to_string(&stacks).unwrap_or_default();
+            let calls = text.split("Binary Images:").next().unwrap_or("");
+            println!("what the app did while it was idle:\n{calls}");
+        }
+        checks.push(idle);
         // The runtime of canvas blocks has up to 32 MB of its own.
         let most = if a.marks > 0 { 55.0 + 32.0 } else { 55.0 };
         checks.push(check("app idle footprint", footprint, most, "MB"));
