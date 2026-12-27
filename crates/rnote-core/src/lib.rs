@@ -25,8 +25,8 @@ pub use board::{
 };
 
 pub use cite::{
-    Citation, Paper, add_pdf_link, cite_ref, is_bib_path, is_plain_cite_key, paper_file_stem,
-    paper_note, refresh_paper_note,
+    Citation, Paper, add_pdf_link, cite_ref, is_bib_path, is_plain_cite_key, is_style_path,
+    paper_file_stem, paper_note, refresh_paper_note,
 };
 pub use config::{CustomBlockOutput, VaultConfig, format_date};
 pub use hash::{Hash, hash, hash_reader};

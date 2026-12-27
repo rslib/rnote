@@ -572,7 +572,7 @@ async fn a_subscriber_gets_one_event_per_write() {
 }
 
 #[tokio::test]
-async fn a_bib_change_reaches_a_subscriber_and_the_papers() {
+async fn a_change_of_papers_or_a_style_reaches_a_subscriber() {
     let d = Dirs::new();
     let bib = d.vault.path().join("lib.bib");
     std::fs::write(&bib, "@book{one, title = {One}}\n").unwrap();
@@ -604,6 +604,14 @@ async fn a_bib_change_reaches_a_subscriber_and_the_papers() {
         ["one", "two"]
     );
 
+    let style = d.vault.path().join("own.csl");
+    std::fs::write(&style, "<style/>").unwrap();
+    let r = next_change(&mut s, 10).await;
+    assert_eq!((r.kind.as_str(), r.path.as_str()), ("create", "own.csl"));
+    std::fs::remove_file(&style).unwrap();
+    let r = next_change(&mut s, 10).await;
+    assert_eq!((r.kind.as_str(), r.path.as_str()), ("delete", "own.csl"));
+
     std::fs::remove_file(&bib).unwrap();
     let r = next_change(&mut s, 10).await;
     assert_eq!((r.kind.as_str(), r.path.as_str()), ("delete", "lib.bib"));
@@ -611,6 +619,51 @@ async fn a_bib_change_reaches_a_subscriber_and_the_papers() {
     let refused = c.call_as::<Value>(vault, None, &undo).await.unwrap_err();
     assert!(refused.to_string().contains("kept no text"), "{refused}");
     assert!(keys(&call(&mut c, vault, None, Op::Papers).await).is_empty());
+}
+
+#[tokio::test]
+async fn the_app_gets_whole_entries_that_need_no_other_text() {
+    let d = Dirs::new();
+    let file = |name: &str, text: &str| std::fs::write(d.vault.path().join(name), text).unwrap();
+    file(
+        "a.bib",
+        "@string{fast = {FAST}}\n@proceedings{p, title = {The Book}, booktitle = {The Book}, year = 2021}\n\
+         @inproceedings{One, title = {A {DNN} \\& more}, booktitle = fast # { 21}, pages = {1--2}, abstract = {Long}}\n\
+         @inproceedings{two, title = {Two}, crossref = {p}}\n@misc{bad, title = }\n",
+    );
+    file(
+        "b.bib",
+        "@book{one, title = {Other}}\n@book{three, title = {Three}, crossref = {gone}, xdata = {gone}}\n",
+    );
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let keys = ["three", "One", "two", "gone"].map(String::from).to_vec();
+    let op = Op::PaperEntries { keys };
+    let found = call(&mut c, Some(&name), None, op.clone()).await;
+    let keys: Vec<_> = found
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["key"])
+        .collect();
+    assert_eq!(keys, ["One", "two", "three"]);
+    let text = |i: usize| found[i]["text"].as_str().unwrap();
+    for part in ["{DNN}", "FAST 21", "pages"] {
+        assert!(text(0).contains(part), "{part}: {}", text(0));
+    }
+    assert!(!text(0).contains("Long"));
+    assert!(
+        text(1).contains("The Book") && text(1).contains("2021"),
+        "{}",
+        text(1)
+    );
+    assert!(!text(1).contains("crossref"));
+    assert_eq!(text(2), "@book{three,\ntitle = {Three},\n}");
+
+    let mut agent = Client::connect_to(&e.sock).await.unwrap();
+    let denied = agent.call_as::<Value>(Some(&name), Some("bot"), &op).await;
+    assert!(denied.unwrap_err().to_string().contains("denied"));
 }
 
 #[tokio::test]

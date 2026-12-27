@@ -14,6 +14,7 @@ use rnote_client::proto::{
 };
 use rnote_core::{
     CellRefusal, FileKind, PropNode, PropScalar, PropStep, Resolution, VaultConfig, is_bib_path,
+    is_style_path,
 };
 
 use crate::engine::{Engine, EngineError, Feed, NoteText as Read, Opened, Renamed, Watch, Written};
@@ -1163,7 +1164,10 @@ impl Vault {
             !papers::bib_files(&self.files).eq(papers::bib_files(&files))
         };
         if bibs_changed {
+            self.forget_entries(cx);
             self.refresh_papers(cx);
+        } else if first {
+            self.has_no_papers();
         }
         if *self.files != files {
             self.files = Arc::new(files);
@@ -1687,8 +1691,15 @@ impl Vault {
         let note = !replay
             && !self.papers().papers.is_empty()
             && (is_note_path(&record.path) || matches!(record.kind.as_str(), "move" | "delete"));
+        if bib {
+            self.forget_entries(cx);
+        }
         if bib || note {
             self.refresh_papers(cx);
+        }
+        if is_style_path(&record.path) || record.path2.as_deref().is_some_and(is_style_path) {
+            self.content_rev = self.content_rev.wrapping_add(1);
+            cx.notify();
         }
         // Moves and deletes, the app's own included, take effect only here, in record
         // order: a reply could land after a later record and undo it.
@@ -1828,6 +1839,7 @@ impl Vault {
         self.refresh_tree(cx);
         // A lag can hide an edit inside a `.bib` file, which changes no file list.
         if papers::bib_files(&self.files).next().is_some() {
+            self.forget_entries(cx);
             self.refresh_papers(cx);
         }
         let open: Vec<String> = self.notes.keys().cloned().collect();

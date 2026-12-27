@@ -37,6 +37,30 @@ When the file changes, the list of papers changes too.
 5. Open the PDF and highlight some text.
    The highlight shows in the paper's note under "Highlights".
 
+## Cite on the pages of a note
+
+The [pages and the PDF of a note](pages.md) show each citation in a style, with a list of the cited papers at the end.
+Click **Page setup**, then **Citations** to choose the style for all notes of the vault.
+
+| Style | A citation |
+|---|---|
+| IEEE | [2], by the order of use |
+| ACM | [1], by the order of the authors |
+| APA | (Daly, 2006) |
+| Chicago | (Daly 2006) |
+| Nature | A small raised number |
+| A `.csl` file in the vault | As the file says |
+
+Styles as `.csl` files are in the [Zotero Style Repository](https://www.zotero.org/styles).
+
+- The list has the heading "References".
+  When the last heading of the note is "References", "Bibliography", "Works cited" or "Literature", the list goes under that one.
+- `[-@daly2006]` leaves out the author, for a text that says the name, such as "Daly (2006)" in APA and Chicago.
+- A paper that no `.bib` file has shows its key in red, such as `[lee2025?]`.
+  The line under the pages counts these papers, and a click on it goes to the citation.
+
+In the PDF, a click on a citation goes to its paper in the list, and a DOI opens the paper.
+
 ## Other ways to do it
 
 **Use a note that you already have.**
@@ -70,10 +94,12 @@ Change it to `reading` or `read`.
 | `@smith2024` with no brackets | It stays plain text, because it can also be a person's name. |
 | The key has characters that a file name cannot hold | The file gets a safe name, and `citekey` keeps the real key. |
 | The front matter of a paper note cannot be edited | The refresh skips the note and counts it as skipped. |
+| A `.csl` file only names another style, or it has no list of papers | rnote uses IEEE and says so under the pages. |
 | The note is on a board | The `highlights` block shows as code. |
 
 ## What's next
 
 - [Connect an AI agent to a vault](mcp.md), so an agent can find papers and the notes that cite them.
+- [Make a PDF of a note](pages.md)
 - [PDFs and highlights](pdf.md)
 - [Why rnote reads papers from `.bib` files](adr/0004-papers-from-bib.md)

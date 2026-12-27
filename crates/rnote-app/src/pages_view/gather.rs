@@ -14,7 +14,7 @@ use rnote_core::{
     CustomBlockOutput, PREVIEW_COLUMN, QuerySpec, evaluate_query, layout_mermaid, parse_query_spec,
     query_matches,
 };
-use rnote_pages::{Drawn, Embed, Job, Parts, Setup, to_typst};
+use rnote_pages::{Cited, Drawn, Embed, Job, Parts, Setup, to_typst};
 use rnote_pdf::{HighlightKind, PdfHighlight, PdfService, PdfTarget, TintMode};
 
 use crate::board_view::{PDF_CROP_SCALE, crop_around};
@@ -32,6 +32,7 @@ use crate::workspace::{find_highlight, is_note_path, resolve_vault_pdf};
 
 const PICTURE_BYTES: u64 = 64 << 20;
 const NOTE_BYTES: u64 = 1 << 20;
+const STYLE_BYTES: u64 = 1 << 20;
 /// The most rows of a table that asks for no number of rows.
 const ROWS: usize = 500;
 const NO_SCRIPTS: &str = "Scripts do not run in a secret note.";
@@ -63,6 +64,8 @@ pub enum Ask {
         note: String,
         source: String,
     },
+    /// The entry of a paper.
+    Paper(String),
     /// `script` runs in place of `source`, for the view of a query.
     Canvas {
         note: String,
@@ -77,6 +80,7 @@ pub enum Answer {
     Notes(QueryNotes),
     Drawn(Arc<Drawn>),
     Plot(Arc<Scene>),
+    Paper(Cited),
 }
 
 /// The note to lay out and where to look for what it names.
@@ -340,6 +344,19 @@ impl Parts for Gather<'_> {
     fn picture(&mut self, place: &str, path: &str) -> Option<Vec<u8>> {
         self.reads_files = true;
         self.find_picture(place, path)
+    }
+
+    fn paper(&mut self, key: &str) -> Cited {
+        match self.ask(Ask::Paper(key.into())) {
+            Some(Answer::Paper(cited)) => cited.clone(),
+            _ => Cited::Loading,
+        }
+    }
+
+    fn style(&mut self, path: &str) -> Option<Vec<u8>> {
+        self.reads_files = true;
+        let style = read_in_vault(&self.s.root, path, STYLE_BYTES).ok()?;
+        Some(style.into_bytes())
     }
 }
 

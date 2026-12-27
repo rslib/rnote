@@ -5,5 +5,5 @@ mod markdown;
 mod math;
 mod wire;
 
-pub use markdown::{Drawn, Embed, Look, Paper, Parts, Setup, to_typst};
-pub use wire::{Item, Job, Mark, Page, Pages, read_job, read_pages, write_job, write_pages};
+pub use markdown::{Citations, Cited, Drawn, Embed, Look, Paper, Parts, Setup, to_typst};
+pub use wire::{File, Item, Job, Mark, Page, Pages, read_job, read_pages, write_job, write_pages};

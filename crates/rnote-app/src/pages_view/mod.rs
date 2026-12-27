@@ -23,7 +23,7 @@ use gpui_kit::{
 };
 use rnote_core::CustomBlockOutput;
 use rnote_core::plot::Scene;
-use rnote_pages::{Mark, Page, Setup};
+use rnote_pages::{Citations, Cited, File as JobFile, Mark, Page, Setup};
 use rnote_pdf::{PdfService, TintMode, render_from_bytes};
 
 use crate::editor::canvas::{CanvasBlock, Paper};
@@ -32,6 +32,7 @@ use crate::editor::highlights::{Highlights, HighlightsData};
 use crate::editor::{EditorView, QueryProvider};
 use crate::paths::Paths;
 use crate::pdf_view::render_image;
+use crate::vault::Vault;
 use gather::{Answer, Ask, Made, Sources};
 use printer::Press;
 pub use printer::Printer;
@@ -80,6 +81,8 @@ pub struct Live {
     pub blocks: BlockConfig,
     pub query: QueryProvider,
     pub highlights: Highlights,
+    /// It has the entries of the cited papers.
+    pub vault: Entity<Vault>,
     /// The note shows in another pane.
     pub is_beside: bool,
     /// The px that the pane has.
@@ -110,6 +113,7 @@ enum Token {
     Script(Rc<CustomBlockOutput>),
     Highlights(Arc<HighlightsData>),
     Plot(Arc<Scene>),
+    Paper(Cited),
     /// With no data of its own.
     Other(&'static str),
 }
@@ -128,6 +132,7 @@ impl PartialEq for Token {
             (Token::Script(a), Token::Script(b)) => Rc::ptr_eq(a, b),
             (Token::Highlights(a), Token::Highlights(b)) => Arc::ptr_eq(a, b),
             (Token::Plot(a), Token::Plot(b)) => Arc::ptr_eq(a, b),
+            (Token::Paper(a), Token::Paper(b)) => a == b,
             (Token::Other(a), Token::Other(b)) => a == b,
             _ => false,
         }
@@ -163,6 +168,10 @@ struct Laid {
     marks: Vec<Mark>,
     /// The lines of the parts that show their Markdown.
     failed: Vec<usize>,
+    /// A line for each paper that is not in a `.bib` file.
+    unknown: Vec<usize>,
+    /// The path of a citation style that is of no use.
+    bad_style: Option<String>,
     /// Of the job.
     hash: rnote_core::Hash,
     columns: usize,
@@ -242,7 +251,11 @@ pub struct PagesView {
     follow: bool,
     /// The part of `Laid::failed` that the footer goes to next.
     next_failed: usize,
+    /// The same for `Laid::unknown`.
+    next_unknown: usize,
     setup_open: bool,
+    /// The list of the citation styles in the page setup.
+    styles_open: bool,
     export: Export,
     save: Option<Task<()>>,
     folder: Option<PathBuf>,
@@ -287,7 +300,9 @@ impl PagesView {
             caret: None,
             follow: false,
             next_failed: 0,
+            next_unknown: 0,
             setup_open: false,
+            styles_open: false,
             export: Export::None,
             save: None,
             folder: None,
@@ -393,7 +408,7 @@ impl PagesView {
         let asks: Vec<Arc<Ask>> = self.parts.keys().cloned().collect();
         let mut is_urgent = now;
         for ask in asks {
-            match self.look_at(ask) {
+            match self.look_at(ask, cx) {
                 Found::Same => {}
                 Found::New => self.parts_new = true,
                 Found::First => (self.parts_new, is_urgent) = (true, true),
@@ -425,7 +440,7 @@ impl PagesView {
     }
 
     /// Looks for a new answer to `ask`.
-    fn look_at(&mut self, ask: Arc<Ask>) -> Found {
+    fn look_at(&mut self, ask: Arc<Ask>, cx: &mut Context<Self>) -> Found {
         let Some(live) = &self.live else {
             return Found::Same;
         };
@@ -448,6 +463,16 @@ impl PagesView {
                     _ => Token::Highlights(data.clone()),
                 };
                 (token, Box::new(move || gather::highlights(&data)))
+            }
+            Ask::Paper(key) => {
+                let cited = live.vault.update(cx, |v, cx| v.paper_entry(key, cx));
+                let token = match &cited {
+                    Cited::Loading => Token::Loading,
+                    _ => Token::Paper(cited.clone()),
+                };
+                // Its `.bib` file changed.
+                is_behind = token.is_loading();
+                (token, Box::new(move || Answer::Paper(cited.clone())))
             }
             Ask::Block { note, lang, source } => {
                 let config = &live.blocks;
@@ -605,9 +630,9 @@ impl PagesView {
                 let Ok((press, last)) = last else {
                     return;
                 };
-                let columns = stamp.setup.columns();
+                let setup = stamp.setup.clone();
                 let reads_files = made.reads_files;
-                let laid = work.spawn(async move { lay_out(&press, made, last, columns) });
+                let laid = work.spawn(async move { lay_out(&press, made, last, &setup) });
                 let laid = laid.await;
                 let is_done = this.update(cx, |this, cx| {
                     this.reads_files = reads_files;
@@ -639,7 +664,7 @@ impl PagesView {
         let mut is_new = false;
         for ask in asks {
             if !self.parts.contains_key(&ask) {
-                self.look_at(Arc::new(ask));
+                self.look_at(Arc::new(ask), cx);
                 is_new = true;
             }
         }
@@ -658,7 +683,7 @@ impl PagesView {
                 self.error = None;
                 self.number += 1;
                 self.broken.clear();
-                self.next_failed = 0;
+                (self.next_failed, self.next_unknown) = (0, 0);
                 let count = laid.pages.len();
                 self.laid = Some(laid);
                 let gone = self.images.extract_if(|page, _| *page >= count);
@@ -835,13 +860,14 @@ impl PagesView {
     }
 
     fn go_to_failed(&mut self, cx: &mut Context<Self>) {
-        let Some(laid) = &self.laid else {
-            return;
-        };
-        let count = laid.failed.len().max(1);
-        if let Some(&line) = laid.failed.get(self.next_failed % count) {
-            self.next_failed += 1;
-            cx.emit(PagesEvent::GoTo(line));
+        if let Some(laid) = &self.laid {
+            go_to_next(&laid.failed, &mut self.next_failed, cx);
+        }
+    }
+
+    fn go_to_unknown(&mut self, cx: &mut Context<Self>) {
+        if let Some(laid) = &self.laid {
+            go_to_next(&laid.unknown, &mut self.next_unknown, cx);
         }
     }
 
@@ -929,6 +955,13 @@ impl PagesView {
     }
 }
 
+fn go_to_next(lines: &[usize], next: &mut usize, cx: &mut Context<PagesView>) {
+    if let Some(&line) = lines.get(*next % lines.len().max(1)) {
+        *next += 1;
+        cx.emit(PagesEvent::GoTo(line));
+    }
+}
+
 /// `is_named` says that the dialog asked about this name when it was taken.
 fn write_pdf(to: &Path, pdf: &[u8], is_named: bool) -> Result<(), String> {
     let file = match is_named {
@@ -950,12 +983,14 @@ fn lay_out(
     press: &Press,
     made: Made,
     last: Option<rnote_core::Hash>,
-    columns: usize,
+    setup: &Setup,
 ) -> Result<Option<Laid>, String> {
     let job = made.job;
     let files = job.files.iter().map(|file| rnote_core::hash(file));
     let files: String = files.map(|hash| hash.to_string()).collect();
-    let hash = rnote_core::hash(format!("{files}{}", job.source).as_bytes());
+    let lines: Vec<usize> = job.items.iter().map(|item| item.line).collect();
+    let own = (&setup.citations, lines, &job.failed, &job.unknown_papers);
+    let hash = rnote_core::hash(format!("{files}{own:?}{}", job.source).as_bytes());
     if last == Some(hash) {
         return Ok(None);
     }
@@ -964,17 +999,27 @@ fn lay_out(
         return Err(format!("This note has no pages: {e}"));
     }
     let bad = made.bad.iter().filter_map(|&i| job.items.get(i));
-    let mut failed: Vec<usize> = bad.map(|item| item.line).chain(job.failed).collect();
+    let (styles, bad): (Vec<_>, Vec<_>) =
+        bad.partition(|item| matches!(item.file, Some(JobFile::Style(_))));
+    let bad = bad.into_iter().map(|item| item.line);
+    let mut failed: Vec<usize> = bad.chain(job.failed).collect();
     failed.sort_unstable();
     failed.dedup();
+    let mut unknown = job.unknown_papers;
+    unknown.sort_unstable();
     let mut laid = Laid {
         pdf: Arc::new(made.pdf),
         widest: made.pages.iter().map(|p| p.width).fold(1.0, f32::max),
         pages: made.pages,
         marks: made.marks,
         failed,
+        unknown,
+        bad_style: match &setup.citations {
+            Citations::File(path) if job.no_style || !styles.is_empty() => Some(path.clone()),
+            _ => None,
+        },
         hash,
-        columns,
+        columns: setup.columns(),
         lefts: HashMap::new(),
     };
     for mark in &laid.marks {

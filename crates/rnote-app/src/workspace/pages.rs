@@ -145,6 +145,7 @@ impl Workspace {
             blocks: self.ext.blocks.clone(),
             query: self.query_provider(cx),
             highlights: self.highlights.clone(),
+            vault: self.vault.clone(),
             is_beside: self.note_beside(v.id, note).is_some(),
             width: v.width,
         }

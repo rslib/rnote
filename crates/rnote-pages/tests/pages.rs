@@ -6,10 +6,18 @@ use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 
 use rnote_pages::{
-    Drawn, Embed, Job, Look, Pages, Paper, Parts, Setup, read_pages, to_typst, write_job,
+    Citations, Cited, Drawn, Embed, File, Job, Look, Pages, Paper, Parts, Setup, read_pages,
+    to_typst, write_job,
 };
 
 const DOT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="red"/></svg>"#;
+
+const OWN_STYLE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <info><title>Own</title><id>own</id><category citation-format="author-date"/><updated>2026-01-01T00:00:00+00:00</updated></info>
+  <citation><layout prefix="{" suffix="}"><names variable="author"><name form="short"/></names><text variable="locator" prefix=" "/></layout></citation>
+  <bibliography><layout><text variable="title" prefix="OWN "/></layout></bibliography>
+</style>"#;
 
 struct Vault;
 
@@ -66,6 +74,38 @@ impl Parts for Vault {
         match path {
             "dot.svg" => Some(DOT.into()),
             "broken.png" => Some(b"no picture".into()),
+            _ => None,
+        }
+    }
+
+    fn paper(&mut self, key: &str) -> Cited {
+        let entry = match key.to_lowercase().as_str() {
+            "daly" => {
+                "@article{daly, title = {A higher order estimate}, author = {Daly, John T.}, \
+                 journaltitle = {FGCS}, volume = {22}, pages = {303--312}, date = {2006}, \
+                 doi = {10.1016/j.future.2004.11.016}}"
+            }
+            "a--b" => "@book{a--b, title = {Two dashes}, author = {Adams, Ann}, date = {1999}}",
+            "bad" => "@article{bad, title = ",
+            "rnote-line" => "@book{rnote-line, title = {Odd key}, date = {2001}}",
+            "slow" => return Cited::Loading,
+            _ => return Cited::Missing,
+        };
+        Cited::Found {
+            key: key.to_lowercase().into(),
+            entry: entry.into(),
+        }
+    }
+
+    fn style(&mut self, path: &str) -> Option<Vec<u8>> {
+        match path {
+            "own.csl" => Some(OWN_STYLE.into()),
+            "broken.csl" => Some(b"<style><citation><bibliography></style>".into()),
+            "no-list.csl" => {
+                let at = OWN_STYLE.find("<bibliography>").unwrap();
+                Some(format!("{}</style>", &OWN_STYLE[..at]).into())
+            }
+            "names.csl" => Some(b"<style><info/></style>".into()),
             _ => None,
         }
     }
@@ -129,6 +169,7 @@ fn each_kind_of_block_goes_on_paper_in_each_look() {
                 look,
                 paper,
                 page_numbers: true,
+                citations: Citations::default(),
                 fonts: vec!["No such font".into(), "Libertinus Serif".into()],
             };
             let job = to_typst("Name", text, &setup, &mut Vault);
@@ -293,7 +334,7 @@ fn a_bad_cell_leaves_the_rest_of_its_table() {
         );
     }
     let bad: Vec<_> = pages.bad.iter().map(|&i| job.items[i].file).collect();
-    assert_eq!(bad, [Some(1)]);
+    assert_eq!(bad, [Some(File::Picture(1))]);
 }
 
 #[test]
@@ -336,4 +377,200 @@ fn a_formula_in_a_footnote_leaves_the_marks_in_order() {
     let pages = Program::start().lay_out(&job);
     assert_eq!(pages.error, None);
     assert!(pages.marks.is_sorted_by_key(|m| m.line));
+}
+
+/// The text of the pages, each run of spaces as one.
+fn words(pages: &Pages) -> String {
+    let found =
+        rnote_pdf::extract_pages_from_bytes(&pages.pdf, 9, 1 << 20, &Default::default()).unwrap();
+    let text: Vec<String> = found.0.into_iter().map(|(_, text)| text).collect();
+    let text = text.join(" ");
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn cited(program: &mut Program, text: &str, citations: Citations) -> (Job, Pages, String) {
+    let setup = Setup {
+        citations,
+        ..Setup::default()
+    };
+    let job = to_typst("Name", text, &setup, &mut Vault);
+    let pages = program.lay_out(&job);
+    assert_eq!(pages.error, None, "{text}");
+    let words = words(&pages);
+    (job, pages, words)
+}
+
+#[test]
+fn a_citation_and_the_list_of_papers_follow_the_style() {
+    let mut program = Program::start();
+    let text = "# T\n\nOne [@daly, p. 306] two [see @{a--b}; @Daly] and Daly [-@daly, p. 4].";
+    let own = Citations::File("own.csl".into());
+    for (style, cites, first) in [
+        (
+            Citations::Ieee,
+            "One [1, p. 306] two see [1], [2] and Daly [1, p. 4].",
+            "[1] J. T. Daly, ",
+        ),
+        (
+            Citations::Acm,
+            "One [2:306] two see [1, 2] and Daly [2:4].",
+            "[1] Ann Adams. 1999.",
+        ),
+        (
+            Citations::Apa,
+            "One (Daly, 2006, p. 306) two see (Adams, 1999; Daly, 2006) and Daly (2006, p. 4).",
+            "Adams, A. (1999).",
+        ),
+        (
+            Citations::Chicago,
+            "One (Daly 2006, 306) two see (Adams 1999; Daly 2006) and Daly (2006, 4).",
+            "Adams, Ann. 1999.",
+        ),
+        (
+            Citations::Nature,
+            "One1 two see 1,2 and Daly1.",
+            "1. Daly, J. T. A higher",
+        ),
+        (
+            own,
+            "One {Daly 306} two see {AdamsDaly} and Daly (2006, 4).",
+            "OWN A higher",
+        ),
+    ] {
+        let (job, pages, words) = cited(&mut program, text, style.clone());
+        assert_eq!(pages.bad, [0; 0], "{style:?}");
+        assert!(!job.no_style);
+        let all = format!("T {cites} References {first}");
+        assert!(words.starts_with(&all), "{style:?}: {words}");
+    }
+}
+
+#[test]
+fn the_list_goes_under_the_last_heading_when_it_is_one_for_papers() {
+    let mut program = Program::start();
+    let mut words = |text: &str| cited(&mut program, text, Citations::Ieee).2;
+    let own = words("# T\n\n[@daly]\n\n## Works Cited\n\nMy words.");
+    assert!(
+        own.contains("[1] Works Cited My words. [1] J. T. Daly"),
+        "{own}"
+    );
+    let early = words("# T\n\n## References\n\n[@daly]\n\n## End");
+    assert!(early.contains("End References [1] J. T. Daly"), "{early}");
+    let none = words("# T\n\nMail me @daly\n\n## References");
+    assert!(none.starts_with("T Mail me @daly References 1"), "{none}");
+    let quote = words("# T\n\n[@daly]\n\n> # References");
+    assert!(quote.contains("[1] References References [1]"), "{quote}");
+    let level = |text: &str| {
+        let source = book(text).source;
+        let at = source.rfind("heading(level: ").unwrap();
+        source[at..].chars().nth(15).unwrap()
+    };
+    assert_eq!(level("# T\n\n[@daly]\n\n### Part"), '3');
+    assert_eq!(level("[@daly]\n\n# Part"), '1');
+    assert_eq!(level("# T\n\n[@daly]"), '2');
+}
+
+#[test]
+fn citations_work_in_each_part_of_a_note() {
+    let mut program = Program::start();
+    let text = "# T [@daly]\n\n| A [@daly] | **b [@{a--b}]** |\n|---|---|\n| c | $x$ [@daly] |\n\n\
+                > [!note] Head [@daly]\n> - x[^1]\n\n[^1]: Foot [@daly, p. 2].\n\n\
+                two\nlines [@daly] `[@daly]` \\[@daly] $x$\n\n\
+                [see *any* @daly, pp. 3 \\& 4] [@daly](https://a.b) [@a~b; @c~d]\n\n\
+                ```\n[@daly]\n```";
+    let (job, pages, words) = cited(&mut program, text, Citations::Ieee);
+    assert_eq!(source_lines(&job, &pages), [0; 0]);
+    for part in [
+        "T [1]",
+        "A [1]",
+        "b [2]",
+        "Head [1]",
+        "Foot [1, p. 2]",
+        "lines [1]",
+    ] {
+        assert!(words.contains(part), "{part}: {words}");
+    }
+    assert!(words.contains("lines [1] [@daly] [@daly]"), "{words}");
+    assert!(
+        words.contains("see any [1, pp. 3 & 4] @daly [a~b?] [c~d?] [@daly] References"),
+        "{words}"
+    );
+    assert_eq!(words.matches("J. T. Daly").count(), 1);
+}
+
+#[test]
+fn a_raised_number_has_no_space_before_it() {
+    let source = |text: &str| {
+        let setup = Setup {
+            citations: Citations::Nature,
+            ..Setup::default()
+        };
+        to_typst("Name", text, &setup, &mut Vault).source
+    };
+    for text in ["a [@daly]", "a\n[@daly]", "a [@daly; @gone]"] {
+        assert!(source(text).contains("#\"a\";#if"), "{text}");
+    }
+    assert!(source("**a** [@daly]").contains("];#if"));
+    assert!(source("a [@gone]").contains("#\"a \";#lost"));
+}
+
+#[test]
+fn a_paper_that_is_not_there_shows_its_key_and_its_line() {
+    let mut program = Program::start();
+    let text = "# T\n\n[@gone; @daly]\n\n[@daly]\nand [@more, p. 3]\n\n[@Gone] [@slow]";
+    let (job, pages, words) = cited(&mut program, text, Citations::Ieee);
+    assert_eq!(job.unknown_papers, [2, 5]);
+    assert_eq!(source_lines(&job, &pages), [0; 0]);
+    let all = "T [gone?] [1] [1] and [more?, p. 3] [Gone?] [@slow] References [1] J. T. Daly";
+    assert!(words.starts_with(all), "{words}");
+    let (job, _, words) = cited(&mut program, "[@gone]", Citations::Ieee);
+    assert_eq!(job.unknown_papers, [0]);
+    assert!(!words.contains("References"), "{words}");
+}
+
+#[test]
+fn a_citation_with_a_mark_of_rnote_in_it_ends() {
+    let mut program = Program::start();
+    let text = "# T [@daly, \u{fdd0}0\u{fdd1}]\n\n[@daly, 3. \\& 4]";
+    let (_, _, words) = cited(&mut program, text, Citations::Ieee);
+    assert!(words.contains("[1, 3. & 4]"), "{words}");
+}
+
+#[test]
+fn a_key_or_a_typst_block_with_papers_of_its_own_does_no_harm() {
+    let mut program = Program::start();
+    let block =
+        "```typst\nSee @zz\n#bibliography(bytes(\"@book{zz, title={Own}, date={2002}}\"))\n```";
+    let text = format!("# T\n\n[@rnote-line]\n\n{block}");
+    let (job, pages, words) = cited(&mut program, &text, Citations::Ieee);
+    assert_eq!(source_lines(&job, &pages), [0; 0], "{words}");
+    assert!(
+        words.contains("Own") && words.contains("Odd key"),
+        "{words}"
+    );
+    assert!(pages.marks.len() >= 3);
+}
+
+#[test]
+fn a_bad_entry_or_style_does_not_take_the_others_away() {
+    let mut program = Program::start();
+    let text = "# T\n\n[@daly]\n\n[@bad]\n\nEnd";
+    let (job, pages, words) = cited(&mut program, text, Citations::Apa);
+    assert_eq!(source_lines(&job, &pages), [4]);
+    assert!(
+        words.starts_with("T (Daly, 2006) [bad?] End References Daly"),
+        "{words}"
+    );
+    let broken = Citations::File("broken.csl".into());
+    let (job, pages, words) = cited(&mut program, "[@daly]", broken);
+    let bad: Vec<_> = pages.bad.iter().map(|&i| job.items[i].file).collect();
+    assert!(matches!(bad[..], [Some(File::Style(_))]));
+    assert!(
+        words.contains("Name [1] References [1] J. T. Daly"),
+        "{words}"
+    );
+    for path in ["gone.csl", "names.csl", "no-list.csl"] {
+        let (job, _, words) = cited(&mut program, "[@daly, p. 3]", Citations::File(path.into()));
+        assert!(job.no_style && words.contains("Name [1, p. 3] "), "{words}");
+    }
 }

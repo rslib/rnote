@@ -238,6 +238,11 @@ fn parent(p: &Path) -> &Path {
     p.parent().unwrap_or(Path::new("."))
 }
 
+/// A file of papers or of a citation style, which only the engine tells the app about.
+fn is_for_papers(rel: &str) -> bool {
+    rnote_core::is_bib_path(rel) || rnote_core::is_style_path(rel)
+}
+
 fn name_of(rel: &str) -> &str {
     rel.rsplit('/').next().unwrap_or(rel)
 }
@@ -1950,7 +1955,7 @@ impl Vault {
                     }
                     self.index.remove(&[rel.to_string()])?;
                     if rnote_pdf::is_pdf_path(rel)
-                        || rnote_core::is_bib_path(rel)
+                        || is_for_papers(rel)
                         || (was_large && recorded.is_none())
                     {
                         return self.record_bare(Kind::Delete, rel).map(Some);
@@ -1990,7 +1995,7 @@ impl Vault {
                 self.index.apply(vec![Update::attachment(rel, meta)])?;
                 if rnote_pdf::is_pdf_path(rel) {
                     self.recover_highlights(Some(rel))?;
-                } else if !rnote_core::is_bib_path(rel) && !vault::is_text(rel) {
+                } else if !is_for_papers(rel) && !vault::is_text(rel) {
                     return Ok(None);
                 }
                 return self.record_bare(kind, rel).map(Some);
