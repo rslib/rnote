@@ -1191,6 +1191,16 @@ async fn a_huge_count_of_rows_is_an_error() {
         )
         .await;
     assert!(e.contains("20001 marks"), "{e}");
+    let e = c
+        .error_of(
+            "const rows = 200000;
+            const values = { num: new Float64Array(rows), time: false };
+            const path = { names: ['a'], index: new Uint32Array(rows) };
+            const tips = new Array(5000).fill({ name: 'a', values });
+            globalThis.__rnote_canvas.plot(1, 1, [], '{}', { rows, unit: 'n', path, value: values, tips });",
+        )
+        .await;
+    assert!(e.contains("over 64 MB"), "{e}");
 }
 
 impl Canvas {

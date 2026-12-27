@@ -81,6 +81,7 @@ Click one of those to pick it, or press Return to show the function in the graph
 | The data changes | The zoom stays on its box while the box is there |
 | The graph is on a whiteboard | A click zooms, a drag moves the card and the wheel is for the board |
 | Two quick clicks on a whiteboard | They edit the source, but only beside the boxes |
+| **Join recursion** joins boxes with different texts in `tip` | That text is left out |
 | Other marks are in the same plot | The block shows an error, because the graph fills its plot |
 | More than 200,000 rows or 100,000 boxes | The block asks you to group or filter the rows |
 

@@ -1,5 +1,6 @@
 //! Plots: marks over columns of data, laid out into flat shapes for one width.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::f64::consts::TAU;
 use std::sync::Arc;
@@ -97,9 +98,21 @@ impl Column {
 
     /// The value as text, also for a number.
     fn text(&self, row: usize) -> Option<String> {
+        self.words(row).map(Cow::into_owned)
+    }
+
+    fn words(&self, row: usize) -> Option<Cow<'_, str>> {
         match self {
-            Column::Text { .. } => self.name(row).map(String::from),
-            Column::Num { time, .. } => self.num(row).map(|v| label(v, *time)),
+            Column::Text { .. } => self.name(row).map(Cow::Borrowed),
+            Column::Num { time, .. } => self.num(row).map(|v| label(v, *time).into()),
+        }
+    }
+
+    /// The place of the text of `row` in the names.
+    fn name_at(&self, row: usize) -> Option<usize> {
+        match self {
+            Column::Text { index, .. } => index.get(row).map(|i| *i as usize),
+            Column::Num { .. } => None,
         }
     }
 }
@@ -1106,9 +1119,14 @@ impl ColorScale {
         if name.starts_with('#') {
             return named(&self.theme, name);
         }
+        Ok(self.of_name(name))
+    }
+
+    /// The color of a name that is no color.
+    fn of_name(&self, name: &str) -> u32 {
         let at = self.names.at.get(name).copied().unwrap_or(NONE);
         // A color never stands for two names, so the names past the list share one gray.
-        Ok(*self.series.get(at as usize).unwrap_or(&self.other))
+        *self.series.get(at as usize).unwrap_or(&self.other)
     }
 
     fn of(&self, v: f64) -> Option<u32> {

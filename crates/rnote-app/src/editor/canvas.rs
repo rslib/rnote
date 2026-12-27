@@ -525,7 +525,7 @@ impl Canvases {
     }
 
     pub fn fail(&self, id: u64, message: String) {
-        self.with(id, |b| b.face = Face::Error(message));
+        self.with(id, |b| b.show(Face::Error(message)));
     }
 
     /// The notes `paths` changed.
@@ -561,14 +561,14 @@ impl Canvases {
                 self.with(block, |b| b.rerun = if starts { draws } else { u64::MAX });
             }
             CanvasEvent::Quiet { block } => {
-                self.with(block, |b| b.face = Face::Quiet);
+                self.with(block, |b| b.show(Face::Quiet));
             }
             CanvasEvent::Error { block, message } => {
                 self.with(block, |b| {
                     // The lines of a view's script are not in the note.
                     let own = b.view.as_ref().and_then(|_| message.strip_prefix("line "));
                     let text = own.and_then(|m| m.split_once(": ")).map(|(_, m)| m.into());
-                    b.face = Face::Error(text.unwrap_or(message));
+                    b.show(Face::Error(text.unwrap_or(message)));
                 });
             }
             CanvasEvent::Tip { block, spot, text } => {
@@ -643,6 +643,18 @@ impl Canvases {
         inner.blocks.iter().filter_map(last).collect()
     }
 
+    /// The keyboard is in the search of a flamegraph.
+    pub fn types(&self, window: &Window, cx: &App) -> bool {
+        let inner = self.inner.borrow();
+        let mut flames = inner.blocks.iter().filter_map(|b| b.flame.as_ref());
+        flames.any(|f| f.read(cx).types(window, cx))
+    }
+
+    #[cfg(test)]
+    pub fn ids(&self) -> Vec<u64> {
+        self.inner.borrow().blocks.iter().map(|b| b.id).collect()
+    }
+
     #[cfg(test)]
     pub fn flames(&self) -> Vec<Entity<FlamePlot>> {
         let inner = self.inner.borrow();
@@ -704,6 +716,12 @@ impl Block {
             None => Some(FlamePlot::new(send.clone(), plot.clone(), cx)?),
         };
         Ok(())
+    }
+
+    /// Shows `face` in place of a plot.
+    fn show(&mut self, face: Face) {
+        self.face = face;
+        self.flame = None;
     }
 
     fn forget(&mut self, draws: u64) {

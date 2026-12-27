@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use rnote_core::plot::PlotLook;
 use rnote_core::plot::flame::{
-    Around, FLAME_FOOT, FLAME_ROW, FlameColors, FlameTree, Function, amount, percent,
+    Around, FLAME_FOOT, FLAME_ROW, FlameTree, Function, amount, percent,
 };
 
 use super::draw::{CLOSE, Place, boxes, fact_el, tip_el};
@@ -57,7 +57,7 @@ pub(super) struct Full {
     most: [f64; 2],
     sort: (Column, bool),
     /// The place of the chosen function in the names.
-    chosen: Option<u32>,
+    pub chosen: Option<u32>,
     list: UniformListScrollHandle,
     around: Option<((u32, f32, PlotLook), Rc<Around>)>,
     /// The function under the pointer at the right, and its value there.
@@ -96,6 +96,7 @@ impl FlamePlot {
                 send: from.send.clone(),
                 plot: from.plot.clone(),
                 tree: from.tree.clone(),
+                colors: from.colors.clone(),
                 range: from.range,
                 top: 0.0,
                 size: [0.0; 2],
@@ -455,6 +456,7 @@ impl FlamePlot {
         };
         let inside = self.tree.kids(i).take(INSIDE).map(|k| {
             let share = percent(self.tree.value(k) / self.tree.whole());
+            let tree = self.tree.clone();
             h_flex()
                 .id(("flame-inside", k as usize))
                 .debug_selector(move || format!("flame-inside-{k}"))
@@ -470,7 +472,9 @@ impl FlamePlot {
                 )
                 .child(div().flex_none().text_color(fill(p.muted)).child(share))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.click(super::Under::Box(k));
+                    if Rc::ptr_eq(&tree, &this.tree) {
+                        this.click(super::Under::Box(k));
+                    }
                     cx.notify();
                 }))
         });
@@ -551,8 +555,9 @@ impl FlamePlot {
             .child(cell("Total", Column::Total).w(px(NUMBER_W)).justify_end())
     }
 
-    fn rows(&self, range: Range<usize>, p: Skin, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let Some((full, colors)) = self.full.as_ref().zip(self.colors(p)) else {
+    fn rows(&mut self, range: Range<usize>, p: Skin, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let colors = self.colors(p);
+        let Some((full, colors)) = self.full.as_ref().zip(colors) else {
             return Vec::new();
         };
         let whole = self.tree.whole();
@@ -622,11 +627,6 @@ impl FlamePlot {
                 .into_any_element()
         };
         shown.iter().map(row).collect()
-    }
-
-    fn colors(&self, p: Skin) -> Option<FlameColors> {
-        let colors = self.tree.colors(&self.plot.settings, &plot_look(p));
-        colors.ok()
     }
 
     fn list(&self, p: Skin, cx: &mut Context<Self>) -> Div {
@@ -740,9 +740,11 @@ impl FlamePlot {
     fn around_el(&self, p: Skin, cx: &mut Context<Self>) -> Stateful<Div> {
         type SeenAround = Rc<std::cell::RefCell<Option<(Bounds<Pixels>, Rc<Around>)>>>;
         let seen = SeenAround::default();
-        let hit = |seen: &SeenAround, at: Point<Pixels>| {
+        let hit = |seen: &SeenAround, at: Point<Pixels>, now: Option<&Rc<Around>>| {
             let seen = seen.borrow();
             let (bounds, around) = seen.as_ref()?;
+            // New data can come before the next frame does.
+            now.filter(|now| Rc::ptr_eq(now, around))?;
             let p = at - bounds.origin;
             let (_, row) = around.scene.hit(p.x.as_f32(), p.y.as_f32())?;
             around.cells.get(row).copied()
@@ -787,7 +789,8 @@ impl FlamePlot {
             .when(is_hit, |d| d.cursor(CursorStyle::PointingHand))
             .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
                 if let Some(full) = &mut this.full {
-                    let on = hit(&seen_move, e.position);
+                    let now = full.around.as_ref().map(|(_, around)| around);
+                    let on = hit(&seen_move, e.position, now);
                     full.hover = on.map(|(name, value)| (e.position, name, value));
                 }
                 cx.notify();
@@ -801,7 +804,9 @@ impl FlamePlot {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &gpui_kit::MouseDownEvent, window, cx| {
-                    if let Some((name, _)) = hit(&seen_down, e.position) {
+                    let around = this.full.as_ref().and_then(|f| f.around.as_ref());
+                    let on = hit(&seen_down, e.position, around.map(|(_, a)| a));
+                    if let Some((name, _)) = on {
                         this.choose(name, window, cx);
                     }
                 }),
@@ -874,7 +879,8 @@ impl Render for FlamePlot {
         let body = h_flex().flex_1().min_h_0().w_full().items_start();
         let body = match tab {
             Tab::Graph => {
-                let has_side = window.viewport_size().width.as_f32() >= SIDE_MIN;
+                let is_wide = window.viewport_size().width.as_f32() >= SIDE_MIN;
+                let has_side = is_wide && !self.tree.is_empty();
                 let side = has_side.then(|| self.side(p, cx));
                 body.child(FullBoxes(cx.entity(), p)).children(side)
             }

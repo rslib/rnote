@@ -1626,14 +1626,18 @@ impl BoardView {
     /// handles it as if the canvas had.
     fn press_block(&mut self, on: Press, window: &mut Window, cx: &mut Context<Self>) {
         let position = window.mouse_position();
-        if on == Press::Part {
-            self.presses = Presses::default();
-        }
+        let click_count = match on {
+            Press::Source => self.presses.next(position),
+            Press::Part => {
+                self.presses = Presses::default();
+                1
+            }
+        };
         let ev = MouseDownEvent {
             position,
             modifiers: window.modifiers(),
             button: MouseButton::Left,
-            click_count: self.presses.next(position),
+            click_count,
             first_mouse: false,
         };
         self.on_mouse_down(&ev, window, cx);
@@ -1913,6 +1917,14 @@ impl BoardView {
     fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         let m = &k.modifiers;
+        let blocks = &self.ctx.blocks;
+        if blocks
+            .canvases
+            .as_ref()
+            .is_some_and(|c| c.types(window, cx))
+        {
+            return;
+        }
         if self.color_input_focused(window, cx) {
             if k.key == "escape" {
                 if let Some(colors) = self.colors.as_mut() {

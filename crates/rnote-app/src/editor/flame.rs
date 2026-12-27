@@ -17,13 +17,16 @@ use gpui_kit::{
     Subscription, Window,
 };
 use regex::Regex;
-use rnote_core::plot::Plot;
-use rnote_core::plot::flame::{self, FLAME_FOOT, FLAME_ROW, FlameScene, FlameTree, Found, Joined};
+use rnote_core::plot::flame::{
+    self, FLAME_FOOT, FLAME_ROW, FlameColors, FlameScene, FlameTree, Found, Joined,
+};
+use rnote_core::plot::{Plot, PlotLook};
 use tokio::sync::mpsc::UnboundedSender;
 
 pub(super) use self::draw::element;
 use self::full::Full;
-use super::canvas::CanvasAsk;
+use super::canvas::{CanvasAsk, plot_look};
+use crate::theme::Skin;
 
 /// How much one press of a button or a key zooms.
 const STEP: f64 = 0.6;
@@ -36,7 +39,15 @@ const CLICK_SLOP: f32 = 4.0;
 const WHOLE: [f64; 2] = [0.0, 1.0];
 
 /// Where the last frame drew the boxes. Each pane that shows the plot has its own.
-type Seen = Rc<RefCell<(Bounds<Pixels>, FlameScene)>>;
+type Seen = Rc<RefCell<Drawn>>;
+
+#[derive(Default)]
+struct Drawn {
+    bounds: Bounds<Pixels>,
+    scene: FlameScene,
+    /// The boxes that `scene` shows. New data can come before the next frame does.
+    tree: Option<Rc<FlameTree>>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Under {
@@ -84,6 +95,7 @@ pub struct FlamePlot {
     send: UnboundedSender<CanvasAsk>,
     plot: Arc<Plot>,
     tree: Rc<FlameTree>,
+    colors: Option<(PlotLook, Rc<FlameColors>)>,
     /// The part of the whole that fills the width.
     range: [f64; 2],
     /// The px of the rows that are over the top.
@@ -110,10 +122,7 @@ fn tree_of(plot: &Plot) -> Result<FlameTree, String> {
     let flame = plot.flame.clone().ok_or("no boxes to draw")?;
     let tree = FlameTree::new(flame)?;
     // A wrong color shows in place of the plot, not in each frame.
-    tree.colors(
-        &plot.settings,
-        &super::canvas::plot_look(Default::default()),
-    )?;
+    tree.colors(&plot.settings, &plot_look(Default::default()))?;
     Ok(tree)
 }
 
@@ -150,6 +159,7 @@ impl FlamePlot {
             send,
             plot,
             tree,
+            colors: None,
             range: WHOLE,
             top: 0.0,
             size: [0.0; 2],
@@ -166,6 +176,7 @@ impl FlamePlot {
     pub(super) fn take(&mut self, plot: Arc<Plot>, cx: &mut Context<Self>) -> Result<(), String> {
         let tree = tree_of(&plot)?;
         self.plot = plot;
+        self.colors = None;
         self.set_tree(tree);
         cx.notify();
         Ok(())
@@ -181,6 +192,15 @@ impl FlamePlot {
 
     fn show_tree(&mut self, tree: Rc<FlameTree>) {
         let old = std::mem::replace(&mut self.tree, tree);
+        if let Some(full) = &mut self.full {
+            let name = |i: u32| old.flame().names().get(i as usize);
+            let is_same = |name: &String| self.tree.flame().names().iter().position(|n| n == name);
+            full.chosen = full
+                .chosen
+                .and_then(name)
+                .and_then(is_same)
+                .map(|i| i as u32);
+        }
         let is_on = self.picked.is_some_and(|i| old.range(i) == self.range);
         self.picked = self.picked.and_then(|i| self.tree.same_box(&old, i));
         if is_on {
@@ -190,6 +210,15 @@ impl FlamePlot {
         self.set_top(self.top);
         self.search();
         self.refresh_functions();
+    }
+
+    fn colors(&mut self, p: Skin) -> Option<Rc<FlameColors>> {
+        let look = plot_look(p);
+        if self.colors.as_ref().is_none_or(|(old, _)| *old != look) {
+            let colors = self.tree.colors(&self.plot.settings, &look).ok()?;
+            self.colors = Some((look, Rc::new(colors)));
+        }
+        self.colors.as_ref().map(|(_, colors)| colors.clone())
     }
 
     fn set_top(&mut self, top: f32) {
@@ -322,7 +351,7 @@ impl FlamePlot {
         window.refresh();
     }
 
-    fn types(&self, window: &Window, cx: &App) -> bool {
+    pub(super) fn types(&self, window: &Window, cx: &App) -> bool {
         let field = self.find.as_ref().map(|f| f.field.read(cx));
         field.is_some_and(|f| f.focus_handle(cx).is_focused(window))
     }

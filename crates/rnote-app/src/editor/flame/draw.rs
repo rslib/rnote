@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use gpui_kit::component::input::{Escape, Search};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex, v_flex};
@@ -10,8 +12,8 @@ use gpui_kit::{
 };
 use rnote_core::plot::flame::{FlameScene, FlameSpot, FlameView, amount, percent};
 
-use super::{CLICK_SLOP, Drag, FlamePlot, Hover, STEP, Seen, Under, WHOLE};
-use crate::editor::canvas::{CanvasAsk, outline, paint_scene, plot_look};
+use super::{CLICK_SLOP, Drag, Drawn, FlamePlot, Hover, STEP, Seen, Under, WHOLE};
+use crate::editor::canvas::{CanvasAsk, outline, paint_scene};
 use crate::editor::custom_blocks::{BlockStyle, EditSource, Press};
 use crate::style::{SCROLL_LINE, SEARCH_FILL};
 use crate::theme::{Skin, fill, tint};
@@ -46,6 +48,7 @@ impl FlamePlot {
             self.size = [width, height];
             self.set_top(self.top);
         }
+        let colors = self.colors(p);
         let view = FlameView {
             width,
             height,
@@ -55,9 +58,36 @@ impl FlamePlot {
             picked: self.picked,
             foot: true,
         };
-        match self.tree.colors(&self.plot.settings, &plot_look(p)) {
-            Ok(colors) => self.tree.scene(&view, &colors),
-            Err(_) => FlameScene::default(),
+        match colors {
+            Some(colors) => self.tree.scene(&view, &colors),
+            None => FlameScene::default(),
+        }
+    }
+
+    /// The last frame shows the boxes of now.
+    fn is_now(&self, seen: &Seen) -> bool {
+        let seen = seen.borrow();
+        seen.tree
+            .as_ref()
+            .is_some_and(|t| Rc::ptr_eq(t, &self.tree))
+    }
+
+    /// What is at a point of the last frame.
+    fn hit(&self, seen: &Seen, at: Point<Pixels>, zoom: f32) -> Option<Under> {
+        if !self.is_now(seen) {
+            return None;
+        }
+        let seen = seen.borrow();
+        let p = at - seen.bounds.origin;
+        let spot = seen.scene.hit(p.x.as_f32() / zoom, p.y.as_f32() / zoom);
+        match spot? {
+            FlameSpot::Box(i) => Some(Under::Box(i)),
+            FlameSpot::Joined(i) => seen
+                .scene
+                .joined
+                .get(i as usize)
+                .copied()
+                .map(Under::Joined),
         }
     }
 
@@ -70,7 +100,10 @@ impl FlamePlot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<(EditSource, Press)> {
-        let hit = hit(seen, e.position, zoom);
+        if !self.is_now(seen) {
+            return None;
+        }
+        let hit = self.hit(seen, e.position, zoom);
         let edit = match place {
             Place::Note(edit) if hit.is_none() => return Some((edit.clone(), Press::Source)),
             Place::Board(edit) => {
@@ -99,14 +132,14 @@ impl FlamePlot {
         }
         let Some(drag) = &mut self.drag else {
             let at = e.position;
-            self.hover = hit(seen, at, zoom).map(|on| Hover { at, on });
+            self.hover = self.hit(seen, at, zoom).map(|on| Hover { at, on });
             return;
         };
         let by = e.position - drag.from;
         drag.moved |= by.x.as_f32().abs() + by.y.as_f32().abs() > CLICK_SLOP;
         if drag.moved && !matches!(place, Place::Board(_)) {
             let ([from, to], top) = (drag.range, drag.top);
-            let width = f64::from(seen.borrow().0.size.width.as_f32().max(1.0));
+            let width = f64::from(seen.borrow().bounds.size.width.as_f32().max(1.0));
             let part = to - from;
             self.set_range(from - f64::from(by.x.as_f32()) / width * part, part);
             self.set_top(top - by.y.as_f32() / zoom);
@@ -124,7 +157,7 @@ impl FlamePlot {
     fn on_scroll(&mut self, e: &ScrollEvent, seen: &Seen, place: &Place) -> bool {
         let d = e.delta.pixel_delta(px(SCROLL_LINE));
         let (dx, dy) = (d.x.as_f32(), d.y.as_f32());
-        let bounds = seen.borrow().0;
+        let bounds = seen.borrow().bounds;
         let width = bounds.size.width.as_f32().max(1.0);
         let pan = |this: &mut Self| {
             let part = this.range[1] - this.range[0];
@@ -153,7 +186,7 @@ impl FlamePlot {
     }
 
     fn on_pinch(&mut self, e: &PinchEvent, seen: &Seen) {
-        let bounds = seen.borrow().0;
+        let bounds = seen.borrow().bounds;
         let at = (e.position.x - bounds.left()).as_f32() / bounds.size.width.as_f32().max(1.0);
         self.zoom_at(at.into(), 1.0 / f64::from(1.0 + e.delta).max(0.1));
     }
@@ -313,15 +346,6 @@ impl FlamePlot {
     }
 }
 
-fn hit(seen: &Seen, at: Point<Pixels>, zoom: f32) -> Option<Under> {
-    let seen = seen.borrow();
-    let p = at - seen.0.origin;
-    match seen.1.hit(p.x.as_f32() / zoom, p.y.as_f32() / zoom)? {
-        FlameSpot::Box(i) => Some(Under::Box(i)),
-        FlameSpot::Joined(i) => seen.1.joined.get(i as usize).copied().map(Under::Joined),
-    }
-}
-
 /// The boxes, with all that the pointer does on them.
 pub(super) fn boxes(
     frame: Stateful<Div>,
@@ -342,13 +366,16 @@ pub(super) fn boxes(
         canvas(
             move |bounds: Bounds<_>, window, cx| {
                 let (w, h) = (bounds.size.width.as_f32(), bounds.size.height.as_f32());
-                let scene = view.update(cx, |v, _| v.scene(w / zoom, h / zoom, p));
-                *seen.borrow_mut() = (bounds, scene);
+                *seen.borrow_mut() = view.update(cx, |v, _| Drawn {
+                    bounds,
+                    scene: v.scene(w / zoom, h / zoom, p),
+                    tree: Some(v.tree.clone()),
+                });
                 window.insert_hitbox(bounds, HitboxBehavior::Normal)
             },
             move |bounds, hitbox: Hitbox, window, cx| {
                 let drawn = drawn.borrow();
-                paint_scene(&drawn.1.scene, bounds.origin, zoom, window, cx);
+                paint_scene(&drawn.scene.scene, bounds.origin, zoom, window, cx);
                 let v = painted.read(cx);
                 let is_moved = v.drag.is_some_and(|d| d.moved);
                 let cursor = match v.hover {
@@ -360,7 +387,7 @@ pub(super) fn boxes(
                 if let Some(hover) = v.hover.filter(|h| bounds.contains(&h.at)) {
                     let at = hover.at - bounds.origin;
                     let form = drawn
-                        .1
+                        .scene
                         .scene
                         .form_at(at.x.as_f32() / zoom, at.y.as_f32() / zoom);
                     if let Some(form) = form {
@@ -451,6 +478,7 @@ pub(in crate::editor) fn element(
         (this.clone(), this.clone(), this.clone(), this.clone());
     let v = this.read(cx);
     let focus = v.focus.clone();
+    let width = v.plot.settings.width.filter(|_| !is_board);
     let shows = v.over[0] || v.over[1] || v.find.is_some();
     let shows = shows && v.drag.is_none_or(|d| !d.moved);
     let tools = shows.then(|| this.update(cx, |v, cx| v.tools(p, cx)));
@@ -480,6 +508,7 @@ pub(in crate::editor) fn element(
         .debug_selector(|| "canvas-flame".into())
         .relative()
         .h(px(height))
+        .when_some(width, |d, width| d.w(px(width).min(st.width)))
         .font_family(st.ui.clone())
         .track_focus(&focus)
         .on_key_down(move |e, window, cx| {

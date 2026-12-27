@@ -47,6 +47,8 @@ static DRAWS: AtomicU32 = AtomicU32::new(1);
 const MAX_PLOT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FLAME_ROWS: usize = 200_000;
 const MAX_FLAME_BYTES: usize = 8 * 1024 * 1024;
+/// The most bytes that the rows of a flamegraph take before they are boxes.
+const MAX_FLAME_INPUT: usize = 64 * 1024 * 1024;
 const MAX_PLOT_NUMBERS: usize = MAX_PLOT_BYTES / 8;
 const MAX_SOURCE_BYTES: usize = 256 * 1024;
 /// How long a change of a note waits for the next one before its readers run again.
@@ -1052,20 +1054,28 @@ fn read_flame(from: &Object) -> Result<Arc<Flame>, ReadError> {
         return Err(ReadError::Plot(format!("the plot has {rows} stacks")));
     }
     let mut bytes = 0;
-    let mut need = |of: &Object, name: &str| {
+    let mut read = |of: &Object, name: &str| {
         let column = read_column(of, name, rows, &mut bytes)?;
-        column.ok_or_else(|| ReadError::Plot(format!("flamegraph has no {name}")))
+        if bytes > MAX_FLAME_INPUT {
+            let mb = MAX_FLAME_INPUT / (1024 * 1024);
+            return Err(ReadError::Plot(format!("the rows are over {mb} MB")));
+        }
+        Ok(column)
     };
-    let (paths, values) = (need(from, "path")?, need(from, "value")?);
+    let missing = |name: &str| ReadError::Plot(format!("flamegraph has no {name}"));
+    let paths = read(from, "path")?.ok_or_else(|| missing("path"))?;
+    let values = read(from, "value")?.ok_or_else(|| missing("value"))?;
+    let kinds = read(from, "fill")?;
     let mut tips = Vec::new();
     for tip in from.get::<_, Array>("tips")?.iter::<Object>() {
         let tip = tip?;
-        tips.push((tip.get("name")?, need(&tip, "values")?));
+        let values = read(&tip, "values")?.ok_or_else(|| missing("values"))?;
+        tips.push((tip.get("name")?, values));
     }
     let flame = Flame::new(&FlameRows {
         paths,
         values,
-        kinds: read_column(from, "fill", rows, &mut bytes)?,
+        kinds,
         tips,
         unit: from.get("unit")?,
     })

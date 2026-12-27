@@ -1,5 +1,6 @@
 //! A flamegraph: a tree of boxes that the app lays out again for each zoom.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
@@ -149,13 +150,12 @@ impl Flame {
             kids: Vec<u32>,
         }
         let count = rows.paths.len();
-        let paths: Vec<String> = (0..count)
-            .map(|i| rows.paths.text(i).unwrap_or_default())
-            .collect();
-        let sign = match paths.iter().any(|p| p.contains(';')) {
-            true => ';',
-            false => '/',
+        let sign = match &rows.paths {
+            Column::Text { names, .. } if names.iter().any(|p| p.contains(';')) => ';',
+            _ => '/',
         };
+        // Many rows can share one long text, which is read once.
+        let mut known: HashMap<usize, u32> = HashMap::new();
         let mut names = Names::default();
         let mut nodes = vec![Node {
             name: names.add("all"),
@@ -167,13 +167,18 @@ impl Flame {
         }];
         let mut at: HashMap<(u32, u32), u32> = HashMap::new();
         let mut ends = Vec::with_capacity(count);
-        for (i, path) in paths.iter().enumerate() {
+        for i in 0..count {
             let value = rows.values.num(i).filter(|v| *v > 0.0 && *v < 1e300);
             let Some(value) = value else {
                 continue;
             };
-            let mut here = 0u32;
-            nodes[0].value += value;
+            let text = rows.paths.name_at(i);
+            let end = text.and_then(|t| known.get(&t).copied());
+            let mut here = end.unwrap_or(0);
+            let path = match end {
+                Some(_) => Cow::default(),
+                None => rows.paths.words(i).unwrap_or_default(),
+            };
             for part in path.split(sign).filter(|p| !p.is_empty()) {
                 let name = names.add(part);
                 let next = *at.entry((here, name)).or_insert_with(|| {
@@ -189,10 +194,8 @@ impl Flame {
                     nodes[here as usize].kids.push(next);
                     next
                 });
-                let node = &mut nodes[next as usize];
-                node.value += value;
                 here = next;
-                if node.depth > MAX_DEPTH {
+                if nodes[here as usize].depth > MAX_DEPTH {
                     return Err(format!("flamegraph: a stack has over {MAX_DEPTH} names"));
                 }
             }
@@ -201,7 +204,14 @@ impl Flame {
                     "flamegraph: the stacks have over {MAX_FLAME_BOXES} boxes. Group or filter the rows"
                 ));
             }
+            known.extend(text.map(|t| (t, here)));
             nodes[here as usize].own += value;
+            let mut up = here;
+            while up != 0 {
+                nodes[up as usize].value += value;
+                up = nodes[up as usize].up;
+            }
+            nodes[0].value += value;
             ends.push((i, here, value));
         }
         if ends.is_empty() {
@@ -230,8 +240,19 @@ impl Flame {
             .collect();
         let texts = |c: &Column| {
             let mut texts = Names::default();
+            let mut known: HashMap<usize, u32> = HashMap::new();
             let of = |&(row, end, value): &(usize, u32, f64)| {
-                let text = texts.add(&c.text(row)?);
+                let text = match c.name_at(row) {
+                    Some(at) => match known.get(&at) {
+                        Some(text) => *text,
+                        None => {
+                            let text = texts.add(c.name(row)?);
+                            known.insert(at, text);
+                            text
+                        }
+                    },
+                    None => texts.add(&c.words(row)?),
+                };
                 Some((place[end as usize], text, value))
             };
             let ends: Vec<_> = ends.iter().filter_map(of).collect();
@@ -366,7 +387,12 @@ impl Flame {
             ..Plot::default()
         };
         let scale = ColorScale::new(&plot, look)?;
-        let kinds = self.kinds.iter().map(|k| scale.name(k));
+        // A branch has the name of a function, which can start as a color does.
+        let color = |k: &String| match self.has_kinds {
+            true => scale.name(k),
+            false => Ok(scale.of_name(k)),
+        };
+        let kinds = self.kinds.iter().map(color);
         Ok(FlameColors {
             kinds: kinds.collect::<Result<_, _>>()?,
             legend,
@@ -534,7 +560,7 @@ impl FlameTree {
                 }
             }
             let from = end;
-            end = (from + c.3 / whole).min(1.0);
+            end = (from + c.3 / whole).min(x[c.1 as usize][1]);
             x.push([from, end]);
         }
         kids.resize(count + 1, count as u32);
@@ -554,9 +580,10 @@ impl FlameTree {
 
     fn mark_nested(&mut self) {
         let mut open = vec![0u32; self.flame.names.len()];
-        let mut stack = match self.flame.is_empty() {
+        // The whole is no function, also when one has its name.
+        let mut stack: Vec<(u32, bool)> = match self.flame.is_empty() {
             true => Vec::new(),
-            false => vec![(0u32, false)],
+            false => self.kids(0).map(|k| (k, false)).collect(),
         };
         while let Some((i, is_done)) = stack.pop() {
             let depth = &mut open[self.cell(i).0 as usize];
@@ -766,19 +793,16 @@ impl FlameTree {
                         })
                         .collect(),
                 ),
-                // Only the first text of each box is known, so this is the least that it has.
+                // Only the first text of each box is known, so boxes that differ give none.
                 TipValues::Most(names, v) => TipValues::Most(
                     names.clone(),
                     from.iter()
                         .map(|b| {
-                            let mut sums: Vec<(u32, f64)> = Vec::new();
-                            for (text, weight) in b.iter().filter_map(|b| v[*b as usize]) {
-                                match sums.iter_mut().find(|(t, _)| *t == text) {
-                                    Some((_, sum)) => *sum += weight,
-                                    None => sums.push((text, weight)),
-                                }
-                            }
-                            sums.into_iter().max_by(|a, b| a.1.total_cmp(&b.1))
+                            let mut all = b.iter().filter_map(|b| v[*b as usize]);
+                            let first = all.next()?;
+                            all.try_fold(first, |(text, sum), (other, weight)| {
+                                (text == other).then_some((text, sum + weight))
+                            })
                         })
                         .collect(),
                 ),
@@ -856,6 +880,15 @@ impl FlameTree {
         texts: &mut Vec<Shape>,
     ) {
         let look = &colors.look;
+        // A row that is only partly in view ends where the view does.
+        let bottom = view.height - if view.foot { FLAME_FOOT } else { 0.0 };
+        let (top, low) = (y.max(0.0), (y + FLAME_ROW - 1.0).min(bottom));
+        let h = low - top;
+        if h <= 0.0 {
+            return;
+        }
+        let middle = y + (FLAME_ROW - 1.0) / 2.0;
+        let has_text = middle > FONT / 2.0 && middle < bottom - FONT / 2.0;
         let [from, to] = view.range;
         let scale = f64::from(view.width) / (to - from);
         let px = |x: f64| ((x - from) * scale).clamp(0.0, f64::from(view.width));
@@ -872,10 +905,10 @@ impl FlameTree {
                 h,
             };
             let gray = solid(colors.gray(JOINED));
-            let mut shape = Shape::new(form(y, FLAME_ROW - 1.0), gray, None);
+            let mut shape = Shape::new(form(top, h), gray, None);
             shape.hatch = (w > 4.0).then(|| colors.gray(HATCH));
             out.scene.shapes.push(shape);
-            if is_found {
+            if is_found && y + FLAME_ROW - 1.0 <= bottom {
                 let line = form(y + FLAME_ROW - 4.0, 3.0);
                 out.scene
                     .shapes
@@ -883,7 +916,7 @@ impl FlameTree {
             }
             let words = format!("{} small", joined.count);
             let width = text_width(&words, FONT) + 4.0;
-            if joined.count > 1 && w > width + 8.0 {
+            if has_text && joined.count > 1 && w > width + 8.0 {
                 let ground = Form::Rect {
                     x: a as f32 + 4.0,
                     y: y + 2.0,
@@ -894,7 +927,7 @@ impl FlameTree {
                 texts.push(words_at(a as f32 + 6.0, y, words, look.muted));
             }
             out.scene.spots.push(Spot {
-                form: form(y, FLAME_ROW - 1.0),
+                form: form(top, h),
                 mark: 1,
                 row: out.joined.len() as u32,
             });
@@ -936,9 +969,9 @@ impl FlameTree {
             };
             let form = Form::Rect {
                 x: a as f32,
-                y,
+                y: top,
                 w: (b - a - 1.0) as f32,
-                h: FLAME_ROW - 1.0,
+                h,
             };
             let edge = (view.picked == Some(i)).then_some(Paint {
                 rgb: look.text,
@@ -954,7 +987,7 @@ impl FlameTree {
                 true => Some(share),
                 false => fit(text, w, FONT),
             };
-            if let Some(words) = words {
+            if let Some(words) = words.filter(|_| has_text) {
                 let ink = if is_gray { look.muted } else { ink_on(rgb) };
                 texts.push(words_at(a as f32 + 5.0, y, words, ink));
             }
@@ -980,26 +1013,32 @@ impl FlameTree {
             return out;
         }
         let mut texts = Vec::new();
-        let mut draw = |out: &mut Around, x: f64, w: f64, y: f32, row: (u32, u32, f64, bool)| {
-            let (name, kind, value, is_middle) = row;
-            let is_thin = w < THIN;
+        let thin = |x: f64, w: f64, y: f32| {
             let form = Form::Rect {
                 x: x as f32,
                 y,
                 w: (w - 1.0).max(1.5) as f32,
                 h: FLAME_ROW - 1.0,
             };
-            let rgb = match (is_middle, is_thin) {
-                (true, _) => colors.look.text,
-                (_, true) => colors.gray(JOINED),
-                _ => colors.of((kind != NONE).then_some(kind)),
+            let mut shape = Shape::new(form, solid(colors.gray(JOINED)), None);
+            shape.hatch = (w > 5.0).then(|| colors.gray(HATCH));
+            shape
+        };
+        let mut draw = |out: &mut Around, x: f64, w: f64, y: f32, row: (u32, u32, f64, bool)| {
+            let (name, kind, value, is_middle) = row;
+            let form = Form::Rect {
+                x: x as f32,
+                y,
+                w: (w - 1.0) as f32,
+                h: FLAME_ROW - 1.0,
+            };
+            let rgb = match is_middle {
+                true => colors.look.text,
+                false => colors.of((kind != NONE).then_some(kind)),
             };
             out.scene
                 .shapes
                 .push(Shape::new(form.clone(), solid(rgb), None));
-            if is_thin {
-                return;
-            }
             let text = &self.flame.names[name as usize];
             let share = format!("{text}  {:.0}%", value / total * 100.0);
             let room = w as f32 - 9.0;
@@ -1046,19 +1085,24 @@ impl FlameTree {
                 let mut next: Vec<_> = next.into_iter().collect();
                 next.sort_by(|a, b| b.1.0.total_cmp(&a.1.0).then(a.0.cmp(&b.0)));
                 let mut x = x;
+                let y = match is_up {
+                    true => middle - AROUND_GAP - row as f32 * FLAME_ROW,
+                    false => middle + AROUND_GAP + row as f32 * FLAME_ROW,
+                };
+                let px = |sum: f64| sum / total * f64::from(width);
+                // The widest go first, so all after the first thin one are thin.
+                let wide = next.partition_point(|(_, (sum, _))| px(*sum) >= THIN);
+                let rest: f64 = next.drain(wide..).map(|(_, (sum, _))| sum).sum();
                 for (name, (sum, list)) in next {
-                    let w = sum / total * f64::from(width);
-                    let y = match is_up {
-                        true => middle - AROUND_GAP - row as f32 * FLAME_ROW,
-                        false => middle + AROUND_GAP + row as f32 * FLAME_ROW,
-                    };
+                    let w = px(sum);
                     let widest = list.iter().max_by(|a, b| a.1.total_cmp(&b.1));
                     let kind = widest.map_or(NONE, |(i, _)| self.cell(*i).2);
                     draw(&mut out, x, w, y, (name, kind, sum, false));
-                    if w >= THIN {
-                        open.push((list, x, row + 1));
-                    }
+                    open.push((list, x, row + 1));
                     x += w;
+                }
+                if rest > 0.0 {
+                    out.scene.shapes.push(thin(x, px(rest), y));
                 }
             }
         }
@@ -1446,6 +1490,87 @@ mod tests {
         assert_eq!(cells, ["a3", "b5", "f4", "x3", "x4", "y1"]);
         let (_, row) = around.scene.hit(10.0, 7.0 * FLAME_ROW - 25.0).unwrap();
         assert_eq!(names[around.cells[row].0 as usize], "b");
+    }
+
+    #[test]
+    fn a_function_can_have_the_name_of_the_whole_or_start_as_a_color_does() {
+        let t = tree(&rows(&[("main;all;x", 1.0), ("main;#init", 3.0)]));
+        let all = t.name_at(at(&t, "main;all"));
+        let total = |t: &FlameTree| t.functions().iter().find(|f| f.name == all).unwrap().total;
+        assert_eq!((total(&t), total(&t.joined())), (1.0, 1.0));
+        let colors = t.colors(&PlotSettings::default(), &look()).unwrap();
+        assert_eq!(t.around(all, 400.0, &colors).cells.len(), 3);
+    }
+
+    #[test]
+    fn rows_can_share_one_long_text() {
+        let text = format!("main;{}", "x".repeat(4 << 20));
+        let count = 200_000;
+        let column = Column::Text {
+            names: vec![text],
+            index: vec![0; count],
+        };
+        let r = FlameRows {
+            paths: column.clone(),
+            values: nums(&vec![1.0; count]),
+            kinds: Some(column.clone()),
+            tips: vec![("t".into(), column)],
+            unit: "n".into(),
+        };
+        let t = tree(&r);
+        assert_eq!((t.count(), t.whole()), (3, count as f64));
+        assert_eq!(t.value(2), count as f64);
+    }
+
+    #[test]
+    fn a_text_of_joined_boxes_shows_only_when_it_is_sure() {
+        let mut r = rows(&[
+            ("f;g", 6.0),
+            ("f;g", 5.0),
+            ("f;f;g", 6.0),
+            ("f;f;g", 5.0),
+            ("f;h", 1.0),
+            ("f;f;h", 2.0),
+        ]);
+        r.tips = vec![("t".into(), texts(&["x", "y", "z", "y", "k", "k"]))];
+        let j = tree(&r).joined();
+        assert_eq!(j.facts(at(&j, "f;g")).len(), 2);
+        assert_eq!(j.facts(at(&j, "f;h"))[2].1, "k");
+    }
+
+    #[test]
+    fn many_thin_callees_are_one_shape() {
+        let names: Vec<String> = (0..5000).map(|i| format!("main;f{i}")).collect();
+        let list: Vec<(&str, f64)> = names.iter().map(|n| (n.as_str(), 1.0)).collect();
+        let t = tree(&rows(&list));
+        let colors = t.colors(&PlotSettings::default(), &look()).unwrap();
+        let around = t.around(t.name_at(1), 400.0, &colors);
+        assert_eq!((around.cells.len(), around.scene.spots.len()), (1, 1));
+        assert!(around.scene.shapes.len() <= 3);
+    }
+
+    #[test]
+    fn no_row_goes_over_the_foot_or_the_top() {
+        let t = tree(&rows(&[("a;b;c;d;e;f", 1.0)]));
+        let colors = t.colors(&PlotSettings::default(), &look()).unwrap();
+        let view = FlameView {
+            width: 400.0,
+            height: 90.0,
+            range: [0.0, 1.0],
+            top: 13.0,
+            found: None,
+            picked: None,
+            foot: true,
+        };
+        let s = t.scene(&view, &colors);
+        let bottom = view.height - FLAME_FOOT;
+        assert_eq!(s.hit(9.0, bottom + 1.0), None);
+        for spot in &s.scene.spots {
+            let Form::Rect { y, h, .. } = spot.form else {
+                panic!("{:?}", spot.form);
+            };
+            assert!(y >= 0.0 && y + h <= bottom, "{y} {h}");
+        }
     }
 
     #[test]
