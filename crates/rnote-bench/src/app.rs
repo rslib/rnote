@@ -20,7 +20,7 @@ pub use mac::run;
 mod mac {
     use std::io::{BufRead, BufReader, Write};
     use std::path::Path;
-    use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -37,6 +37,7 @@ mod mac {
     const AGENT_LINES: [usize; 3] = [5000, 5100, 5200];
     /// The longest that the agent edits before the keys may take.
     const AGENT_WAIT: Duration = Duration::from_secs(30);
+    const SAMPLE_WAIT: Duration = Duration::from_secs(30);
     /// The longest the app may take to exit after its last case.
     const EXIT_WAIT: Duration = Duration::from_secs(10);
 
@@ -65,6 +66,31 @@ mod mac {
             .env("RNOTE_ENGINE", &env.engine)
             .env("XDG_CONFIG_HOME", env.data.join("config"));
         c
+    }
+
+    /// Writes the calls of `pid` to `to`. An event of the system can wake an idle app, and
+    /// the calls name it. The app pays for a look only when it was awake.
+    fn sample(pid: u32, secs: u64, to: &Path) -> std::io::Result<Child> {
+        Command::new("sample")
+            .args([&pid.to_string(), &secs.to_string(), "5", "-file"])
+            .arg(to)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    }
+
+    /// Waits for the file of `sample`, but not forever.
+    fn end_sample(mut sampler: Child) -> Option<ExitStatus> {
+        let until = Instant::now() + SAMPLE_WAIT;
+        while Instant::now() < until {
+            if let Ok(Some(status)) = sampler.try_wait() {
+                return Some(status);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = sampler.kill();
+        let _ = sampler.wait();
+        None
     }
 
     /// The app of a run; killed when dropped, so a failed run leaves no window.
@@ -289,6 +315,8 @@ mod mac {
         println!("app key to drawn frame: {keys} ms");
 
         app.expect("idle")?;
+        let stacks = env.run.with_file_name("app-idle.txt");
+        let sampler = sample(pid, a.idle, &stacks);
         let cpu0 = cpu_ns(pid);
         std::thread::sleep(Duration::from_secs(a.idle));
         let cpu1 = cpu_ns(pid);
@@ -298,12 +326,18 @@ mod mac {
             "app idle footprint: {footprint:.1} MB, RSS {:.1} MB",
             rss(pid) as f64 / 1e6
         );
-        checks.push(check(
-            "app idle CPU time",
-            (cpu1 - cpu0) as f64 / 1e6,
-            10.0,
-            "ms",
-        ));
+        let idle = check("app idle CPU time", (cpu1 - cpu0) as f64 / 1e6, 10.0, "ms");
+        let ended = sampler.map(end_sample);
+        if idle.value >= idle.limit {
+            match std::fs::read_to_string(&stacks) {
+                Ok(text) => {
+                    let calls = text.split("Binary Images:").next().unwrap_or("");
+                    println!("what the app did while it was idle:\n{calls}");
+                }
+                Err(e) => println!("`sample` gave no calls: {e}, {ended:?}"),
+            }
+        }
+        checks.push(idle);
         // The runtime of canvas blocks has up to 32 MB of its own.
         let most = if a.marks > 0 { 55.0 + 32.0 } else { 55.0 };
         checks.push(check("app idle footprint", footprint, most, "MB"));
