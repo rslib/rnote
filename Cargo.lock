@@ -8248,6 +8248,7 @@ dependencies = [
  "comrak",
  "rnote-core",
  "rnote-pdf",
+ "roxmltree",
  "serde",
  "serde_json",
  "typst",

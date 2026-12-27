@@ -19,6 +19,25 @@ const OWN_STYLE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
   <bibliography><layout><text variable="title" prefix="OWN "/></layout></bibliography>
 </style>"#;
 
+/// [`OWN_STYLE`] with macros that each use the other one of their pair, and a title.
+fn with_macros(uses: &[(&str, &str)]) -> Vec<u8> {
+    let mut macros = std::collections::BTreeMap::<&str, String>::new();
+    for (name, other) in uses {
+        let calls = macros.entry(name).or_default();
+        *calls += &format!("<text macro=\"{other}\"/>");
+    }
+    let macros: String = macros
+        .iter()
+        .map(|(name, calls)| {
+            let title = "<text variable=\"title\" suffix=\"!\"/>";
+            format!("<macro name=\"{name}\"><group>{title}{calls}</group></macro>")
+        })
+        .collect();
+    let own = OWN_STYLE.replace("<citation>", &format!("{macros}<citation>"));
+    let own = own.replace("prefix=\"OWN \"/>", "prefix=\"OWN \"/><text macro=\"a\"/>");
+    own.into_bytes()
+}
+
 /// A board of the size in its name, such as `800x600.rboard`.
 fn board(name: &str) -> Sheet {
     let size = name.trim_end_matches(".rboard").split_once('x').unwrap();
@@ -168,6 +187,25 @@ impl Parts for Vault {
                 let at = OWN_STYLE.find("<bibliography>").unwrap();
                 Some(format!("{}</style>", &OWN_STYLE[..at]).into())
             }
+            "loop.csl" => Some(with_macros(&[("a", "b"), ("b", "c"), ("c", "b")])),
+            "deep.csl" => {
+                let names: Vec<String> = (0..9000).map(|i| format!("m{i}")).collect();
+                let chain = names.windows(2).map(|w| (&*w[0], &*w[1]));
+                Some(with_macros(
+                    &chain.rev().chain([("a", "m0")]).collect::<Vec<_>>(),
+                ))
+            }
+            "high.csl" => {
+                let names: Vec<String> = (0..60).map(|i| format!("m{i}")).collect();
+                let chain = names.windows(2).map(|w| (&*w[0], &*w[1]));
+                Some(with_macros(&chain.chain([("a", "m0")]).collect::<Vec<_>>()))
+            }
+            "wide.csl" => {
+                let names: Vec<String> = (0..40).map(|i| format!("m{i}")).collect();
+                let twice = names.windows(2).flat_map(|w| [(&*w[0], &*w[1]); 2]);
+                Some(with_macros(&twice.chain([("a", "m0")]).collect::<Vec<_>>()))
+            }
+            "good.csl" => Some(with_macros(&[("a", "b"), ("a", "c"), ("b", "c")])),
             "names.csl" => Some(b"<style><info/></style>".into()),
             _ => None,
         }
@@ -560,6 +598,22 @@ fn citations_work_in_each_part_of_a_note() {
         "{words}"
     );
     assert_eq!(words.matches("J. T. Daly").count(), 1);
+}
+
+#[test]
+fn a_style_that_never_ends_gives_way_to_ieee() {
+    let mut program = Program::start();
+    let style = |name: &str| Citations::File(name.into());
+    for name in ["good.csl", "high.csl"] {
+        let (_, pages, words) = cited(&mut program, "[@daly]", style(name));
+        assert_eq!(pages.bad, [0; 0], "{name}");
+        assert!(words.contains("OWN A higher order estimate"), "{words}");
+    }
+    for name in ["loop.csl", "deep.csl", "wide.csl"] {
+        let (_, pages, words) = cited(&mut program, "[@daly]", style(name));
+        assert_eq!(pages.bad.len(), 1, "{name}");
+        assert!(words.contains("[1] J. T. Daly"), "{name}: {words}");
+    }
 }
 
 #[test]

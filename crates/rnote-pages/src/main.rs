@@ -1,6 +1,8 @@
 //! Lays out the pages of a note. It reads jobs from the socket on stdin until the app closes
 //! it, and opens no file but the fonts of the computer.
 
+mod style;
+
 use std::collections::HashMap;
 use std::io;
 use std::os::fd::AsFd;
@@ -118,7 +120,10 @@ fn lay_out(job: Job, fonts: &FontStore) -> Pages {
         let world = Note::new(source, &[], fonts, &files);
         typst::compile::<PagedDocument>(&world).output.is_err()
     };
-    let mut bad: Vec<usize> = Vec::new();
+    let is_endless = |file| matches!(file, File::Style(n) if style::is_endless(&files[n]));
+    let mut bad: Vec<usize> = (0..items.len())
+        .filter(|&i| items[i].file.is_some_and(is_endless))
+        .collect();
     let mut error = String::new();
     for round in 0..MAX_ROUNDS {
         let world = Note::new(source.clone(), &bad, fonts, &files);
@@ -133,7 +138,10 @@ fn lay_out(job: Job, fonts: &FontStore) -> Pages {
         if round == 0 {
             let mut broken = HashMap::new();
             let mut is_bad = |file| *broken.entry(file).or_insert_with(|| is_broken(file));
-            bad.extend((0..items.len()).filter(|&i| items[i].file.is_some_and(&mut is_bad)));
+            let found = (0..items.len())
+                .filter(|i| !bad.contains(i))
+                .filter(|&i| items[i].file.is_some_and(&mut is_bad));
+            bad.extend(found.collect::<Vec<_>>());
         }
         if round == MAX_ROUNDS / 2 {
             let is_code = |i: &usize| {
