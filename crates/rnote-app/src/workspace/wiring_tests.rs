@@ -3767,6 +3767,42 @@ fn an_extension_theme_colors_the_palette_until_a_reload_drops_it(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn a_skin_shows_when_its_file_changes_and_stays_when_it_breaks(cx: &mut TestAppContext) {
+    use rnote_client::script::theme::SkinPart;
+
+    let d = ext_vault(&[("A.md", "# A\n")], STAMP, cx);
+    let rnote = std::path::Path::new(&d.root).join(".rnote");
+    let write = |rows: &str| {
+        let skin = format!(
+            r#"import {{ skin }} from "rnote/skin";
+export const own = skin("Own", {{
+  *setup(ui) {{
+    yield* ui.file({{ height: 50 }});
+    {rows};
+  }},
+}});"#
+        );
+        std::fs::write(rnote.join("skins/own.ts"), skin).unwrap();
+    };
+    let height = |cx: &mut TestAppContext| {
+        cx.read(|cx| cx.global::<Look>().styles.of(SkinPart::File).height)
+    };
+    std::fs::create_dir_all(rnote.join("skins")).unwrap();
+    write("");
+    let config = r#"import { own } from "./skins/own";
+export default function* () { yield* own(); }"#;
+    std::fs::write(rnote.join("config.ts"), config).unwrap();
+    wait(&d, cx, "the skin", |cx| height(cx) == Some(50.0));
+    write("yield* ui.file({ height: 60 })");
+    wait(&d, cx, "the change", |cx| height(cx) == Some(60.0));
+    write("ui.file({ height: 70 })");
+    wait(&d, cx, "the problem", |cx| notice(&d, cx).is_some());
+    let why = "config.ts:2: the skin \"Own\" failed: not added: ui.file (skins/own.ts:5). Write yield* before each";
+    assert_eq!(notice(&d, cx).as_deref(), Some(why));
+    assert_eq!(height(cx), Some(60.0));
+}
+
+#[gpui_kit::test]
 fn an_extension_keymap_runs_a_command_and_skips_bad_keys(cx: &mut TestAppContext) {
     let setup = format!(
         r#"{STAMP}
