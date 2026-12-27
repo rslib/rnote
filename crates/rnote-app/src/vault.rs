@@ -2062,6 +2062,11 @@ impl Vault {
         self.content_rev += 1;
     }
 
+    /// Moves with each change of a file, also of one that is not loaded.
+    pub fn last_change(&self) -> Option<i64> {
+        self.seq
+    }
+
     /// How many times the loaded notes' text changed.
     pub fn content_rev(&self) -> u64 {
         self.content_rev

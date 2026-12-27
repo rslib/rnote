@@ -3,13 +3,15 @@
 #let rule = rgb("#dcdcde")
 // `mono` is a function of math.
 #let mono-font = "DejaVu Sans Mono"
+#let page-number() = align(center, text(0.82em, fill: muted, context counter(page).display()))
+#let is-turned() = query(label("rnote,sheet")).any(it => it.value.last() and it.location().page() == here().page())
 #set text(size: look.size, fill: ink, lang: "en", hyphenate: look.columns > 1)
 #set text(font: look.font) if look.font != none
 #set page(
   paper: look.paper,
   columns: look.columns,
   margin: (x: look.side, top: look.top, bottom: look.top + 2mm),
-  footer: if look.numbers { context align(center, text(0.82em, fill: muted, counter(page).display())) },
+  footer: if look.numbers { context if not is-turned() { page-number() } },
 )
 #set columns(gutter: 7mm)
 #set par(leading: 0.68em, spacing: 1.05em, justify: look.columns > 1)
@@ -98,17 +100,17 @@
   body,
 ))
 // `dot` is what a point of its own width is on paper.
-#let fit(name, dot, width, alt, room) = {
+#let fit(name, dot, width, alt, room, tall) = {
   let size = measure(image(name))
   if size.width <= 0pt or size.height <= 0pt or room <= 0pt { return }
   let wide = calc.min(room, if width == none { size.width * dot } else { width * 0.75pt })
   let high = size.height * (wide / size.width)
-  image(name, alt: alt, width: wide * calc.min(1, look.tall / high))
+  image(name, alt: alt, width: wide * calc.min(1, tall / high))
 }
-#let picture(name, dot, width, alt) = block(width: 100%, breakable: false, align(center, layout(
-  size => fit(name, dot, width, alt, size.width),
+#let picture(name, dot, width, alt, tall: look.tall) = block(width: 100%, breakable: false, align(center, layout(
+  size => fit(name, dot, width, alt, size.width, tall),
 )))
-#let inline-picture(name, dot, width, alt) = context box(fit(name, dot, width, alt, look.wide))
+#let inline-picture(name, dot, width, alt, tall: look.tall) = context box(fit(name, dot, width, alt, look.wide, tall))
 #let grid-table(columns, align, whole, small, head, ..cells) = {
   set text(0.86em) if small
   show table: set block(breakable: not whole)
@@ -126,4 +128,77 @@
     ..cells.pos().chunks(count).intersperse((table.hline(stroke: 0.4pt + rule),)).flatten(),
     table.hline(stroke: 0.8pt + ink),
   )
+}
+
+// A px of a board is a pt here, until all of the board gets its scale.
+#let lines(file, w, h) = place(image("/" + str(file), width: w * 1pt, height: h * 1pt))
+#let card-text(size, body) = block(above: 7pt, text(size: size * 1pt, body))
+#let card-title(body) = block(below: 4pt, text(size: 14pt, weight: 600, body))
+#let card-small(body) = block(above: 4pt, below: 4pt, text(size: 11pt, fill: muted, body))
+#let card-label(body) = box(fill: white.transparentize(12%), inset: (x: 6pt, y: 2pt), radius: 3pt, body)
+#let card-picture(file) = block(height: 1fr, width: 100%, image("/" + str(file), width: 100%, height: 100%, fit: "contain"))
+#let card(x, y, w, h, fill: none, border: none, round: 0, back: none, pad: 0, centered: false, fits: false, body) = place(
+  dx: x * 1pt,
+  dy: y * 1pt,
+  box(width: w * 1pt, height: h * 1pt, fill: fill, stroke: border, radius: round * 1pt, clip: true, {
+    if back != none { lines(back, w, h) }
+    set text(size: 14pt, hyphenate: false)
+    set text(font: look.board-font) if look.board-font != none
+    set par(leading: 0.55em, spacing: 0.85em, justify: false)
+    show heading: set block(above: 1em, below: 0.6em)
+    set heading(outlined: false, bookmarked: false)
+    let it = if centered { align(center + horizon, body) } else { body }
+    // Text that is too long runs out of the card. In a low block its rows would lie on each other.
+    let high = if fits { calc.max(0, h - 2 * pad) * 1pt } else { 20000pt }
+    let wide = calc.max(0, w - 2 * pad) * 1pt
+    place(top + left, dx: pad * 1pt, dy: pad * 1pt, block(width: wide, height: high, breakable: false, it))
+  }),
+)
+#let crop(x, y, w, h, size, body) = scale(size * 100%, reflow: true, box(
+  width: w * 1pt,
+  height: h * 1pt,
+  clip: true,
+  place(dx: -x * 1pt, dy: -y * 1pt, body),
+))
+#let sheet-name(name) = text(0.86em, fill: muted, name)
+#let sheet-label(number, value) = [#metadata(value)#label("sheet," + str(number))]
+#let sheet-page(flipped, side, name, body) = page(columns: 1, flipped: flipped, margin: side, {
+  set align(center + horizon)
+  set text(font: look.board-font) if look.board-font != none
+  body
+  if name != "" { v(8pt, weak: true); sheet-name(name) }
+})
+// The largest scale of a board, where a px is as large as on a screen.
+#let sheet-in-text(name, w, h, body) = block(width: 100%, breakable: false, align(center, {
+  layout(room => if room.width > 0pt {
+    crop(0, 0, w, h, calc.min(0.75, room.width / w / 1pt, look.tall / h / 1pt), body)
+  })
+  v(0.7em, weak: true)
+  sheet-name(name)
+}))
+#let sheet-at(name, number) = context {
+  let at = query(label("sheet," + str(number))).first().location()
+  block(text(fill: muted)[The board #link(at, name) is on page #counter(page).at(at).first().])
+}
+#let sheet-wide(name, number, line, w, h, body) = place(auto, scope: "parent", float: true, clearance: 7mm, {
+  let edge = [#metadata(line)#label("rnote,wide")]
+  sheet-label(number, none)
+  edge
+  sheet-in-text(name, w, h, body)
+  edge
+})
+// It is as large as the text of a page, so nothing goes beside it.
+#let sheet-alone(name, number, line, turned, wide, high, w, h, body) = {
+  let (wide, high) = if turned { (high, wide) } else { (wide, high) }
+  let it = box(width: wide, height: high, align(center + horizon, {
+    crop(0, 0, w, h, calc.min(1, wide / w / 1pt, (high - 24pt) / h / 1pt), body)
+    v(8pt, weak: true)
+    sheet-name(name)
+    if turned and look.numbers { place(bottom + center, dy: 8mm, page-number()) }
+  }))
+  place(auto, scope: "parent", float: true, clearance: 0pt, {
+    sheet-label(number, none)
+    [#metadata((line, turned))#label("rnote,sheet")]
+    if turned { rotate(-90deg, reflow: true, it) } else { it }
+  })
 }

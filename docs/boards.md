@@ -13,6 +13,7 @@ An edge joins any two nodes, for example a shape and a note, or a block and anot
 Cmd+K lists "New Board", which makes `Untitled.rboard` or the first free name in the vault root and opens it, and "Import Canvas or Excalidraw", which asks for a `.canvas`, `.excalidraw` or `.excalidraw.md` file and makes a board of it.
 Put `![[name.rboard]]` on its own line in a note to show a small picture of the board there.
 A click on the picture opens the board; Cmd+click opens it in a split.
+Press Cmd+Shift+P in a board to see it as [pages of a PDF](pages.md#a-board).
 
 ## Tools
 

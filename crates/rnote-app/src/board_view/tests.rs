@@ -7,6 +7,7 @@ use gpui_kit::{
 use rnote_core::{BoardEdge, EdgeSide};
 
 use super::edit::id_prefix;
+use super::paint::Pen;
 use super::*;
 
 fn view_of(

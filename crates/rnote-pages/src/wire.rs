@@ -54,6 +54,7 @@ pub struct Pages {
     pub pages: Vec<Page>,
     /// Where the lines of the note are, in their order.
     pub marks: Vec<Mark>,
+    pub sheets: Vec<SheetPage>,
     /// The items that show their Markdown.
     pub bad: Vec<usize>,
     #[serde(skip)]
@@ -76,6 +77,20 @@ pub struct Mark {
     /// In pt from the top left of the page.
     pub x: f32,
     pub y: f32,
+}
+
+/// The part of a page that has only a board.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SheetPage {
+    /// The line of the note that names the board, from 0.
+    pub line: usize,
+    /// From 0.
+    pub page: usize,
+    /// Its top is at the left edge, so it reads well when the page turns to the right.
+    pub is_turned: bool,
+    /// From the top of the page in pt.
+    pub top: f32,
+    pub bottom: f32,
 }
 
 fn write_bytes(to: &mut impl Write, bytes: &[u8]) -> io::Result<()> {

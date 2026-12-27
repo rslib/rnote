@@ -404,3 +404,154 @@ fn a_changed_style_file_gives_new_pages(cx: &mut TestAppContext) {
     let files = pages.read_with(cx, |v, cx| v.job(cx).files.concat());
     assert!(String::from_utf8(files).unwrap().contains(&style(2)));
 }
+
+const BOARD: &str = r#"{"version": 1, "nodes": [
+  {"id": "g", "x": 0, "y": 0, "w": 300, "h": 200, "type": "group", "label": "All"},
+  {"id": "n", "x": 10, "y": 30, "w": 200, "h": 100, "type": "note", "path": "A.md"}]}"#;
+
+fn board_pages(d: &Dir, cx: &mut TestAppContext) -> Entity<PagesView> {
+    let view = d.ws.read_with(cx, |w, _| w.pages_of("arch.rboard"));
+    let view = view.expect("the board has pages");
+    wait(d, cx, "the pages", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(400));
+        view.read_with(cx, |v, _| v.is_settled())
+    });
+    draw(d.w, cx);
+    view
+}
+
+#[gpui_kit::test]
+fn a_board_has_pages_too(cx: &mut TestAppContext) {
+    let notes = [("arch.rboard", BOARD), ("A.md", "uno")];
+    let d = dir_vault(&notes, cx);
+    std::fs::write(d.root.join("A.md"), "uno").unwrap();
+    let board = open_board(&d, cx);
+    d.ws.update(cx, |w, cx| w.open_current_pages(cx));
+    let pages = board_pages(&d, cx);
+    let source = |cx: &mut TestAppContext| pages.read_with(cx, |v, cx| v.job(cx).source);
+    assert!(source(cx).contains("\"uno\""));
+    assert!(!shows("pages-Book", &d, cx), "a board has no looks");
+    click("pages-Groups", &d, cx);
+    board_pages(&d, cx);
+    assert_eq!(source(cx).matches("#sheet-page(").count(), 2);
+
+    let lines = |cx: &mut TestAppContext| {
+        let files = pages.read_with(cx, |v, cx| v.job(cx).files);
+        files[0].len()
+    };
+    let old = lines(cx);
+    board.update(cx, |b, cx| b.edit_for_test(cx));
+    draw(d.w, cx);
+    assert!(!pages.read_with(cx, |v, _| v.is_settled()));
+    board_pages(&d, cx);
+    assert!(lines(cx) > old, "an edit shows before it is saved");
+
+    // No window has this note.
+    std::fs::write(d.root.join("A.md"), "dos").unwrap();
+    record(&d, "write", "A.md", "outside", 9, cx);
+    draw(d.w, cx);
+    assert!(!pages.read_with(cx, |v, _| v.is_settled()));
+    board_pages(&d, cx);
+    assert!(source(cx).contains("\"dos\""));
+
+    let tab = "@pages/arch.rboard";
+    click("pages-note", &d, cx);
+    assert_eq!(tabs(&d, cx), [vec![tab]]);
+    board_pages(&d, cx);
+    click("pages-page-1", &d, cx);
+    assert_eq!(tabs(&d, cx), [vec!["arch.rboard"], vec![tab]]);
+    d.ws.read_with(cx, |w, _| assert_eq!(w.current(), Some("arch.rboard")));
+}
+
+#[gpui_kit::test]
+fn a_click_on_the_page_of_a_wide_board_goes_to_its_line(cx: &mut TestAppContext) {
+    let wide = BOARD.replace("300", "3000");
+    let d = dir_vault(
+        &[
+            ("A.md", "one\n\ntwo\n\n![[arch.rboard]]\n"),
+            ("arch.rboard", &wide),
+        ],
+        cx,
+    );
+    std::fs::write(d.root.join("arch.rboard"), &wide).unwrap();
+    open_in(&d, cx);
+    let size = |what: &'static str, cx: &mut TestAppContext| {
+        let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+        vcx.debug_bounds(what).unwrap().size
+    };
+    let (up, side) = (size("pages-page-1", cx), size("pages-page-2", cx));
+    assert!(
+        up.height > up.width && side.width > side.height,
+        "{up:?} {side:?} {}",
+        source(&d, cx)
+    );
+    assert_eq!(up.width, side.width, "each page is as wide as the pane");
+    let line = view(&d, cx)
+        .unwrap()
+        .read_with(cx, |v, _| v.line_of_page(1));
+    assert_eq!(line, Some(4));
+    view(&d, cx).unwrap().update(cx, |v, _| v.show_page(1));
+    draw(d.w, cx);
+    click("pages-page-2", &d, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    assert_eq!(ed.read_with(cx, |e, _| e.caret_line()), 4);
+}
+
+#[gpui_kit::test]
+fn the_pages_of_a_note_show_a_board_that_is_not_saved(cx: &mut TestAppContext) {
+    let notes = [
+        ("arch.rboard", BOARD),
+        ("A.md", "one\n\n![[arch.rboard]]\n"),
+    ];
+    let d = dir_vault(&notes, cx);
+    std::fs::write(d.root.join("arch.rboard"), BOARD).unwrap();
+    let board = open_board(&d, cx);
+    open_in(&d, cx);
+    let size = |cx: &mut TestAppContext| {
+        let view = view(&d, cx).unwrap();
+        let files = view.read_with(cx, |v, cx| v.job(cx).files);
+        files.concat().len()
+    };
+    let old = size(cx);
+    board.update(cx, |b, cx| b.edit_for_test(cx));
+    draw(d.w, cx);
+    let view = view(&d, cx).unwrap();
+    assert!(!view.read_with(cx, |v, _| v.is_settled()));
+    settle(&d, cx);
+    assert!(size(cx) > old);
+}
+
+#[gpui_kit::test]
+fn an_export_ends_while_other_files_change(cx: &mut TestAppContext) {
+    let notes = [("A.md", "one\n\n![[B]]\n"), ("B.md", "two")];
+    let d = dir_vault(&notes, cx);
+    std::fs::write(d.root.join("B.md"), "two").unwrap();
+    open_in(&d, cx);
+    click("pages-export", &d, cx);
+    let out = d.root.join("A.pdf");
+    cx.simulate_new_path_selection(|_| Some(out.clone()));
+    for seq in 10..60 {
+        record(&d, "write", "B.md", "outside", seq, cx);
+        draw(d.w, cx);
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    assert!(out.exists(), "5 seconds are enough");
+}
+
+#[gpui_kit::test]
+fn a_board_over_both_columns_has_its_own_line(cx: &mut TestAppContext) {
+    let wide = BOARD.replace("300", "1000");
+    let text = "one\n\ntwo\n\n![[arch.rboard]]\n\nend\n";
+    let d = dir_vault(&[("A.md", text), ("arch.rboard", &wide)], cx);
+    std::fs::write(d.root.join("arch.rboard"), &wide).unwrap();
+    d.vault
+        .update(cx, |v, _| v.state.pages.look = PageLook::Columns);
+    open_in(&d, cx);
+    let line = |y, cx: &mut TestAppContext| {
+        let view = view(&d, cx).unwrap();
+        view.read_with(cx, |v, _| v.line_of_place(0, y))
+    };
+    assert_eq!(line(10.0, cx), Some(4));
+    assert_ne!(line(200.0, cx), Some(4), "under it are the columns");
+}

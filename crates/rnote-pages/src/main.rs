@@ -6,9 +6,11 @@ use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 
-use rnote_pages::{File, Job, Mark, Page, Pages, read_job, write_pages};
+use rnote_pages::{File, Job, Mark, Page, Pages, SheetPage, read_job, write_pages};
 use typst::diag::{FileError, FileResult, SourceDiagnostic};
-use typst::foundations::{Array, Bytes, Datetime, Duration, IntoValue, Label, Selector, Value};
+use typst::foundations::{
+    Array, Bytes, Content, Datetime, Duration, IntoValue, Label, Selector, Value,
+};
 use typst::introspection::{Introspector, MetadataElem};
 use typst::syntax::{FileId, Source};
 use typst::text::{Font, FontBook};
@@ -178,24 +180,56 @@ fn places(e: &SourceDiagnostic, world: &Note) -> Vec<usize> {
 }
 
 fn pages(doc: &PagedDocument, pdf: Vec<u8>, bad: Vec<usize>) -> Pages {
-    let label = Label::new(PicoStr::intern("rnote,line")).expect("the label has letters");
     let introspector = doc.introspector();
-    let found = introspector.query(&Selector::Label(label));
-    let marks = found.iter().filter_map(|content| {
-        let line = &content.to_packed::<MetadataElem>()?.value;
-        let Value::Int(line) = line else {
-            return None;
+    let found = |name: &str| {
+        let label = Label::new(PicoStr::intern(name)).expect("the label has letters");
+        let found = introspector.query(&Selector::Label(label)).into_iter();
+        let place = |content: Content| {
+            let value = content.to_packed::<MetadataElem>()?.value.clone();
+            Some((value, introspector.position(content.location()?)?))
         };
-        let at = introspector.position(content.location()?)?;
+        found.filter_map(place).collect::<Vec<_>>()
+    };
+    let line_of = |value: &Value| match value {
+        Value::Int(line) => usize::try_from(*line).ok(),
+        _ => None,
+    };
+    let marks = found("rnote,line").into_iter().filter_map(|(line, at)| {
         Some(Mark {
-            line: usize::try_from(*line).ok()?,
+            line: line_of(&line)?,
             page: at.page.get() - 1,
             x: at.point.x.to_pt() as f32,
             y: at.point.y.to_pt() as f32,
         })
     });
+    let sheets = found("rnote,sheet").into_iter().filter_map(|(value, at)| {
+        let Value::Array(value) = value else {
+            return None;
+        };
+        let page = at.page.get() - 1;
+        let size = doc.pages().get(page)?.frame.size();
+        Some(SheetPage {
+            line: line_of(value.as_slice().first()?)?,
+            page,
+            is_turned: value.as_slice().last()? == &Value::Bool(true),
+            top: 0.0,
+            bottom: size.x.max(size.y).to_pt() as f32,
+        })
+    });
+    // Each one has a mark at its top and one at its bottom.
+    let wide = found("rnote,wide");
+    let wide = wide.as_chunks::<2>().0.iter().filter_map(|[top, bottom]| {
+        Some(SheetPage {
+            line: line_of(&top.0)?,
+            page: top.1.page.get() - 1,
+            is_turned: false,
+            top: top.1.point.y.to_pt() as f32,
+            bottom: bottom.1.point.y.to_pt() as f32,
+        })
+    });
     Pages {
         marks: marks.collect(),
+        sheets: sheets.chain(wide).collect(),
         pages: doc
             .pages()
             .iter()
