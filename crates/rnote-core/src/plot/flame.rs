@@ -639,7 +639,7 @@ impl FlameTree {
         let is_old = old.is_none_or(|old| {
             old.tips.len() == flame.tips.len()
                 && old.cells.len() == count
-                && old.cells.iter().all(|c| is_value(c.0))
+                && old.cells.iter().all(|c| is_value(c.0) && is_value(c.1))
         });
         if !is_old {
             return Err(bad());
@@ -650,6 +650,7 @@ impl FlameTree {
                 && (c.0 as usize) < flame.names.len()
                 && (c.2 == NONE || (c.2 as usize) < flame.kinds.len())
                 && is_value(c.3)
+                && is_value(c.4)
                 && (c.3 > 0.0 || old.is_some_and(|old| old.cells[i].0 > 0.0))
         };
         let is_sorted = cells.windows(2).skip(1).all(|w| w[0].1 <= w[1].1);
@@ -993,7 +994,10 @@ impl FlameTree {
             has_kinds: self.flame.has_kinds,
             old,
         };
-        let out = Self::new(Arc::new(flame)).expect("made level by level");
+        // Only sums that are too large for a number fail.
+        let Ok(out) = Self::new(Arc::new(flame)) else {
+            return self.clone();
+        };
         match self.versus == Versus::default() {
             true => out,
             false => out.seen_as(self.versus),
@@ -1032,6 +1036,11 @@ impl FlameTree {
             draw_foot(&mut out.scene, self, colors, below);
         }
         out
+    }
+
+    /// How many rows it takes to show the boxes in `range`.
+    pub fn rows_in(&self, range: [f64; 2]) -> usize {
+        self.rows_below(range, 0.0)
     }
 
     /// How many rows with a box in `range` start under `bottom`.
@@ -1210,6 +1219,11 @@ impl FlameTree {
         let tops: Parts = tops.iter().map(|i| (*i, self.both(*i))).collect();
         let add = |[a, b]: [f64; 2], [c, d]: [f64; 2]| [a + c, b + d];
         let total = tops.iter().map(|(_, v)| *v).fold([0.0; 2], add);
+        // A share has its width by the whole of its run.
+        let size = |both: [f64; 2]| match self.change_of(both) {
+            Some(change) => weight([change.before, change.after]),
+            None => weight(both),
+        };
         let mut out = Around::default();
         let middle = CALLERS as f32 * FLAME_ROW + AROUND_GAP;
         (out.scene.width, out.scene.height) = (width, AROUND_H);
@@ -1287,7 +1301,7 @@ impl FlameTree {
         for is in [Is::Caller, Is::Callee] {
             let is_up = is == Is::Caller;
             // Each part of the top has the value that it brings to the function.
-            let mut open = vec![(tops.clone(), weight(total), 0.0, f64::from(width), 1usize)];
+            let mut open = vec![(tops.clone(), size(total), 0.0, f64::from(width), 1usize)];
             while let Some((parts, most, x, room, row)) = open.pop() {
                 if row > if is_up { CALLERS } else { CALLEES } {
                     continue;
@@ -1307,7 +1321,7 @@ impl FlameTree {
                 }
                 let mut next: Vec<_> = next.into_iter().collect();
                 next.sort_by(|a, b| {
-                    let by = weight(b.1.0).total_cmp(&weight(a.1.0));
+                    let by = size(b.1.0).total_cmp(&size(a.1.0));
                     by.then(a.0.cmp(&b.0))
                 });
                 let mut x = x;
@@ -1316,19 +1330,17 @@ impl FlameTree {
                     false => middle + AROUND_GAP + row as f32 * FLAME_ROW,
                 };
                 // Time that went from one part to the other is in both, so they can need more.
-                let all: f64 = next.iter().map(|(_, (sum, _))| weight(*sum)).sum();
+                let all: f64 = next.iter().map(|(_, (sum, _))| size(*sum)).sum();
                 let px = |sum: f64| sum / all.max(most) * room;
                 // The widest go first, so all after the first thin one are thin.
-                let wide = next.partition_point(|(_, (sum, _))| px(weight(*sum)) >= THIN);
-                let rest: f64 = next.drain(wide..).map(|(_, (sum, _))| weight(sum)).sum();
+                let wide = next.partition_point(|(_, (sum, _))| px(size(*sum)) >= THIN);
+                let rest: f64 = next.drain(wide..).map(|(_, (sum, _))| size(sum)).sum();
                 for (name, (sum, list)) in next {
-                    let w = px(weight(sum));
-                    let widest = list
-                        .iter()
-                        .max_by(|a, b| weight(a.1).total_cmp(&weight(b.1)));
+                    let w = px(size(sum));
+                    let widest = list.iter().max_by(|a, b| size(a.1).total_cmp(&size(b.1)));
                     let kind = widest.map_or(NONE, |(i, _)| self.cell(*i).2);
                     draw(&mut out, x, w, y, (name, kind, sum, is));
-                    open.push((list, weight(sum), x, w, row + 1));
+                    open.push((list, size(sum), x, w, row + 1));
                     x += w;
                 }
                 if rest > 0.0 {
@@ -1454,19 +1466,22 @@ pub(super) fn paper(
     look: &PlotLook,
 ) -> Result<Scene, String> {
     let tree = FlameTree::new(flame.clone())?;
+    let has_head = tree.has_head(height);
     let view = FlameView {
         width,
         height,
         range: [0.0, 1.0],
         // A row over the top leaves room for the words.
-        top: if tree.compares() { -FLAME_HEAD } else { 0.0 },
+        top: if has_head { -FLAME_HEAD } else { 0.0 },
         found: None,
         picked: None,
         foot: true,
     };
     let colors = tree.colors(set, look)?;
     let mut scene = tree.scene(&view, &colors).scene;
-    compare::draw_head(&mut scene, &tree, &colors);
+    if has_head {
+        compare::draw_head(&mut scene, &tree, &colors);
+    }
     Ok(scene)
 }
 

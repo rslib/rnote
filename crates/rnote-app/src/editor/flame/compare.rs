@@ -8,7 +8,7 @@ use gpui_kit::{
     App, Context, Div, Entity, FontWeight, HoverListenerMode, MouseButton, Stateful, Window, div,
     px, relative,
 };
-use rnote_core::plot::flame::{Change, FLAME_HEAD, Run, Versus};
+use rnote_core::plot::flame::{Change, FLAME_FOOT, FLAME_HEAD, FLAME_ROW, Run, Versus};
 
 use super::full::Column;
 use super::{FlamePlot, WHOLE};
@@ -27,7 +27,7 @@ impl FlamePlot {
             return;
         }
         let tree = Rc::new(old.seen_as(versus));
-        let on = self.picked.filter(|i| old.range(*i) == self.range);
+        let on = self.picked.filter(|i| old.is_range(*i, self.range));
         let [from, to] = match on {
             _ if self.range == WHOLE => WHOLE,
             Some(i) => tree.range(tree.seen(i)),
@@ -39,6 +39,10 @@ impl FlamePlot {
         self.tree = tree;
         self.drag = None;
         self.set_range(from, to - from);
+        // This run can have fewer rows here than the other one.
+        let rows = self.tree.rows_in(self.range) as f32 * FLAME_ROW;
+        let over = (rows - self.size[1] + FLAME_FOOT).max(0.0);
+        self.set_top(self.top.min(over));
         self.search();
         self.refresh_functions();
     }
@@ -196,10 +200,10 @@ pub(super) fn tag_el(change: &Change, p: Skin) -> Option<Div> {
 }
 
 /// The switch of the runs and what they add up to, over the boxes. `edit` is what a press beside
-/// the buttons does.
+/// the buttons does, and if the plot is on a board.
 pub(super) fn head_el(
     this: &Entity<FlamePlot>,
-    edit: Option<EditSource>,
+    edit: Option<(EditSource, bool)>,
     zoom: f32,
     p: Skin,
     dark: bool,
@@ -207,11 +211,15 @@ pub(super) fn head_el(
 ) -> Option<Stateful<Div>> {
     let v = this.read(cx);
     let (sum, change) = v.tree.sums()?;
+    let by_share = v.tree.versus().by_share;
+    // The keys of a board stay with the board.
+    let is_board = edit.as_ref().is_some_and(|(_, is_board)| *is_board);
+    let focus = (!is_board).then(|| v.focus.clone());
     let run = v.tree.versus().run;
     let tones = Tones::new(p, dark);
     let z = move |v: f32| px(v * zoom);
     let button = |id: &'static str, to: Run| {
-        let view = this.clone();
+        let (view, focus) = (this.clone(), focus.clone());
         div()
             .id(id)
             .debug_selector(move || id.into())
@@ -220,6 +228,9 @@ pub(super) fn head_el(
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, window, cx| {
                 view.update(cx, |v, _| v.show_run(to));
+                if let Some(focus) = &focus {
+                    window.focus(focus, cx);
+                }
                 window.refresh();
             })
     };
@@ -259,7 +270,7 @@ pub(super) fn head_el(
             .hover(move |d| d.text_color(fill(p.text)))
             .child(format!("{hidden} {word}"))
     });
-    let ratio = match change.ratio() {
+    let ratio_text = match change.ratio() {
         same if same.is_empty() => "about the same".into(),
         ratio => ratio,
     };
@@ -284,15 +295,16 @@ pub(super) fn head_el(
         // The buttons can cover the end, so what a click is for comes first.
         .children(hidden)
         .child(div().flex_none().child(sum))
-        .child(
-            div()
-                .flex_none()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(fill(change_ink(&change, p)))
-                .child(ratio),
-        );
+        .when(!by_share, |d| {
+            let ratio = div().flex_none().font_weight(FontWeight::MEDIUM);
+            d.child(
+                ratio
+                    .text_color(fill(change_ink(&change, p)))
+                    .child(ratio_text),
+            )
+        });
     Some(match edit {
-        Some(edit) => head.on_mouse_down(
+        Some((edit, _)) => head.on_mouse_down(
             MouseButton::Left,
             move |_, window: &mut Window, cx: &mut App| {
                 edit(Press::Source, window, cx);

@@ -1,8 +1,8 @@
 //! Two runs in one flamegraph: what each box was before and what it is after.
 
 use super::{
-    Anchor, FLAME_FOOT, FONT, FlameColors, FlameTree, Form, HATCH, PAD, SWATCH, Scene, Shape,
-    amount, mix, percent, solid, text_width,
+    Anchor, FLAME_FOOT, FLAME_ROW, FONT, FlameColors, FlameTree, Form, HATCH, PAD, SWATCH, Scene,
+    Shape, amount, fit, mix, percent, solid, text_width,
 };
 
 /// The px over the boxes of a plot with two runs.
@@ -12,6 +12,8 @@ const SAME: f64 = 0.02;
 const SAME_OF_WHOLE: f64 = 0.0008;
 /// A change of this part of the whole has the full color.
 const FULL: f64 = 0.16;
+/// Two places that are nearer than this are one.
+const NEAR: f64 = 1e-12;
 /// How strong the color of the least change is.
 const LEAST: f64 = 0.18;
 /// From this ratio on, a change shows as `12x`.
@@ -62,6 +64,9 @@ impl Change {
 
     /// Too little changed to talk about it.
     pub fn is_same(&self) -> bool {
+        if self.is_new() || self.is_gone() {
+            return false;
+        }
         let least = (self.before * SAME).max(self.whole * SAME_OF_WHOLE);
         self.delta().abs() < least || self.delta() == 0.0
     }
@@ -177,6 +182,11 @@ impl FlameTree {
         out
     }
 
+    /// There is room for the words over the boxes in a plot of `height` px.
+    pub fn has_head(&self, height: f32) -> bool {
+        self.compares() && !self.is_empty() && height >= FLAME_HEAD + FLAME_ROW + FLAME_FOOT
+    }
+
     /// What the two runs are, such as `3,110 -> 3,000 ms`, and how much that changed.
     pub fn sums(&self) -> Option<(String, Change)> {
         let change = self.change(0)?;
@@ -201,11 +211,18 @@ impl FlameTree {
         at
     }
 
+    /// `range` is that of box `i`.
+    pub fn is_range(&self, i: u32, range: [f64; 2]) -> bool {
+        let [from, to] = self.range(i);
+        (from - range[0]).abs() < NEAR && (to - range[1]).abs() < NEAR
+    }
+
     /// Where `range` of `old`, which has the same boxes, is now.
     pub fn follow(&self, old: &Self, range: [f64; 2]) -> [f64; 2] {
         let holds = |i: u32| {
             let [from, to] = old.range(i);
-            from <= range[0] && to >= range[1] && self.seen(i) == i
+            let is_in = from - NEAR <= range[0] && to + NEAR >= range[1];
+            from < to && is_in && self.seen(i) == i
         };
         let mut at = 0;
         while let Some(next) = old.kids(at).find(|k| holds(*k)) {
@@ -261,9 +278,9 @@ pub(super) fn draw_head(scene: &mut Scene, tree: &FlameTree, colors: &FlameColor
         }
     }
     let y = FLAME_HEAD / 2.0;
-    scene
-        .shapes
-        .push(words(PAD / 2.0, y, text, colors.look.text));
+    let text = fit(&text, scene.width - PAD, FONT);
+    let text = text.map(|text| words(PAD / 2.0, y, text, colors.look.text));
+    scene.shapes.extend(text);
 }
 
 fn words(x: f32, y: f32, text: String, rgb: u32) -> Shape {
@@ -420,6 +437,65 @@ mod tests {
         assert!(words(&paper).contains(&head), "{:?}", words(&paper));
         assert!(paper.hit(10.0, FLAME_HEAD - 4.0).is_none());
         assert!(paper.hit(10.0, FLAME_HEAD + 30.0).is_some());
+        let small = |size| super::super::paper(&Arc::new(t.flame().clone()), &set, size, &look());
+        for shape in small([140.0, height]).unwrap().shapes {
+            if let Form::Text { x, text, .. } = &shape.form {
+                assert!(
+                    x + text_width(text, FONT) <= 140.0 || text.contains("more"),
+                    "{text}"
+                );
+            }
+        }
+        let low = small([600.0, 60.0]).unwrap();
+        assert!(!words(&low).iter().any(|w| w.contains("ms")));
+        assert!(
+            low.hit(10.0, 10.0).is_some(),
+            "the boxes take the room of the words"
+        );
+    }
+
+    #[test]
+    fn a_small_branch_that_is_new_is_not_the_same() {
+        let after = rows(&[("main;rest", 10_000.0), ("main;init", 5.0), ("main;x", 2.0)]);
+        let before = rows(&[("main;rest", 10_000.0), ("main;x", 1.0)]);
+        let t = tree(&after, &before);
+        assert_eq!(
+            (ratio(&t, "main;init"), t.new_and_gone()),
+            ("new".into(), [1, 0])
+        );
+        assert_eq!(ratio(&t, "main;x"), "", "too small to matter");
+    }
+
+    #[test]
+    fn a_switch_finds_the_box_of_a_range_that_was_rounded() {
+        let t = tree(
+            &rows(&[("a", 1.0), ("b", 9.0)]),
+            &rows(&[("a", 20.0), ("b", 5.0)]),
+        );
+        let b = at(&t, "b");
+        let [from, to] = t.range(b);
+        let part = to - from;
+        let range = [to - part, to];
+        assert!(range != t.range(b) && t.is_range(b, range));
+        let old = t.seen_as(BEFORE);
+        let [from, to] = old.follow(&t, range);
+        assert!(
+            (from - 0.8).abs() < 1e-9 && (to - 1.0).abs() < 1e-9,
+            "{from} {to}"
+        );
+    }
+
+    #[test]
+    fn callers_and_callees_by_share_have_the_width_of_their_share() {
+        let t = tree(&rows(&[("main;new", 100.0)]), &rows(&[("main;old", 1e5)]));
+        let colors = t.colors(&PlotSettings::default(), &look()).unwrap();
+        let count = |t: &FlameTree| t.around(t.name_at(1), 400.0, &colors).cells.len();
+        assert_eq!(count(&t), 2, "one of them is too thin");
+        let by_share = Versus {
+            by_share: true,
+            ..Versus::default()
+        };
+        assert_eq!(count(&t.seen_as(by_share)), 3);
     }
 
     #[test]
@@ -460,7 +536,8 @@ mod tests {
     #[test]
     fn a_damaged_run_is_refused() {
         let good = two().flame().clone();
-        let spoil: [fn(&mut super::super::Old); 3] = [
+        let spoil: [fn(&mut super::super::Old); 4] = [
+            |old| old.cells[1].1 = f64::NAN,
             |old| old.cells.truncate(2),
             |old| old.cells[1].0 = f64::NAN,
             |old| old.tips.push(super::super::TipValues::Sum(vec![])),
@@ -470,6 +547,15 @@ mod tests {
             spoil(bad.old.as_mut().unwrap());
             assert!(FlameTree::new(Arc::new(bad)).is_err(), "{i}");
         }
+        let mut huge = tree(
+            &rows(&[("f", 1.0), ("f;f;g", 1.0), ("f;g", 1.0)]),
+            &rows(&[]),
+        )
+        .flame()
+        .clone();
+        huge.cells.iter_mut().for_each(|c| c.3 = 1e308);
+        let huge = FlameTree::new(Arc::new(huge)).unwrap();
+        assert_eq!(huge.joined().count(), huge.count(), "the sum is no number");
         let mut alone = good;
         alone.old = None;
         assert!(

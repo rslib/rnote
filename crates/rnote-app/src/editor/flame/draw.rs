@@ -10,7 +10,9 @@ use gpui_kit::{
     MouseUpEvent, PinchEvent, Pixels, Point, ScrollEvent, Stateful, Window, anchored, canvas,
     deferred, div, point, px,
 };
-use rnote_core::plot::flame::{Change, FlameScene, FlameSpot, FlameView, amount, percent};
+use rnote_core::plot::flame::{
+    Change, FLAME_HEAD, FlameScene, FlameSpot, FlameView, amount, percent,
+};
 
 use super::compare::{CHANGE_W, change_el, head_el};
 use super::{CLICK_SLOP, Drag, Drawn, FlamePlot, Hover, STEP, Seen, Under, WHOLE};
@@ -31,6 +33,10 @@ const TIP_W: f32 = 300.0;
 const FIND_W: f32 = 110.0;
 /// How far the buttons are over the top of the plot, so they hide less of it.
 const TOOLS_UP: f32 = 14.0;
+/// About the px of the buttons, with the search shut and open, and of the switch of two runs.
+const TOOLS_W: f32 = 160.0;
+const TOOLS_FIND_W: f32 = 330.0;
+const HEAD_W: f32 = 190.0;
 
 /// Where a plot shows.
 #[derive(Clone)]
@@ -500,7 +506,20 @@ pub(in crate::editor) fn element(
     let v = this.read(cx);
     let focus = v.focus.clone();
     let width = (!is_board).then(|| px(v.plot.width(st.width.as_f32())));
-    let compares = v.tree.compares();
+    let has_head = v.tree.has_head(height / st.zoom);
+    // The buttons go under a head that has no room for them beside its own.
+    let tools_w = if v.find.is_some() {
+        TOOLS_FIND_W
+    } else {
+        TOOLS_W
+    };
+    let is_narrow = v.size[0] * st.zoom < HEAD_W * st.zoom + tools_w;
+    let tools_top = match has_head {
+        true if is_narrow => FLAME_HEAD * st.zoom + 4.,
+        true => 4.,
+        false if is_board => 4.,
+        false => -TOOLS_UP,
+    };
     let shows = v.over.contains(&true) || v.find.is_some();
     let shows = shows && v.drag.is_none_or(|d| !d.moved);
     let tools = shows.then(|| this.update(cx, |v, cx| v.tools(p, cx)));
@@ -510,7 +529,7 @@ pub(in crate::editor) fn element(
             .debug_selector(|| "flame-tools".into())
             .absolute()
             .right(px(8.))
-            .top(px(if is_board || compares { 4. } else { -TOOLS_UP }))
+            .top(px(tools_top))
             .p(px(2.))
             .rounded(px(p.sizes.corner(7.)))
             .border_1()
@@ -547,7 +566,8 @@ pub(in crate::editor) fn element(
             escapes.update(cx, |v, cx| v.close_find(window, cx));
         });
     let dark = cx.global::<crate::theme::Look>().is_dark();
-    let Some(head) = head_el(this, Some(press), st.zoom, p, dark, cx) else {
+    let head = has_head.then(|| head_el(this, Some((press, is_board)), st.zoom, p, dark, cx));
+    let Some(head) = head.flatten() else {
         let frame = boxes(frame, this, place, st.zoom, p, (window, cx));
         return frame.children(tools).into_any_element();
     };

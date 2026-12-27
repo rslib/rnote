@@ -205,13 +205,15 @@ impl FlamePlot {
                 .and_then(is_same)
                 .map(|i| i as u32);
         }
-        let is_on = self.picked.is_some_and(|i| old.range(i) == self.range);
+        let is_on = self.picked.is_some_and(|i| old.is_range(i, self.range));
         self.picked = self.picked.and_then(|i| self.tree.same_box(&old, i));
         if is_on {
             let range = |i| self.tree.range(self.tree.seen(i));
             self.range = self.picked.map_or(WHOLE, range);
         }
         (self.hover, self.drag) = (None, None);
+        // The switch goes away with no word that the pointer left it.
+        self.over[2] &= self.tree.compares() && !self.tree.is_empty();
         self.set_top(self.top);
         self.search();
         self.refresh_functions();
