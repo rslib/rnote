@@ -587,7 +587,7 @@ fn main() {
         rnote_bench::gen_vault(&env.vault, a.notes).unwrap();
     }
     // A run before this one in the same `--dir` may have left them.
-    for note in [BLOCKS_NOTE, SECRET_NOTE] {
+    for note in [BLOCKS_NOTE, SECRET_NOTE, MARK_NOTE] {
         let _ = std::fs::remove_file(env.vault.join(note));
     }
     let long = env.vault.join(LONG_NOTE);
