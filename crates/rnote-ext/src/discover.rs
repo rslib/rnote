@@ -635,7 +635,7 @@ fn vault_tsconfig() -> String {
     USER_TSCONFIG.replace("\"types\": []", LIB_PATHS)
 }
 
-/// Gives an editor the types of `"rnote"` and `"effect"` for the scripts in `.rnote`.
+/// Gives an editor the types of `"rnote"`, `"rnote/skin"` and `"effect"` for the scripts in `.rnote`.
 pub fn ensure_vault_ext_types(vault_root: &Path) -> Result<(), ExtError> {
     #[cfg(unix)]
     {

@@ -8,6 +8,8 @@ fn values(values: Value) -> ThemeValues {
         global: false,
         values,
         problem: None,
+        skin: None,
+        part: None,
     };
     let (values, problems) = ThemeValues::read(&[call]);
     assert!(problems.is_empty(), "{problems:?}");

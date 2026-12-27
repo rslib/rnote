@@ -5,6 +5,7 @@ page-type: reference
 # Theme colors, fonts and sizes
 
 `theme()` sets the colors, the fonts and the sizes of the app.
+A [skin](skins.md) changes the look of single parts, such as the file rows.
 
 ```ts
 yield* theme({

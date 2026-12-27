@@ -36,6 +36,7 @@ Pick the thing you want to do.
 |---|---|
 | [Settings](settings.md) | The settings pages and their keys |
 | [Theme colors, fonts and sizes](theme.md) | Each name that `theme()` takes |
+| [Skins](skins.md) | A look of your own for the file rows, the tabs and the buttons |
 | [The config.ts file](config.md) | Keys, folders, properties on save and timers |
 | [Extensions](extensions.md) | Scripts, slots, blocks of your own and which scripts ask first |
 | [Run programs with cmd](commands.md) | Limits, errors and which commands ask first |

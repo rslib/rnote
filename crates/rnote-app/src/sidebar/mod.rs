@@ -16,9 +16,9 @@ use crate::peek::{LIST_PEEK, peeker};
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, MouseButton,
-    PromptLevel, ScrollStrategy, Subscription, UniformListScrollHandle, Window, WindowControlArea,
-    div, px, uniform_list,
+    AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
+    MouseButton, PromptLevel, ScrollStrategy, Subscription, UniformListScrollHandle, Window,
+    WindowControlArea, div, px, uniform_list,
 };
 
 use crate::actions::{
@@ -26,6 +26,7 @@ use crate::actions::{
     TreeUndo, TreeUp,
 };
 use crate::commands::TREE;
+use crate::dress::Dress;
 use crate::smoke;
 use crate::style::{
     AGENT_DOT, BADGE, BADGE_GAP, BADGES_W, FOOT_H, HEADER_H, MEDIUM, RECENT_GAP, RECENT_PAD_Y,
@@ -38,9 +39,12 @@ use crate::vault::{Vault, VaultEvent, followed};
 use crate::workspace::Workspace;
 use recent::Item;
 use rnote_client::script::PanelSide;
+use rnote_client::script::theme::{PartState, SkinPart};
 use tree::{Row, RowKind};
 
 const EXT_SECTION_H: f32 = 240.0;
+/// How strong the icons and counts of a row are in the color of a skin.
+const FADED: f32 = 0.7;
 /// The engine keeps no copy of a larger file that goes to the Trash.
 const LARGE_FILE: u64 = 10 * 1024 * 1024;
 
@@ -429,13 +433,14 @@ impl Sidebar {
     fn render_row(
         &mut self,
         ix: usize,
+        dress: &Dress,
         p: Skin,
-        row_h: f32,
         open_path: Option<&str>,
         focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let row = self.rows[ix].clone();
+        let row_h = dress.height(p.sizes.row_height);
         let peek = peeker(&self.vault);
         let selected = focused && self.selected.as_deref() == Some(row.path.as_str());
         let folder = matches!(row.kind, RowKind::Folder { .. });
@@ -476,6 +481,11 @@ impl Sidebar {
         let menu_open = matches!(row.kind, RowKind::Folder { open: true, .. });
         let focus = self.focus.clone();
         let selector = format!("row-{}", row.path);
+        // Icons and counts take the color of the words when the skin sets one.
+        let quiet = |d: Div| match dress.has_color() {
+            true => d.opacity(FADED),
+            false => d.text_color(fill(p.muted)),
+        };
         let row_el = h_flex()
             .id(("row", ix))
             .relative()
@@ -490,14 +500,26 @@ impl Sidebar {
             .pr(px(ROW_PAD_RIGHT - ROW_INSET))
             .gap(px(4.0))
             .items_center()
-            .text_color(fill(p.text))
-            .when(is_open, |d| d.font_weight(MEDIUM).bg(tint(p.text, 0.06)))
-            .when(selected, |d| d.bg(tint(p.text, 0.10)))
-            .hover(|d| d.bg(tint(p.text, 0.04)))
+            .when(is_open, |d| d.font_weight(MEDIUM));
+        let row_el = dress
+            .plain(row_el, p.text)
+            .when(is_open, |d| dress.state(d, PartState::Selected, Some(0.06)))
+            .when(selected, |d| dress.state(d, PartState::Focus, Some(0.10)))
+            .hover(|d| {
+                let d = dress.state(d, PartState::Hover, Some(0.04));
+                dress.keep(
+                    d,
+                    [
+                        is_open.then_some(PartState::Selected),
+                        selected.then_some(PartState::Focus),
+                    ],
+                )
+            })
+            .active(|d| dress.again(d, PartState::Pressed))
             .children(guides)
             .when(folder, |d| {
                 d.child(
-                    div()
+                    quiet(div())
                         .w(px(TRIANGLE_SLOT))
                         .flex_none()
                         .flex()
@@ -508,24 +530,23 @@ impl Sidebar {
                             } else {
                                 IconName::ChevronRight
                             })
-                            .size(px(TRIANGLE_PX))
-                            .text_color(fill(p.muted)),
+                            .size(px(TRIANGLE_PX)),
                         ),
                 )
             })
             .child(
-                Icon::new(if folder {
-                    if menu_open {
-                        IconName::FolderOpen
+                div().flex_none().when(!is_open, quiet).child(
+                    Icon::new(if folder {
+                        if menu_open {
+                            IconName::FolderOpen
+                        } else {
+                            IconName::Folder
+                        }
                     } else {
-                        IconName::Folder
-                    }
-                } else {
-                    file_icon(&row.path)
-                })
-                .size(px(13.0))
-                .flex_none()
-                .text_color(fill(if is_open { p.text } else { p.muted })),
+                        file_icon(&row.path)
+                    })
+                    .size(px(13.0)),
+                ),
             )
             .child(div().flex_1().min_w_0().truncate().child(row.name.clone()))
             .when(!folder && rnote_core::is_sealed_path(&row.path), |d| {
@@ -541,10 +562,9 @@ impl Sidebar {
                 },
                 |d, count| {
                     d.child(
-                        div()
+                        quiet(div())
                             .flex_none()
                             .text_size(px(p.sizes.small()))
-                            .text_color(fill(p.muted))
                             .child(count.to_string()),
                     )
                 },
@@ -1003,7 +1023,7 @@ impl Render for Sidebar {
         self.sync_rows(cx);
         let look = cx.global::<Look>();
         let p = look.skin();
-        let row_h = p.sizes.row_height;
+        let dress = Dress::new(SkinPart::File, cx);
         let (title, path, slow, fresh, open_path, count, agents, down) = {
             let v = self.vault.read(cx);
             (
@@ -1027,7 +1047,7 @@ impl Render for Sidebar {
                 this.update(cx, |s, cx| {
                     let open = open_path.clone();
                     range
-                        .map(|ix| s.render_row(ix, p, row_h, open.as_deref(), focused, cx))
+                        .map(|ix| s.render_row(ix, &dress, p, open.as_deref(), focused, cx))
                         .collect::<Vec<_>>()
                 })
             })

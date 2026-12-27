@@ -1,0 +1,170 @@
+use serde_json::json;
+
+use super::*;
+
+fn call(global: bool, skin: Option<&str>, part: Option<&str>, values: Value) -> ThemeCall {
+    ThemeCall {
+        at: "skin.ts:3".into(),
+        global,
+        values,
+        problem: None,
+        skin: skin.map(String::from),
+        part: part.map(String::from),
+    }
+}
+
+fn styled(part: &str, values: Value) -> (ThemeValues, Vec<String>) {
+    ThemeValues::read(&[call(false, Some("Own"), Some(part), values)])
+}
+
+#[test]
+fn a_later_style_changes_only_the_names_that_it_has() {
+    let first = json!({
+        "fill": "#112233", "height": 40,
+        "hover": { "color": "#accent", "bold": true },
+    });
+    let later = json!({ "fill": "#muted", "sides": [0, 1, 2, 3], "hover": { "bold": false } });
+    let (values, problems) = ThemeValues::read(&[
+        call(false, Some("Own"), Some("file"), first),
+        call(false, Some("Own"), Some("file"), later),
+    ]);
+    assert!(problems.is_empty(), "{problems:?}");
+    let style = values.styles().of(SkinPart::File);
+    let plain = StyleLook {
+        fill: Some(Ink::Theme(ColorName::Muted)),
+        sides: Some([0.0, 1.0, 2.0, 3.0]),
+        ..Default::default()
+    };
+    let hover = StyleLook {
+        color: Some(Ink::Theme(ColorName::Accent)),
+        bold: Some(false),
+        ..Default::default()
+    };
+    assert_eq!((&style.plain, style.height), (&plain, Some(40.0)));
+    assert_eq!(style.state(PartState::Hover), &hover);
+    assert_eq!(style.state(PartState::Selected), &StyleLook::default());
+    assert!(style.has_color() && !style.has_border());
+    assert_eq!(values.styles().of(SkinPart::Tab), &Style::default());
+}
+
+#[test]
+fn a_wrong_name_or_value_of_a_style_is_left_out_with_a_problem() {
+    for (part, values, problem) in [
+        (
+            "file",
+            json!({ "colr": "#111111" }),
+            "ui.file has no \"colr\". Did you mean \"color\"?",
+        ),
+        (
+            "file",
+            json!({ "hove": {} }),
+            "ui.file has no \"hove\". Did you mean \"hover\"?",
+        ),
+        ("tab", json!({ "focus": {} }), "ui.tab has no \"focus\"."),
+        (
+            "button",
+            json!({ "selected": {} }),
+            "ui.button has no \"selected\".",
+        ),
+        ("tab", json!({ "height": 30 }), "ui.tab has no \"height\"."),
+        (
+            "file",
+            json!({ "height": 200 }),
+            "ui.file: height needs a number from 20 to 80, not 200",
+        ),
+        (
+            "file",
+            json!({ "hover": 1 }),
+            "ui.file hover needs an object, not 1",
+        ),
+        (
+            "file",
+            json!({ "hover": { "hover": {} } }),
+            "ui.file hover has no \"hover\".",
+        ),
+        (
+            "tab",
+            json!({ "hover": { "fill": "red" } }),
+            "ui.tab hover: fill needs a color such as \"#1b6ca8\" or \"#accent\", not \"red\"",
+        ),
+        (
+            "tab",
+            json!({ "sides": [1, 2] }),
+            "ui.tab: sides needs a width from 0 to 8, or four as [top, right, bottom, left], not [1,2]",
+        ),
+        (
+            "tab",
+            json!({ "font": " " }),
+            "ui.tab: font needs the name of a font, not \" \"",
+        ),
+        ("tab", json!(null), "ui.tab needs an object, not null"),
+        ("shoe", json!({}), "a skin has no part \"shoe\""),
+    ] {
+        let (values, problems) = styled(part, values);
+        assert_eq!(problems, [format!("skin.ts:3: {problem}")]);
+        assert_eq!(values.styles(), &Styles::default());
+    }
+}
+
+#[test]
+fn the_values_without_the_skin_are_those_of_the_config() {
+    let size = |values: &ThemeValues| values.size(SizeName::Text);
+    let (values, _) = ThemeValues::read(&[
+        call(false, None, None, json!({ "textSize": 18 })),
+        call(
+            false,
+            Some("Own"),
+            None,
+            json!({ "textSize": 20, "radius": 0 }),
+        ),
+        call(
+            false,
+            Some("Own"),
+            Some("file"),
+            json!({ "height": 40, "font": "Nope" }),
+        ),
+    ]);
+    assert!(values.has_skin() && values.has_fonts());
+    let plain = values.without_skin();
+    assert_eq!((size(&values), size(plain)), (20.0, 18.0));
+    assert_eq!(plain.size(SizeName::Radius), 6.0);
+    assert_eq!(plain.styles(), &Styles::default());
+    assert!(!plain.has_skin());
+
+    let mut fonts = values;
+    let gone = fonts.drop_missing_fonts(&|_| false);
+    assert_eq!(gone, ["The font Nope is not on this device"]);
+    assert_eq!(fonts.styles().of(SkinPart::File).plain.font, None);
+}
+
+#[test]
+fn a_skin_of_the_vault_takes_the_place_of_the_own_one() {
+    let own = [
+        call(true, Some("Mine"), Some("tab"), json!({ "size": 20 })),
+        call(true, None, None, json!({ "radius": 0 })),
+        call(true, Some("Mine"), None, json!({ "titleSize": 40 })),
+    ];
+    let (values, _) = ThemeValues::read(&own);
+    assert_eq!(values.styles().of(SkinPart::Tab).plain.size, Some(20.0));
+    let mut both = own.to_vec();
+    both.push(call(
+        false,
+        Some("Its"),
+        Some("file"),
+        json!({ "height": 40 }),
+    ));
+    let (values, _) = ThemeValues::read(&both);
+    assert_eq!(values.styles().of(SkinPart::Tab), &Style::default());
+    assert_eq!(values.styles().of(SkinPart::File).height, Some(40.0));
+    let sizes = (values.size(SizeName::Title), values.size(SizeName::Radius));
+    assert_eq!(sizes, (32.0, 0.0), "a plain theme() of the user stays");
+}
+
+#[test]
+fn a_skin_that_fails_says_its_name() {
+    let mut failed = call(false, Some("Own"), None, Value::Null);
+    failed.problem = Some("boom".into());
+    let (values, problems) = ThemeValues::read(&[failed]);
+    assert_eq!(problems, ["skin.ts:3: the skin \"Own\" failed: boom"]);
+    assert!(values.skin_failed);
+}

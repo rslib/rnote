@@ -78,6 +78,7 @@ gpui_kit::actions!(
         BiggerText,
         SmallerText,
         ActualSize,
+        ToggleSkin,
         ToggleFullScreen,
         MinimizeWindow,
         ZoomWindow,

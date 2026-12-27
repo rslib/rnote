@@ -6,9 +6,11 @@ use serde_json::{Map, Value};
 
 mod in_use;
 mod parts;
+mod style;
 mod suggest;
 pub use in_use::*;
 pub use parts::*;
+pub use style::*;
 pub use suggest::*;
 
 /// The code font of the system.
@@ -334,6 +336,12 @@ pub struct ThemeCall {
     /// Why its function gave no values.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    /// The name of the skin that gives the values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin: Option<String>,
+    /// The part that `values` is the style of. Without it they are values of the theme.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
 }
 
 /// A color by `ColorName`, or `None` while the config does not set it.
@@ -348,12 +356,44 @@ pub struct ThemeValues {
     dark: Colors,
     fonts: [Option<String>; FONT_COUNT],
     sizes: [Option<f32>; SIZE_COUNT],
+    styles: Styles,
+    /// The values without those of a skin, when there is one.
+    plain: Option<Box<ThemeValues>>,
+    /// The setup of a skin failed, so its values are not here.
+    pub skin_failed: bool,
 }
 
 impl ThemeValues {
     /// Puts the calls together in their order, and says what is wrong in them. A value with
     /// a problem is left out.
     pub fn read(calls: &[ThemeCall]) -> (ThemeValues, Vec<String>) {
+        let skins = || calls.iter().filter(|call| call.skin.is_some());
+        // The skin of a vault takes the place of the user's own one.
+        let in_vault = skins().any(|call| !call.global);
+        let is_used = |call: &&ThemeCall| !(in_vault && call.global && call.skin.is_some());
+        let (mut out, problems) = Self::merge(calls.iter().filter(is_used));
+        out.skin_failed = skins().filter(is_used).any(|call| call.problem.is_some());
+        if skins().next().is_some() {
+            let plain = calls.iter().filter(|call| call.skin.is_none());
+            out.plain = Some(Box::new(Self::merge(plain).0));
+        }
+        (out, problems)
+    }
+
+    /// The values with no skin.
+    pub fn without_skin(&self) -> &ThemeValues {
+        self.plain.as_deref().unwrap_or(self)
+    }
+
+    pub fn has_skin(&self) -> bool {
+        self.plain.is_some()
+    }
+
+    pub fn styles(&self) -> &Styles {
+        &self.styles
+    }
+
+    fn merge<'a>(calls: impl Iterator<Item = &'a ThemeCall>) -> (ThemeValues, Vec<String>) {
         let mut out = ThemeValues::default();
         // The light and dark colors of the user's own scripts, then those of the vault.
         let mut scopes = [[Colors::default(); 2]; 2];
@@ -362,7 +402,13 @@ impl ThemeValues {
             let own = if call.global { "global:" } else { "" };
             let mut problem = |what: String| problems.push(format!("{own}{}: {what}", call.at));
             if let Some(why) = &call.problem {
-                problem(format!("theme failed: {why}"));
+                let what = call.skin.as_ref().map(|name| format!("the skin {name:?}"));
+                let what = what.unwrap_or_else(|| "theme".into());
+                problem(format!("{what} failed: {why}"));
+                continue;
+            }
+            if let Some(part) = &call.part {
+                out.styles.take(part, &call.values, &mut problem);
                 continue;
             }
             let Some(values) = call.values.as_object() else {
@@ -467,13 +513,16 @@ impl ThemeValues {
     }
 
     pub fn has_fonts(&self) -> bool {
-        self.fonts.iter().any(Option::is_some)
+        self.fonts.iter().any(Option::is_some) || self.styles.has_fonts()
     }
 
     /// Leaves out each font that `has` does not know, and says so.
-    pub fn drop_missing_fonts(&mut self, has: impl Fn(&str) -> bool) -> Vec<String> {
+    pub fn drop_missing_fonts(&mut self, has: &dyn Fn(&str) -> bool) -> Vec<String> {
         let mut gone = Vec::new();
-        for font in &mut self.fonts {
+        if let Some(plain) = &mut self.plain {
+            plain.drop_missing_fonts(has);
+        }
+        for font in self.fonts.iter_mut().chain(self.styles.fonts()) {
             if let Some(name) = font.take_if(|name| !has(name)) {
                 let warning = format!("The font {name} is not on this device");
                 if !gone.contains(&warning) {

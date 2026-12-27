@@ -4,10 +4,11 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui_kit::{App, AsyncApp, Global, Hsla, SharedString, WindowAppearance, rgb};
 use rnote_client::script::theme::{
-    COLOR_COUNT, ColorName, FontName, SizeName, ThemeValues, default_palette,
+    COLOR_COUNT, ColorName, FontName, SizeName, Styles, ThemeValues, default_palette,
 };
 pub use rnote_client::script::theme::{Color, Mode};
 use serde_json::Value;
@@ -26,6 +27,12 @@ macro_rules! palette {
         impl Palette {
             fn new(colors: [Color; COLOR_COUNT]) -> Palette {
                 Palette { $($field: colors[ColorName::$name as usize],)* }
+            }
+
+            pub fn of(&self, name: ColorName) -> Color {
+                match name {
+                    $(ColorName::$name => self.$field,)*
+                }
             }
         }
     };
@@ -62,6 +69,11 @@ const DESIGN_RADIUS: f32 = 6.0;
 /// The line height that GPUI gives text by default, as a factor of its size.
 const LINE: f32 = std::f32::consts::GOLDEN_RATIO;
 
+/// The height of one line of text with this size, in px.
+pub fn line_of(size: f32) -> f32 {
+    (size * LINE).ceil()
+}
+
 /// The smallest and the biggest text of notes that the View menu gives, in px.
 const TEXT_LIMITS: (f32, f32) = (9.0, 48.0);
 
@@ -74,7 +86,7 @@ impl Sizes {
             title_size: values.size(SizeName::Title),
             line_width: values.size(SizeName::LineWidth),
             ui_size,
-            row_height: values.size(SizeName::Row).max((ui_size * LINE).ceil()),
+            row_height: values.size(SizeName::Row).max(line_of(ui_size)),
             radius: values.size(SizeName::Radius),
         }
     }
@@ -118,10 +130,7 @@ pub struct Fonts {
 
 impl Fonts {
     fn new(values: &ThemeValues) -> Fonts {
-        let of = |name| match values.font(name)? {
-            fonts::SYSTEM => Some(SharedString::new_static(fonts::UI)),
-            family => Some(family.to_string().into()),
-        };
+        let of = |name| values.font(name).map(family);
         let ui = || SharedString::new_static(fonts::UI);
         let text = of(FontName::Text).unwrap_or_else(ui);
         Fonts {
@@ -130,6 +139,14 @@ impl Fonts {
             code: of(FontName::Code).unwrap_or(SharedString::new_static(fonts::MONO)),
             window: of(FontName::Window).unwrap_or_else(ui),
         }
+    }
+}
+
+/// The font that a config calls `name`.
+pub fn family(name: &str) -> SharedString {
+    match name {
+        fonts::SYSTEM => SharedString::new_static(fonts::UI),
+        name => name.to_string().into(),
     }
 }
 
@@ -163,6 +180,8 @@ pub struct Look {
     pub palette: Palette,
     pub sizes: Sizes,
     pub fonts: Fonts,
+    /// What the skin says about the parts of a window.
+    pub styles: Arc<Styles>,
 }
 
 impl Global for Look {}
@@ -186,6 +205,7 @@ impl Look {
             palette: Palette::new(values.colors(dark)),
             sizes: Sizes::new(values),
             fonts: Fonts::new(values),
+            styles: Arc::new(values.styles().clone()),
         }
     }
 
@@ -230,6 +250,8 @@ struct Themes {
     shown: HashMap<PathBuf, u64>,
     /// The px that Bigger Text and Smaller Text add to the text of notes in this run.
     enlarged: f32,
+    /// The user turned the skin off in this run.
+    skin_off: bool,
 }
 
 impl Global for Themes {}
@@ -241,7 +263,18 @@ impl Themes {
             Front::Vault(root) => self.values.get(root),
             Front::Unknown | Front::NoVault => None,
         };
-        values.map_or_else(|| Cow::Owned(ThemeValues::default()), Cow::Borrowed)
+        values.map_or_else(
+            || Cow::Owned(ThemeValues::default()),
+            |values| Cow::Borrowed(self.in_use(values)),
+        )
+    }
+
+    fn in_use<'a>(&self, values: &'a ThemeValues) -> &'a ThemeValues {
+        if self.skin_off {
+            values.without_skin()
+        } else {
+            values
+        }
     }
 }
 
@@ -254,7 +287,7 @@ pub fn next_run(cx: &mut App) -> u64 {
 }
 
 /// Takes the theme that `run` gave for the vault `owner`, unless a later one is there. It
-/// shows while a window of that vault is in front.
+/// shows while a window of that vault is in front. A skin that fails keeps its last good look.
 pub fn set_theme(cx: &mut App, owner: PathBuf, run: u64, values: ThemeValues) {
     let themes = cx.default_global::<Themes>();
     if themes.shown.get(&owner).is_some_and(|&shown| shown > run) {
@@ -264,7 +297,10 @@ pub fn set_theme(cx: &mut App, owner: PathBuf, run: u64, values: ThemeValues) {
     if themes.front == Front::Unknown {
         themes.front = Front::Vault(owner.clone());
     }
-    themes.values.insert(owner, values);
+    let last = themes.values.get(&owner);
+    if !(values.skin_failed && last.is_some_and(|last| last.has_skin() && !last.skin_failed)) {
+        themes.values.insert(owner, values);
+    }
     show(cx);
 }
 
@@ -272,7 +308,10 @@ pub fn set_theme(cx: &mut App, owner: PathBuf, run: u64, values: ThemeValues) {
 pub fn given_theme(cx: &App, owner: &Path, run: u64) -> Option<ThemeValues> {
     let themes = cx.try_global::<Themes>()?;
     let is_there = themes.shown.get(owner).is_some_and(|&shown| shown >= run);
-    is_there.then(|| themes.values.get(owner).cloned().unwrap_or_default())
+    is_there.then(|| {
+        let values = themes.values.get(owner);
+        values.map_or_else(ThemeValues::default, |v| themes.in_use(v).clone())
+    })
 }
 
 /// Forgets the theme of the vault `owner`.
@@ -316,6 +355,25 @@ pub fn reset_text(cx: &mut App) {
     show(cx);
 }
 
+/// True when the vault of the front window has a skin, also while it is off.
+pub fn has_skin(cx: &App) -> bool {
+    cx.try_global::<Themes>().is_some_and(|t| match &t.front {
+        Front::Vault(root) => t.values.get(root).is_some_and(ThemeValues::has_skin),
+        Front::Unknown | Front::NoVault => false,
+    })
+}
+
+pub fn is_skin_off(cx: &App) -> bool {
+    cx.try_global::<Themes>().is_some_and(|t| t.skin_off)
+}
+
+/// Turns the skins off or on until the app quits.
+pub fn turn_skin(off: bool, cx: &mut App) {
+    cx.default_global::<Themes>().skin_off = off;
+    show(cx);
+    cx.refresh_windows();
+}
+
 /// Puts the theme of the front window on screen, if it is not there yet.
 fn show(cx: &mut App) {
     let dark_window = dark_window(cx);
@@ -349,7 +407,7 @@ pub async fn check_fonts(values: &mut ThemeValues, cx: &AsyncApp) -> Vec<String>
         return Vec::new();
     }
     let names = fonts::list(cx).await;
-    values.drop_missing_fonts(|name| names.has(name))
+    values.drop_missing_fonts(&|name| names.has(name))
 }
 
 fn is_dark(a: WindowAppearance) -> bool {
@@ -442,6 +500,8 @@ mod tests {
             global: false,
             values,
             problem: None,
+            skin: None,
+            part: None,
         };
         let (values, problems) = ThemeValues::read(&[call]);
         assert!(problems.is_empty(), "{problems:?}");
@@ -542,6 +602,33 @@ mod tests {
             clear_theme(cx, Path::new("/a"));
             set_theme(cx, "/a".into(), slow, old());
             assert_eq!(page(cx), 0xFFFFFF, "a slow run does not undo a clear");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_skin_that_fails_keeps_its_last_good_look(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            install(cx);
+            let radius = |cx: &App| cx.global::<Look>().sizes.radius;
+            let good = |n: f32| crate::dress::tests::skin(&[("theme", json!({ "radius": n }))]);
+            let mut failed = good(3.0);
+            failed.skin_failed = true;
+            let set = |values: ThemeValues, cx: &mut App| {
+                let run = next_run(cx);
+                set_theme(cx, "/a".into(), run, values);
+                assert!(given_theme(cx, Path::new("/a"), run).is_some());
+                radius(cx)
+            };
+            assert_eq!(set(failed.clone(), cx), 3.0, "there is no good look yet");
+            assert_eq!(set(good(1.0), cx), 1.0);
+            assert_eq!(set(failed, cx), 1.0);
+            assert_eq!(set(good(2.0), cx), 2.0);
+            assert_eq!(
+                set(values(json!({})), cx),
+                6.0,
+                "the config has no skin now"
+            );
         });
     }
 

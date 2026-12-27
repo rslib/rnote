@@ -15,15 +15,19 @@ use rnote_core::Hash;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{Ctx, Module};
 
-use super::{LIB_ROOT, MAX_MODULE_BYTES, MOD_PREFIX, ModuleRoot, VIRTUAL_EFFECT, VIRTUAL_RNOTE};
+use super::{
+    LIB_ROOT, MAX_MODULE_BYTES, MOD_PREFIX, ModuleRoot, VIRTUAL_EFFECT, VIRTUAL_RNOTE, VIRTUAL_SKIN,
+};
 use crate::ts::strip_typescript_module;
 
 const MARKS_MODULE: &str = include_str!("../../assets/marks.mjs");
 const STATE_MODULE: &str = include_str!("../../assets/state.mjs");
+const SKIN_MODULE: &str = include_str!("../../assets/skin.mjs");
 /// The modules that only the SDK itself imports start with this.
 const INTERNAL_PREFIX: &str = "rnote:";
 const MARKS: &str = "rnote:marks";
 const STATE: &str = "rnote:state";
+const SKIN: &str = "rnote:skin";
 const LIB_PREFIX: &str = "lib/";
 
 /// The files that the user's own scripts import, as the last load saw them.
@@ -92,11 +96,11 @@ impl Resolver for ModResolver {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<String> {
-        if name == VIRTUAL_EFFECT || name == VIRTUAL_RNOTE {
+        if [VIRTUAL_EFFECT, VIRTUAL_RNOTE, VIRTUAL_SKIN].contains(&name) {
             return Ok(name.to_string());
         }
         if name.starts_with(INTERNAL_PREFIX)
-            && (base == VIRTUAL_RNOTE || base.starts_with(INTERNAL_PREFIX))
+            && ([VIRTUAL_RNOTE, VIRTUAL_SKIN].contains(&base) || base.starts_with(INTERNAL_PREFIX))
         {
             return Ok(name.to_string());
         }
@@ -154,7 +158,7 @@ impl Resolver for ModResolver {
             Err(rquickjs::Error::new_resolving_message(
                 base,
                 name,
-                "only 'effect', 'rnote', 'lib/' and relative './' imports are allowed",
+                "only 'effect', 'rnote', 'rnote/skin', 'lib/' and relative './' imports are allowed",
             ))
         }
     }
@@ -180,6 +184,9 @@ impl Loader for ModLoader {
         }
         if name == STATE {
             return Module::declare(ctx.clone(), name, STATE_MODULE);
+        }
+        if name == SKIN {
+            return Module::declare(ctx.clone(), name, SKIN_MODULE);
         }
         if let Some((_, code)) = self.sdk.iter().find(|(sdk, _)| *sdk == name) {
             return Module::declare(ctx.clone(), name, *code);

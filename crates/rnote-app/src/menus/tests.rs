@@ -1,5 +1,6 @@
 use gpui_kit::{Action, OwnedMenu, OwnedMenuItem, TestAppContext, WindowHandle};
 use rnote_client::script::KeyBindingSpec;
+use rnote_client::script::theme::SkinPart;
 
 use super::*;
 use crate::actions::*;
@@ -70,6 +71,43 @@ fn app(cx: &mut TestAppContext) -> (WindowHandle<Shell>, gpui_kit::Entity<Worksp
     (win, ws)
 }
 
+/// Gives the vault of `app` a skin with high rows.
+fn use_skin(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        let values = crate::dress::tests::skin(&[("file", serde_json::json!({ "height": 50 }))]);
+        let run = crate::theme::next_run(cx);
+        crate::theme::set_theme(cx, "/vault".into(), run, values);
+    });
+}
+
+#[gpui_kit::test]
+fn the_skin_turns_off_and_on_and_is_gray_without_one(cx: &mut TestAppContext) {
+    let (win, _) = app(cx);
+    let runs = |cx: &mut TestAppContext| {
+        win.update(cx, |_, window, cx| {
+            window.is_action_available(&ToggleSkin, cx)
+        })
+        .unwrap()
+    };
+    let is_off = |cx: &TestAppContext| titles_of("View", cx).contains("|Turn On Skin|");
+    let height = |cx: &mut TestAppContext| {
+        cx.update(|cx| crate::dress::Dress::new(SkinPart::File, cx).height(28.0))
+    };
+    assert!(!runs(cx));
+    use_skin(cx);
+    draw(win, cx);
+    assert_eq!((runs(cx), is_off(cx), height(cx)), (true, false, 50.0));
+    for (off, high) in [(true, 28.0), (false, 50.0)] {
+        win.update(cx, |_, window, cx| {
+            window.dispatch_action(Box::new(ToggleSkin), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        draw(win, cx);
+        assert_eq!((runs(cx), is_off(cx), height(cx)), (true, off, high));
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[gpui_kit::test]
 fn the_menu_bar_is_the_one_of_the_drawing(cx: &mut TestAppContext) {
@@ -98,7 +136,7 @@ fn the_menu_bar_is_the_one_of_the_drawing(cx: &mut TestAppContext) {
         ),
         (
             "View",
-            "Hide Sidebar|Show Right Panel|Show Markdown Source|-|Commands...|Graph|Tasks|Note History|-|Back|Forward|-|Split Right|Split Down|-|Bigger Text|Smaller Text|Actual Size|-|Lock Secret Notes|Enter Full Screen",
+            "Hide Sidebar|Show Right Panel|Show Markdown Source|-|Commands...|Graph|Tasks|Note History|-|Back|Forward|-|Split Right|Split Down|-|Bigger Text|Smaller Text|Actual Size|Turn Off Skin|-|Lock Secret Notes|Enter Full Screen",
         ),
         (
             "Window",
@@ -129,6 +167,8 @@ fn each_item_has_something_that_runs_it(cx: &mut TestAppContext) {
         cx.simulate_keystrokes(win.into(), "left");
     }
     cx.simulate_keystrokes(win.into(), "cmd-z cmd-a");
+    draw(win, cx);
+    use_skin(cx);
     draw(win, cx);
     let mut all = Vec::new();
     for menu in menus(cx) {

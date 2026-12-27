@@ -82,6 +82,7 @@ impl Shell {
             When::Secretable => encrypts && (note || unlocked),
             When::CanLock => v.can_lock(cx),
             When::Drawer => !w.ext_panels(PanelSide::Bottom).is_empty(),
+            When::Skin => theme::has_skin(cx),
             When::Focus => false,
         }
     }
@@ -103,6 +104,7 @@ impl Shell {
             ),
             (Toggle::RightPanel, self.right_panel_open),
             (Toggle::Source, source),
+            (Toggle::NoSkin, theme::is_skin_off(cx)),
             (Toggle::FullScreen, window.is_fullscreen()),
         ];
         let shown = menus::Shown {
@@ -158,6 +160,13 @@ impl Shell {
                 cx.listener(|this, _: &LockSecretNotes, window, cx| {
                     this.show_notes(window, cx);
                     this.with_workspace(cx, Workspace::lock_windows);
+                }),
+            )
+            .on_command(
+                &can,
+                cx.listener(|this, _: &ToggleSkin, window, cx| {
+                    theme::turn_skin(!theme::is_skin_off(cx), cx);
+                    this.sync_menus(window, cx);
                 }),
             )
             .on_command(

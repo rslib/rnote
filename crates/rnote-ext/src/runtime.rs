@@ -55,6 +55,8 @@ const LAST_CALLS: Duration = Duration::from_secs(1);
 
 const VIRTUAL_EFFECT: &str = "effect";
 const VIRTUAL_RNOTE: &str = "rnote";
+const VIRTUAL_SKIN: &str = "rnote/skin";
+const SKIN_SDK: &str = r#"export { skin } from "rnote:skin";"#;
 pub(crate) const MOD_PREFIX: &str = "rnote-mod:/";
 /// The root of the modules that an import of `lib/` gives.
 pub(crate) const LIB_ROOT: &str = "lib";
@@ -404,7 +406,11 @@ impl Generation {
         let loader = ModLoader {
             roots,
             mixed: caller.mixed.clone(),
-            sdk: vec![(VIRTUAL_EFFECT, EFFECT_BUNDLE), (VIRTUAL_RNOTE, RNOTE_SDK)],
+            sdk: vec![
+                (VIRTUAL_EFFECT, EFFECT_BUNDLE),
+                (VIRTUAL_RNOTE, RNOTE_SDK),
+                (VIRTUAL_SKIN, SKIN_SDK),
+            ],
         };
         runtime.set_loader(resolver, loader).await;
 

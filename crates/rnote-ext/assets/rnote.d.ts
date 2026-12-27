@@ -848,3 +848,75 @@ declare module "rnote" {
     ): void;
   }
 }
+
+declare module "rnote/skin" {
+  import type { Part, ThemeColors, ThemePatch } from "rnote";
+
+  /** `#RRGGBB`, or a color of the theme, such as `#accent`, which follows light and dark. */
+  export type Color = `#${keyof ThemeColors}` | (`#${string}` & {});
+
+  export interface Look {
+    fill?: Color;
+    /** The color of the words and icons. */
+    color?: Color;
+    /** The color of the border. It is 1 px wide on each side while `sides` is not there. */
+    border?: Color;
+    /** The width of the border in px, from 0 to 8, or `[top, right, bottom, left]`. */
+    sides?: number | readonly [top: number, right: number, bottom: number, left: number];
+    /** How round the corners are, in px, from 0 to 40. */
+    round?: number;
+    /** From 0 to 1. */
+    opacity?: number;
+    /** The name of a font on this device, or `System`. */
+    font?: string;
+    /** The size of the words in px, from 9 to 48. */
+    size?: number;
+    bold?: boolean;
+    italic?: boolean;
+  }
+  /** A look, and what changes in it while the part is in a state. */
+  export interface ButtonStyle extends Look {
+    /** The mouse is over it. */
+    hover?: Look;
+    /** The mouse button is down on it. */
+    pressed?: Look;
+  }
+  export interface TabStyle extends ButtonStyle {
+    /** The tab in front. */
+    selected?: Look;
+  }
+  export interface FileStyle extends TabStyle {
+    /** The row that the arrow keys move. */
+    focus?: Look;
+    /** The height of a row in px, from 20 to 80. It is never lower than the words. */
+    height?: number;
+  }
+
+  /** What `setup` changes. A later line wins, name by name. */
+  export interface SkinUi {
+    /** The same values as `theme()`. */
+    theme(values: ThemePatch): Part;
+    /** The rows of the files and folders. */
+    file(style: FileStyle): Part;
+    /** The tabs above the note. */
+    tab(style: TabStyle): Part;
+    /** The icon buttons of the window. Buttons that ask for a password or an answer stay. */
+    button(style: ButtonStyle): Part;
+  }
+
+  /** The values that an option can have, the first one as the default, or on and off. */
+  export type SkinOption = boolean | readonly [string, ...string[]];
+  export type SkinOptions = Record<string, SkinOption>;
+  export type SkinValues<O extends SkinOptions> = {
+    readonly [K in keyof O]: O[K] extends readonly string[] ? O[K][number] : boolean;
+  };
+
+  /** Makes a skin in a file of its own. Add it with `yield*`, in a config or in another skin. */
+  export function skin<const O extends SkinOptions = {}>(
+    name: string,
+    parts: {
+      options?: O;
+      setup(ui: SkinUi, options: SkinValues<O>): Generator<any, void, any>;
+    },
+  ): (options?: Partial<SkinValues<O>>) => Part;
+}
