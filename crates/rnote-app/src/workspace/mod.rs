@@ -2835,7 +2835,7 @@ impl Workspace {
     }
 
     /// The width of the panes in the last frame, when a skin placed them.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub fn skin_width(&self) -> Option<f32> {
         self.layout_of_skin?;
         self.area.map(|area| area.w)

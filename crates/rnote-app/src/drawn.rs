@@ -197,7 +197,7 @@ impl Drawn {
     }
 
     /// True when a skin drew the window and nothing waits.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub fn is_settled(&self, cx: &App) -> bool {
         let has_window = self.trees.iter().any(|((part, _), entry)| {
             *part == Part::Window && entry.tree.is_some() && !entry.is_old
@@ -589,7 +589,6 @@ struct Pictures {
 struct Loaded {
     /// `None` while it loads and when it is no picture.
     image: Option<Arc<RenderImage>>,
-    #[cfg_attr(not(test), allow(dead_code))]
     is_done: bool,
     used: u64,
 }
@@ -602,7 +601,7 @@ fn weight(image: &RenderImage) -> usize {
 }
 
 impl Pictures {
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     fn is_loading(&self) -> bool {
         self.all
             .values()
