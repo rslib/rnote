@@ -1880,7 +1880,10 @@ impl Shell {
         if self.settings.is_some() {
             return self.leave_settings(window, cx);
         }
-        self.with_workspace(cx, |w, cx| w.drop_peek(cx));
+        self.with_workspace(cx, |w, cx| {
+            w.drop_peek(cx);
+            w.close_menu(window, cx);
+        });
         let before = window.focused(cx);
         let open = self.open.as_ref();
         let open = open.map(|o| (o.vault.clone(), o.workspace.clone()));

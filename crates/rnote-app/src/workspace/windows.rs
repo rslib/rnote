@@ -604,6 +604,61 @@ fn the_keys_of_a_menu_skip_what_is_off_and_escape_gives_the_keyboard_back(cx: &m
     assert_eq!(tabs, ["A.md"]);
 }
 
+fn right_press(at: Point<Pixels>, vcx: &mut VisualTestContext) {
+    vcx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("context-menu").is_some());
+}
+
+#[gpui_kit::test]
+fn the_menu_of_a_note_gives_the_keyboard_to_that_note(cx: &mut TestAppContext) {
+    let vault = setup(cx);
+    let (wa, a) = split_window(cx);
+    vault.update(cx, |v, cx| {
+        v.config.lock_after_ms = Some(300_000);
+        cx.notify();
+        cx.refresh_windows();
+    });
+    draw(wa, cx);
+    let mut vcx = VisualTestContext::from_window(wa.into(), cx);
+    let focused = |vcx: &mut VisualTestContext| vcx.update(|window, cx| window.focused(cx));
+    let under = |tab, vcx: &mut VisualTestContext| {
+        let tab = vcx.debug_bounds(tab).expect("the tab");
+        point(tab.left() + px(300.), tab.bottom() + px(110.))
+    };
+    let (left, right) = (under("tab-0-A.md", &mut vcx), under("tab-1-B.md", &mut vcx));
+    vcx.simulate_click(left, Modifiers::none());
+    vcx.run_until_parked();
+    let of_a = focused(&mut vcx);
+    vcx.simulate_click(right, Modifiers::none());
+    vcx.run_until_parked();
+    let of_b = focused(&mut vcx);
+    assert!(of_a.is_some() && of_a != of_b);
+
+    right_press(left, &mut vcx);
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert_eq!(focused(&mut vcx), of_a);
+    vcx.simulate_keystrokes("shift-f10");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("menu-Make secret").is_some());
+
+    // The settings close it, and give the keyboard back to the note.
+    for is_open in [true, false] {
+        wa.update(&mut vcx, |shell, window, cx| {
+            shell.toggle_settings(window, cx)
+        })
+        .unwrap();
+        vcx.run_until_parked();
+        assert_eq!(
+            wa.read_with(&vcx, |s, _| s.settings().is_some()).unwrap(),
+            is_open
+        );
+        assert!(a.read_with(&vcx, |w, _| w.menu.is_none()));
+    }
+    assert_eq!(focused(&mut vcx), of_a);
+}
+
 /// Drags tab `selector` of `wa` to `to`, in window points, and lets go there.
 fn drag_tab(
     wa: WindowHandle<Shell>,

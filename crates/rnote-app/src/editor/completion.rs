@@ -576,6 +576,10 @@ impl EditorView {
         let o = self.frame.bounds.origin;
         let dress = Dress::new(SkinPart::Menu, cx);
         let is_plain = dress.is_none();
+        let height = |p: theme::Skin| match is_plain {
+            true => p.sizes.ui(COMPLETION_ROW),
+            false => dress.height(p.sizes.ui(COMPLETION_ROW)),
+        };
         let w = match c.trigger.kind {
             TriggerKind::Cite => px(COMPLETION_CITE_W).min(self.frame.bounds.size.width),
             _ => px(COMPLETION_W),
@@ -596,7 +600,7 @@ impl EditorView {
                 .items_center()
                 .justify_between()
                 .gap(px(FIND_GAP))
-                .h(px(p.sizes.ui(COMPLETION_ROW)))
+                .h(px(height(p)))
                 .px(px(FIND_PAD_X))
                 .when(is_plain, |d| {
                     d.border_l(px(COMPLETION_BAR))

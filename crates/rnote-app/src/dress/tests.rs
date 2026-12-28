@@ -151,4 +151,9 @@ fn what_is_in_a_list_can_be_read_on_its_ground(cx: &mut TestAppContext) {
         .bg(fill(Color(0xff)))
         .text_color(fill(Color(0xffffff)));
     assert_eq!(dress.lit(plain(), on), blue);
+
+    // With no look for the marked row, it stands out from the ground of the skin.
+    let dark = menu(list(json!({ "fill": "#1e1e1e", "color": "#ffffff" })), cx);
+    let lit = plain().bg(fill(Color(0xffffff).over(Color(0x1e1e1e), MARKED)));
+    assert_eq!(dark.lit(plain(), on), lit);
 }

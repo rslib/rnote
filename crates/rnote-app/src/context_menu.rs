@@ -2,8 +2,8 @@
 
 use std::rc::Rc;
 
-use gpui_kit::base::POPUP_PRIORITY;
 use gpui_kit::base::actions::{Cancel, Confirm, SelectDown, SelectUp};
+use gpui_kit::base::{A11yDisabledExt as _, POPUP_PRIORITY};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::{ThemeStyled as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -157,7 +157,7 @@ impl ContextMenu {
         self.close(window, cx);
     }
 
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.emit(DismissEvent);
         // What the item opened keeps the keyboard.
         if let Some(before) = self
@@ -197,6 +197,7 @@ impl ContextMenu {
             .debug_selector(move || format!("menu-{name}"))
             .role(Role::MenuItem)
             .aria_label(item.name.clone())
+            .aria_selected(marked)
             .h(px(dress.height(ROW * window.rem_size().as_f32())))
             .px(rems(0.5))
             .gap_3()
@@ -204,7 +205,8 @@ impl ContextMenu {
             .child(div().flex_1().min_w_0().truncate().child(item.name.clone()))
             .children(key);
         if item.is_off {
-            return row.text_color(fill(p.muted)).into_any_element();
+            let row = row.text_color(fill(p.muted));
+            return row.a11y_disabled(true).into_any_element();
         }
         row.when(marked, |row| dress.lit(row, tint(p.text, MARK)))
             .on_hover(cx.listener(move |this, is_over, window, cx| {

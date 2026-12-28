@@ -262,6 +262,11 @@ impl PagesView {
     ) -> Stateful<Div> {
         let dress = Dress::new(SkinPart::Menu, cx);
         let on = fill(tones.on);
+        let height = if dress.is_none() {
+            28.
+        } else {
+            dress.height(28.)
+        };
         let files = self.live.iter().flat_map(|l| l.files.iter());
         let files = files.filter(|path| is_style_path(path)).take(STYLE_FILES);
         let files: Vec<&str> = files.collect();
@@ -284,7 +289,7 @@ impl PagesView {
                 .id(("pages-style", i))
                 .debug_selector(move || id)
                 .flex_none()
-                .h(px(28.))
+                .h(px(height))
                 .px(px(8.))
                 .gap(px(18.))
                 .items_center()

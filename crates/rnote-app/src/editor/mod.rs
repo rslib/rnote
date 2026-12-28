@@ -3142,6 +3142,7 @@ impl Render for EditorView {
                 MouseButton::Right,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
+                    window.focus(&this.focus, cx);
                     this.open_menu(this.hit(ev.position, false), ev.position, window, cx);
                 }),
             )

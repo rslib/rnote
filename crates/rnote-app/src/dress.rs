@@ -15,7 +15,7 @@ use crate::theme::{Color, Look, Skin, fill, tint};
 /// How strong the icons and counts of a row are in the color of a skin.
 const FADED: f32 = 0.7;
 /// How strong the mark of a row in an open list is when the skin has none.
-const MARKED: f32 = 0.09;
+const MARKED: u8 = 9;
 
 /// The style that the skin in use gives one part, for one frame.
 #[derive(Clone)]
@@ -149,7 +149,10 @@ impl Dress {
     /// The marked row of an open list. `own` is its fill when the skin has none for the list.
     pub fn lit<E: Styled>(&self, el: E, own: Hsla) -> E {
         let own = match self.style().plain.fill {
-            Some(_) => self.fades(MARKED, None),
+            Some(_) => {
+                let p = self.inside(false);
+                fill(p.text.over(p.page, MARKED))
+            }
             None => own,
         };
         self.again(el.bg(own), PartState::Selected)

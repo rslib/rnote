@@ -2928,6 +2928,13 @@ impl Workspace {
         self.menu.is_some()
     }
 
+    pub fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((menu, _)) = self.menu.take() {
+            menu.update(cx, |menu, cx| menu.close(window, cx));
+            cx.notify();
+        }
+    }
+
     /// Shows the menu of a right click over the window until it closes.
     pub fn show_menu(&mut self, menu: Entity<ContextMenu>, cx: &mut Context<Self>) {
         let closes = cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {

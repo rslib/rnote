@@ -8,10 +8,11 @@ use std::sync::Arc;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Background, BorderStyle, Bounds, CursorStyle, Entity, Hitbox, HitboxBehavior,
-    Hsla, MouseButton, MouseMoveEvent, PathBuilder, Pixels, Point, ShapedLine, SharedString,
-    TextAlign, TextRun, WeakEntity, Window, canvas, div, font, linear_color_stop, linear_gradient,
-    pattern_slash, point, px, quad, rgb, size, transparent_black,
+    AnyElement, App, Background, BorderStyle, Bounds, CursorStyle, Entity, Font, FontStyle,
+    FontWeight, Hitbox, HitboxBehavior, Hsla, MouseButton, MouseMoveEvent, PathBuilder, Pixels,
+    Point, ShapedLine, SharedString, TextAlign, TextRun, WeakEntity, Window, canvas, div, font,
+    linear_color_stop, linear_gradient, pattern_slash, point, px, quad, rgb, size,
+    transparent_black,
 };
 use rnote_client::script::theme::SkinPart;
 use rnote_client::script::{CanvasAct, CanvasEvent, DrawAsk, PlotSpot, Script, ToScript};
@@ -24,7 +25,7 @@ use super::custom_blocks::{
 };
 use super::flame::{self, FlamePlot};
 use crate::dress::Dress;
-use crate::theme::{Skin, fill, tint, window_font};
+use crate::theme::{Skin, fill, line_of, tint, window_font};
 use crate::workspace::{Approval, escaped};
 
 /// The most blocks that stay when none of the rest is in view.
@@ -1297,8 +1298,8 @@ fn paint_shape(shape: &Shape, origin: Point<Pixels>, zoom: f32, window: &mut Win
             if size < MIN_TEXT {
                 return;
             }
-            let family = window_font(cx);
-            let line = shape_text(text.clone().into(), family, size, color, window);
+            let font = font(window_font(cx));
+            let line = shape_text(text.clone().into(), font, size, color, window);
             let left = match anchor {
                 Anchor::Start => px(0.0),
                 Anchor::Middle => line.width / 2.0,
@@ -1392,14 +1393,14 @@ pub(super) fn outline(
 
 fn shape_text(
     text: SharedString,
-    family: SharedString,
+    font: Font,
     size: f32,
     color: Hsla,
     window: &mut Window,
 ) -> ShapedLine {
     let run = TextRun {
         len: text.len(),
-        font: font(family),
+        font,
         color,
         background_color: None,
         underline: None,
@@ -1421,18 +1422,25 @@ fn paint_tip(hover: &Hover, bounds: Bounds<Pixels>, window: &mut Window, cx: &mu
     let ground = dress.ground().unwrap_or(fill(p.page).into());
     let line = look.sides.map_or(1., |[top, ..]| top);
     let own_font = look.font.as_deref().map(crate::theme::family);
-    let family = own_font.unwrap_or_else(|| window_font(cx));
-    let size = p.sizes.small();
+    let mut font = font(own_font.unwrap_or_else(|| window_font(cx)));
+    if look.bold == Some(true) {
+        font.weight = FontWeight::BOLD;
+    }
+    if look.italic == Some(true) {
+        font.style = FontStyle::Italic;
+    }
+    let size = look.size.unwrap_or(p.sizes.small());
+    let line_h = look.size.map_or(LINE_H, |size| line_of(size).max(LINE_H));
     let lines: Vec<ShapedLine> = hover
         .tip
         .iter()
         .take(TIP_LINES)
-        .map(|l| shape_text(l.clone(), family.clone(), size, fill(p.text), window))
+        .map(|l| shape_text(l.clone(), font.clone(), size, fill(p.text), window))
         .collect();
     let widest = lines.iter().fold(px(0.0), |w, l| w.max(l.width));
     let area = gpui_kit::size(
         widest + px(2.0 * TIP_PAD),
-        px(lines.len() as f32 * LINE_H + 2.0 * TIP_PAD),
+        px(lines.len() as f32 * line_h + 2.0 * TIP_PAD),
     );
     let gap = px(TIP_GAP);
     let place = |at: Pixels, len: Pixels, from: Pixels, to: Pixels| {
@@ -1457,8 +1465,8 @@ fn paint_tip(hover: &Hover, bounds: Bounds<Pixels>, window: &mut Window, cx: &mu
             Some((fill(p.line), line)),
         ));
         for (i, line) in lines.iter().enumerate() {
-            let at = origin + point(px(TIP_PAD), px(TIP_PAD + i as f32 * LINE_H));
-            let _ = line.paint(at, px(LINE_H), TextAlign::Left, None, window, cx);
+            let at = origin + point(px(TIP_PAD), px(TIP_PAD + i as f32 * line_h));
+            let _ = line.paint(at, px(line_h), TextAlign::Left, None, window, cx);
         }
     });
 }
