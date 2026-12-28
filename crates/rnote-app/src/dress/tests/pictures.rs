@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Entity, HeadlessAppContext, MouseMoveEvent, PlatformInput, Window, WindowHandle, point,
-    px, size,
+    App, Entity, HeadlessAppContext, MouseButton, MouseDownEvent, MouseMoveEvent, PlatformInput,
+    ScrollDelta, ScrollEvent, Window, WindowHandle, point, px, size,
 };
 use rnote_client::proto::{Event, Presence};
 use rnote_client::script::settings::Page;
@@ -63,7 +63,10 @@ fn boxes() -> Vec<(&'static str, Value)> {
     vec![("file", file), ("tab", tab), ("button", button)]
 }
 
-fn take(name: &str, mode: &str, parts: &[(&str, Value)]) {
+type Plain = (HeadlessAppContext, WindowHandle<Shell>);
+
+/// A window with no script program that shows `note`.
+fn plain(mode: &str, parts: &[(&str, Value)], note: &str) -> Plain {
     let root = crate::test_dir().canonicalize().unwrap();
     let path = root.to_str().unwrap().to_string();
     let mut cx = HeadlessAppContext::with_platform(
@@ -94,7 +97,7 @@ fn take(name: &str, mode: &str, parts: &[(&str, Value)]) {
         v.files = Arc::new(files.iter().collect());
         v.tree_rev += 1;
         for file in ["Quiet tools.md", "Walks.md"] {
-            let body = NoteBody::Text(NOTE.into(), vault::text_hash(NOTE).into());
+            let body = NoteBody::Text(note.into(), vault::text_hash(note).into());
             v.notes.insert(file.into(), body);
         }
     });
@@ -107,25 +110,89 @@ fn take(name: &str, mode: &str, parts: &[(&str, Value)]) {
         });
     })
     .unwrap();
-    let mouse = |position| {
-        PlatformInput::MouseMove(MouseMoveEvent {
-            position,
-            ..Default::default()
-        })
-    };
-    // The mouse is over `Garden`.
-    for _ in 0..3 {
+    (cx, w)
+}
+
+/// Draws the window with the mouse at `x` and `y`, after `events` there.
+fn point_at((cx, w): &mut Plain, (x, y): (f32, f32), events: &[PlatformInput]) {
+    let moved = PlatformInput::MouseMove(MouseMoveEvent {
+        position: point(px(x), px(y)),
+        ..Default::default()
+    });
+    for i in 0..4 {
         cx.run_until_parked();
-        cx.update_window(w.into(), |_, window, cx| {
-            window.dispatch_event(mouse(point(px(100.), px(150.))), cx);
+        cx.update_window((*w).into(), |_, window, cx| {
+            window.dispatch_event(moved.clone(), cx);
+            for event in events.iter().filter(|_| i == 1) {
+                window.dispatch_event(event.clone(), cx);
+            }
             window.draw(cx).clear(cx);
         })
         .unwrap();
     }
-    let image = cx.capture_screenshot(w.into()).unwrap();
+}
+
+fn shoot((cx, w): &mut Plain, name: &str) {
+    let image = cx.capture_screenshot((*w).into()).unwrap();
     assert!(image.width() > 0);
     if let Some(out) = std::env::var_os("RNOTE_SKIN_SHOTS").map(PathBuf::from) {
-        image.save(out.join(format!("{name}-{mode}.png"))).unwrap();
+        image.save(out.join(format!("{name}.png"))).unwrap();
+    }
+}
+
+fn take(name: &str, mode: &str, parts: &[(&str, Value)]) {
+    let mut it = plain(mode, parts, NOTE);
+    // The mouse is over `Garden`.
+    point_at(&mut it, (100., 150.), &[]);
+    shoot(&mut it, &format!("{name}-{mode}"));
+}
+
+const TRIP: &str = "# Trip to the reef
+
+What we take, and who brings it.
+
+| Item | Who | Cost | Notes |
+| --- | --- | ---: | --- |
+| **Rope** | [[Mara]] | 40 | Two of 30 m, the `9 mm` one |
+| Water | Ivo | 12 | Enough for twelve days, and one more day to be safe on the way back |
+| Old maps | [[Mara]] | 0 | In the blue box |
+
+The text of the note goes on here.
+
+| Run | Nodes | Read MB/s | Write MB/s | Measurements | Compression | Cache | Commit |
+| - | -: | -: | -: | - | - | - | - |
+| base | 1 | 1,204 | 610 | sequential | uncompressed | cold | `a91f3c` |
+| wide | 8 | 9,480 | 4,730 | interleaved | uncompressed | warm | `b02e77` |
+";
+
+#[test]
+fn a_table_of_a_note() {
+    for mode in ["light", "dark"] {
+        let mut it = plain(mode, &[], TRIP);
+        point_at(&mut it, (100., 500.), &[]);
+        shoot(&mut it, &format!("table-{mode}"));
+        for (name, button) in [("open", MouseButton::Left), ("menu", MouseButton::Right)] {
+            let press = PlatformInput::MouseDown(MouseDownEvent {
+                position: point(px(700.), px(425.)),
+                button,
+                click_count: 1,
+                ..Default::default()
+            });
+            point_at(&mut it, (700., 425.), &[press]);
+            shoot(&mut it, &format!("table-{name}-{mode}"));
+        }
+        let mut it = plain(mode, &[], TRIP);
+        let wheel = |x, y| {
+            PlatformInput::Scroll(ScrollEvent {
+                position: point(px(600.), px(325.)),
+                delta: ScrollDelta::Pixels(point(px(x), px(y))),
+                ..Default::default()
+            })
+        };
+        point_at(&mut it, (600., 325.), &[wheel(0., -400.)]);
+        shoot(&mut it, &format!("table-wide-{mode}"));
+        point_at(&mut it, (600., 325.), &[wheel(-90., 0.)]);
+        shoot(&mut it, &format!("table-side-{mode}"));
     }
 }
 
@@ -529,7 +596,7 @@ fn take_rooms(it: &mut Drawn, name: &str) {
     it.shot(&format!("{name}-plots"));
     ws.update(&mut it.cx, |w, cx| {
         let editor = w.focused_editor().unwrap();
-        editor.update(cx, |ed, cx| ed.scroll_to_line(18, cx));
+        editor.update(cx, |ed, cx| ed.scroll_to_line(24, cx));
     });
     it.until("the flamegraph did not draw", |w, cx| {
         let is_drawn = !w.canvases().unwrap().flames().is_empty();

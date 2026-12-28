@@ -10,6 +10,7 @@ mod completion;
 pub(crate) mod custom_blocks;
 mod find;
 pub(crate) mod flame;
+mod grid;
 pub(crate) mod highlights;
 mod ime;
 mod keys;
@@ -241,6 +242,8 @@ struct FrameLine {
     start: usize,
     /// From the top of the text area.
     y: Pixels,
+    /// How far the line is scrolled to the side.
+    dx: Pixels,
     laid: Rc<LaidLine>,
     /// The callout whose color the quote bar takes: the line's own, or its header's above.
     bar: Option<CalloutKind>,
@@ -421,6 +424,7 @@ pub struct EditorView {
     query: Option<QueryProvider>,
     block_config: BlockConfig,
     tables: table::Tables,
+    grids: grid::Grids,
     _subs: Vec<Subscription>,
 }
 
@@ -565,6 +569,7 @@ impl EditorView {
             query: None,
             block_config: BlockConfig::default(),
             tables: table::Tables::default(),
+            grids: grid::Grids::default(),
             find_origin: 0,
             _subs: subs,
         }
@@ -610,6 +615,7 @@ impl EditorView {
             }
             self.style = style;
             self.cache.clear();
+            self.grids.forget();
             cx.notify();
         }
     }
@@ -721,7 +727,14 @@ impl EditorView {
         self.editor.buffer().line_to_byte(self.first_visible_line())
     }
 
+    /// Puts each selection where an edit may be: in the text that shows, and in the cells.
     fn clamp_selections(&mut self) {
+        self.fit_selections();
+        self.clamp_to_shown();
+        self.settle_carets();
+    }
+
+    fn clamp_to_shown(&mut self) {
         if !self.hide_front_matter {
             return;
         }
@@ -925,21 +938,19 @@ impl EditorView {
         let kept = self.editor.selections().clone();
         self.editor
             .set_selections(Selections::new(vec![Selection::new(at, at)]));
+        let before = self.editor.buffer().len();
         self.insert_over(None, text, cx);
+        let len = self.editor.buffer().len() - before;
         let moved = kept
             .iter()
             .map(|s| {
                 if s.is_empty() {
-                    let p = if s.head >= at {
-                        s.head + text.len()
-                    } else {
-                        s.head
-                    };
+                    let p = if s.head >= at { s.head + len } else { s.head };
                     Selection::new(p, p)
                 } else if s.start() >= at {
-                    Selection::new(s.anchor + text.len(), s.head + text.len())
+                    Selection::new(s.anchor + len, s.head + len)
                 } else {
-                    let shift = |p: usize| if p > at { p + text.len() } else { p };
+                    let shift = |p: usize| if p > at { p + len } else { p };
                     Selection::new(shift(s.anchor), shift(s.head))
                 }
             })
@@ -1053,6 +1064,7 @@ impl EditorView {
         self.verbatim.take();
         self.math = None;
         self.folds = None;
+        self.grids.forget();
         if self.editor.buffer().line_count() != self.folded_lines {
             self.folded_headings.clear();
         }
@@ -1138,9 +1150,10 @@ impl EditorView {
         let at = byte.saturating_sub(l.start).min(l.laid.len());
         let p = l.laid.position_at(at, upstream);
         let o = self.frame.bounds.origin;
-        let h = l.laid.caret_h.min(l.laid.row_h);
+        let (row_h, caret_h) = l.laid.row_at(at);
+        let h = caret_h.min(row_h);
         Some(Bounds::new(
-            point(o.x + p.x, o.y + l.y + p.y + (l.laid.row_h - h) / 2.0),
+            point(o.x + p.x - l.dx, o.y + l.y + p.y + (row_h - h) / 2.0),
             size(self.style.caret_width, h),
         ))
     }
@@ -1273,7 +1286,10 @@ impl EditorView {
             let (a, b) = (m.start.max(start), m.end.min(end));
             (a < b).then(|| a - start..b - start)
         });
-        let show = self.show_of(ix, &text, start..end);
+        let show = match self.grid_show(ix, &text, window) {
+            Some(row) => row,
+            None => self.show_of(ix, &text, start..end),
+        };
         let (width, style) = (self.laid_width, &self.style);
         self.cache.get(text, marked, ix == 0, show.clone(), |t, m| {
             LaidLine::shape(t, ix == 0, m, &show, width, style, window)
@@ -1768,6 +1784,7 @@ impl EditorView {
         let width = self.wrap_width.min(bounds.size.width).max(px(1.0));
         if width != self.laid_width {
             self.cache.clear();
+            self.grids.forget();
             self.laid_width = width;
         }
         self.cache.begin_frame();
@@ -1838,6 +1855,7 @@ impl EditorView {
                 ix,
                 start: self.editor.buffer().line_to_byte(ix),
                 y,
+                dx: self.grid_offset(ix, &laid),
                 laid,
                 bar,
             });
@@ -1884,8 +1902,13 @@ impl EditorView {
         let c = buf.byte_to_line(head).max(min_line);
         let c_start = buf.line_to_byte(c);
         let laid = self.laid(c, window);
-        let caret_top = laid.position_at(head - c_start, self.upstream).y;
-        let caret_bottom = caret_top + laid.row_h;
+        let mut caret_top = laid.position_at(head - c_start, self.upstream).y;
+        let mut caret_bottom = caret_top + laid.row_at(head - c_start).0;
+        if !laid.cells.is_empty() {
+            caret_top -= grid::PAD_Y;
+            caret_bottom += grid::PAD_Y;
+            self.show_cell(c, &laid, head - c_start);
+        }
         self.scroll_to_span(c, caret_top, caret_bottom, view_h, window);
     }
 
@@ -1908,7 +1931,7 @@ impl EditorView {
             let start = self.editor.buffer().line_to_byte(c);
             let y = laid.position_at(head - start, self.upstream).y;
             let top = px(PART_BAR as f32) + top + y;
-            (top, top + laid.row_h)
+            (top, top + laid.row_at(head - start).0)
         });
         (height, caret)
     }
@@ -1988,7 +2011,9 @@ impl EditorView {
             .iter()
             .find(|l| local.y < l.y + l.laid.height())
             .unwrap_or_else(|| lines.last().unwrap_or(first));
-        let (at, up) = line.laid.hit(point(local.x, local.y - line.y), floor);
+        let (at, up) = line
+            .laid
+            .hit(point(local.x + line.dx, local.y - line.y), floor);
         let len = if stale {
             self.line_text(line.ix).len()
         } else {
@@ -2206,6 +2231,7 @@ impl EditorView {
     /// commit, an unmark or an edit over the marked text.
     fn after_move(&mut self, cx: &mut Context<Self>) {
         self.skip_parts();
+        self.settle_carets();
         self.reveal_caret();
         self.refresh_completion(false, cx);
         self.upstream = false;
@@ -2241,6 +2267,7 @@ impl EditorView {
         }
         self.find_origin = origin.iter().next().map_or(0, |s| s.head);
         self.tables.map(self.editor.buffer(), edits);
+        self.grids.map(edits);
         self.conflicts
             .retain_mut(|c| match map_through(&c.range_in_merged, edits) {
                 Some(r) => {
@@ -2469,7 +2496,7 @@ impl EditorView {
             .selections()
             .iter()
             .filter(|s| !s.is_empty())
-            .flat_map(|s| self.range_rects(&s.range()))
+            .flat_map(|s| self.range_rects(&self.fitted(s).range()))
             .collect()
     }
 
@@ -2485,24 +2512,26 @@ impl EditorView {
             }
             let a = r.start.max(l.start) - l.start;
             let b = r.end.min(end) - l.start;
-            for row in laid.row_of(a)..=laid.row_of(b) {
-                let last = row + 1 == laid.rows();
-                let row_end = laid.starts.get(row + 1).copied().unwrap_or(laid.len());
-                let x0 = laid.x_in_row(a.max(laid.starts[row]), row);
-                let mut x1 = laid.x_in_row(b.min(row_end), row);
-                // A range that takes the line break shows past the text.
-                if last && r.end > end {
-                    x1 += self.style.body_size * 0.3;
-                }
-                if x1 <= x0 {
-                    continue;
-                }
-                let y = o.y + l.y + laid.pad_top + laid.row_h * row as f32;
-                out.push(Bounds::from_corners(
-                    point(o.x + x0, y),
-                    point(o.x + x1, y + laid.row_h),
-                ));
+            if !laid.cells.is_empty() {
+                // The range can take the line whole, and the box of a cell needs to know.
+                let b = b + usize::from(r.end > end);
+                let column = Bounds::new(o, size(self.laid_width, self.frame.bounds.size.height));
+                let spans = laid.spans(a, b, px(0.0)).into_iter();
+                let spans = spans.map(|span| span + point(o.x - l.dx, o.y + l.y));
+                out.extend(
+                    spans
+                        .map(|span| span.intersect(&column))
+                        .filter(|span| !span.is_empty()),
+                );
+                continue;
             }
+            // A range that takes the line break shows past the text.
+            let past = match r.end > end {
+                true => self.style.body_size * 0.3,
+                false => px(0.0),
+            };
+            let spans = laid.spans(a, b, past).into_iter();
+            out.extend(spans.map(|span| span + point(o.x, o.y + l.y)));
         }
         out
     }
@@ -2620,14 +2649,9 @@ impl EditorView {
             }
             // Under the selection, so a selected highlight still shows as selected.
             for l in &self.frame.lines {
-                let _ = l.laid.wrapped.paint_background(
-                    point(o.x + l.laid.indent(), o.y + l.y + l.laid.pad_top),
-                    l.laid.row_h,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
+                self.in_grid(l, window, |window| {
+                    l.laid.paint(point(o.x - l.dx, o.y + l.y), true, window, cx);
+                });
             }
             for (r, c) in under {
                 window.paint_quad(fill(r, c));
@@ -2666,19 +2690,17 @@ impl EditorView {
                 } else if let Some(t) = &l.laid.task {
                     paint_task(t, point(o.x, o.y + l.y), style.task, paper, window);
                 }
-                // A glyph that fails to raster leaves a gap; the rest still paints.
-                let _ = l.laid.wrapped.paint(
-                    point(o.x + l.laid.indent(), top),
-                    l.laid.row_h,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
+                self.in_grid(l, window, |window| {
+                    l.laid
+                        .paint(point(o.x - l.dx, o.y + l.y), false, window, cx);
+                });
             }
+            self.paint_grids(focused, window, cx);
             if focused && self.caret_on {
                 for s in self.editor.selections().iter() {
-                    if let Some(b) = self.caret_rect(s.head, self.upstream) {
+                    if let Some(b) = self.caret_rect(s.head, self.upstream)
+                        && self.is_in_column(&b)
+                    {
                         window.paint_quad(fill(b, style.accent));
                     }
                 }
@@ -3032,6 +3054,7 @@ impl Render for EditorView {
                 }
                 if !hovered {
                     this.hover_at(None, false, cx);
+                    this.hover_grid(None, cx);
                 }
             }))
             // Only the editor with the keyboard hears Cmd, also with the pointer on what
@@ -3150,7 +3173,7 @@ impl Render for EditorView {
             )
             .children(field)
             .children(popup);
-        body.when(self.part_host.is_some() && self.can_make_part, |body| {
+        body.when(self.part_host.is_some(), |body| {
             body.on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
@@ -3184,14 +3207,38 @@ impl EditorView {
         let Some(host) = self.part_host.clone() else {
             return;
         };
+        let is_on_cell = self
+            .grid_under(at)
+            .is_some_and(|(_, column)| column.is_some());
+        let spot = self.spot(byte).filter(|_| is_on_cell);
+        if spot.is_none() && !self.can_make_part {
+            return;
+        }
+        if spot.is_some() {
+            let selected = self.selection_range().filter(|r| !r.is_empty());
+            if !selected.is_some_and(|r| (r.start..=r.end).contains(&byte)) {
+                self.editor
+                    .set_selections(Selections::new(vec![Selection::cursor(byte)]));
+                self.after_move(cx);
+            }
+        }
+        self.fit_selections();
         let (editor, copier) = (cx.entity(), cx.entity());
         let copied = self.editor.copy();
-        let items = match copied.is_empty() {
+        let mut items = match copied.is_empty() {
             true => Items::default(),
             false => Items::default().item("Copy", move |_, cx| {
                 copier.update(cx, |e, cx| e.write_clip(copied.clone(), cx));
             }),
         };
+        if let Some(spot) = spot {
+            items = self.grid_items(items, &spot, cx);
+            if !self.can_make_part {
+                open_menu(&host, items, at, window, cx);
+                return;
+            }
+            items = items.line();
+        }
         let maker = host.clone();
         let items = items.item("Make secret", move |window, cx| {
             let editor = editor.clone();

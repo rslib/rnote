@@ -12,6 +12,7 @@ use gpui_kit::{
 use rnote_core::Board;
 
 use super::custom_blocks::{BlockStyle, RenderedBlock};
+use super::grid::{self, Change};
 use super::pdf_embed::HighlightEmbed;
 use super::style::EditorStyle;
 use super::{
@@ -84,6 +85,16 @@ pub(super) enum Overlay {
         y: Pixels,
         block: RenderedBlock,
         fence_start: usize,
+    },
+    /// The buttons at the edges of the table that starts at line `line`.
+    Grid {
+        line: usize,
+        rows: usize,
+        columns: usize,
+        top: Pixels,
+        bottom: Pixels,
+        /// The last row is in view, so there is room for a button under it.
+        has_end: bool,
     },
     /// The equation of a `$$` block, from `y` to the end of its room. A click puts the
     /// caret on byte `edit_at`, in its source.
@@ -300,6 +311,51 @@ pub(super) fn build_overlays(
                 let el = custom_blocks::element(&b, &st, table, open, edit, window, cx);
                 place((window, cx), el, point(o.x, o.y + y), block, false);
             }
+            Overlay::Grid {
+                line: start,
+                rows,
+                columns,
+                top,
+                bottom,
+                has_end,
+            } => {
+                let button = |id: &'static str, w, h, change, to| {
+                    let v = view.clone();
+                    small(h)
+                        .id((id, start))
+                        .debug_selector(move || id.into())
+                        .w(w)
+                        .justify_center()
+                        .text_size(style.body_size)
+                        .rounded(grid::ROUND)
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(|d| {
+                            let back = theme::tint(p.text, 0.07);
+                            d.bg(back).text_color(theme::fill(p.text))
+                        })
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            v.update(cx, |this, cx| {
+                                window.focus(&this.focus, cx);
+                                this.run_change(start, change, to, cx);
+                            });
+                            cx.stop_propagation();
+                        })
+                        .child("+")
+                        .into_any_element()
+                };
+                let to = (0, columns);
+                let change = Change::AddColumn(columns);
+                let el = button("table-add-column", grid::SIDE, bottom - top, change, to);
+                let at = point(o.x + text_w, o.y + top);
+                place((window, cx), el, at, line, false);
+                if has_end {
+                    let to = (rows, 0);
+                    let change = Change::AddRow(rows);
+                    let el = button("table-add-row", text_w, grid::ROOM, change, to);
+                    let at = point(o.x, o.y + bottom);
+                    place((window, cx), el, at, line, false);
+                }
+            }
             Overlay::Math { y, latex, edit_at } => {
                 let v = view.clone();
                 let el = div()
@@ -428,6 +484,7 @@ impl EditorView {
     pub(super) fn overlays_for(&mut self, lines: &[FrameLine]) -> Vec<Overlay> {
         let count = self.editor.buffer().line_count();
         let mut out = Vec::new();
+        out.extend(self.grid_overlay(lines));
         for l in lines {
             if self.make_height(l.ix) > px(0.) {
                 out.push(Overlay::Make {

@@ -132,9 +132,9 @@ Heading, List and Quote change each line of the selection, but not code.
 | Backspace, Delete | Delete one character back or forward; Backspace in an empty pair such as `()` deletes both |
 | Option+Backspace, Option+Delete | Delete one word back or forward |
 | Cmd+Backspace | Delete to the start of the line |
-| Return | Start a new line, continue a list or quote, or accept an open popup |
-| Tab | Cycle an open popup, jump to the next table cell, indent a list by two spaces or selected lines by four, or insert four spaces |
-| Shift+Tab | Cycle an open popup backwards, jump to the previous table cell, or outdent a list |
+| Return | Start a new line, continue a list or quote, go to the [table cell](note-tables.md#keys-in-a-cell) below, or accept an open popup |
+| Tab | Cycle an open popup, go to the next table cell, indent a list by two spaces or selected lines by four, or insert four spaces |
+| Shift+Tab | Cycle an open popup backwards, go to the previous table cell, or outdent a list |
 | Cmd+B | Toggle bold (`**`) |
 | Cmd+I | Toggle italic (`*`) |
 | Cmd+E | Toggle inline code (`` ` ``) |
@@ -315,6 +315,7 @@ rnote refuses a rollback when the old text is gone, the file changed in a way th
 
 | Place | Keys and clicks |
 |---|---|
+| A Markdown table | [Tables in a note](note-tables.md) |
 | A live table or its lanes | [Live tables](tables.md) |
 | A whiteboard | [Whiteboards](boards.md) |
 | A PDF and its highlights | [PDFs and highlights](pdf.md) |

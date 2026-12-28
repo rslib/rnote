@@ -65,9 +65,11 @@ impl EntityInputHandler for EditorView {
             && self.marked.is_none()
             && text.len() == 1
             && self.part_edge().is_none()
-            && self.type_pair(text, cx)
         {
-            return;
+            self.clamp_selections();
+            if self.type_pair(text, cx) {
+                return;
+            }
         }
         self.insert_over(target, text, cx);
     }
@@ -101,12 +103,19 @@ impl EntityInputHandler for EditorView {
             .map_or(0..0, |s| s.range());
         let now = self.now(cx);
         self.marked = None;
-        let plan = self.planned_edits(None, new_text.len());
-        let edits = self.edit_with(plan, |ed| ed.insert(new_text, now));
+        let fitted = self.fitted_text(new_text);
+        // The line break that keeps it off a table is not marked.
+        let added = fitted.starts_with('\n') && !new_text.starts_with('\n');
+        let len = fitted.len() - usize::from(added);
+        let edits = self.type_text(new_text, now);
+        // The words end at the caret, wherever a table made them go.
+        let mark = match &edits {
+            Some(_) => self.head().saturating_sub(len)..self.head(),
+            None => r.start..r.start + len,
+        };
         if let Some(edits) = &edits {
             self.after_edit(edits, cx);
         }
-        let mark = r.start..r.start + new_text.len();
         if let Some(sel) = new_selected {
             let local = |u: usize| {
                 new_text
@@ -198,13 +207,7 @@ impl EditorView {
         self.clamp_selections();
         self.marked = None;
         let now = self.now(cx);
-        let edits = if self.part_edge().is_some() {
-            self.type_beside_part(text, now)
-        } else {
-            let plan = self.planned_edits(None, text.len());
-            self.edit_with(plan, |ed| ed.insert(text, now))
-        };
-        match edits {
+        match self.type_text(text, now) {
             Some(edits) => self.after_edit(&edits, cx),
             None => self.after_move(cx),
         }

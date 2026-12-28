@@ -999,8 +999,9 @@ pub fn slash_items(query: &str, today: &str) -> Vec<SlashItem> {
         SlashItem {
             name: "table",
             label: "Table",
-            insert: "| Col 1 | Col 2 |\n| --- | --- |\n|  |  |".to_string(),
-            caret_back: 0,
+            insert: "|  |  |\n| --- | --- |\n|  |  |".to_string(),
+            // In the first cell of the head.
+            caret_back: 27,
         },
         SlashItem {
             name: "divider",
