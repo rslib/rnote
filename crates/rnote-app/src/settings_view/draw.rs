@@ -634,7 +634,7 @@ impl SettingsView {
         let mut pages = style.map(|style| self.page_rows(Some(style), p, cx));
         let mut has_search = true;
         let mut scopes = self.scopes(p, tones, cx);
-        let back = div()
+        let back = h_flex()
             .id("skin-back")
             .debug_selector(|| "nav-Back to notes".into())
             .flex_grow(1.);

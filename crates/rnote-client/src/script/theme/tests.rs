@@ -278,6 +278,9 @@ fn a_box_reads_what_a_click_does() {
     };
     let toggle = json!({ "toggle": "list", "isOn": true });
     assert_eq!(press(toggle), Ok(Some(turn)));
+    let open = Press::Open("Sea/Crew.md".into());
+    assert_eq!(press(json!({ "open": "Sea/Crew.md" })), Ok(Some(open)));
+    assert!(press(json!({ "open": 1 })).is_err());
     let why = press(json!("new-notes")).unwrap_err();
     assert!(why.contains("Did you mean \"new-note\"?"), "{why}");
     assert!(press(json!("ext:")).is_err());
