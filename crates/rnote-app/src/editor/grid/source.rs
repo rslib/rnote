@@ -301,7 +301,9 @@ pub fn guard(line: &str, cut: &Range<usize>, words: &str) -> &'static str {
     let slashes = rest.len() - rest.trim_start_matches('\\').len();
     let before = format!("{}{words}", &line[..cut.start]);
     if rest.trim().is_empty() {
-        let is_open = !ends_cell(line.trim_end()) && ends_cell(before.trim_end());
+        // A line needs two pipes to be a row, also when the second one is in the words.
+        let is_short = ends_cell(before.trim_end()) || before.matches('|').count() < 2;
+        let is_open = !ends_cell(line.trim_end()) && is_short;
         return if is_open { " |" } else { "" };
     }
     if !rest[slashes..].starts_with('|') {

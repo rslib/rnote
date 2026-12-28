@@ -5,7 +5,6 @@ mod edit;
 mod source;
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -93,7 +92,6 @@ pub struct Grid {
     /// The columns that the head has. A row can have more.
     pub columns: usize,
     sides: Rc<[Side]>,
-    head: String,
     longest: Vec<[Longest; 2]>,
     widths: OnceCell<Rc<[u32]>>,
 }
@@ -133,8 +131,8 @@ pub struct Grids {
     seen: RefCell<Vec<Seen>>,
     /// A byte of the table that shows its Markdown, until the caret leaves it.
     raw: Option<usize>,
-    /// How far each table is scrolled to the side, by its head.
-    offsets: HashMap<String, Pixels>,
+    /// How far each table is scrolled to the side, by a byte in its head.
+    offsets: Vec<(usize, Pixels)>,
     /// The row and the column under the pointer.
     pub hover: Option<(usize, Option<usize>)>,
 }
@@ -144,14 +142,15 @@ impl Grids {
         self.seen.get_mut().clear();
     }
 
-    /// Moves the byte of the open table through `edits`.
+    /// Moves the bytes of the open table and of the scrolled ones through `edits`.
     pub fn map(&mut self, edits: &[Replace]) {
-        if let Some(at) = self.raw {
-            let mut at = Selections::new(vec![Selection::cursor(at)]);
+        let offsets = self.offsets.iter_mut().map(|(at, _)| at);
+        for at in self.raw.iter_mut().chain(offsets) {
+            let mut moved = Selections::new(vec![Selection::cursor(*at)]);
             for (range, len) in edits.iter().rev() {
-                at.map_edit(range.clone(), *len);
+                moved.map_edit(range.clone(), *len);
             }
-            self.raw = at.iter().next().map(|s| s.head);
+            *at = moved.iter().next().map_or(0, |s| s.head);
         }
     }
 }
@@ -178,6 +177,12 @@ impl Spot {
     /// The row in the table: 0 is the head and 1 the separator.
     pub fn row(&self) -> usize {
         self.line - self.grid.lines.start
+    }
+
+    /// True when byte `at` is between a pipe in the words and its backslash.
+    pub fn is_in_pipe(&self, at: usize) -> bool {
+        let at = at - self.start;
+        self.text[at..].starts_with('|') && is_escaped(&self.text, at)
     }
 
     pub fn is_same_cell(&self, other: &Spot) -> bool {
@@ -240,7 +245,10 @@ impl EditorView {
         }
         let buf = self.editor.buffer();
         let mut heads = self.editor.selections().iter();
-        let is_typed = heads.any(|s| buf.byte_to_line(s.head) == grid.separator());
+        let is_typed = heads.any(|s| {
+            let mut ends = [s.anchor, s.head].into_iter();
+            ends.all(|at| buf.byte_to_line(at) == grid.separator())
+        });
         (!is_typed).then_some(grid)
     }
 
@@ -337,10 +345,23 @@ impl EditorView {
         let Some(grid) = self.grid_at(ix) else {
             return px(0.0);
         };
-        let offset = self.grids.offsets.get(&grid.head).copied();
-        offset
-            .unwrap_or_default()
-            .clamp(px(0.0), self.grid_past(&grid))
+        self.offset_of(&grid).clamp(px(0.0), self.grid_past(&grid))
+    }
+
+    /// How far `grid` was scrolled to the side, which can be more than it is wide now.
+    fn offset_of(&self, grid: &Grid) -> Pixels {
+        let table = self.lines_bytes(&grid.lines);
+        let mut offsets = self.grids.offsets.iter();
+        let found = offsets.find(|(at, _)| table.contains(at));
+        found.map_or(px(0.0), |(_, offset)| *offset)
+    }
+
+    fn set_offset(&mut self, grid: &Grid, to: Pixels) {
+        let table = self.lines_bytes(&grid.lines);
+        let offsets = &mut self.grids.offsets;
+        offsets.retain(|(at, _)| !table.contains(at));
+        // Behind the first pipe, so a line put over the table moves it.
+        offsets.push((table.start + 1, to));
     }
 
     /// How much of the table is out of view at the side.
@@ -361,7 +382,7 @@ impl EditorView {
         let now = self.grid_offset(ix, laid);
         let least = cell.x + cell.w - self.laid_width;
         let to = now.max(least).min(cell.x).clamp(px(0.0), past);
-        self.grids.offsets.insert(grid.head.clone(), to);
+        self.set_offset(&grid, to);
     }
 
     /// Scrolls the wide table at `at` by `by`. False when there is none there.
@@ -373,8 +394,8 @@ impl EditorView {
         if past <= px(0.0) {
             return false;
         }
-        let offset = self.grids.offsets.entry(grid.head.clone()).or_default();
-        *offset = (*offset - by).clamp(px(0.0), past);
+        let now = self.offset_of(&grid);
+        self.set_offset(&grid, (now - by).clamp(px(0.0), past));
         true
     }
 
@@ -550,7 +571,6 @@ fn read_grid(lines: &[String], first: usize) -> Grid {
         lines: first..first + lines.len(),
         columns: sides.len(),
         sides: sides.into(),
-        head: lines[0].clone(),
         longest,
         widths: OnceCell::new(),
     }

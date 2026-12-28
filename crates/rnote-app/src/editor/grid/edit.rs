@@ -10,7 +10,7 @@ use rnote_editor::motion::{self, Motion};
 use rnote_editor::{Replace, Selection, Selections};
 
 use super::source::{self, Change, Side, as_words, cells};
-use super::{Grid, Spot, is_escaped};
+use super::{Grid, Spot};
 use crate::context_menu::Items;
 use crate::editor::{EditorView, blocks};
 
@@ -68,7 +68,7 @@ impl EditorView {
             return self.beside_row(&grid, grid.next_row(line, forward), forward);
         };
         let local = at - spot.start;
-        let is_pipe = spot.text[local..].starts_with('|') && is_escaped(&spot.text, local);
+        let is_pipe = spot.is_in_pipe(at);
         let local = match (is_pipe, forward) {
             (true, true) => local + 1,
             (true, false) => local - 1,
@@ -107,6 +107,8 @@ impl EditorView {
             let end = spot.start + spot.cells[spot.column].zone.end;
             let to = if s.head > end {
                 words.end
+            } else if spot.is_in_pipe(s.head) {
+                s.head - 1
             } else {
                 s.head.max(words.start)
             };
@@ -143,12 +145,17 @@ impl EditorView {
             }
         }
         for (at, by) in [(&mut start, -1), (&mut end, 1)] {
-            if let Some(spot) = self.spot(*at) {
-                let local = *at - spot.start;
-                if spot.text[local..].starts_with('|') && is_escaped(&spot.text, local) {
-                    *at = at.saturating_add_signed(by);
-                }
+            if self.spot(*at).is_some_and(|spot| spot.is_in_pipe(*at)) {
+                *at = at.saturating_add_signed(by);
             }
+        }
+        // The pipes of a cell are no part of its words.
+        if let (Some(from), Some(to)) = (self.spot(start), self.spot(end))
+            && from.is_same_cell(&to)
+        {
+            let zone = &from.cells[from.column].zone;
+            let (first, last) = (from.start + zone.start, from.start + zone.end);
+            (start, end) = (start.clamp(first, last), end.clamp(first, last));
         }
         match s.head < s.anchor {
             true => Selection::new(end, start),
@@ -237,8 +244,7 @@ impl EditorView {
         let Some(caret) = self.caret_bounds(at) else {
             return 0;
         };
-        let offset = self.grids.offsets.get(&grid.head).copied();
-        let x = caret.origin.x - self.frame.bounds.origin.x + offset.unwrap_or_default();
+        let x = caret.origin.x - self.frame.bounds.origin.x + self.offset_of(grid);
         let mut right = 0.0;
         let widths = grid.widths.get().into_iter().flat_map(|w| w.iter());
         let left_of = widths.take_while(|w| {
@@ -442,6 +448,9 @@ impl EditorView {
     /// A delete by `motion` that must not reach over the side of a cell or into a table.
     /// `None` when the plain delete does.
     pub(in crate::editor) fn delete_in_grid(&mut self, motion: Motion, now: Instant) -> Done {
+        if self.trim_to_grids(true) {
+            return Some(None);
+        }
         if let Some(done) = self.over_cells("", now) {
             return Some(done);
         }
@@ -462,21 +471,22 @@ impl EditorView {
         }
         let at = self.single_caret()?;
         let buf = self.editor.buffer();
-        let to = motion::apply(buf, Selection::cursor(at), motion, false).head;
+        let go = |by| motion::apply(buf, Selection::cursor(at), by, false).head;
+        // At the start of a line this delete takes the line break.
+        let to = match go(motion) {
+            to if to == at && motion == Motion::LineStart => go(Motion::CharLeft),
+            to => to,
+        };
         let (a, b) = (to.min(at), to.max(at));
         if let Some(spot) = self.spot(at) {
             let words = spot.words();
             let mut from = a.max(words.start).min(at);
             let mut end = b.min(words.end.max(at));
             // The backslash of a pipe goes with it.
-            let is_pipe = |at: usize| {
-                let local = at - spot.start;
-                spot.text[local..].starts_with('|') && is_escaped(&spot.text, local)
-            };
-            if from < end && is_pipe(from) {
+            if from < end && spot.is_in_pipe(from) {
                 from -= 1;
             }
-            if from < end && is_pipe(end) {
+            if from < end && spot.is_in_pipe(end) {
                 end += 1;
             }
             if from == end {
@@ -488,29 +498,59 @@ impl EditorView {
             }
             return Some(self.replace_select(from..end, guard, from..from, now));
         }
+        self.delete_beside_grid(at, to, now)
+    }
+
+    /// A delete from `at`, which is in no table, to `to`, that goes into a table or takes the
+    /// empty line that keeps text off one. The caret goes there and the lines stay apart.
+    fn delete_beside_grid(&mut self, at: usize, to: usize, now: Instant) -> Done {
         let (line, start, text) = self.line_at(at);
-        let back = to < at;
-        let beside = match back {
-            true => line.checked_sub(1).filter(|_| a < start),
-            false => (b > start + text.len()).then_some(line + 1),
-        };
-        let grid = self.drawn_grid(beside?)?;
-        let line = match grid.separator() == beside? {
-            true => grid.lines.start,
-            false => beside?,
-        };
-        if text.is_empty() {
-            // Only the empty line goes.
-            let by = if back {
-                Motion::CharLeft
-            } else {
-                Motion::CharRight
-            };
-            let to = motion::apply(self.editor.buffer(), Selection::cursor(at), by, false).head;
-            let (a, b) = (to.min(at), to.max(at));
-            return Some(self.replace_select(a..b, "", a..a, now));
+        let buf = self.editor.buffer();
+        let (back, far) = (to < at, buf.byte_to_line(to));
+        if far == line {
+            return None;
         }
-        self.put_caret(self.beside_row(&grid, Some(line), !back));
+        let holder = if back { far } else { line };
+        if self.holds_grid_off(holder) && (!back || far + 1 == line) {
+            let beside = if back { far } else { line + 1 };
+            self.put_caret(buf.line_to_byte(beside));
+            return Some(None);
+        }
+        let (grid, gap) = if back {
+            let grid = (far..line).rev().find_map(|ix| self.drawn_grid(ix))?;
+            let gap = line - grid.lines.end;
+            (grid, gap)
+        } else {
+            let grid = (line + 1..=far).find_map(|ix| self.drawn_grid(ix))?;
+            let gap = grid.lines.start - line - 1;
+            (grid, gap)
+        };
+        if gap > 0 {
+            // One empty line stays under the table, and the line break over it.
+            let (from, end) = match back {
+                true => (buf.line_to_byte(grid.lines.end + 1), at),
+                false => (at, self.lines_bytes(&(line..grid.lines.start)).end),
+            };
+            if from == start && back {
+                self.put_caret(buf.line_to_byte(line - 1));
+                return Some(None);
+            }
+            return Some(self.replace_select(from..end, "", from..from, now));
+        }
+        let row = match back && grid.lines.len() > 2 {
+            true => grid.lines.end - 1,
+            false => grid.lines.start,
+        };
+        let beside = self.beside_row(&grid, Some(row), !back);
+        if text.is_empty() && !self.holds_grid_off(line) {
+            let (a, b) = match back {
+                true => (self.lines_bytes(&(line - 1..line)).end, start),
+                false => (start, buf.line_to_byte(line + 1)),
+            };
+            let caret = if back { beside } else { a };
+            return Some(self.replace_select(a..b, "", caret..caret, now));
+        }
+        self.put_caret(beside);
         Some(None)
     }
 
@@ -557,6 +597,44 @@ impl EditorView {
         let caret = sel.start + text.len();
         let words = format!("{text}{guard}");
         (!guard.is_empty()).then(|| self.replace_select(sel, &words, caret..caret, now))
+    }
+
+    /// True for an empty line that keeps the text under it from being a row of the table over it.
+    fn holds_grid_off(&self, line: usize) -> bool {
+        let is_empty = |ix: usize| self.line_text(ix).trim().is_empty();
+        line > 0
+            && line + 1 < self.editor.buffer().line_count()
+            && is_empty(line)
+            && !is_empty(line + 1)
+            && self.drawn_grid(line - 1).is_some()
+    }
+
+    /// Takes the line break beside a table out of a selection when its text goes but text
+    /// stays or comes on that line, which would join the table. True when nothing is left.
+    pub(in crate::editor) fn trim_to_grids(&mut self, is_delete: bool) -> bool {
+        let Some(sel) = self.single_selection().filter(|sel| !sel.is_empty()) else {
+            return false;
+        };
+        let (mut start, mut end) = (sel.start, sel.end);
+        let (first, first_start, _) = self.line_at(start);
+        let (last, last_start, last_text) = self.line_at(end);
+        if first == last {
+            return false;
+        }
+        let stays_over = !is_delete || start > first_start;
+        if stays_over && end == last_start && self.drawn_grid(last).is_some() {
+            end = self.lines_bytes(&(first..last)).end.max(start);
+        }
+        let stays_under = !is_delete || !last_text[end.max(last_start) - last_start..].is_empty();
+        let is_under = start == first_start && first > 0 && self.drawn_grid(first - 1).is_some();
+        if stays_under && is_under && self.line_text(first).trim().is_empty() {
+            start = self.editor.buffer().line_to_byte(first + 1).min(end);
+        }
+        if (start, end) != (sel.start, sel.end) {
+            let sel = Selection::new(start, end);
+            self.editor.set_selections(Selections::new(vec![sel]));
+        }
+        start == end
     }
 
     /// True for a caret on an empty line right under a table.

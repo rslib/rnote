@@ -80,13 +80,6 @@ impl EntityInputHandler for EditorView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if range.is_none()
-            && self.marked.is_none()
-            && let Some(at) = self.single_caret()
-            && self.is_under_grid(&(at..at))
-        {
-            self.insert_over(None, "\n", cx);
-        }
         let r = range
             .map(|r| self.range_from_utf16(&r))
             .or(self.marked.clone())
@@ -108,12 +101,16 @@ impl EntityInputHandler for EditorView {
             .map_or(0..0, |s| s.range());
         let now = self.now(cx);
         self.marked = None;
-        let plan = self.planned_edits(None, new_text.len());
-        let edits = self.edit_with(plan, |ed| ed.insert(new_text, now));
+        let len = self.fitted_text(new_text).trim_start_matches('\n').len();
+        let edits = self.type_text(new_text, now);
+        // The words end at the caret, wherever a table made them go.
+        let mark = match &edits {
+            Some(_) => self.head().saturating_sub(len)..self.head(),
+            None => r.start..r.start + len,
+        };
         if let Some(edits) = &edits {
             self.after_edit(edits, cx);
         }
-        let mark = r.start..r.start + new_text.len();
         if let Some(sel) = new_selected {
             let local = |u: usize| {
                 new_text

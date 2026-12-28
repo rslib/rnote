@@ -202,16 +202,11 @@ fn a_delete_never_takes_a_pipe(cx: &mut TestAppContext) {
         ("Item", "delete"),
         ("Item", "alt-delete"),
         ("Ivo", "delete"),
-        ("Ivo |\n", "delete"),
     ] {
         let (view, cx) = open(cx, TRIP);
         after(&view, words, cx);
         keys(key, cx);
-        let want = match words {
-            "Ivo |\n" => TRIP.replace("Ivo |\n\n", "Ivo |\n"),
-            _ => TRIP.to_string(),
-        };
-        assert_eq!(text(&view, cx), want, "{key} after {words:?}");
+        assert_eq!(text(&view, cx), TRIP, "{key} after {words:?}");
     }
     let (view, cx) = open(cx, "ab\n| A |\n| - |\ncd");
     select(&view, 2, 2, cx);
@@ -522,6 +517,129 @@ fn a_long_table_shapes_only_the_rows_in_view(cx: &mut TestAppContext) {
     assert!(shaped < 6, "a key shapes its row, not the table: {shaped}");
 }
 
+/// What keys and commands do beside a table: it stays a table and takes no text as a row.
+#[gpui_kit::test]
+fn an_edit_beside_a_table_keeps_it(cx: &mut TestAppContext) {
+    const T: &str = "| A |\n| - |\n| b |";
+    let end = T.len();
+    for (old, at, key, want, caret) in [
+        ("\n\nEnd", end + 2, "alt-backspace", "\n\nEnd", end + 1),
+        ("\n\n\nEnd", end + 3, "alt-backspace", "\n\nEnd", end + 2),
+        ("\n\nEnd", end + 2, "backspace", "\n\nEnd", end + 1),
+        ("\n\nEnd", end + 1, "backspace", "\n\nEnd", end - 2),
+        ("\n\nEnd", end + 1, "delete", "\n\nEnd", end + 2),
+        ("\n\n\nEnd", end + 1, "delete", "\n\nEnd", end + 1),
+        ("\n", end + 1, "backspace", "", end - 2),
+        ("\n\nEnd", end + 2, "cmd-backspace", "\n\nEnd", end + 1),
+    ] {
+        let (view, cx) = open(cx, &format!("{T}{old}"));
+        select(&view, at, at, cx);
+        keys(key, cx);
+        assert_eq!(text(&view, cx), format!("{T}{want}"), "{key} at {at}");
+        assert_eq!(head(&view, cx), caret, "{key} at {at} of {old:?}");
+    }
+    let (view, cx) = open(cx, &format!("Trip\n\n{T}"));
+    select(&view, 4, 4, cx);
+    keys("alt-delete", cx);
+    assert_eq!(text(&view, cx), format!("Trip\n{T}"));
+    for (old, from, to, key, want) in [
+        (format!("ab\n{T}"), 0, 3, "x", format!("x\n{T}")),
+        (format!("ab\n{T}"), 1, 3, "backspace", format!("a\n{T}")),
+        (format!("ab\n{T}"), 0, 3, "backspace", T.to_string()),
+        (
+            format!("{T}\n\nEnd"),
+            end + 1,
+            end + 3,
+            "x",
+            format!("{T}\n\nxnd"),
+        ),
+        (
+            format!("{T}\n\n{T}"),
+            end + 1,
+            end + 2,
+            "backspace",
+            format!("{T}\n\n{T}"),
+        ),
+    ] {
+        let (view, cx) = open(cx, &old);
+        select(&view, from, to, cx);
+        keys(key, cx);
+        assert_eq!(text(&view, cx), want, "{key} over {from}..{to}");
+    }
+    let (view, cx) = open(cx, "ab\n| A |\n| - |");
+    select(&view, 2, 2, cx);
+    keys("shift-right cmd-backspace", cx);
+    assert_eq!(text(&view, cx), "ab", "all of what is selected goes");
+    const NEW: &str = "|  |  |\n| --- | --- |\n|  |  |";
+    for (old, at, want) in [
+        (format!("{T}\n"), end + 1, format!("{T}\n\n{NEW}")),
+        (format!("\n{T}"), 0, format!("{NEW}\n\n{T}")),
+    ] {
+        let (view, cx) = open(cx, &old);
+        select(&view, at, at, cx);
+        run(Format::Block("table"), cx);
+        assert_eq!(text(&view, cx), want);
+    }
+    let (view, cx) = open(cx, &format!("\n{T}"));
+    typed("/table", cx);
+    keys("enter", cx);
+    assert_eq!(text(&view, cx), format!("{NEW}\n\n{T}"));
+}
+
+#[gpui_kit::test]
+fn the_first_key_goes_in_a_cell(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "| A | B |\n| - | - |");
+    typed("x", cx);
+    assert_eq!(text(&view, cx), "| xA | B |\n| - | - |");
+    view.update(cx, |v, cx| v.set_source_mode(true, cx));
+    select(&view, 0, 0, cx);
+    view.update(cx, |v, cx| v.set_source_mode(false, cx));
+    draw(cx);
+    typed("y", cx);
+    assert_eq!(text(&view, cx), "| yxA | B |\n| - | - |");
+}
+
+#[gpui_kit::test]
+fn an_input_method_stays_in_its_cell(cx: &mut TestAppContext) {
+    let compose = |view: &Entity<EditorView>, cx: &mut VisualTestContext| {
+        for (word, is_end) in [("n", false), ("ni", false), ("\u{4f60}", true)] {
+            cx.update(|window, cx| {
+                view.update(cx, |v, cx| match is_end {
+                    true => v.replace_text_in_range(None, word, window, cx),
+                    false => v.replace_and_mark_text_in_range(None, word, None, window, cx),
+                });
+            });
+            draw(cx);
+        }
+    };
+    let (view, cx) = open(cx, TRIP);
+    let (from, to) = (TRIP.find("ope**").unwrap(), TRIP.find("Ivo").unwrap() + 1);
+    select(&view, from, to, cx);
+    compose(&view, cx);
+    let want = TRIP.replace("ope** | [[Mara]] |\n| Tea | I", "\u{4f60} |  |\n|  | ");
+    assert_eq!(text(&view, cx), want);
+    let (view, cx) = open(cx, "| a\\|b |\n| - |\n\nEnd");
+    select(&view, 4, 4, cx);
+    compose(&view, cx);
+    assert_eq!(text(&view, cx), "| a\u{4f60}\\|b |\n| - |\n\nEnd");
+    let (view, cx) = open(cx, "| a |\n| - |\n");
+    select(&view, 12, 12, cx);
+    compose(&view, cx);
+    assert_eq!(text(&view, cx), "| a |\n| - |\n\n\u{4f60}");
+}
+
+#[gpui_kit::test]
+fn the_last_pipe_of_a_row_is_not_selected(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "| A |\n| - |\n|a.|");
+    select(&view, 13, 16, cx);
+    keys("backspace", cx);
+    assert_eq!(text(&view, cx), "| A |\n| - |\n||");
+    let (view, cx) = open(cx, "| A |\n| - |\n| x\\|");
+    select(&view, 14, 17, cx);
+    typed("y", cx);
+    assert_eq!(text(&view, cx), "| A |\n| - |\n| y |");
+}
+
 /// Keys at random in a table leave each row its cells, and undo gives the first text back.
 #[gpui_kit::test]
 fn no_key_breaks_a_table(cx: &mut TestAppContext) {
@@ -529,7 +647,8 @@ fn no_key_breaks_a_table(cx: &mut TestAppContext) {
     const TABLES: &[&str] = &[
         "ab\n\n| It\u{e9} | Who |\n| --- | :-: |\n| **R\u{4f60}** | a\\|b |\n|x|\n| `c` | [[Mara]] | more\n\ncd",
         "|a|Who|\n|-|-|\n|a\\\\|b\\|c|\n|||",
-        "ab\n  | A | Who\n  | - | -\n  | 1 | 2\ncd",
+        "ab\n  | A | Who\n  | - | -\n  | 1 | 2\n\ncd",
+        "| Who |\n| - |\n| 1 |\n\n\n| A | B |\n| - | - |",
     ];
     const KEYS: &[&str] = &[
         "left",
@@ -574,23 +693,48 @@ fn no_key_breaks_a_table(cx: &mut TestAppContext) {
         "#",
         "-",
     ];
-    let counts = |text: &str| -> Vec<usize> {
-        let rows = text.lines().filter(|l| l.trim_start().starts_with('|'));
-        rows.map(|l| super::super::grid::cells(l).len()).collect()
+    // Such a table shows its Markdown, and the keys do there what they do in any text.
+    let on_separator = |v: &EditorView| {
+        let ix = v.editor.buffer().byte_to_line(v.head());
+        let grid = v.grid_at(ix).filter(|grid| grid.separator() == ix);
+        grid.is_some() && v.drawn_grid(ix).is_none()
+    };
+    // How many cells each row of each table has.
+    let tables = |v: &EditorView| -> Vec<Vec<usize>> {
+        let mut out: Vec<Vec<usize>> = Vec::new();
+        let mut last = None;
+        for ix in 0..v.editor.buffer().line_count() {
+            let Some(grid) = v.grid_at(ix) else {
+                continue;
+            };
+            if last.replace(grid.lines.start) != Some(grid.lines.start) {
+                out.push(Vec::new());
+            }
+            let count = super::super::grid::cells(&v.line_text(ix)).len();
+            out.last_mut().unwrap().push(count);
+        }
+        out
     };
     for seed in 0..24 {
         let mut rng = StdRng::seed_from_u64(seed);
         let table = TABLES[seed as usize % TABLES.len()];
         let (view, cx) = open(cx, table);
-        after(&view, "Who", cx);
+        if seed % 2 == 0 {
+            after(&view, "Who", cx);
+        }
         let mut log = Vec::new();
         for _ in 0..60 {
             let old = text(&view, cx);
-            let is_in = view.read_with(cx, |v, _| {
+            let (is_checked, was) = view.read_with(cx, |v, _| {
                 let s = v.editor.selections().iter().next().unwrap();
+                let buf = v.editor.buffer();
+                let mut lines = buf.byte_to_line(s.start())..=buf.byte_to_line(s.end());
                 let grid = v.spot(s.start()).map(|spot| spot.grid);
                 let all = grid.map(|grid| v.lines_bytes(&grid.lines));
-                v.spot(s.end()).is_some() && all.is_some_and(|all| all != s.range())
+                let is_in = v.spot(s.end()).is_some() && all.is_some_and(|all| all != s.range());
+                let is_out = lines.all(|ix| v.grid_at(ix).is_none());
+                let is_typed = on_separator(v);
+                (!is_typed && (is_in || is_out || s.is_empty()), tables(v))
             });
             match rng.random_range(0..10) {
                 0..6 => {
@@ -598,7 +742,19 @@ fn no_key_breaks_a_table(cx: &mut TestAppContext) {
                     log.push(key);
                     keys(key, cx);
                 }
-                6..9 => {
+                6 => {
+                    log.push("compose");
+                    for word in ["n", "\u{4f60}"] {
+                        cx.update(|window, cx| {
+                            view.update(cx, |v, cx| {
+                                v.replace_and_mark_text_in_range(None, word, None, window, cx);
+                            });
+                        });
+                        draw(cx);
+                    }
+                    cx.update(|window, cx| view.update(cx, |v, cx| v.unmark_text(window, cx)));
+                }
+                7..9 => {
                     let word = WORDS[rng.random_range(0..WORDS.len())];
                     log.push(word);
                     typed(word, cx);
@@ -611,19 +767,27 @@ fn no_key_breaks_a_table(cx: &mut TestAppContext) {
             }
             let new = text(&view, cx);
             let last = *log.last().unwrap();
-            if is_in && !last.ends_with('z') && new != old {
-                let (was, now) = (counts(&old), counts(&new));
-                let grew = now.len() >= was.len();
-                let kept = was
-                    .iter()
-                    .zip(&now)
-                    .all(|(was, now)| *now == *was || last == "tab" || last.ends_with("enter"));
+            // A code fence over a table makes it code.
+            let is_checked = is_checked && !last.ends_with('z') && !new.contains("```");
+            if is_checked && new != old {
+                let now = view.read_with(cx, |v, _| tables(v));
+                let is_fill = last == "tab" || last.ends_with("enter");
+                let is_kept = |(was, now): (&Vec<usize>, &Vec<usize>)| {
+                    let mut rows = was.iter().zip(now);
+                    was.len() <= now.len() && rows.all(|(was, now)| was == now || is_fill)
+                };
                 assert!(
-                    grew && kept,
+                    was.len() <= now.len() && was.iter().zip(&now).all(is_kept),
                     "seed {seed}, {log:?}\n{old}\n-- {last}\n{new}"
                 );
             }
             view.read_with(cx, |v, _| {
+                if is_checked {
+                    assert!(
+                        !on_separator(v),
+                        "seed {seed}, {log:?}\n{old}\n-- {last}\n{new}"
+                    );
+                }
                 for s in v.editor.selections().iter().filter(|s| s.is_empty()) {
                     if let Some(spot) = v.spot(s.head) {
                         assert!(spot.at >= spot.words().start, "seed {seed}, {log:?}\n{new}");

@@ -727,8 +727,14 @@ impl EditorView {
         self.editor.buffer().line_to_byte(self.first_visible_line())
     }
 
+    /// Puts each selection where an edit may be: in the text that shows, and in the cells.
     fn clamp_selections(&mut self) {
         self.fit_selections();
+        self.clamp_to_shown();
+        self.settle_carets();
+    }
+
+    fn clamp_to_shown(&mut self) {
         if !self.hide_front_matter {
             return;
         }
@@ -2210,7 +2216,6 @@ impl EditorView {
         self.last_head = self.head();
         self.clear_edited_marks(edits);
         self.clamp_selections();
-        self.settle_carets();
         self.reveal_caret();
         self.refresh_completion(true, cx);
         self.dirty = true;

@@ -53,6 +53,9 @@ Cmd+Shift+E shows the Markdown of the whole note.
 
 - To open a note or click in a table changes nothing.
 - Typing changes only the cell that you type in.
+- Tab and Return give a short row its missing cells.
+- A key that leaves a table at the start or the end of the note adds an empty line there for the caret.
+- One empty line stays under a table when text follows, or that text would become a row in other apps.
 - rnote never adds spaces to line up the columns.
 
 For a table that lists your notes, use a [live table](tables.md).

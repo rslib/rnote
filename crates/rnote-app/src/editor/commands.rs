@@ -242,7 +242,12 @@ impl EditorView {
         } else {
             start + text.len()..start + text.len()
         };
-        let before = if is_empty { "" } else { "\n\n" };
+        let is_under = line > 0 && self.grid_at(line - 1).is_some();
+        let before = match (is_empty, is_under) {
+            (true, true) => "\n",
+            (true, false) => "",
+            (false, _) => "\n\n",
+        };
         let last = line + 1 >= self.editor.buffer().line_count();
         let after = if last || self.line_text(line + 1).trim().is_empty() {
             ""
@@ -260,6 +265,9 @@ impl EditorView {
             return self.over_cells("", now).flatten();
         }
         let whole = self.editor.copy();
+        if self.trim_to_grids(true) {
+            return None;
+        }
         if let Some(edits) = self.over_words("", now) {
             self.write_clip(whole, cx);
             return edits;
@@ -267,8 +275,8 @@ impl EditorView {
         let plan = self.planned_edits(None, 0);
         let mut text = String::new();
         let edits = self.edit_with(plan, |ed| {
-            text = ed.cut(now);
-            !text.is_empty()
+            text = whole;
+            !ed.cut(now).is_empty()
         });
         if !text.is_empty() {
             self.write_clip(text, cx);
@@ -306,6 +314,7 @@ impl EditorView {
         if self.part_edge().is_some() {
             return self.type_beside_part(text, now);
         }
+        self.trim_to_grids(text.is_empty());
         let text = &*self.fitted_text(text);
         let fitted = self.over_cells(text, now);
         if let Some(edits) = fitted.or_else(|| self.over_words(text, now)) {
