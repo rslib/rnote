@@ -1009,7 +1009,10 @@ declare module "rnote/skin" {
     readonly image: string;
     readonly fit: Fit;
   }
-  /** `cover` fills the box, `contain` shows all of it, `tile` repeats it at its own size. */
+  /**
+   * `cover` fills the box, `contain` shows all of it, `tile` repeats it at its own size. `stretch`
+   * makes it as big as the box, with the same round corners.
+   */
   export type Fit = "cover" | "contain" | "stretch" | "tile";
   /** `path` starts at the folder of the file that calls. */
   export function image(path: string, options?: { fit?: Fit }): Picture;
@@ -1221,6 +1224,8 @@ declare module "rnote/skin" {
     title: string;
     /** `true` when there is little room beside the list of the pages. */
     isNarrow: boolean;
+    /** The window is at least 1200 px wide. */
+    isWide: boolean;
     /** The list of the pages, or tabs with `flow: "row"`. `ui.settingsPage` draws each one. */
     pages: (style?: BoxStyle & { flow?: "row" | "col" }) => Drawing;
     /** The rows of the page. The settings must have it. */

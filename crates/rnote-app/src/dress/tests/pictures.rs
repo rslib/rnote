@@ -469,6 +469,18 @@ fn windows_of_2001() {
 }
 
 #[test]
+fn a_piggy() {
+    take_example("piggy", "", (1440., 900.));
+    take_example("piggy", "", (1000., 700.));
+    take_example("piggy", "", (700., 620.));
+}
+
+#[test]
+fn a_piggy_that_naps() {
+    take_example("piggy", "{ look: \"moon\" }", (1400., 880.));
+}
+
+#[test]
 fn a_game() {
     take_example("game", "", (1440., 900.));
     take_example("game", "", (1280., 720.));

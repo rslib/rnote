@@ -92,7 +92,7 @@ A box can also be a [button](skin-buttons.md).
 | `ui.note` | `title`, `path`, `index`, `count`, `isSecret` | `body`, `scroll` |
 | `ui.file` | `title`, `path`, `index`, `depth`, `isOpen`, `isFocused` | None |
 | `ui.tab` | `title`, `path`, `index`, `isOpen`, `isPreview`, `isSecret` | `close` |
-| `ui.settings` | `vault`, `title`, `isNarrow` | `pages`, `page`, `search`, `scopes`, `back` |
+| `ui.settings` | `vault`, `title`, `isNarrow`, `isWide` | `pages`, `page`, `search`, `scopes`, `back` |
 | `ui.settingsPage` | `title`, `index`, `isOpen` | None |
 | `ui.popup` | `kind` | `body`, `close` |
 
@@ -104,6 +104,8 @@ A box can also be a [button](skin-buttons.md).
 - `scopes` is the choice between this vault and all vaults.
 - `ui.popup` is the box of the search and of a message, and its `kind` is `search` or `message`.
   `popup.close` is a button that closes it.
+- Nothing of `ui.popup` shows outside its own box.
+  For a picture above the popup, give the box no `fill` and some `pad` at the top, and put `popup.body` in a second box with the `fill`.
 
 Give a part of rnote a style to size it, such as `w.files({ grow: true })`.
 `w.search`, `w.newNote`, `w.openSettings`, `settings.back` and `popup.close` can hold your own things, such as `w.newNote("New")`.
