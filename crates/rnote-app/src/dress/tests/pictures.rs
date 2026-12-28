@@ -628,6 +628,27 @@ fn a_narrow_window_shows_the_files_over_the_skin() {
     assert!(!is_red(&mut it, 100, 400), "the files are over it");
 }
 
+#[test]
+fn the_box_of_a_code_block_ends_at_its_last_line() {
+    let parts = "yield* ui.window((w, before) => before()); \
+         yield* ui.noteText({ code: { fill: '#ff0000', round: 0 } });";
+    let mut it = Drawn::new(&own(parts), "", (1000., 620.));
+    it.until_drawn();
+    let red = [("Crew.md", "A\n\n```\n```"), ("Supplies.md", "A\n\n```\nx")].map(|(note, text)| {
+        let body = NoteBody::Text(text.into(), vault::text_hash(text).into());
+        it.vault
+            .update(&mut it.cx, |v, _| v.notes.insert(note.into(), body));
+        let ws = it.ws.clone();
+        ws.update(&mut it.cx, |w, cx| w.open_note(note, cx));
+        it.until_drawn();
+        let image = it.cx.capture_screenshot(it.w.into()).unwrap();
+        let is_red = |y: &u32| image.get_pixel(1400, *y).0[..3] == [255, 0, 0];
+        (0..image.height()).filter(is_red).count()
+    });
+    assert!(red[0] > 0);
+    assert_eq!(red[0], red[1], "with and without the closing fence");
+}
+
 /// The settings with the pages at the left and red under the rest.
 const SETTINGS: &str = "yield* ui.window((w, before) => before()); \
      yield* ui.settings((s) => row({ align: 'stretch', fill: '#ff0000' }, \

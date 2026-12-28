@@ -2508,7 +2508,9 @@ impl EditorView {
     /// The box behind each code block.
     fn paint_code_boxes(&self, bounds: Bounds<Pixels>, window: &mut Window) {
         let look = self.style.code;
-        let line_h = self.style.code_size() * self.style.line_height;
+        // More than a round corner takes.
+        let line_h = self.style.code_size() * self.style.line_height + look.round;
+        let count = self.editor.buffer().line_count();
         // The lines of one code block, or `None` for the others.
         let block = |line: &FrameLine| {
             let lines = line.laid.is_code.then(|| self.verbatim_range(line.ix));
@@ -2523,7 +2525,7 @@ impl EditorView {
             } else {
                 px(0.0)
             };
-            let below = if last.ix + 1 < all.end {
+            let below = if last.ix + 1 < all.end.min(count) {
                 line_h
             } else {
                 px(0.0)
