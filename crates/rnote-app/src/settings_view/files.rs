@@ -6,8 +6,10 @@ use std::sync::Arc;
 
 use gpui_kit::{App, Context, EntityId, Window};
 use rnote_client::proto::{SettingsOutcome, SettingsSuggestion};
+use rnote_client::safe_fs::RNOTE_DIR;
 use rnote_client::script::config_edit::{self, Change, Config, Current};
 use rnote_client::script::settings::Setting;
+use rnote_client::script::skins::{self, Skin};
 use rnote_client::script::theme::Part;
 use rnote_client::script::{
     ConfigAnswer, ConfigChange, ConfigHashes, ConfigScope, Script, read_global_config,
@@ -53,6 +55,8 @@ impl ConfigText {
 pub(super) struct Files {
     pub vault: Arc<ConfigText>,
     pub global: Arc<ConfigText>,
+    /// The skins in the folder of the vault, then in the one of all vaults.
+    skins: [Vec<Skin>; 2],
     /// The scripts of the vault may run after each change.
     pub always: bool,
     /// They may use the internet.
@@ -60,6 +64,13 @@ pub(super) struct Files {
 }
 
 impl Files {
+    pub fn skins(&self, scope: ConfigScope) -> &[Skin] {
+        match scope {
+            ConfigScope::Vault => &self.skins[0],
+            ConfigScope::Global => &self.skins[1],
+        }
+    }
+
     pub fn hashes(&self) -> ConfigHashes {
         ConfigHashes {
             vault: self.vault.hash,
@@ -151,6 +162,9 @@ impl SettingsView {
         let old = old.map(|files| (files.vault.clone(), files.global.clone()));
         let (old_vault, old_global) = old.unzip();
         let read = cx.background_executor().spawn(async move {
+            let vault_dir = vault.as_ref().map(|(root, ..)| root.join(RNOTE_DIR));
+            let skins = [&vault_dir, &own_dir];
+            let skins = skins.map(|dir| dir.as_deref().map_or(Vec::new(), skins::in_folder));
             let global = own_dir.map_or(Ok(None), |dir| read_global_config(&dir));
             let (config, always, network) = match vault {
                 Some((root, code, network)) => (
@@ -163,6 +177,7 @@ impl SettingsView {
             Files {
                 vault: ConfigText::renew(old_vault, config),
                 global: ConfigText::renew(old_global, global),
+                skins,
                 always,
                 network,
             }
@@ -200,7 +215,8 @@ impl SettingsView {
         };
         let (vault, global) = (changed(|f| &f.vault), changed(|f| &f.global));
         let same = old.as_ref().is_some_and(|old| {
-            !vault && !global && (old.always, old.network) == (new.always, new.network)
+            let is_same = !vault && !global && old.skins == new.skins;
+            is_same && (old.always, old.network) == (new.always, new.network)
         });
         let scopes = [(vault, ConfigScope::Vault), (global, ConfigScope::Global)];
         let settled = facts || (self.settled && !vault && !global);

@@ -29,7 +29,7 @@ A part made in the `function*` without `yield*` is an error that names its line.
 | Part | Effect |
 |---|---|
 | `theme(values or fn)` | Sets the colors, the fonts and the sizes (see [The theme](theme.md)) |
-| A `skin` from a file of its own | Changes the look of the [file rows, tabs and buttons](skins.md) |
+| A `skin` from `rnote/skins` or a file of its own | Changes the look of the [file rows, tabs and buttons](skins.md) |
 | `daily({ dir, format, template })` | Sets the folder, the name and the template of the daily note |
 | `daily(fn)` | Picks the path and the template text of today's note |
 | `templates(dir)` | Sets the folder of the templates |

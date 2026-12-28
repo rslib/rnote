@@ -314,6 +314,39 @@ fn take_look(theme: &'static str, size: (f32, f32)) {
     take(&mut own, "own-fonts");
 }
 
+/// The skins to pick from, with none in use and with each one.
+fn take_skins(theme: &'static str, size: (f32, f32)) {
+    for (skin, call) in [
+        ("none", ""),
+        ("scroll", "scroll()"),
+        ("xp", "xp()"),
+        ("game", "game()"),
+        ("piggy", "piggy({ look: \"moon\" })"),
+    ] {
+        let (import, call) = match call {
+            "" => (String::new(), String::new()),
+            _ => (
+                format!("import {{ {skin} }} from \"rnote/skins\";\n"),
+                format!("  yield* {call};\n"),
+            ),
+        };
+        let config = CONFIG.replace("\n\n//", &format!("\n{import}\n//"));
+        let config = config.replace("  yield* daily", &format!("{call}  yield* daily"));
+        let mut p = Pictures::with(&config, theme, size);
+        for _ in 0..400 {
+            let drawn = p.view.read_with(&p.cx, |v, cx| v.front(cx).is_some());
+            if (drawn || skin == "none")
+                && p.view.read_with(&p.cx, |v, _| v.look.skins.has_pictures())
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            p.settle();
+        }
+        p.take(&format!("skins-{skin}-{}", size.0));
+    }
+}
+
 /// The theme of an agent over a note and on the Appearance page.
 fn take_offer(theme: &'static str, size: (f32, f32)) {
     let mut p = Pictures::new(theme, size);
@@ -523,4 +556,19 @@ fn light_pictures() {
 #[test]
 fn dark_pictures() {
     take_all("dark");
+}
+
+#[test]
+fn light_skins_wide() {
+    take_skins("light", (1100., 800.));
+}
+
+#[test]
+fn light_skins_small() {
+    take_skins("light", (760., 700.));
+}
+
+#[test]
+fn dark_skins_wide() {
+    take_skins("dark", (1100., 800.));
 }

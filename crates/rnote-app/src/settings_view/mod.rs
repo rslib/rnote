@@ -266,6 +266,8 @@ impl SettingsView {
             #[cfg(test)]
             built: 0,
         };
+        cx.on_release(|this, cx| this.look.skins.drop_pictures(cx))
+            .detach();
         this.take_facts(window, cx);
         this.read(true, window, cx);
         this
@@ -478,6 +480,12 @@ impl SettingsView {
     #[cfg(test)]
     pub fn page(&self) -> Page {
         self.page
+    }
+
+    /// The rows are those of the texts and of what the scripts gave.
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn is_settled(&self) -> bool {
+        self.knows_vault_facts() && self.look.skins.has_loaded()
     }
 
     /// A list of fonts or a color picker is open.

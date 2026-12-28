@@ -60,6 +60,8 @@ impl SettingsView {
     ) -> Div {
         match &self.items[i] {
             Item::Head(title, side) => self.head(i, title, side, p, tones, cx),
+            Item::Skins => self.skin_cards_el(i, p, window, cx),
+            Item::SkinOption(row) => self.skin_option(row, p, tones, cx),
             Item::Themes(link) => self.themes(link.as_ref(), i, p, window, cx),
             Item::Part(row) => self.part(i, row, p, tones, cx),
             Item::More => self.more(i, p, tones, cx),
@@ -79,6 +81,11 @@ impl SettingsView {
     ) -> Div {
         let control = match side {
             Side::None => None,
+            Side::Skins => {
+                let link = quiet_button("open-skins", "Open skins folder", p);
+                let link = press(link, cx, |this, _, cx| this.open_skins(cx));
+                Some(link.into_any_element())
+            }
             Side::Mode(Some(link)) => Some(self.link_el("mode", link, p, cx).into_any_element()),
             Side::Mode(None) => {
                 let now = self.look.now.values.mode;
@@ -236,7 +243,7 @@ impl SettingsView {
     }
 
     /// The box of a row in a card.
-    fn card(
+    pub(super) fn card(
         &self,
         id: impl FnOnce() -> String + 'static,
         first: bool,
@@ -522,7 +529,7 @@ impl SettingsView {
     }
 
     /// "Set by code", which a click follows into the file.
-    fn link_el(
+    pub(super) fn link_el(
         &self,
         id: &'static str,
         (text, scope, line): &Link,

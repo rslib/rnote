@@ -2,7 +2,7 @@
 
 use gpui_kit::{ClipboardItem, Context, SharedString, Window};
 use rnote_client::script::ConfigScope;
-use rnote_client::script::config_edit::{self, Change};
+use rnote_client::script::config_edit::{self, Change, PLACE, SKIN};
 use rnote_client::script::theme::{
     BASES, Color, ColorName, FontName, Part, SAME, SYSTEM, Source, ThemeValues, readable,
 };
@@ -34,6 +34,12 @@ impl Undo {
                 config_edit::Current::Plain { value, .. } => Some(value),
                 _ => None,
             };
+            let value = value.map(|mut value| {
+                if path == SKIN {
+                    value[PLACE] = file.skin_place.into();
+                }
+                value
+            });
             (path.clone(), value)
         };
         let mut changes: Vec<Change> = changes.iter().map(before).collect();
@@ -67,7 +73,7 @@ fn parse_color(text: &str) -> Option<Color> {
 
 impl SettingsView {
     /// Queues one write of `changes`.
-    fn change_theme(
+    pub(super) fn change_theme(
         &mut self,
         mut changes: Vec<Change>,
         said: String,

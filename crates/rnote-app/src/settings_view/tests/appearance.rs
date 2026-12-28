@@ -12,6 +12,7 @@ use crate::theme::{Color, Look};
 
 mod controls;
 mod offers;
+mod skins;
 
 fn open_look(calls: &str, global: &str, cx: &mut TestAppContext) -> (Dir, Entity<SettingsView>) {
     cx.update(|cx| {
@@ -444,7 +445,7 @@ export const own = skin("Own", { *setup(ui) { yield* ui.theme({ textSize: 20 });
     let text = text.replace("textSize: 18 });\n", "textSize: 18 });\n  yield* own();\n");
     let text = format!("import {{ own }} from \"./own\";\n{text}");
     std::fs::write(d.root.join(".rnote/config.ts"), text).unwrap();
-    let by_skin = "20 Set by code";
+    let by_skin = "20 Set by the skin";
     wait(&d, cx, "the skin", |cx| {
         part(&view, "textSize", cx) == by_skin
     });

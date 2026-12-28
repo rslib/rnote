@@ -17,6 +17,8 @@ pub enum Side {
     /// Which set of colors shows.
     Colors,
     Code,
+    /// The folder of the own skins.
+    Skins,
 }
 
 /// The row of one color, font or size.
@@ -63,6 +65,11 @@ impl SettingsView {
                     .map(|title| Item::Head(title, side)),
             );
         };
+
+        if finds(&format!("Skin look window {}", self.look.skins.words())) {
+            head(out, "Skin", Side::Skins);
+            self.add_skins(out);
+        }
 
         let bases = BASES.iter().map(|base| base.name).collect::<Vec<_>>();
         if finds(&format!("Theme mode system light dark {}", bases.join(" "))) {
@@ -156,6 +163,7 @@ impl SettingsView {
 
     fn link(&self, part: Part) -> Option<Link> {
         match self.look.now.source(part) {
+            Source::Code(_, None) if self.is_by_skin(part) => self.look.skins.source(),
             Source::Code(scope, line) => Some((self.code_text(scope, line), scope, line)),
             _ => None,
         }
