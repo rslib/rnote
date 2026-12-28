@@ -590,13 +590,13 @@ async fn a_change_of_papers_or_a_style_reaches_a_subscriber() {
     assert_eq!(keys(&call(&mut c, vault, None, Op::Papers).await), ["one"]);
 
     // One step, so the watcher never sees a half-written file as a change of its own.
-    let next = tempfile::NamedTempFile::new_in(d.vault.path().parent().unwrap()).unwrap();
-    std::fs::write(
-        next.path(),
-        "@book{one, title = {One}}\n@book{two, title = {Two}}\n",
-    )
-    .unwrap();
-    next.persist(&bib).unwrap();
+    let put = |path: &std::path::Path, text: &str| {
+        let next = tempfile::NamedTempFile::new_in(d.vault.path().parent().unwrap()).unwrap();
+        std::fs::write(next.path(), text).unwrap();
+        next.persist(path).unwrap();
+    };
+    let both = "@book{one, title = {One}}\n@book{two, title = {Two}}\n";
+    put(&bib, both);
     let r = next_change(&mut s, 10).await;
     assert_eq!((r.kind.as_str(), r.path.as_str()), ("write", "lib.bib"));
     assert_eq!(
@@ -605,7 +605,7 @@ async fn a_change_of_papers_or_a_style_reaches_a_subscriber() {
     );
 
     let style = d.vault.path().join("own.csl");
-    std::fs::write(&style, "<style/>").unwrap();
+    put(&style, "<style/>");
     let r = next_change(&mut s, 10).await;
     assert_eq!((r.kind.as_str(), r.path.as_str()), ("create", "own.csl"));
     std::fs::remove_file(&style).unwrap();
