@@ -449,6 +449,39 @@ fn the_note_fills_a_plain_row_and_a_column() {
 }
 
 #[test]
+fn the_skin_and_the_size_are_right_with_no_other_frame() {
+    let parts = "yield* ui.window((w) => row(w.hasSidebar && w.files({ width: 200 }), w.note));";
+    let mut it = Drawn::new(&own(parts), "", (1000., 620.));
+    it.until_drawn();
+    let (ws, vault) = (it.ws.clone(), it.vault.clone());
+    let width = |it: &Drawn| ws.read_with(&it.cx, |w, _| w.skin_width());
+    assert_eq!(width(&it), Some(800.));
+    let toggle = |it: &mut Drawn| {
+        it.w.update(&mut it.cx, |shell, window, cx| {
+            shell.toggle_sidebar(window, cx);
+            cx.notify();
+        })
+        .unwrap();
+        // The script program answers outside of the test clock.
+        for _ in 0..40 {
+            it.cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    toggle(&mut it);
+    assert_eq!(width(&it), Some(1000.));
+    toggle(&mut it);
+    assert_eq!(width(&it), Some(800.));
+    vault.update(&mut it.cx, |v, _| v.config.lock_after_ms = Some(60_000));
+    ws.update(&mut it.cx, |w, cx| w.note_password(cx));
+    it.cx.run_until_parked();
+    assert_eq!(width(&it), None, "rnote draws the form");
+    ws.update(&mut it.cx, |w, cx| w.open_note("Crew.md", cx));
+    it.cx.run_until_parked();
+    assert_eq!(width(&it), Some(800.), "the skin is back");
+}
+
+#[test]
 fn a_new_connection_draws_the_skin_again() {
     let mut it = Drawn::new(&own(COVER), "", (1000., 620.));
     it.until_drawn();

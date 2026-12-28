@@ -256,7 +256,7 @@ impl Workspace {
         {
             self.secrets.panel = None;
             // The skin can draw the window again.
-            cx.notify();
+            Self::draw_next(cx);
         }
         if self.secrets.panel.is_none()
             && !self

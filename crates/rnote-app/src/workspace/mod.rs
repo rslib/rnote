@@ -2834,6 +2834,13 @@ impl Workspace {
         self.layout_of_skin = layout;
     }
 
+    /// The width of the panes in the last frame, when a skin placed them.
+    #[cfg(test)]
+    pub fn skin_width(&self) -> Option<f32> {
+        self.layout_of_skin?;
+        self.area.map(|area| area.w)
+    }
+
     /// The tabs of the only pane with no strip round them.
     pub fn placed_tabs(&mut self, gap: f32, cx: &mut Context<Self>) -> AnyElement {
         let Some(area) = self.area else {
@@ -2877,6 +2884,14 @@ impl Workspace {
         self.layout_of_skin.is_some() || self.is_note_drawn(cx)
     }
 
+    /// Asks for one more frame. A `notify` while the window draws has no effect.
+    pub(in crate::workspace) fn draw_next(cx: &mut Context<Self>) {
+        let me = cx.weak_entity();
+        cx.defer(move |cx| {
+            me.update(cx, |_, cx| cx.notify()).ok();
+        });
+    }
+
     /// `el`, which tells how much room it got.
     fn measured(
         &self,
@@ -2889,7 +2904,7 @@ impl Workspace {
             move |bounds, _, cx| {
                 me.update(cx, |w, cx| {
                     if room(w).replace(bounds.size) != Some(bounds.size) {
-                        cx.notify();
+                        Self::draw_next(cx);
                     }
                 })
                 .ok();
