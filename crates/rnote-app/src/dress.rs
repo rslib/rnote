@@ -117,7 +117,7 @@ impl Dress {
         if let Some(ink) = style.plain.border {
             to.line = self.skin.ink(ink);
         }
-        if let Some(size) = style.plain.size {
+        if let Some(size) = looks().find_map(|look| look.size) {
             skin.sizes.ui_size = size;
         }
         skin

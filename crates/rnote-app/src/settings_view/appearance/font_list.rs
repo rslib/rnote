@@ -15,12 +15,14 @@ use rnote_client::script::theme::{FontName, SAME, SkinPart};
 use super::drag::Pick;
 use crate::dress::Dress;
 use crate::fonts::{self, FontNames};
-use crate::theme::{Look, fill};
+use crate::theme::{Look, fill, line_of};
 use crate::workspace::bare;
 
 pub const LIST_W: f32 = 260.0;
 const ROW_H: f32 = 28.0;
 const ROWS: usize = 9;
+/// The size of the names.
+const NAME: f32 = 14.0;
 const SEARCH_H: f32 = 30.0;
 /// The most that the list takes, with its edges.
 pub const HEIGHT: f32 = SEARCH_H + ROW_H * ROWS as f32 + 14.0;
@@ -141,9 +143,9 @@ impl FontList {
         let on = fill(look.skin().text.over(look.skin().page, 9));
         let window_font = look.fonts.window.clone();
         let dress = Dress::new(SkinPart::Menu, cx);
-        let p = dress.inside(false);
         range
             .map(|at| {
+                let p = dress.inside(at == self.at);
                 let name = self.all[self.found[at]].clone();
                 let is_plain = name == SAME
                     || name == fonts::SYSTEM
@@ -170,7 +172,7 @@ impl FontList {
                             .min_w_0()
                             .truncate()
                             .font_family(family)
-                            .text_size(px(p.sizes.ui(14.)))
+                            .text_size(px(p.sizes.ui(NAME)))
                             .child(name),
                     )
                     // A list that scrolls under a still pointer marks nothing.
@@ -192,7 +194,10 @@ impl FontList {
 fn height_of(dress: &Dress, own: f32) -> f32 {
     match dress.is_none() {
         true => own,
-        false => dress.height(own),
+        false => {
+            let words = |is_marked| line_of(dress.inside(is_marked).sizes.ui(NAME));
+            dress.height(own).max(words(false)).max(words(true))
+        }
     }
 }
 
