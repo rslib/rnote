@@ -65,6 +65,7 @@ impl EditorView {
             self.editor.selections().iter().any(|s| !s.is_empty()),
             |body| {
                 body.on_action(cx.listener(|this, _: &Copy, _, cx| {
+                    this.fit_selections();
                     let text = this.editor.copy();
                     if !text.is_empty() {
                         this.write_clip(text, cx);
@@ -116,6 +117,14 @@ impl EditorView {
     }
 
     fn format_edit(&mut self, format: &Format, now: Instant) -> Edits {
+        if let Some(sel) = self.single_selection()
+            && let ends = [self.spot(sel.start), self.spot(sel.end)]
+            && ends.iter().any(Option::is_some)
+            && !matches!(&ends, [Some(from), Some(to)] if from.is_same_cell(to))
+        {
+            // A mark in one cell and its end in another mark nothing.
+            return None;
+        }
         match format {
             Format::Bold => self.wrap_edit("**", now),
             Format::Italic => self.wrap_edit("*", now),
@@ -143,19 +152,27 @@ impl EditorView {
     fn wrap_edit(&mut self, mark: &str, now: Instant) -> Edits {
         let sel = self.single_selection()?;
         let w = markdown_edit::toggle_wrap(&self.editor.text(), sel, mark);
-        self.replace_select(w.replace, &w.text, w.select, now)
+        self.wrapped_edit(w, now)
     }
 
     /// Turns the selection into a Markdown link.
     fn link_edit(&mut self, now: Instant) -> Edits {
         let sel = self.single_selection()?;
         let w = markdown_edit::wrap_link(&self.editor.text(), sel);
-        self.replace_select(w.replace, &w.text, w.select, now)
+        self.wrapped_edit(w, now)
+    }
+
+    fn wrapped_edit(&mut self, w: markdown_edit::WrapEdit, now: Instant) -> Edits {
+        let guard = self.cell_guard(&w.replace, &w.text);
+        self.replace_select(w.replace, &format!("{}{guard}", w.text), w.select, now)
     }
 
     /// Cycles the task box of the caret line, or makes the line a task.
     fn task_line_edit(&mut self, now: Instant) -> Edits {
-        let (at, _, start, line) = self.caret_in_prose()?;
+        let (at, ix, start, line) = self.caret_in_prose()?;
+        if self.is_grid_line(ix) {
+            return None;
+        }
         let new = markdown_edit::toggle_task_prefix(&line);
         let tail = line.len() - (at - start);
         let caret = start + new.len().saturating_sub(tail);
@@ -212,6 +229,8 @@ impl EditorView {
         let mut line = self.editor.buffer().byte_to_line(self.caret());
         if let Some(fence) = self.verbatim_range(line) {
             line = fence.end - 1;
+        } else if let Some(table) = self.grid_at(line) {
+            line = table.lines.end - 1;
         }
         let (start, text) = (
             self.editor.buffer().line_to_byte(line),
@@ -236,6 +255,15 @@ impl EditorView {
     }
 
     fn cut_edit(&mut self, now: Instant, cx: &mut Context<Self>) -> Edits {
+        if let Some(text) = self.over_cells_text() {
+            self.write_clip(text, cx);
+            return self.over_cells("", now).flatten();
+        }
+        let whole = self.editor.copy();
+        if let Some(edits) = self.over_words("", now) {
+            self.write_clip(whole, cx);
+            return edits;
+        }
         let plan = self.planned_edits(None, 0);
         let mut text = String::new();
         let edits = self.edit_with(plan, |ed| {
@@ -274,9 +302,14 @@ impl EditorView {
         None
     }
 
-    fn type_text(&mut self, text: &str, now: Instant) -> Edits {
+    pub(super) fn type_text(&mut self, text: &str, now: Instant) -> Edits {
         if self.part_edge().is_some() {
             return self.type_beside_part(text, now);
+        }
+        let text = &*self.fitted_text(text);
+        let fitted = self.over_cells(text, now);
+        if let Some(edits) = fitted.or_else(|| self.over_words(text, now)) {
+            return edits;
         }
         let plan = self.planned_edits(None, text.len());
         self.edit_with(plan, |ed| ed.insert(text, now))

@@ -118,6 +118,10 @@ impl EditorView {
                 let r = self.word_at(at);
                 Selection::new(r.start, r.end)
             }
+            _ if let Some(spot) = self.spot(at) => {
+                let words = spot.words();
+                Selection::new(words.start, words.end)
+            }
             _ => {
                 let buf = self.editor.buffer();
                 let ix = buf.byte_to_line(at);
@@ -198,6 +202,7 @@ impl EditorView {
             // The hover did not end at the back, so it does not start again on the move.
             self.pointer_in = true;
             self.hover_at(Some(e.position), e.modifiers.platform, cx);
+            self.hover_grid(Some(e.position), cx);
             return;
         }
         let (at, up) = self.hit_at(e.position, false);
@@ -222,7 +227,10 @@ impl EditorView {
             return;
         }
         let d = e.delta.pixel_delta(self.style.body_line_height());
-        self.offset -= d.y;
+        let is_across = d.x.abs() > d.y.abs();
+        if !(is_across && self.scroll_grid(e.position, d.x)) {
+            self.offset -= d.y;
+        }
         self.hover_at(None, false, cx);
         cx.notify();
     }

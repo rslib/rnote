@@ -5,13 +5,15 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::{
-    Bounds, Font, FontStyle, Hsla, Pixels, Point, SharedString, StrikethroughStyle, TextRun,
-    UnderlineStyle, Window, WrappedLine, font, point, px, size,
+    App, Bounds, ContentMask, Font, FontStyle, Hsla, Pixels, Point, SharedString,
+    StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, WrappedLine, font, point, px,
+    size,
 };
 use rnote_core::{Citation, Link};
 use rnote_editor::Buffer;
 
 use super::blocks::{self, CalloutKind, TokenKind};
+use super::grid::{self, CellBox, RowLook, Side};
 use super::style::{EditorStyle, Face};
 
 /// How a line looks as a whole.
@@ -530,6 +532,10 @@ pub enum Show {
     MathBlock(u32),
     /// As `Preview`, with this many px of room under the rows for an embedded image or note.
     Embed(u32),
+    /// A row of a drawn table.
+    Row(Rc<RowLook>),
+    /// The separator row of a drawn table: no text and no row.
+    Separator,
 }
 
 impl Show {
@@ -545,6 +551,7 @@ impl Show {
     fn extra(&self) -> Pixels {
         match self {
             Show::Embed(h) | Show::MathBlock(h) | Show::CustomBlock(h) => px(*h as f32),
+            Show::Row(look) if look.is_last => grid::ROOM,
             _ => px(0.0),
         }
     }
@@ -727,6 +734,66 @@ fn fence_of(
     (lead <= 3 && n >= 3 && !(c == '`' && tick)).then_some((c, n, bare))
 }
 
+fn set(attr: &mut [Attr], r: Range<usize>, f: &dyn Fn(&mut Attr)) {
+    let n = attr.len();
+    for a in &mut attr[r.start.min(n)..r.end.min(n)] {
+        f(a);
+    }
+}
+
+fn hidden(a: &mut Attr) {
+    a.muted = true;
+    a.hide = true;
+}
+
+/// Marks the links and the citations that `m` found in `text`.
+fn link_attrs(text: &str, m: &LineMarks, attr: &mut [Attr]) {
+    for l in &m.wiki_links {
+        let r = l.range.clone();
+        let open = r.start + if l.embed { 3 } else { 2 };
+        set(attr, r.clone(), &|a| a.shut = true);
+        set(attr, r.start..open, &hidden);
+        set(attr, r.end.saturating_sub(2)..r.end, &hidden);
+        let inner = open..r.end.saturating_sub(2);
+        set(attr, inner.clone(), &|a| a.link = true);
+        if let Some(bar) = text.get(inner.clone()).and_then(|s| s.find('|')) {
+            let at = inner.start + bar;
+            set(attr, at..at + 1, &|a| {
+                a.muted = true;
+                a.link = false;
+            });
+            set(attr, open..at + 1, &|a| a.hide = true);
+        }
+    }
+    // The brackets stay, or the keys would read as words of the sentence. A group comes
+    // once per citation in it, so all groups go before the citations.
+    for c in &m.citations {
+        set(attr, c.group.clone(), &|a| {
+            a.shut = true;
+            a.muted = true;
+        });
+    }
+    for c in &m.citations {
+        let key = c.key_range.clone();
+        set(attr, c.range.clone(), &|a| {
+            a.muted = false;
+            a.link = true;
+        });
+        let braced = text[..key.start].ends_with('{');
+        let open = key.start - if braced { 2 } else { 1 };
+        set(attr, open..key.start, &hidden);
+        if braced {
+            set(attr, key.end..key.end + 1, &hidden);
+        }
+    }
+    for u in &m.urls {
+        set(attr, u.range.clone(), &|a| a.shut = true);
+        set(attr, u.range.start..u.label.start, &hidden);
+        set(attr, u.label.end..u.range.end, &hidden);
+        set(attr, u.label.clone(), &|a| a.link = true);
+    }
+}
+
 /// Styles one line. In `Show::Preview` its marks hide and a list or quote mark turns
 /// into a sign; the runs then cover the text that `shown` gives.
 pub fn runs(
@@ -778,61 +845,8 @@ pub fn runs(
     };
 
     let mut attr = vec![Attr::default(); text.len()];
-    let set = |attr: &mut [Attr], r: Range<usize>, f: &dyn Fn(&mut Attr)| {
-        let n = attr.len();
-        for a in &mut attr[r.start.min(n)..r.end.min(n)] {
-            f(a);
-        }
-    };
-    let hidden = |a: &mut Attr| {
-        a.muted = true;
-        a.hide = true;
-    };
     set(&mut attr, 0..m.heading_marks, &hidden);
-    for l in &m.wiki_links {
-        let r = l.range.clone();
-        let open = r.start + if l.embed { 3 } else { 2 };
-        set(&mut attr, r.clone(), &|a| a.shut = true);
-        set(&mut attr, r.start..open, &hidden);
-        set(&mut attr, r.end.saturating_sub(2)..r.end, &hidden);
-        let inner = open..r.end.saturating_sub(2);
-        set(&mut attr, inner.clone(), &|a| a.link = true);
-        if let Some(bar) = text.get(inner.clone()).and_then(|s| s.find('|')) {
-            let at = inner.start + bar;
-            set(&mut attr, at..at + 1, &|a| {
-                a.muted = true;
-                a.link = false;
-            });
-            set(&mut attr, open..at + 1, &|a| a.hide = true);
-        }
-    }
-    // The brackets stay, or the keys would read as words of the sentence. A group comes
-    // once per citation in it, so all groups go before the citations.
-    for c in &m.citations {
-        set(&mut attr, c.group.clone(), &|a| {
-            a.shut = true;
-            a.muted = true;
-        });
-    }
-    for c in &m.citations {
-        let key = c.key_range.clone();
-        set(&mut attr, c.range.clone(), &|a| {
-            a.muted = false;
-            a.link = true;
-        });
-        let braced = text[..key.start].ends_with('{');
-        let open = key.start - if braced { 2 } else { 1 };
-        set(&mut attr, open..key.start, &hidden);
-        if braced {
-            set(&mut attr, key.end..key.end + 1, &hidden);
-        }
-    }
-    for u in &m.urls {
-        set(&mut attr, u.range.clone(), &|a| a.shut = true);
-        set(&mut attr, u.range.start..u.label.start, &hidden);
-        set(&mut attr, u.label.end..u.range.end, &hidden);
-        set(&mut attr, u.label.clone(), &|a| a.link = true);
-    }
+    link_attrs(text, m, &mut attr);
     let rule = parsed && m.kind == LineKind::Body && is_break(text);
     if rule {
         set(&mut attr, 0..text.len(), &|a| a.muted = true);
@@ -1183,7 +1197,8 @@ pub struct LaidLine {
     pub line: Option<Hsla>,
     /// A line of a code block.
     pub is_code: bool,
-    indent: Pixels,
+    /// Where the text starts, right of a quote bar or a wide task box.
+    pub indent: Pixels,
     /// A task mark drawn as a box.
     pub task: Option<TaskBox>,
     /// The line heads a callout: its bar takes the callout's color.
@@ -1196,6 +1211,11 @@ pub struct LaidLine {
     /// Empty when the line shows its source as typed.
     to_disp: Vec<u32>,
     to_src: Vec<u32>,
+    /// The cells of a row of a drawn table, which hold its text.
+    pub cells: Vec<CellBox>,
+    /// The side that the rows keep to, and the width that they have.
+    side: Side,
+    room: Pixels,
 }
 
 impl LaidLine {
@@ -1219,6 +1239,9 @@ impl LaidLine {
             shown_starts: vec![0],
             to_disp: Vec::new(),
             to_src: Vec::new(),
+            cells: Vec::new(),
+            side: Side::Left,
+            room: px(0.0),
         }
     }
 
@@ -1233,7 +1256,10 @@ impl LaidLine {
         style: &EditorStyle,
         window: &Window,
     ) -> LaidLine {
-        if let Show::MathBlock(_) | Show::CustomBlock(_) = show {
+        if let Show::Row(look) = show {
+            return LaidLine::row(text, look, marked, show.extra(), style, window);
+        }
+        if let Show::MathBlock(_) | Show::CustomBlock(_) | Show::Separator = show {
             return LaidLine {
                 row_h: px(0.0),
                 extra: show.extra(),
@@ -1284,30 +1310,7 @@ impl LaidLine {
             Some(s) => (s.text, s.to_disp, s.to_src),
             None => (text.to_string(), Vec::new(), Vec::new()),
         };
-        // shape_text fails only on a text system error; an empty line keeps the
-        // editor usable and the next frame shapes again.
-        let wrapped = window
-            .text_system()
-            .shape_text(
-                SharedString::from(shown),
-                st.size,
-                &st.runs,
-                Some((width - sides).max(px(1.0))),
-                None,
-            )
-            .ok()
-            .and_then(|v| v.into_iter().next())
-            .unwrap_or_default();
-        let mut shown_starts = vec![0];
-        for b in wrapped.wrap_boundaries() {
-            if let Some(g) = wrapped
-                .runs()
-                .get(b.run_ix)
-                .and_then(|r| r.glyphs.get(b.glyph_ix))
-            {
-                shown_starts.push(g.index);
-            }
-        }
+        let (wrapped, shown_starts) = wrap(shown, st.size, &st.runs, width - sides, window);
         let mut l = LaidLine {
             wrapped,
             starts: Vec::new(),
@@ -1326,6 +1329,7 @@ impl LaidLine {
             shown_starts,
             to_disp,
             to_src,
+            ..LaidLine::blank(style)
         };
         l.starts = l.shown_starts.iter().map(|&d| l.source(d)).collect();
         l.task = st.task.map(|(r, checked)| {
@@ -1348,6 +1352,75 @@ impl LaidLine {
         l
     }
 
+    /// A row of a drawn table: each cell wraps in its column.
+    fn row(
+        text: &str,
+        look: &RowLook,
+        marked: Option<Range<usize>>,
+        extra: Pixels,
+        style: &EditorStyle,
+        window: &Window,
+    ) -> LaidLine {
+        let mut m = marks(text);
+        let mut cells = grid::cells(text);
+        if let Some((column, caret)) = look.open
+            && let Some(cell) = cells.get_mut(column)
+        {
+            // The spaces that were typed last show too.
+            cell.text.end = cell.text.end.max(caret.min(cell.zone.end));
+        }
+        keep_inside(&mut m, &cells);
+        let mut attr = vec![Attr::default(); text.len()];
+        link_attrs(text, &m, &mut attr);
+        if let Some(marked) = marked {
+            set(&mut attr, marked, &|a| a.marked = true);
+        }
+        let mut x = px(0.0);
+        let mut boxes = Vec::with_capacity(cells.len());
+        for (i, cell) in cells.iter().enumerate() {
+            let w = px(look.widths.get(i).copied().unwrap_or_default() as f32);
+            let room = (w - grid::PAD_X * 2.0).max(px(1.0));
+            let is_open = look.open.is_some_and(|(column, _)| column == i);
+            let words = &text[cell.text.clone()];
+            let attr = &mut attr[cell.text.clone()];
+            let st = cell_runs(words, attr, look.is_head, is_open, style);
+            let (shown, to_disp, to_src) = match st.shown {
+                Some(s) => (s.text, s.to_disp, s.to_src),
+                None => (words.to_string(), Vec::new(), Vec::new()),
+            };
+            let (wrapped, shown_starts) = wrap(shown, st.size, &st.runs, room, window);
+            let mut laid = LaidLine {
+                wrapped,
+                row_h: st.row_h,
+                len: words.len(),
+                shown_starts,
+                to_disp,
+                to_src,
+                side: look.sides.get(i).copied().unwrap_or(Side::Left),
+                room,
+                ..LaidLine::blank(style)
+            };
+            laid.starts = laid.shown_starts.iter().map(|&d| laid.source(d)).collect();
+            boxes.push(CellBox {
+                start: cell.text.start,
+                end: cell.zone.end,
+                x,
+                w,
+                laid,
+            });
+            x += w;
+        }
+        let tallest = boxes.iter().map(|cell| cell.laid.height());
+        let words = tallest.fold(style.body_line_height(), Pixels::max);
+        LaidLine {
+            row_h: words + grid::PAD_Y * 2.0,
+            extra,
+            len: text.len(),
+            cells: boxes,
+            ..LaidLine::blank(style)
+        }
+    }
+
     /// The source byte of byte `d` of `wrapped`.
     fn source(&self, d: usize) -> usize {
         match self.to_src.len() {
@@ -1359,11 +1432,6 @@ impl LaidLine {
     /// The byte of `wrapped` that shows source byte `i`.
     fn display(&self, i: usize) -> usize {
         self.to_disp.get(i.min(self.len)).map_or(i, |&d| d as usize)
-    }
-
-    /// Where the text starts, right of a quote bar or a wide task box.
-    pub fn indent(&self) -> Pixels {
-        self.indent
     }
 
     /// The number of screen rows.
@@ -1408,6 +1476,9 @@ impl LaidLine {
 
     /// As `position`, but with `upstream` a byte at a wrap is at the end of the row above.
     pub fn position_at(&self, i: usize, upstream: bool) -> Point<Pixels> {
+        if let Some(cell) = self.cell_at(i) {
+            return cell.words() + cell.laid.position_at(cell.inner(i), upstream);
+        }
         let mut row = self.row_of(i);
         if upstream && row > 0 && self.starts[row] == i {
             row -= 1;
@@ -1421,7 +1492,117 @@ impl LaidLine {
     /// The x of byte `i` in row `row`, so the end of a row stays on that row.
     pub fn x_in_row(&self, i: usize, row: usize) -> Pixels {
         let ul = &self.wrapped.unwrapped_layout;
-        self.indent() + ul.x_for_index(self.display(i)) - ul.x_for_index(self.shown_starts[row])
+        self.row_x(row) + ul.x_for_index(self.display(i)) - ul.x_for_index(self.shown_starts[row])
+    }
+
+    /// Where the words of row `row` start.
+    fn row_x(&self, row: usize) -> Pixels {
+        if self.side == Side::Left {
+            return self.indent;
+        }
+        let ul = &self.wrapped.unwrapped_layout;
+        let start = self.shown_starts[row];
+        let end = match self.shown_starts.get(row + 1) {
+            // The space that a row wraps at is not a part of what it aligns.
+            Some(&next) => start + self.wrapped.text[start..next].trim_end().len(),
+            None => self.wrapped.len(),
+        };
+        let free = self.room - (ul.x_for_index(end) - ul.x_for_index(start));
+        match self.side {
+            Side::Center => self.indent + free / 2.0,
+            _ => self.indent + free,
+        }
+    }
+
+    /// The cell whose text holds byte `i`, or is next to it.
+    fn cell_at(&self, i: usize) -> Option<&CellBox> {
+        let at = self.cells.partition_point(|cell| cell.end < i);
+        self.cells.get(at).or(self.cells.last())
+    }
+
+    /// The column of byte `i` in a row of a table.
+    pub fn column_of(&self, i: usize) -> usize {
+        let at = self.cells.partition_point(|cell| cell.end < i);
+        at.min(self.cells.len().saturating_sub(1))
+    }
+
+    /// The height of the text row that holds byte `i`, and of the caret there.
+    pub fn row_at(&self, i: usize) -> (Pixels, Pixels) {
+        let line = self.cell_at(i).map_or(self, |cell| &cell.laid);
+        (line.row_h, line.caret_h)
+    }
+
+    /// The boxes of the bytes `a` to `b`, one per row, from the top left of the line. The
+    /// last one goes `past` its end.
+    pub fn spans(&self, a: usize, b: usize, past: Pixels) -> Vec<Bounds<Pixels>> {
+        if !self.cells.is_empty() {
+            return self.cell_spans(a, b);
+        }
+        let mut out = Vec::new();
+        for row in self.row_of(a)..=self.row_of(b) {
+            let row_end = self.starts.get(row + 1).copied().unwrap_or(self.len);
+            let x0 = self.x_in_row(a.max(self.starts[row]), row);
+            let mut x1 = self.x_in_row(b.min(row_end), row);
+            if row + 1 == self.rows() {
+                x1 += past;
+            }
+            if x1 > x0 {
+                let y = self.pad_top + self.row_h * row as f32;
+                out.push(Bounds::from_corners(
+                    point(x0, y),
+                    point(x1, y + self.row_h),
+                ));
+            }
+        }
+        out
+    }
+
+    /// A cell that the range holds and goes past is a whole box.
+    fn cell_spans(&self, a: usize, b: usize) -> Vec<Bounds<Pixels>> {
+        let mut out = Vec::new();
+        for cell in &self.cells {
+            let (start, end) = (cell.start, cell.start + cell.laid.len);
+            if a <= start && end <= b && (a < start || end < b) {
+                out.push(Bounds::new(
+                    point(cell.x, px(0.0)),
+                    size(cell.w, self.row_h),
+                ));
+            } else if a.max(start) < b.min(end) {
+                let (a, b) = (a.max(start) - start, b.min(end) - start);
+                let spans = cell.laid.spans(a, b, px(0.0)).into_iter();
+                out.extend(spans.map(|span| span + cell.words()));
+            }
+        }
+        out
+    }
+
+    /// Paints the words at `at`, the top left of the line, or what is behind them.
+    pub fn paint(&self, at: Point<Pixels>, is_behind: bool, window: &mut Window, cx: &mut App) {
+        for cell in &self.cells {
+            cell.laid.paint(at + cell.words(), is_behind, window, cx);
+        }
+        let at = at + point(px(0.0), self.pad_top);
+        let line = &self.wrapped;
+        let left = TextAlign::Left;
+        // A glyph that fails to raster leaves a gap; the rest still paints.
+        let mut draw = |x, window: &mut Window| {
+            let at = at + point(x, px(0.0));
+            let _ = match is_behind {
+                true => line.paint_background(at, self.row_h, left, None, window, cx),
+                false => line.paint(at, self.row_h, left, None, window, cx),
+            };
+        };
+        if self.side == Side::Left {
+            return draw(self.indent, window);
+        }
+        // Each row has a place of its own, so each paints alone.
+        for row in 0..self.rows() {
+            let top = at + point(px(0.0), self.row_h * row as f32);
+            let bounds = Bounds::new(top, size(self.room, self.row_h));
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                draw(self.row_x(row), window);
+            });
+        }
     }
 
     /// The byte at a point from the top left of the line: the nearest char boundary,
@@ -1429,6 +1610,11 @@ impl LaidLine {
     /// end of a row that wraps, so the caret there draws at the end of that row. A point
     /// on hidden marks or a bullet gives the byte after them.
     pub fn hit(&self, p: Point<Pixels>, floor: bool) -> (usize, bool) {
+        let cell = self.cells.iter().find(|cell| p.x < cell.x + cell.w);
+        if let Some(cell) = cell.or(self.cells.last()) {
+            let (at, is_end) = cell.laid.hit(p - cell.words(), floor);
+            return (cell.start + at, is_end);
+        }
         let rows = self.rows();
         let y = p.y - self.pad_top;
         let row = if y <= px(0.0) {
@@ -1441,7 +1627,7 @@ impl LaidLine {
         let len = self.wrapped.len();
         let end = self.shown_starts.get(row + 1).copied().unwrap_or(len);
         let ul = &self.wrapped.unwrapped_layout;
-        let x = p.x - self.indent() + ul.x_for_index(start);
+        let x = p.x - self.row_x(row) + ul.x_for_index(start);
         let mut stops: Vec<(usize, Pixels)> = ul
             .runs
             .iter()
@@ -1471,6 +1657,114 @@ impl LaidLine {
             .map_or(start, |s| s.0);
         (self.source(at), !last && at == end)
     }
+}
+
+/// Shapes `text` in `width`, and gives the byte where each row starts.
+fn wrap(
+    text: String,
+    font_size: Pixels,
+    runs: &[TextRun],
+    width: Pixels,
+    window: &Window,
+) -> (WrappedLine, Vec<usize>) {
+    // shape_text fails only on a text system error; an empty line keeps the
+    // editor usable and the next frame shapes again.
+    let lines = window.text_system().shape_text(
+        SharedString::from(text),
+        font_size,
+        runs,
+        Some(width.max(px(1.0))),
+        None,
+    );
+    let line = lines.ok().and_then(|v| v.into_iter().next());
+    let line = line.unwrap_or_default();
+    let glyph = |b: &gpui_kit::WrapBoundary| line.runs().get(b.run_ix)?.glyphs.get(b.glyph_ix);
+    let breaks = line.wrap_boundaries().iter();
+    let starts = breaks.filter_map(|b| Some(glyph(b)?.index));
+    let starts = std::iter::once(0).chain(starts).collect();
+    (line, starts)
+}
+
+/// Drops the links and citations that go over the side of a cell.
+fn keep_inside(m: &mut LineMarks, cells: &[grid::Cell]) {
+    let is_inside = |r: &Range<usize>| {
+        let mut texts = cells.iter().map(|cell| &cell.text);
+        texts.any(|text| text.start <= r.start && r.end <= text.end)
+    };
+    m.wiki_links.retain(|l| is_inside(&l.range));
+    m.citations.retain(|c| is_inside(&c.group));
+    m.urls.retain(|u| is_inside(&u.range));
+}
+
+/// Styles the words of one cell, whose links `attr` has already. Its marks show while it is
+/// `is_open`.
+fn cell_runs(
+    words: &str,
+    attr: &mut [Attr],
+    is_head: bool,
+    is_open: bool,
+    style: &EditorStyle,
+) -> Styled {
+    inline_marks(words, attr);
+    for (at, _) in words.match_indices('|') {
+        if grid::is_escaped(words, at) {
+            hidden(&mut attr[at - 1]);
+        }
+    }
+    let shown = (!is_open && attr.iter().any(|a| a.hide)).then(|| shown(words, attr, None));
+    let mut base = font(style.text_family.clone());
+    base.weight = if is_head {
+        style.strong_weight
+    } else {
+        style.body_weight
+    };
+    let attr = shown.as_ref().map_or(&*attr, |s| &s.attr);
+    Styled {
+        size: style.body_size,
+        row_h: style.body_line_height(),
+        runs: runs_of(attr, (&base, style.text), style),
+        shown,
+        quote: false,
+        task: None,
+        callout: None,
+    }
+}
+
+/// What the words of a cell need on one line, and what the longest word needs.
+pub fn cell_needs(
+    words: &str,
+    is_head: bool,
+    style: &EditorStyle,
+    window: &Window,
+) -> (Pixels, Pixels) {
+    let mut attr = vec![Attr::default(); words.len()];
+    // A bar in front keeps a mark such as `#` from being one of a line.
+    let row = format!("|{words}|");
+    let mut m = marks(&row);
+    let cell = 1..1 + words.len();
+    keep_inside(
+        &mut m,
+        &[grid::Cell {
+            zone: cell.clone(),
+            text: cell.clone(),
+        }],
+    );
+    let mut all = vec![Attr::default(); row.len()];
+    link_attrs(&row, &m, &mut all);
+    attr.copy_from_slice(&all[cell]);
+    let st = cell_runs(words, &mut attr, is_head, false, style);
+    let text = st.shown.map_or_else(|| words.to_string(), |s| s.text);
+    let line = window
+        .text_system()
+        .layout_line(&text, st.size, &st.runs, None);
+    let mut longest = px(0.0);
+    let mut at = 0;
+    for word in text.split_inclusive(char::is_whitespace) {
+        let end = at + word.trim_end().len();
+        longest = longest.max(line.x_for_index(end) - line.x_for_index(at));
+        at += word.len();
+    }
+    (line.width, longest)
 }
 
 /// The text, the marked range, whether it is the note's first line and how its

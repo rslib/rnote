@@ -15,6 +15,7 @@ use super::parts::{Parts, moved_parts, read_parts};
 use super::*;
 
 mod commands;
+mod grid;
 
 const WIDTH: f32 = 640.0;
 
@@ -2591,7 +2592,7 @@ fn the_words_of_a_task_keep_their_room_with_a_thin_em_space() {
         ..EditorStyle::sample()
     };
     view.update(cx, |e, cx| e.set_style(style, cx));
-    assert_eq!(laid_of(&view, 1, cx).indent(), px(0.0));
+    assert_eq!(laid_of(&view, 1, cx).indent, px(0.0));
 }
 
 #[test]
@@ -3729,12 +3730,12 @@ fn a_table_row_draws_mono_with_muted_pipes_and_a_muted_separator() {
 fn tab_and_shift_tab_jump_between_table_cells(cx: &mut TestAppContext) {
     let note = "| a | b |\n| --- | --- |\n| 1 | 2 |";
     let (view, cx) = open(cx, note);
-    select(&view, 2, 2, cx);
+    select(&view, 3, 3, cx);
     cx.simulate_keystrokes("tab");
-    assert_eq!(head(&view, cx), 6, "the text of the next cell");
+    assert_eq!(head(&view, cx), 7, "the end of the next cell");
     assert_eq!(text(&view, cx), note, "no spaces are typed");
     cx.simulate_keystrokes("shift-tab");
-    assert_eq!(head(&view, cx), 2);
+    assert_eq!(head(&view, cx), 3);
 
     let (view, cx) = open(cx, "| a | b |\n");
     select(&view, 0, 0, cx);

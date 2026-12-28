@@ -314,6 +314,10 @@ impl EditorView {
     fn completion_at(&mut self, open: bool, cx: &mut Context<Self>) -> Option<CompletionState> {
         let (at, ix, start, line) = self.caret_in_prose()?;
         let trigger = markdown_edit::detect_trigger(&line[..at - start])?;
+        // A block has more than one line, and a cell has only one.
+        if trigger.kind == TriggerKind::Slash && self.is_grid_line(ix) {
+            return None;
+        }
         let items = match trigger.kind {
             TriggerKind::WikiLink => {
                 let mut items = note_items(&self.notes, &trigger.query);

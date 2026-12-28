@@ -80,6 +80,13 @@ impl EntityInputHandler for EditorView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if range.is_none()
+            && self.marked.is_none()
+            && let Some(at) = self.single_caret()
+            && self.is_under_grid(&(at..at))
+        {
+            self.insert_over(None, "\n", cx);
+        }
         let r = range
             .map(|r| self.range_from_utf16(&r))
             .or(self.marked.clone())
@@ -198,13 +205,7 @@ impl EditorView {
         self.clamp_selections();
         self.marked = None;
         let now = self.now(cx);
-        let edits = if self.part_edge().is_some() {
-            self.type_beside_part(text, now)
-        } else {
-            let plan = self.planned_edits(None, text.len());
-            self.edit_with(plan, |ed| ed.insert(text, now))
-        };
-        match edits {
+        match self.type_text(text, now) {
             Some(edits) => self.after_edit(&edits, cx),
             None => self.after_move(cx),
         }

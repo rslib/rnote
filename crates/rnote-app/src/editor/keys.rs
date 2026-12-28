@@ -20,6 +20,9 @@ impl EditorView {
         if self.part_edge().is_some() {
             return self.type_beside_part("\n", now);
         }
+        if let Some(edits) = self.enter_in_grid(now) {
+            return edits;
+        }
         let Some((at, _, start, line)) = self.caret_in_prose() else {
             let plan = self.planned_edits(None, 1);
             return self.edit_with(plan, |ed| ed.insert("\n", now));
@@ -52,7 +55,7 @@ impl EditorView {
             if last > first && buf.line_to_byte(last) == s.end() {
                 last -= 1;
             }
-            lines.extend((first..=last).filter(|&l| l >= min));
+            lines.extend((first..=last).filter(|&l| l >= min && self.drawn_grid(l).is_none()));
         }
         lines.dedup();
         lines
@@ -110,6 +113,9 @@ impl EditorView {
         let Some((at, _, start, line)) = self.caret_in_prose() else {
             return false;
         };
+        if self.is_under_grid(&(at..at)) {
+            return false;
+        }
         let (before, after) = line.split_at(at - start);
         let (prev, next) = (before.chars().next_back(), after.chars().next());
         let quote = matches!(text, "\"" | "`");
@@ -200,10 +206,14 @@ impl EditorView {
             cx.notify();
             return;
         }
+        let now = self.now(cx);
+        if let Some(edits) = self.tab_in_grid(shift, now) {
+            self.edited(edits, cx);
+            return;
+        }
         if self.table_jump(shift, cx) {
             return;
         }
-        let now = self.now(cx);
         self.clamp_selections();
         let edits = if shift {
             self.indent_edit(true, now)
@@ -287,8 +297,16 @@ impl EditorView {
             "end" => Some(Motion::LineEnd),
             _ => None,
         };
+        if let Some(mo @ (Motion::LineUp | Motion::LineDown)) = motion.filter(|_| !shift)
+            && let Some(edits) = self.leave_grid(mo == Motion::LineDown, now)
+        {
+            self.edited(edits, cx);
+            return true;
+        }
         if let Some(mo) = motion {
-            if shift {
+            if self.move_in_grid(mo, shift) {
+                // The caret went from cell to cell.
+            } else if shift {
                 self.editor.extend_by(mo);
             } else {
                 self.editor.move_by(mo);
@@ -353,6 +371,25 @@ impl EditorView {
             res
         };
         self.clamp_selections();
+        let deleted = match e.keystroke.key.as_str() {
+            "backspace" if cmd => Some(Motion::LineStart),
+            "backspace" if alt => Some(Motion::WordLeft),
+            "backspace" => Some(Motion::CharLeft),
+            "delete" if alt => Some(Motion::WordRight),
+            "delete" => Some(Motion::CharRight),
+            _ => None,
+        };
+        if let Some(edits) = deleted.and_then(|by| self.delete_in_grid(by, now)) {
+            self.edited(edits, cx);
+            return true;
+        }
+        if e.keystroke.key == "escape"
+            && !m.modified()
+            && let Some(edits) = self.escape_grid(now)
+        {
+            self.edited(edits, cx);
+            return true;
+        }
         let edits = match e.keystroke.key.as_str() {
             "backspace" if cmd => {
                 self.editor.extend_by(Motion::LineStart);
