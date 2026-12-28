@@ -11,13 +11,13 @@ The tools of `rnote-mcp` have the guide and the check, so do not guess a name.
 ## Steps
 
 1. Pick the job in the table and call `guide` with `types` and each topic of the job.
-   `types` has every name that a script can use, for every job, so take names only from there.
+   `types` has every name of `"rnote"`, for every job, and `skin-types` has every name of `"rnote/skin"`.
+   Take names only from the types, and do not guess one.
    `guide` with no topic lists them all.
 2. Read the files that are in `.rnote` now, and add to them.
    Keep what the owner has.
 3. Write the draft.
 4. Call `check_scripts` with all files of the draft and fix each problem.
-   Then [check the types](#the-types).
    Do it again until `ok` is true.
    What is in `unchecked` needs the notes, the network or the owner, so read that part again but do not take it out.
 5. Save the files in `.rnote`.
@@ -25,6 +25,8 @@ The tools of `rnote-mcp` have the guide and the check, so do not guess a name.
 6. Tell the owner what changed.
    rnote asks them before changed scripts of a vault run.
    That answer is theirs, so never edit a `trusted-*.json` file.
+7. When `.rnote/tsconfig.json` is there, [check the types](#the-types) of the saved files.
+   After a fix, start again at step 4.
 
 ## Pick the job
 
@@ -81,7 +83,10 @@ Look at the app or ask the owner for a picture, because the check does not see i
 ## The types
 
 `check_scripts` runs a script but does not check its types, so a wrong option can pass.
-In a vault with scripts, rnote keeps the types next to `config.ts`, with a `tsconfig.json` that fits.
+After the owner allows the scripts, rnote writes the types next to `config.ts`, with a `tsconfig.json` that fits.
+For the first script of a vault these files are not there yet.
+Then use `types` and `skin-types` of `guide`, and check the types after the owner allows.
+Never make or edit these files yourself, because rnote writes them.
 
 | File in `.rnote` | What it has |
 |---|---|
@@ -89,7 +94,8 @@ In a vault with scripts, rnote keeps the types next to `config.ts`, with a `tsco
 | `effect.d.ts` | `"effect"` |
 
 Search these files for a name in place of a guess.
-When the machine has `tsc`, run it on the saved scripts and fix each error.
+When the machine has `tsc`, run it on the saved scripts.
+Fix each error in the files that you wrote, and tell the owner about the others.
 
 ```bash
 tsc -p .rnote
@@ -98,7 +104,6 @@ tsc -p .rnote
 - With only Node, `npx -p typescript tsc -p .rnote` does the same, and it downloads the checker the first time.
 - A `canvas` fence is not a file, so `tsc` does not see it.
   Its names are in `rnote.d.ts` too.
-- Do not edit the two type files, because rnote writes them again.
 
 ## What the check does
 
