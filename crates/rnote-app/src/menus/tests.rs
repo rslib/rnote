@@ -108,6 +108,22 @@ fn the_skin_turns_off_and_on_and_is_gray_without_one(cx: &mut TestAppContext) {
     }
 }
 
+#[gpui_kit::test]
+fn a_skin_that_loads_while_it_is_off_can_turn_on(cx: &mut TestAppContext) {
+    let (win, ws) = app(cx);
+    cx.update(|cx| crate::theme::turn_skin(true, cx));
+    draw(win, cx);
+    use_skin(cx);
+    ws.update(cx, |_, cx| cx.emit(crate::workspace::WorkspaceEvent::Theme));
+    cx.run_until_parked();
+    draw(win, cx);
+    assert!(titles_of("View", cx).contains("|Turn On Skin|"));
+    let runs = win.update(cx, |_, window, cx| {
+        window.is_action_available(&ToggleSkin, cx)
+    });
+    assert!(runs.unwrap());
+}
+
 #[cfg(target_os = "macos")]
 #[gpui_kit::test]
 fn the_menu_bar_is_the_one_of_the_drawing(cx: &mut TestAppContext) {

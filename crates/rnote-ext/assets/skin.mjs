@@ -33,8 +33,9 @@ function optionsOf(name, options, given) {
   return Object.freeze(out);
 }
 
-/** Runs the setup of a skin and gives what it adds to `out`. */
-function run(name, options, setup, given, out) {
+/** Runs the setup of a skin and gives what it adds. */
+function run(name, options, setup, given) {
+  const out = [];
   const unused = new Set();
   let ended = false;
   const part = (title, add) => {
@@ -71,6 +72,7 @@ function run(name, options, setup, given, out) {
     const lost = [...unused].map((it) => `${it.title} (${it.at})`).join(", ");
     throw new Error(`not added: ${lost}. Write yield* before each`);
   }
+  return out;
 }
 
 /** Makes a skin. Call what it gives with the options, in a config or in another skin. */
@@ -90,11 +92,13 @@ export function skin(name, parts) {
   }
   return (given = {}) => {
     const outer = running;
-    if (outer) return outer.part(name, () => run(name, options, setup, given, outer.out));
+    if (outer) {
+      return outer.part(name, () => outer.out.push(...run(name, options, setup, given)));
+    }
     return host.add(name, () => {
-      const out = [];
-      run(name, options, setup, given, out);
-      return out;
+      // A setup that the time limit stopped had no chance to say that it ended.
+      running = null;
+      return run(name, options, setup, given);
     });
   };
 }

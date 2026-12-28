@@ -39,7 +39,7 @@ fn a_part_with_no_style_looks_as_the_theme_says(cx: &mut TestAppContext) {
     let dress = dress(cx, json!({}));
     let text = dress.skin.text;
     assert_eq!(dress.plain(plain(), text), plain().text_color(fill(text)));
-    let hover = dress.state(plain(), PartState::Hover, Some(0.04));
+    let hover = dress.state(plain(), PartState::Hover, 0.04, None);
     assert_eq!(hover, plain().bg(tint(text, 0.04)));
     assert_eq!(dress.height(28.0), 28.0);
     assert!(!dress.has_color() && !dress.is_box());
@@ -56,7 +56,7 @@ fn a_border_of_one_state_has_its_room_in_each_state(cx: &mut TestAppContext) {
     assert_eq!(dress.plain(plain(), text), at_rest);
     let hover = dress.again(plain(), PartState::Hover);
     let accent = fill(dress.skin.accent);
-    assert_eq!(hover, plain().border_1().border_color(accent));
+    assert_eq!(hover, plain().border_color(accent));
 }
 
 #[gpui_kit::test]
@@ -74,16 +74,25 @@ fn a_bar_at_one_side_has_room_only_there(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_arrow_keys_show_on_the_fill_of_the_open_note(cx: &mut TestAppContext) {
+    let dress = dress(cx, json!({ "selected": { "fill": "#a03f2b" } }));
+    let on = Some(PartState::Selected);
+    let focus = dress.state(plain(), PartState::Focus, 0.10, on);
+    let mixed = dress.skin.text.over(Color(0xA03F2B), 10);
+    assert_eq!(focus, plain().bg(fill(mixed)));
+}
+
+#[gpui_kit::test]
 fn a_state_with_no_fill_mixes_with_the_plain_one(cx: &mut TestAppContext) {
     let dress = dress(
         cx,
         json!({ "fill": "#ff0000", "hover": { "fill": "#00ff00" } }),
     );
     let text = dress.skin.text;
-    let selected = dress.state(plain(), PartState::Selected, Some(0.10));
+    let selected = dress.state(plain(), PartState::Selected, 0.10, None);
     let mixed = text.over(Color(0xFF0000), 10);
     assert_eq!(selected, plain().bg(fill(mixed)));
-    let hover = dress.state(plain(), PartState::Hover, Some(0.04));
+    let hover = dress.state(plain(), PartState::Hover, 0.04, None);
     assert_eq!(hover, plain().bg(fill(Color(0x00FF00))));
 }
 
@@ -91,7 +100,7 @@ fn a_state_with_no_fill_mixes_with_the_plain_one(cx: &mut TestAppContext) {
 fn the_state_of_the_row_stays_under_the_mouse(cx: &mut TestAppContext) {
     let style = json!({ "hover": { "fill": "#000001" }, "selected": { "fill": "#000002" } });
     let dress = dress(cx, style);
-    let hover = || dress.state(plain(), PartState::Hover, None);
+    let hover = || dress.again(plain(), PartState::Hover);
     let selected = dress.keep(hover(), [Some(PartState::Selected), None]);
     assert_eq!(selected, plain().bg(fill(Color(2))));
     assert_eq!(

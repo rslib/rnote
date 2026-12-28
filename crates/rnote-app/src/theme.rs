@@ -306,11 +306,12 @@ pub fn set_theme(cx: &mut App, owner: PathBuf, run: u64, values: ThemeValues) {
 
 /// Gives each skin that fails in `calls` the look that it had, and keeps this for the next run.
 pub fn mend_skins(cx: &mut App, owner: &Path, run: u64, calls: Vec<ThemeCall>) -> Vec<ThemeCall> {
-    let skins = &mut cx.default_global::<Themes>().skins;
-    let last = skins.get(owner);
+    let themes = cx.default_global::<Themes>();
+    let last = themes.skins.get(owner);
     let mended = theme::mend_skins(&calls, last.map_or(&[], |(_, calls)| calls.as_slice()));
-    if last.is_none_or(|(old, _)| *old <= run) {
-        skins.insert(owner.into(), (run, mended.clone()));
+    let is_late = themes.shown.get(owner).is_some_and(|&shown| shown > run);
+    if !is_late && last.is_none_or(|(old, _)| *old <= run) {
+        themes.skins.insert(owner.into(), (run, mended.clone()));
     }
     mended
 }
@@ -367,12 +368,11 @@ pub fn reset_text(cx: &mut App) {
     show(cx);
 }
 
-/// True when the vault of the front window has a skin, also while it is off.
-pub fn has_skin(cx: &App) -> bool {
-    cx.try_global::<Themes>().is_some_and(|t| match &t.front {
-        Front::Vault(root) => t.values.get(root).is_some_and(ThemeValues::has_skin),
-        Front::Unknown | Front::NoVault => false,
-    })
+/// True when the vault `owner` has a skin, also while it is off.
+pub fn has_skin(cx: &App, owner: &Path) -> bool {
+    let themes = cx.try_global::<Themes>();
+    let values = themes.and_then(|themes| themes.values.get(owner));
+    values.is_some_and(ThemeValues::has_skin)
 }
 
 pub fn is_skin_off(cx: &App) -> bool {
@@ -383,6 +383,9 @@ pub fn is_skin_off(cx: &App) -> bool {
 pub fn turn_skin(off: bool, cx: &mut App) {
     cx.default_global::<Themes>().skin_off = off;
     show(cx);
+    // The settings show the values of the other mode too, so they follow with the same look.
+    let look = cx.default_global::<Look>().clone();
+    cx.set_global(look);
     cx.refresh_windows();
 }
 

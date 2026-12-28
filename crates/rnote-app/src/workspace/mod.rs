@@ -210,7 +210,7 @@ impl RenderOnce for ChromeButton {
                 } else {
                     d.text_color(fill(p.text))
                 };
-                dress.state(d, PartState::Hover, Some(SEARCH_FILL))
+                dress.state(d, PartState::Hover, SEARCH_FILL, None)
             })
             .when(dress.has(PartState::Pressed), |d| {
                 d.active(|d| dress.again(d, PartState::Pressed))

@@ -82,7 +82,7 @@ impl Shell {
             When::Secretable => encrypts && (note || unlocked),
             When::CanLock => v.can_lock(cx),
             When::Drawer => !w.ext_panels(PanelSide::Bottom).is_empty(),
-            When::Skin => theme::has_skin(cx),
+            When::Skin => theme::has_skin(cx, v.path.as_ref()),
             When::Focus => false,
         }
     }

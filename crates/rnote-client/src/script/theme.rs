@@ -344,16 +344,28 @@ pub struct ThemeCall {
     pub part: Option<String>,
 }
 
-/// Gives each skin that fails in `calls` what it said in `last`, when it last worked.
+/// Gives a skin that fails in `calls` what it said in `last`, when it last worked. A skin that
+/// also has a call that works needs nothing.
 pub fn mend_skins(calls: &[ThemeCall], last: &[ThemeCall]) -> Vec<ThemeCall> {
-    let mend = |call: &ThemeCall| {
-        if call.problem.is_none() || call.skin.is_none() {
-            return vec![call.clone()];
+    fn is_same(a: &ThemeCall, b: &ThemeCall) -> bool {
+        a.skin.is_some() && a.skin == b.skin && a.global == b.global
+    }
+    let mut out: Vec<ThemeCall> = Vec::with_capacity(calls.len());
+    for call in calls {
+        let is_failed = call.skin.is_some() && call.problem.is_some();
+        if is_failed && out.iter().any(|had| is_same(had, call)) {
+            continue;
         }
-        let is_same = |old: &&ThemeCall| (&old.skin, old.global) == (&call.skin, call.global);
-        last.iter().filter(is_same).cloned().collect()
-    };
-    calls.iter().flat_map(mend).collect()
+        let works = |other: &ThemeCall| other.problem.is_none() && is_same(other, call);
+        let had = out.len();
+        if is_failed && !calls.iter().any(works) {
+            out.extend(last.iter().filter(|old| works(old)).cloned());
+        }
+        if out.len() == had {
+            out.push(call.clone());
+        }
+    }
+    out
 }
 
 /// A color by `ColorName`, or `None` while the config does not set it.

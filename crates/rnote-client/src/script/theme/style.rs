@@ -90,7 +90,7 @@ pub const STYLE_NAMES: [&str; 10] = [
     "fill", "color", "border", "sides", "round", "opacity", "font", "size", "bold", "italic",
 ];
 /// The border when a skin gives no `sides`.
-pub const THIN: [f32; 4] = [1.0; 4];
+const THIN: [f32; 4] = [1.0; 4];
 const HEIGHT: &str = "height";
 const HEIGHTS: (f32, f32) = (20.0, 80.0);
 
@@ -112,10 +112,11 @@ impl Style {
         self.looks().any(|look| look.color.is_some())
     }
 
-    /// The border of the part in no state, so wide that no state moves the words.
+    /// The border of the part in no state. With none of its own it has room for those of the
+    /// states, so the words stay in place.
     pub fn border_room(&self) -> Option<[f32; 4]> {
-        if let Some(sides) = self.plain.sides {
-            return self.has_border().then_some(sides);
+        if self.plain.border.is_some() || self.plain.sides.is_some() && self.has_border() {
+            return Some(self.plain.sides.unwrap_or(THIN));
         }
         let borders = self.looks().filter(|look| look.border.is_some());
         let sides = borders.map(|look| look.sides.unwrap_or(THIN));

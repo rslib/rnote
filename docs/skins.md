@@ -83,6 +83,7 @@ A color is `#RRGGBB`, or `#` and the name of a [theme color](theme.md#colors) su
 A theme color follows light and dark.
 A state takes the same names except `height`, and it changes only the ones that it has.
 A row is never lower than its words.
+Give the part itself the `sides` of its widest state when the words must not move.
 
 ## Options
 
@@ -113,7 +114,7 @@ export const night = skin("Night", {
 |---|---|
 | Two lines set the same name | The later line wins, also when it is a `theme()` after the skin |
 | Your own config and the vault both have a skin | The one of the vault shows |
-| `setup` fails | The last good look stays, and a notice says why |
+| `setup` fails | The last good look of this skin stays, and a notice says why |
 | One value is wrong | It is left out, and a notice says why |
 | A call has no `yield*` | The skin fails, and the notice names the line |
 

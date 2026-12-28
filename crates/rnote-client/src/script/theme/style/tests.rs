@@ -170,7 +170,26 @@ fn a_skin_that_fails_says_its_name_and_takes_what_it_last_said() {
     assert_eq!(problems, ["skin.ts:3: the skin \"Own\" failed: boom"]);
 
     let last = [good(true, 10), plain(18), good(false, 20), good(false, 21)];
-    let mended = mend_skins(&[failed.clone(), plain(19)], &last);
-    assert_eq!(mended, [good(false, 20), good(false, 21), plain(19)]);
-    assert_eq!(mend_skins(&[failed], &[]), [], "it never worked");
+    let calls = [failed.clone(), plain(19), failed.clone()];
+    let mut mended = mend_skins(&calls, &last);
+    for _ in 0..3 {
+        assert_eq!(mended, [good(false, 20), good(false, 21), plain(19)]);
+        mended = mend_skins(&calls, &mended);
+    }
+    let works = mend_skins(&[good(false, 30), failed.clone()], &last);
+    assert_eq!(works, [good(false, 30)], "one call of it works");
+}
+
+#[test]
+fn a_skin_of_the_vault_that_never_worked_still_hides_the_own_one() {
+    let mut failed = call(false, Some("Its"), None, Value::Null);
+    failed.problem = Some("boom".into());
+    let own = call(true, Some("Own"), Some("tab"), json!({ "size": 20 }));
+    let mended = mend_skins(
+        &[own.clone(), failed.clone()],
+        std::slice::from_ref(&failed),
+    );
+    assert_eq!(mended, [own, failed]);
+    let (values, _) = ThemeValues::read(&mended);
+    assert_eq!(values.styles(), &Styles::default());
 }

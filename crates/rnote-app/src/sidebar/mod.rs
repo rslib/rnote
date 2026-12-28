@@ -494,19 +494,14 @@ impl Sidebar {
             .gap(px(4.0))
             .items_center()
             .when(is_open, |d| d.font_weight(MEDIUM));
+        let open = is_open.then_some(PartState::Selected);
         let row_el = dress
             .plain(row_el, p.text)
-            .when(is_open, |d| dress.state(d, PartState::Selected, Some(0.06)))
-            .when(selected, |d| dress.state(d, PartState::Focus, Some(0.10)))
+            .when(is_open, |d| dress.state(d, PartState::Selected, 0.06, None))
+            .when(selected, |d| dress.state(d, PartState::Focus, 0.10, open))
             .hover(|d| {
-                let d = dress.state(d, PartState::Hover, Some(0.04));
-                dress.keep(
-                    d,
-                    [
-                        is_open.then_some(PartState::Selected),
-                        selected.then_some(PartState::Focus),
-                    ],
-                )
+                let d = dress.state(d, PartState::Hover, 0.04, None);
+                dress.keep(d, [open, selected.then_some(PartState::Focus)])
             })
             .when(dress.has(PartState::Pressed), |d| {
                 d.active(|d| dress.again(d, PartState::Pressed))

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use gpui_kit::{App, FontWeight, Hsla, Styled, px, transparent_black};
-use rnote_client::script::theme::{Ink, PartState, SkinPart, StyleLook, Styles, THIN};
+use rnote_client::script::theme::{Ink, PartState, SkinPart, StyleLook, Styles};
 
 use crate::theme::{Color, Look, Skin, fill, tint};
 
@@ -38,13 +38,16 @@ impl Dress {
         self.wear(el, &style.plain)
     }
 
-    /// The part in `state`. `fades` is the strength of the fill when the skin has none.
-    pub fn state<E: Styled>(&self, el: E, state: PartState, fades: Option<f32>) -> E {
-        let el = match fades {
-            Some(a) => el.bg(self.fades(a)),
-            None => el,
-        };
-        self.again(el, state)
+    /// The part in `state`. `fades` is the strength of the fill when the skin has none, over
+    /// the fill of the state `on` that the part is in too.
+    pub fn state<E: Styled>(
+        &self,
+        el: E,
+        state: PartState,
+        fades: f32,
+        on: Option<PartState>,
+    ) -> E {
+        self.again(el.bg(self.fades(fades, on)), state)
     }
 
     /// What the skin itself says about `state`, over another state.
@@ -58,9 +61,11 @@ impl Dress {
         states.fold(el, |el, state| self.again(el, state))
     }
 
-    /// The text color at strength `a`, over the fill that the part has in no state.
-    fn fades(&self, a: f32) -> Hsla {
-        match self.styles.of(self.part).plain.fill {
+    /// The text color at strength `a`, over the fill of `on` or of the part in no state.
+    fn fades(&self, a: f32, on: Option<PartState>) -> Hsla {
+        let style = self.styles.of(self.part);
+        let on = on.and_then(|state| style.state(state).fill);
+        match on.or(style.plain.fill) {
             Some(under) => {
                 let pct = (a * 100.0).round() as u8;
                 fill(self.skin.text.over(self.color(under), pct))
@@ -113,10 +118,9 @@ impl Dress {
             el = el.text_color(fill(self.color(ink)));
         }
         if let Some(ink) = look.border {
-            let plain = self.styles.of(self.part).plain.sides;
-            let widths = look.sides.or(plain).unwrap_or(THIN);
-            el = sides(el.border_color(fill(self.color(ink))), widths);
-        } else if let Some(widths) = look.sides {
+            el = el.border_color(fill(self.color(ink)));
+        }
+        if let Some(widths) = look.sides {
             el = sides(el, widths);
         }
         if let Some(round) = look.round {

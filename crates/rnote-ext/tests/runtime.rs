@@ -2524,6 +2524,22 @@ export const own = skin("Own", {{ *setup() {{ {body} }} }});"#
 }
 
 #[tokio::test]
+async fn an_inner_skin_that_fails_adds_nothing() {
+    let skin = r#"import { Effect } from "effect";
+import { skin } from "rnote/skin";
+const inner = skin("Inner", { *setup(ui) { yield* ui.tab({ size: 20 }); throw new Error("no"); } });
+export const own = skin("Own", {
+  *setup(ui) {
+    yield* Effect.exit(inner());
+    yield* ui.tab({ bold: true });
+  },
+});"#;
+    let calls = skin_calls(USES_SKIN, skin).await.unwrap();
+    let values: Vec<_> = calls.iter().map(|call| &call.values).collect();
+    assert_eq!(values, [&json!({ "bold": true })]);
+}
+
+#[tokio::test]
 async fn a_part_that_outlives_its_setup_fails() {
     let dir = tempfile::tempdir().unwrap();
     let skin = r#"import { skin } from "rnote/skin";
