@@ -1074,15 +1074,26 @@ impl EditorView {
     pub fn shown_part(&self) -> (f32, f32) {
         let first = self.first_visible_line();
         let count = self.editor.buffer().line_count().saturating_sub(first);
-        let shown = self.frame.lines.len();
-        let is_all = self.frame.foot_y.is_some();
+        let lines = &self.frame.lines;
+        // The lines at the top and at the bottom count only for what shows of them.
+        let part_of = |line: &FrameLine, hidden: Pixels| {
+            let all = line.laid.height().as_f32().max(1.0);
+            (hidden.as_f32() / all).clamp(0.0, 1.0)
+        };
+        let view_h = self.frame.bounds.size.height;
+        let top = lines.first().map_or(0.0, |line| part_of(line, -line.y));
+        let bottom = lines.last().map_or(0.0, |line| {
+            part_of(line, line.y + line.laid.height() - view_h)
+        });
         let above = self.top_line.saturating_sub(first);
-        let all = match is_all {
-            true => above + shown,
-            false => count.max(above + shown),
+        let last = above + lines.len();
+        let all = match self.frame.foot_y {
+            Some(_) => last,
+            None => count.max(last),
         };
         let all = all.max(1) as f32;
-        (above as f32 / all, shown as f32 / all)
+        let shown = lines.len() as f32 - top - bottom;
+        ((above as f32 + top) / all, shown / all)
     }
 
     /// Scrolls so the line at `part` of the note, from 0 to 1, is at the top.

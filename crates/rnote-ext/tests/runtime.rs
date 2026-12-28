@@ -3035,7 +3035,9 @@ async fn the_functions_of_a_skin_draw() {
         json!({ "index": 0, "title": "Crew", "isOpen": true }),
         json!({ "index": 1, "title": "Maps", "isOpen": false }),
     ];
-    let trees = rt.draw_skin(ask(&calls, "file", items)).await.unwrap();
+    let mut trees = rt.draw_skin(ask(&calls, "file", items)).await.unwrap();
+    let stamp = trees[0]["children"][1]["style"]["fill"].as_object_mut();
+    assert!(stamp.unwrap().remove("stamp").is_some());
     let paper = dir.path().join("skins/paper.png");
     let row = |children: serde_json::Value| json!({ "kind": "row", "style": { "gap": 24, "color": "#ffffff" }, "children": children });
     let words = |text: &str| json!({ "kind": "label", "style": {}, "text": text });
@@ -3088,12 +3090,13 @@ async fn a_skin_that_cannot_draw_says_why() {
     ] {
         let (_dir, rt, calls) = drawn_skin(&skin(draw)).await;
         let items = vec![json!({ "index": 0 })];
-        let error = rt.draw_skin(ask(&calls, "file", items.clone())).await;
-        let error = error.unwrap_err().to_string();
-        assert!(error.contains(why), "{draw}: {error}");
-        assert!(
-            rt.draw_skin(ask(&calls, "file", items)).await.is_err(),
-            "it still answers"
-        );
+        for time in ["first", "second"] {
+            let items = items.clone();
+            let error = match rt.draw_skin(ask(&calls, "file", items)).await {
+                Ok(trees) => trees[0]["error"].as_str().unwrap_or("none").to_string(),
+                Err(error) => error.to_string(),
+            };
+            assert!(error.contains(why), "{draw}, {time} time: {error}");
+        }
     }
 }

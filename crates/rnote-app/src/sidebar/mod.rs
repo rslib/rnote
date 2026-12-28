@@ -28,7 +28,7 @@ use crate::actions::{
     TreeUndo, TreeUp,
 };
 use crate::commands::TREE;
-use crate::drawn::{Drawn, GROUP, Painter, Part};
+use crate::drawn::{Drawn, GROUP, Painter, Part, Words};
 use crate::dress::Dress;
 use crate::smoke;
 use crate::style::{
@@ -543,6 +543,66 @@ impl Sidebar {
             false => None,
         };
         let inset = if self.bare.is_some() { 0.0 } else { ROW_INSET };
+        let own = Words::default()
+            .children(guides)
+            .when(folder, |d| {
+                d.child(
+                    div()
+                        .w(px(TRIANGLE_SLOT))
+                        .flex_none()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            dress
+                                .quiet(Icon::new(if menu_open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                }))
+                                .size(px(TRIANGLE_PX)),
+                        ),
+                )
+            })
+            .child(
+                Icon::new(if folder {
+                    if menu_open {
+                        IconName::FolderOpen
+                    } else {
+                        IconName::Folder
+                    }
+                } else {
+                    file_icon(&row.path)
+                })
+                .size(px(13.0))
+                .flex_none()
+                .when(!is_open, |d| dress.quiet(d)),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(row.name.clone()))
+            .when(!folder && rnote_core::is_sealed_path(&row.path), |d| {
+                d.child(crate::workspace::lock_icon(
+                    self.workspace.read(cx).is_unlocked(&row.path),
+                    p,
+                ))
+            })
+            .when_some(
+                match row.kind {
+                    RowKind::Folder { count, .. } => Some(count),
+                    RowKind::Note => None,
+                },
+                |d, count| {
+                    d.child(
+                        dress
+                            .quiet(div())
+                            .flex_none()
+                            .text_size(px(p.sizes.small()))
+                            .child(count.to_string()),
+                    )
+                },
+            );
+        let x = match folder {
+            true => tree_slot_x(row.depth) - ROW_INSET,
+            false => text_x,
+        };
         let row_el = h_flex()
             .id(("row", ix))
             .relative()
@@ -551,11 +611,7 @@ impl Sidebar {
             .rounded(px(p.sizes.radius))
             .group(GROUP)
             .when(!is_drawn, |d| {
-                let slot = tree_slot_x(row.depth) - ROW_INSET;
-                d.pl(px(if folder { slot } else { text_x }))
-                    .pr(px(ROW_PAD_RIGHT - ROW_INSET))
-                    .gap(px(4.0))
-                    .when(is_open, |d| d.font_weight(MEDIUM))
+                placed(d, x).when(is_open, |d| d.font_weight(MEDIUM))
             })
             .items_center();
         let open = is_open.then_some(PartState::Selected);
@@ -585,71 +641,24 @@ impl Sidebar {
             })
             .map(|d| match &tree {
                 Some(tree) => {
+                    let mut own = Some(own);
                     let mut painter = Painter {
                         skin: p,
                         drawn: self.workspace.read(cx).drawn.downgrade(),
-                        piece: &mut |_, _, _, _| None,
+                        piece: &mut |name, _, _, _| {
+                            let own = own.take_if(|_| name == "before")?;
+                            Some(
+                                placed(h_flex().size_full(), x)
+                                    .children(own.0)
+                                    .into_any_element(),
+                            )
+                        },
                     };
                     d.child(painter.paint(tree, cx).size_full())
                 }
                 // The real name shows until the skin drew the row.
                 None if is_drawn => d.child(div().truncate().child(row.name.clone())),
-                None => d
-                    .children(guides)
-                    .when(folder, |d| {
-                        d.child(
-                            div()
-                                .w(px(TRIANGLE_SLOT))
-                                .flex_none()
-                                .flex()
-                                .justify_center()
-                                .child(
-                                    dress
-                                        .quiet(Icon::new(if menu_open {
-                                            IconName::ChevronDown
-                                        } else {
-                                            IconName::ChevronRight
-                                        }))
-                                        .size(px(TRIANGLE_PX)),
-                                ),
-                        )
-                    })
-                    .child(
-                        Icon::new(if folder {
-                            if menu_open {
-                                IconName::FolderOpen
-                            } else {
-                                IconName::Folder
-                            }
-                        } else {
-                            file_icon(&row.path)
-                        })
-                        .size(px(13.0))
-                        .flex_none()
-                        .when(!is_open, |d| dress.quiet(d)),
-                    )
-                    .child(div().flex_1().min_w_0().truncate().child(row.name.clone()))
-                    .when(!folder && rnote_core::is_sealed_path(&row.path), |d| {
-                        d.child(crate::workspace::lock_icon(
-                            self.workspace.read(cx).is_unlocked(&row.path),
-                            p,
-                        ))
-                    })
-                    .when_some(
-                        match row.kind {
-                            RowKind::Folder { count, .. } => Some(count),
-                            RowKind::Note => None,
-                        },
-                        |d, count| {
-                            d.child(
-                                dress
-                                    .quiet(div())
-                                    .flex_none()
-                                    .text_size(px(p.sizes.small()))
-                                    .child(count.to_string()),
-                            )
-                        },
-                    ),
+                None => d.children(own.0),
             })
             .on_mouse_down(
                 MouseButton::Right,
@@ -689,6 +698,11 @@ impl Sidebar {
             .child(row_el)
             .into_any_element()
     }
+}
+
+/// `el` with the room of a row whose things start at `x`.
+fn placed<E: Styled>(el: E, x: f32) -> E {
+    el.pl(px(x)).pr(px(ROW_PAD_RIGHT - ROW_INSET)).gap(px(4.0))
 }
 
 /// A small round dot in an agent's ink.

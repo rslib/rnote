@@ -892,16 +892,181 @@ declare module "rnote/skin" {
     height?: number;
   }
 
+  /** The looks of the words of a note. */
+  export interface NoteText {
+    /** `left` starts the text at the left side of the note. The default is `center`. */
+    align?: "left" | "center";
+    /** The height of an empty line in px, from 8 to 100. */
+    gap?: number;
+    /** When the arrows that fold a heading show. */
+    folds?: "always" | "hover";
+    /** The first heading, when it is the name of the note. */
+    title?: Heading;
+    /** All headings. `heading2` and `heading3` change it for one level. */
+    heading?: Heading;
+    heading2?: Heading;
+    heading3?: Heading;
+    quote?: Pick<Look, "color" | "font" | "bold" | "italic" | "border"> & {
+      /** From the bar to the words, in px. */
+      indent?: number;
+    };
+    /** The words of a task that is done. */
+    done?: Pick<Look, "color">;
+    /** The box of a task. `color` is its mark, and `size` its side. */
+    task?: Pick<Look, "color" | "fill" | "border" | "round" | "size"> & {
+      mark?: "check" | "brush";
+      /** From the left of the box to the words, in px. */
+      indent?: number;
+      /** The room above a task in px. */
+      space?: number;
+    };
+  }
+  /** `size` goes up to 96, and `space` is the room above in px. */
+  export type Heading = Pick<Look, "color" | "font" | "size" | "bold" | "italic"> & { space?: number };
+
+  /** A picture from the folder of the skin. */
+  export interface Picture {
+    readonly image: string;
+    readonly fit: Fit;
+  }
+  /** `cover` fills the box, `contain` shows all of it, `tile` repeats it at its own size. */
+  export type Fit = "cover" | "contain" | "stretch" | "tile";
+  /** `path` starts at the folder of the file that calls. */
+  export function image(path: string, options?: { fit?: Fit }): Picture;
+
+  /** How a box looks and where it goes. Every size is in px. */
+  export interface BoxStyle extends Omit<Look, "fill"> {
+    fill?: Color | Picture;
+    width?: number;
+    height?: number;
+    /** Takes the room that the others leave. */
+    grow?: boolean;
+    /** The room inside: all sides, `[up and down, sides]` or `[top, right, bottom, left]`. */
+    pad?: number | readonly [number, number] | readonly [number, number, number, number];
+    /** The room between the things in it. */
+    gap?: number;
+    /** Across the box. A row starts with `center`, and a column with `stretch`. */
+    align?: "start" | "center" | "end" | "stretch";
+    /** Along the box. */
+    spread?: "start" | "center" | "end" | "between";
+    /** Puts it at these distances from the edges of the box around it, over the others. */
+    at?: { top?: number; right?: number; bottom?: number; left?: number };
+    /** What changes while the mouse is over the whole file row or tab. */
+    hover?: Look;
+  }
+  export interface LabelStyle extends BoxStyle {
+    /** The room between the letters, from 0 to 20. */
+    spacing?: number;
+  }
+
+  /** Something on the screen. */
+  export interface Drawing {
+    readonly kind: string;
+  }
+  /** A part that rnote draws and that works by itself. Its style is the box around it. */
+  export interface Piece {
+    (style?: BoxStyle): Drawing;
+  }
+  /** A button that can hold things of your own in place of its icon or word. */
+  export interface ButtonPiece {
+    (style: BoxStyle, ...children: Child[]): Drawing;
+    (...children: Child[]): Drawing;
+  }
+  /** `false`, `null` and `undefined` draw nothing, so `isOpen && dot` works. */
+  export type Child = Drawing | Piece | string | number | boolean | null | undefined | readonly Child[];
+  interface BoxOf {
+    (style: BoxStyle, ...children: Child[]): Drawing;
+    (...children: Child[]): Drawing;
+  }
+  /** Holds things side by side. */
+  export const row: BoxOf;
+  /** Holds things one below the other. */
+  export const col: BoxOf;
+  /** Holds things on top of each other. */
+  export const box: BoxOf;
+  /** Words on one line. */
+  export function label(text: string | number, style?: LabelStyle): Drawing;
+
+  /** Gives one box for the part. `before()` is what the part looked like without this function. */
+  export type Draw<T> = (it: Readonly<T>, before: () => Drawing) => Drawing;
+
+  export interface FileRow {
+    title: string;
+    path: string;
+    /** Its place in the list, from 0. */
+    index: number;
+    /** How many folders it is in. */
+    depth: number;
+    isOpen: boolean;
+    /** The arrow keys are on it. */
+    isFocused: boolean;
+    isFolder: boolean;
+    /** The things in the folder show. */
+    isUnfolded: boolean;
+    /** The number of notes in a folder. */
+    count: number;
+    isSecret: boolean;
+  }
+  export interface Tab {
+    title: string;
+    path: string;
+    /** Its place in the row, from 0. */
+    index: number;
+    isOpen: boolean;
+    /** Another note takes its place, because nobody kept it. */
+    isPreview: boolean;
+    isSecret: boolean;
+    close: Piece;
+  }
+  export interface NotePage {
+    title: string;
+    path: string;
+    /** Its place among the notes that the file list shows, from 0. */
+    index: number;
+    /** How many notes the file list shows. */
+    count: number;
+    isSecret: boolean;
+    /** The text of the note. The page must have it. */
+    body: Piece;
+    /** The part of the scroll bar that moves, as wide as its box, in its `color`. */
+    scroll: Piece;
+  }
+  export interface AppWindow {
+    /** The name of the vault. */
+    vault: string;
+    /** `false` when the window is narrow or the sidebar is hidden. */
+    hasSidebar: boolean;
+    search: ButtonPiece;
+    newNote: ButtonPiece;
+    openSettings: ButtonPiece;
+    /** The words that change the list: Files, Recent, Tasks and Search. */
+    lists: Piece;
+    /** The list of the files. Without it rnote puts its own sidebar at the left. */
+    files: Piece;
+    /** The tabs, with `gap` between them. Without it they stay above the note. */
+    tabs: Piece;
+    /** The open note, or the split. The window must have it. */
+    note: Piece;
+  }
+
   /** What `setup` changes. A later line wins, name by name. */
   export interface SkinUi {
     /** The same values as `theme()`. */
     theme(values: ThemePatch): Part;
     /** The rows of the files and folders. */
-    file(style: FileStyle): Part;
+    file(style: FileStyle, draw?: Draw<FileRow>): Part;
+    file(draw: Draw<FileRow>): Part;
     /** The tabs above the note. */
-    tab(style: TabStyle): Part;
+    tab(style: TabStyle, draw?: Draw<Tab>): Part;
+    tab(draw: Draw<Tab>): Part;
     /** The icon buttons of the window. Buttons that ask for a password or an answer stay. */
     button(style: ButtonStyle): Part;
+    /** The words, headings, quotes and tasks of a note. */
+    noteText(style: NoteText): Part;
+    /** What is around the text of the open note. A split has no such box. */
+    note(draw: Draw<NotePage>): Part;
+    /** Where everything goes in the window, and what is behind it. */
+    window(draw: Draw<AppWindow>): Part;
   }
 
   /** The values that an option can have, the first one as the default, or on and off. */

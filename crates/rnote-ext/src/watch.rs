@@ -35,6 +35,13 @@ fn is_ignored_watch_name(name: &str) -> bool {
         || name.ends_with(".tmp")
 }
 
+/// True for a picture that a skin can show.
+fn is_picture(path: &Path) -> bool {
+    const NAMES: [&str; 5] = ["png", "jpg", "jpeg", "webp", "gif"];
+    let name = path.extension().and_then(|name| name.to_str());
+    name.is_some_and(|name| NAMES.iter().any(|known| name.eq_ignore_ascii_case(known)))
+}
+
 fn is_relevant_ext_path(
     path: &Path,
     rnote_root: &Path,
@@ -57,7 +64,7 @@ fn is_relevant_ext_path(
     if name == MANIFEST_FILE || name == EXTENSIONS_DIR {
         return true;
     }
-    if is_ext_script_name(name) || is_importable(path) {
+    if is_ext_script_name(name) || is_importable(path) || is_picture(path) {
         return true;
     }
     if let Some(parent) = path.parent() {
@@ -493,6 +500,10 @@ mod tests {
         fs::write(rnote.join("config.ts"), "export const v = 1;").unwrap();
         let fired = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
         assert!(fired.is_ok_and(|ev| ev.is_some()), "config.ts must trigger");
+        while (tokio::time::timeout(Duration::from_millis(250), rx.recv()).await).is_ok() {}
+        fs::write(rnote.join("paper.png"), [1]).unwrap();
+        let fired = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
+        assert!(fired.is_ok_and(|ev| ev.is_some()), "a picture must trigger");
     }
 
     #[cfg(unix)]

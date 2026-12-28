@@ -46,7 +46,7 @@ use gpui_kit::{
 
 use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
 use crate::board_view::{BoardView, DROP_STEP};
-use crate::drawn::{Drawn, GROUP, Painter, Part, SkinFailed};
+use crate::drawn::{Drawn, GROUP, Painter, Part, SkinFailed, Words};
 use crate::dress::Dress;
 use crate::editor::canvas::{CanvasAsk, Canvases, source_hash};
 use crate::editor::custom_blocks::{BlockConfig, ScriptRequest, Scripts};
@@ -2730,6 +2730,34 @@ impl Workspace {
                         this.close_tab_in(id, &close_path, cx);
                     }))
                     .child("×");
+                let own = Words::default()
+                    .when(
+                        path == secret::NEW
+                            || path == secret::CHANGE
+                            || rnote_core::is_sealed_path(path),
+                        |d| {
+                            let note = NoteTab::Pages.note(path).unwrap_or(path);
+                            d.child(lock_icon(self.is_unlocked(note), p).mr(px(6.)))
+                        },
+                    )
+                    .child(
+                        div()
+                            .debug_selector(move || format!("tab-title-{id}-{i}"))
+                            .min_w_0()
+                            .truncate()
+                            .when(preview, |d| d.italic())
+                            .child(name),
+                    )
+                    .when(late, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .ml(px(LATE_DOT_GAP))
+                                .size(px(LATE_DOT))
+                                .rounded_full()
+                                .bg(fill(p.muted)),
+                        )
+                    });
                 dress
                     .plain(tab, if active { p.text } else { p.muted })
                     .when(active, |d| dress.again(d, PartState::Selected))
@@ -2745,42 +2773,22 @@ impl Workspace {
                     .map(|d| match tree {
                         Some(tree) => {
                             let mut close = Some(close.into_any_element());
+                            let mut own = Some(own);
                             let mut painter = Painter {
                                 skin: p,
                                 drawn: self.drawn.downgrade(),
-                                piece: &mut |name, _, _, _| close.take_if(|_| name == "close"),
+                                piece: &mut |name, _, _, _| match name {
+                                    "close" => close.take(),
+                                    "before" => {
+                                        let words = h_flex().children(own.take()?.0);
+                                        Some(words.children(close.take()).into_any_element())
+                                    }
+                                    _ => None,
+                                },
                             };
                             d.child(painter.paint(&tree, cx))
                         }
-                        None => d
-                            .when(
-                                path == secret::NEW
-                                    || path == secret::CHANGE
-                                    || rnote_core::is_sealed_path(path),
-                                |d| {
-                                    let note = NoteTab::Pages.note(path).unwrap_or(path);
-                                    d.child(lock_icon(self.is_unlocked(note), p).mr(px(6.)))
-                                },
-                            )
-                            .child(
-                                div()
-                                    .debug_selector(move || format!("tab-title-{id}-{i}"))
-                                    .min_w_0()
-                                    .truncate()
-                                    .when(preview, |d| d.italic())
-                                    .child(name),
-                            )
-                            .when(late, |d| {
-                                d.child(
-                                    div()
-                                        .flex_none()
-                                        .ml(px(LATE_DOT_GAP))
-                                        .size(px(LATE_DOT))
-                                        .rounded_full()
-                                        .bg(fill(p.muted)),
-                                )
-                            })
-                            .child(close),
+                        None => d.children(own.0).child(close),
                     })
                     .on_mouse_down(
                         MouseButton::Middle,

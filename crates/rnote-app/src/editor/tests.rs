@@ -6722,3 +6722,23 @@ fn sealing_forgets_loaded_and_pending_heading_suggestions(cx: &mut TestAppContex
         assert!(labels(&view, cx).is_empty());
     }
 }
+
+#[test]
+fn the_scroll_bar_knows_the_part_in_view() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "One line");
+    let part = |cx: &mut VisualTestContext| cx.update(|_, cx| view.read(cx).shown_part());
+    assert_eq!(part(cx), (0.0, 1.0));
+
+    let note = "A line of the note.\n".repeat(1_000);
+    let (view, cx) = open(cx, &note);
+    let part = |cx: &mut VisualTestContext| cx.update(|_, cx| view.read(cx).shown_part());
+    let (above, shown) = part(cx);
+    assert!(above == 0.0 && shown > 0.0 && shown < 0.1, "{shown}");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.scroll_to_part(0.5, cx)));
+    draw(cx);
+    assert!((part(cx).0 - 0.5).abs() < 0.01, "{:?}", part(cx));
+    cx.update(|_, cx| view.update(cx, |v, cx| v.scroll_to_part(2.0, cx)));
+    draw(cx);
+    assert!(part(cx).0 > 0.99, "{:?}", part(cx));
+}

@@ -303,6 +303,18 @@ struct Asked {
     draws: Arc<SkinDraws>,
 }
 
+/// The things of a part as rnote draws them, for its own box or for `before()` of a skin.
+#[derive(Default)]
+pub struct Words(pub Vec<AnyElement>);
+
+impl ParentElement for Words {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.0.extend(elements);
+    }
+}
+
+impl gpui_kit::prelude::FluentBuilder for Words {}
+
 /// Gives the native part with this name. What the skin puts in it comes with its style.
 pub type PieceOf<'a> =
     dyn FnMut(&str, &NodeStyle, Vec<AnyElement>, &mut App) -> Option<AnyElement> + 'a;

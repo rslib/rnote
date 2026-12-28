@@ -270,3 +270,73 @@ fn at(value: &Value) -> Option<[Option<f32>; 4]> {
     }
     (!edges.is_empty()).then_some(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn read(value: Value) -> Result<SkinNode, String> {
+        SkinNode::read(&value, &["files"])
+    }
+
+    #[test]
+    fn a_tree_keeps_its_boxes_words_and_native_parts() {
+        let tree = read(json!({
+            "kind": "row",
+            "style": {
+                "gap": 8, "pad": [1, 2], "align": "stretch", "spread": "between",
+                "at": { "top": 4, "left": -2 }, "fill": "#accent",
+                "hover": { "color": "#accent" },
+            },
+            "children": [
+                { "kind": "label", "style": { "spacing": 1.5 }, "text": "Sea" },
+                { "kind": "piece", "style": { "grow": true }, "text": "files" },
+                { "kind": "box", "children": [], "style": {
+                    "fill": { "image": "/a/b.png", "stamp": "1", "fit": "tile" },
+                } },
+            ],
+        }));
+        let tree = tree.unwrap();
+        assert_eq!(tree.style.pad, [1.0, 2.0, 1.0, 2.0]);
+        assert_eq!(tree.style.at, Some([Some(4.0), None, None, Some(-2.0)]));
+        assert_eq!(tree.style.align, Some(Place::Stretch));
+        assert_eq!(tree.style.spread, Some(Place::Between));
+        assert!(tree.style.look.fill.is_some() && tree.style.hover.is_some());
+        assert_eq!(tree.children[0].style.spacing, 1.5);
+        assert!(tree.children[1].style.grow && tree.has_piece("files"));
+        let picture = tree.children[2].style.picture.as_ref().unwrap();
+        assert_eq!((picture.fit, picture.stamp.as_str()), (Fit::Tile, "1"));
+    }
+
+    #[test]
+    fn a_wrong_tree_says_why() {
+        let styled = |style: Value| json!({ "kind": "box", "style": style, "children": [] });
+        for (value, why) in [
+            (json!({ "error": "skin.ts:3: no" }), "skin.ts:3: no"),
+            (json!({ "kind": "video", "style": {} }), "cannot draw"),
+            (
+                json!({ "kind": "piece", "style": {}, "text": "note" }),
+                "cannot draw",
+            ),
+            (styled(json!([])), "needs an object as its style"),
+            (styled(json!({ "widht": 3 })), "width"),
+            (styled(json!({ "align": "between" })), "\"stretch\""),
+            (styled(json!({ "pad": [1, 2, 3] })), "[up and down, sides]"),
+            (styled(json!({ "at": { "middle": 3 } })), "top, right"),
+            (styled(json!({ "fill": { "image": 3 } })), "image(...)"),
+        ] {
+            let error = read(value).unwrap_err();
+            assert!(error.contains(why), "{why}: {error}");
+        }
+        let deep = (0..40).fold(
+            styled(json!({})),
+            |tree, _| json!({ "kind": "box", "style": {}, "children": [tree] }),
+        );
+        assert!(read(deep).unwrap_err().contains("32 deep"));
+        let wide = vec![styled(json!({})); 600];
+        let wide = json!({ "kind": "row", "style": {}, "children": wide });
+        assert!(read(wide).unwrap_err().contains("at most 512"));
+    }
+}
