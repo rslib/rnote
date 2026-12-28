@@ -32,6 +32,7 @@ mod settings_view;
 mod shell;
 mod shot;
 mod sidebar;
+mod skills;
 mod smoke;
 mod state;
 mod style;
@@ -80,7 +81,7 @@ fn test_dir() -> PathBuf {
     path
 }
 
-const USAGE: &str = "usage: rnote [--no-skin] [--smoke | --smoke-edit | --smoke-restore | --bench --report <file> | --shot <one|end|tasks|menu|preview|split|split3|narrow|peek|pages|moved|start>] [<vault folder>]\n       rnote ctl <vault> <open <path> [--split right|down] | close [path] | split <right|down> | focus <left|right|up|down> | sidebar [on|off|toggle] | right-panel [on|off|toggle] | drawer [on|off|toggle] | pane <id> [--split right|down] | reload | run <command> | notice <message...>>\n       rnote rules check <vault folder>\n       rnote bots <list | add <name> | remove <name>>";
+const USAGE: &str = "usage: rnote [--no-skin] [--smoke | --smoke-edit | --smoke-restore | --bench --report <file> | --shot <one|end|tasks|menu|preview|split|split3|narrow|peek|pages|moved|start>] [<vault folder>]\n       rnote ctl <vault> <open <path> [--split right|down] | close [path] | split <right|down> | focus <left|right|up|down> | sidebar [on|off|toggle] | right-panel [on|off|toggle] | drawer [on|off|toggle] | pane <id> [--split right|down] | reload | run <command> | notice <message...>>\n       rnote rules check <vault folder>\n       rnote bots <list | add <name> | remove <name>>\n       rnote skills <list | install | remove> [<tool>... | --dir <folder>]";
 
 struct Args {
     smoke: bool,
@@ -382,6 +383,31 @@ fn bots(args: &[String]) -> ExitCode {
     }
 }
 
+/// `skills list`, `skills install` and `skills remove`.
+fn agent_skills(args: &[String]) -> ExitCode {
+    let command = match skills::parse(args) {
+        Ok(command) => command,
+        Err(m) => {
+            eprintln!("{m}");
+            return ExitCode::from(2);
+        }
+    };
+    match skills::Places::from_env().and_then(|places| skills::run(&command, &places)) {
+        Ok((report, all)) => {
+            print!("{report}");
+            if all {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(m) => {
+            eprintln!("rnote: {m}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     #[cfg(target_os = "macos")]
     rnote_client::no_large_cache("rnote");
@@ -393,6 +419,9 @@ fn main() -> ExitCode {
     }
     if std::env::args().nth(1).as_deref() == Some("bots") {
         return bots(&std::env::args().skip(2).collect::<Vec<_>>());
+    }
+    if std::env::args().nth(1).as_deref() == Some("skills") {
+        return agent_skills(&std::env::args().skip(2).collect::<Vec<_>>());
     }
     if std::env::args().nth(1).as_deref() == Some(editor::svg::HELPER) {
         editor::svg::run_helper();

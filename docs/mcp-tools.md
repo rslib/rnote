@@ -104,7 +104,7 @@ A `path` that does not end in `.rboard` is a `bad` error, so these tools never c
 `board_add_nodes`, `board_add_edges`, `board_remove` and `board_layout` write the board back against the hash they read.
 Pass the `hash` from `board_read` as `base_hash` to make a change made since a `conflict`.
 Each takes an optional `reason` for the history.
-For the node types, colors and layout advice, point the agent at [`skills/rboard/SKILL.md`](../skills/rboard/SKILL.md).
+For the node types, colors and layout advice, give the agent the `rboard` skill with [`rnote skills install`](agent-skills.md).
 
 | Tool | What it does |
 |---|---|

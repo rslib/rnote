@@ -20,11 +20,11 @@ Read the rnote guide first, and check the script before you save it.
 
 ## Steps
 
-1. Give the agent the skill, from the folder of the rnote source.
-   This command does it for Claude Code.
+1. Give the agent [the skill](agent-skills.md).
+   This command does it for each agent tool on your machine.
 
    ```bash
-   cp -R skills/rnote ~/.claude/skills/
+   rnote skills install
    ```
 
    The tools also work without the skill, but then the agent knows less about the steps.
@@ -52,6 +52,8 @@ The draft gets no notes, no network and no `cmd`.
 When a script needs one of these, the reply names it in `unchecked`, and what comes after it is not tried.
 The commands, the rules and the timers only load, and a file that no script imports does not run at all.
 The check does not say if a look is good, so look at it in the app.
+It does not check types.
+The skill tells the agent to do that with `tsc -p .rnote` after you click **Allow**, which reads the [types that rnote writes in the vault](extensions.md#types-in-your-editor).
 
 ## Edge cases
 

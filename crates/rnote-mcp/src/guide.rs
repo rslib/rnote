@@ -23,16 +23,18 @@ const MORE: [(&str, &str); 3] = [
 const START: &str = "\
 Call guide again with one of these topics.
 
-To change rnote with scripts, read `config` first. Then:
+To change rnote with scripts, read `config` and `types` first. `types` has each name of \
+\"rnote\". Then:
 - a rule for agents: `rules`, and `bots` for a bot that answers
-- a command, a key, a timer or saved properties: `config`, `types`
+- a command, a key, a timer or saved properties: nothing more
 - a program that runs: `commands`
 - a plot in a note: `canvas`, `canvas-reference`
 - a fence of your own or shared code: `extensions`
 - colors, fonts and sizes: `theme`
 - the look of the app: `skins`, `draw-skins`, `skin-types`, `example-skin`
 
-Check the draft with check_scripts. The scripts go in the `.rnote` folder of the vault, and no tool \
+Check the draft with check_scripts. It does not check types. `tsc -p .rnote` does, \
+after the owner allows the scripts, because rnote then writes the types in `.rnote`. The scripts go in the `.rnote` folder of the vault, and no tool \
 here writes there. Write the files yourself if you can, else give them to the owner. rnote asks \
 the owner before changed scripts run.
 

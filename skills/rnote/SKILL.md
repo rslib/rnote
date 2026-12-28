@@ -10,7 +10,9 @@ The tools of `rnote-mcp` have the guide and the check, so do not guess a name.
 
 ## Steps
 
-1. Pick the job in the table and call `guide` with each of its topics.
+1. Pick the job in the table and call `guide` with `types` and each topic of the job.
+   `types` has every name of `"rnote"`, for every job, and `skin-types` has every name of `"rnote/skin"`.
+   Take names only from the types, and do not guess one.
    `guide` with no topic lists them all.
 2. Read the files that are in `.rnote` now, and add to them.
    Keep what the owner has.
@@ -23,13 +25,15 @@ The tools of `rnote-mcp` have the guide and the check, so do not guess a name.
 6. Tell the owner what changed.
    rnote asks them before changed scripts of a vault run.
    That answer is theirs, so never edit a `trusted-*.json` file.
+7. When `.rnote/tsconfig.json` is there, [check the types](#the-types) of the saved files.
+   After a fix, start again at step 4.
 
 ## Pick the job
 
 | Job | Where it goes | Topics of `guide` |
 |---|---|---|
 | A rule for agents | `.rnote/config.ts` | `config`, `rules` |
-| A command, a key, a timer or a property on save | `.rnote/config.ts` | `config`, `types` |
+| A command, a key, a timer or a property on save | `.rnote/config.ts` | `config` |
 | Run a program | `.rnote/config.ts` | `commands` |
 | A plot | A `canvas` fence in a note | `canvas`, `canvas-reference` |
 | A flamegraph | A `canvas` fence in a note | `flamegraph`, `flamegraph-compare` |
@@ -76,6 +80,31 @@ Start with `ui.theme`, `ui.file`, `ui.tab` and `ui.noteText`.
 Draw the window with `ui.window` last.
 Look at the app or ask the owner for a picture, because the check does not see if a look is good.
 
+## The types
+
+`check_scripts` runs a script but does not check its types, so a wrong option can pass.
+After the owner allows the scripts, rnote writes the types next to `config.ts`, with a `tsconfig.json` that fits.
+For the first script of a vault these files are not there yet.
+Then use `types` and `skin-types` of `guide`, and check the types after the owner allows.
+Never make or edit these files yourself, because rnote writes them.
+
+| File in `.rnote` | What it has |
+|---|---|
+| `rnote.d.ts` | `"rnote"` and `"rnote/skin"`, the same text as the topics `types` and `skin-types` |
+| `effect.d.ts` | `"effect"` |
+
+Search these files for a name in place of a guess.
+When the machine has `tsc`, run it on the saved scripts.
+Fix each error in the files that you wrote, and tell the owner about the others.
+
+```bash
+tsc -p .rnote
+```
+
+- With only Node, `npx -p typescript tsc -p .rnote` does the same, and it downloads the checker the first time.
+- A `canvas` fence is not a file, so `tsc` does not see it.
+  Its names are in `rnote.d.ts` too.
+
 ## What the check does
 
 `check_scripts` takes `files`, the text of each file by its path in `.rnote`, and `canvas`, the sources of canvas blocks.
@@ -94,4 +123,4 @@ Look at the app or ask the owner for a picture, because the check does not see i
 - Only files that the config or a block imports run.
   An empty `drawn` means that no function of a skin ran.
 - Name each picture with an empty text, so the check knows that it is there.
-- It does not check types, so read `types` before you use a new name.
+- It does not [check the types](#the-types).
