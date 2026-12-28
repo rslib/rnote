@@ -102,7 +102,7 @@ impl Dress {
     pub fn ring<E: Styled>(&self, el: E) -> E {
         let el = el.border_color(fill(self.skin.text));
         let sides = self.style().plain.sides;
-        match sides.is_some_and(|sides| sides.contains(&0.)) {
+        match sides == Some([0.; 4]) {
             true => el.border_1(),
             false => el,
         }
