@@ -1014,7 +1014,7 @@ declare module "rnote/skin" {
     pressed?: Look;
     /** With `press`: its command cannot run now, such as `go-back` with nothing before. */
     disabled?: Look;
-    /** The mouse moves the window by this box. */
+    /** The mouse moves the window by this box. Not with `press`. */
     movesWindow?: boolean;
   }
   /** A command of rnote, or `ext:` and the name of one of yours. */

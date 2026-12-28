@@ -282,6 +282,12 @@ fn a_box_reads_what_a_click_does() {
     assert!(why.contains("Did you mean \"new-note\"?"), "{why}");
     assert!(press(json!("ext:")).is_err());
 
+    assert!(drawn(json!({ "press": "new-note", "movesWindow": true })).is_err());
+    for (is_on, is_shut) in [(true, false), (false, true)] {
+        let press = json!({ "press": { "toggle": "list", "isOn": is_on } });
+        assert_eq!(drawn(press).unwrap().has_shut_toggle(), is_shut);
+    }
+
     let tree = json!({ "kind": "box", "style": { "press": "new-note" }, "children": [
         { "kind": "piece", "text": "note", "style": {}, "children": [] },
     ] });

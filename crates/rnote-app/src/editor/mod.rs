@@ -1246,12 +1246,12 @@ impl EditorView {
     }
 
     /// The callout kind of quote line `ix`: its own, else that of the header that opens
-    /// the unbroken run of `>` lines above it.
+    /// the unbroken run of `>` lines down to it. The header can show its source.
     fn callout_bar(&self, ix: usize, own: Option<CalloutKind>) -> Option<CalloutKind> {
         if own.is_some() {
             return own;
         }
-        for up in (ix.saturating_sub(CALLOUT_SCAN)..ix).rev() {
+        for up in (ix.saturating_sub(CALLOUT_SCAN)..=ix).rev() {
             let text = self.line_text(up);
             if !text.trim_start().starts_with('>') {
                 return None;
@@ -2549,7 +2549,8 @@ impl EditorView {
         }
     }
 
-    fn paint_quote_boxes(&self, look: QuoteBox, bounds: Bounds<Pixels>, window: &mut Window) {
+    /// The top and the bottom of the box of each plain quote in the frame.
+    fn quote_spans(&self) -> Vec<(Pixels, Pixels)> {
         // The box goes this far over its words, or out of view with a quote that goes on.
         const OVER: Pixels = px(6.0);
         let far = self.style.body_line_height();
@@ -2559,17 +2560,26 @@ impl EditorView {
             text.is_some_and(|text| text.trim_start().starts_with('>'))
         };
         let count = self.editor.buffer().line_count();
-        for lines in self.frame.lines.chunk_by(|a, b| is_in(a) == is_in(b)) {
+        let ends = self.frame.lines.first().zip(self.frame.lines.last());
+        let ends = ends.map(|(top, end)| (top.ix, end.ix));
+        let runs = self.frame.lines.chunk_by(|a, b| is_in(a) == is_in(b));
+        let quotes = runs.filter(|lines| is_in(&lines[0])).map(|lines| {
             let (first, last) = (&lines[0], &lines[lines.len() - 1]);
-            if !is_in(first) {
-                continue;
-            }
+            // Only a quote at an end of the frame can go on out of view.
+            let is_top = ends.is_some_and(|(top, _)| top == first.ix);
+            let is_end = ends.is_some_and(|(_, end)| end == last.ix);
             let over = |goes_on: bool| if goes_on { far } else { OVER };
-            let above = over(goes_on(first.ix.checked_sub(1)));
-            let below = over(goes_on(Some(last.ix + 1).filter(|ix| *ix < count)));
-            let top = bounds.origin.y + first.y - above;
-            let height = last.y + last.laid.height() - first.y + above + below;
-            let at = Bounds::new(point(bounds.origin.x, top), size(self.laid_width, height));
+            let above = over(is_top && goes_on(first.ix.checked_sub(1)));
+            let below = over(is_end && goes_on(Some(last.ix + 1).filter(|ix| *ix < count)));
+            (first.y - above, last.y + last.laid.height() + below)
+        });
+        quotes.collect()
+    }
+
+    fn paint_quote_boxes(&self, look: QuoteBox, bounds: Bounds<Pixels>, window: &mut Window) {
+        for (top, end) in self.quote_spans() {
+            let start = point(bounds.origin.x, bounds.origin.y + top);
+            let at = Bounds::new(start, size(self.laid_width, end - top));
             let ([top, right, bottom, left], round) = (look.sides.map(px), look.round.map(px));
             window.paint_quad(quad(
                 at,

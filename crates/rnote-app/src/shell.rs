@@ -111,6 +111,7 @@ pub struct Shell {
     _moved: Subscription,
     _moved_screen: Subscription,
     _active: Subscription,
+    _focus_lost: Subscription,
 }
 
 /// How long a quit, a window close or a tab move waits for unsaved edits to reach the disk.
@@ -908,6 +909,13 @@ impl Shell {
                 ws.update(cx, |w, cx| w.drop_peek(cx));
             }
         });
+        // A skin can take away the part that has the keyboard, and no shortcut works without a focus.
+        let focus_lost = cx.on_focus_lost(window, |this, window, cx| {
+            let drawn = this.workspace().map(|w| w.read(cx).drawn.clone());
+            if drawn.is_some_and(|drawn| drawn.read(cx).has_any(cx)) {
+                this.restore_focus(window, cx);
+            }
+        });
         let me = cx.entity().downgrade();
         let shells = &mut cx.default_global::<Shells>().0;
         shells.retain(|s| s.upgrade().is_some());
@@ -938,6 +946,7 @@ impl Shell {
             _moved: moved,
             _moved_screen: moved_screen,
             _active: active,
+            _focus_lost: focus_lost,
         };
         if let Some(path) = vault {
             shell.open_vault(path, note, window, cx);
@@ -1693,6 +1702,11 @@ impl Shell {
     }
 
     /// Hides the buttons of the Mac while a skin draws its own.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn hides_lights(&self) -> bool {
+        self.hides_lights
+    }
+
     #[cfg(target_os = "macos")]
     fn sync_lights(&mut self, skin: Option<&SkinNode>, window: &Window, cx: &App) {
         let front = match &self.settings {
@@ -2131,6 +2145,7 @@ impl Shell {
             has_tabs: has("tabs"),
         });
         o.sidebar.update(cx, |s, _| s.set_bare(bare));
+        o.right_panel.update(cx, |p, _| p.is_placed = has("panel"));
         o.workspace.update(cx, |w, _| w.set_skin_layout(layout));
         tree
     }
@@ -2148,7 +2163,7 @@ impl Shell {
         // A skin that forgets the files still has them.
         // One with a switch can have them in a box that is shut now.
         let has_files = ["files", "before"].iter().any(|name| tree.has_piece(name));
-        let is_beside = docked && !has_files && !tree.has_toggle();
+        let is_beside = docked && !has_files && !tree.has_shut_toggle();
         let docked_files = |files: Entity<Sidebar>| div().h_full().flex_none().child(files);
         let questions = o.workspace.update(cx, |w, cx| w.questions(p, cx));
         let mut main = Some(main);
@@ -2280,7 +2295,7 @@ impl Render for Shell {
         if docked {
             self.overlay = false;
         }
-        self.sync_skin(cx);
+        self.sync_skin(window, cx);
         let skin = self.window_skin(docked, notes, avail_w < NARROW, cx);
         #[cfg(target_os = "macos")]
         self.sync_lights(skin.as_deref(), window, cx);

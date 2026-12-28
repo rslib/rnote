@@ -93,15 +93,16 @@ impl Shell {
     }
 
     /// Tells the drawings of a skin which commands run.
-    pub(super) fn sync_skin(&self, cx: &mut App) {
+    pub(super) fn sync_skin(&self, window: &Window, cx: &mut App) {
         let Some(o) = &self.open else { return };
         let drawn = o.workspace.read(cx).drawn.clone();
         if !drawn.read(cx).has_any(cx) {
             return;
         }
         let mut can = self.all_can(cx);
-        // The commands of the editor go to what has the keyboard, which is the note.
-        if self.settings.is_none() && can.contains(&When::Editor) {
+        // The commands of the editor go to what has the keyboard.
+        let editor = o.workspace.read(cx).focused_editor();
+        if editor.is_some_and(|editor| editor.focus_handle(cx).is_focused(window)) {
             can.push(When::Focus);
         }
         drawn.update(cx, |d, _| d.can = can);

@@ -325,6 +325,9 @@ impl SkinNode {
         if within.in_press && (has_press || matches!(kind, SkinNodeKind::Piece(_))) {
             return Err("a box with press cannot hold another one, or a part of rnote".into());
         }
+        if style.moves_window && (within.in_press || has_press) {
+            return Err("a box with press cannot also move the window".into());
+        }
         if let SkinNodeKind::Label(text) = &kind
             && style.spacing > 0.0
         {
@@ -356,10 +359,10 @@ impl SkinNode {
             || self.children.iter().any(|child| child.has_piece(name))
     }
 
-    /// True when a click puts something in the tree on or off.
-    pub fn has_toggle(&self) -> bool {
-        matches!(self.style.press, Some(Press::Toggle { .. }))
-            || self.children.iter().any(SkinNode::has_toggle)
+    /// True when a click puts something on that is off now.
+    pub fn has_shut_toggle(&self) -> bool {
+        matches!(self.style.press, Some(Press::Toggle { on: true, .. }))
+            || self.children.iter().any(SkinNode::has_shut_toggle)
     }
 
     /// True when a click in the tree runs the command `name`.

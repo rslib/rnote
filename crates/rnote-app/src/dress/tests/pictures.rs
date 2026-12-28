@@ -505,6 +505,25 @@ fn a_box_with_press_works() {
         "the note has the keyboard"
     );
 
+    // The list has the keyboard, and then it goes away.
+    let focus_files = |it: &mut Drawn| {
+        it.cx
+            .update_window(it.w.into(), |_, window, cx| {
+                window.dispatch_action(Box::new(crate::actions::FocusSidebar), cx)
+            })
+            .unwrap();
+        it.draw();
+    };
+    focus_files(&mut it);
+    let with_bold = text(&it);
+    it.click(250., 20.);
+    assert_eq!(text(&it), with_bold, "the note does not have the keyboard");
+    it.click(50., 20.);
+    it.until_drawn();
+    assert!(!has_files(&it));
+    it.click(250., 20.);
+    assert_ne!(text(&it), with_bold, "the note has the keyboard again");
+
     // Forward has nowhere to go before a step back.
     ws.update(&mut it.cx, |w, cx| w.open_note("Crew.md", cx));
     it.until_drawn();
@@ -513,6 +532,30 @@ fn a_box_with_press_works() {
         it.click(x, 20.);
         it.until_drawn();
         assert_eq!(it.current().as_deref(), there);
+    }
+}
+
+#[test]
+fn a_question_brings_the_buttons_of_the_window_back() {
+    let parts = "yield* ui.window((w) => col({ align: 'stretch' }, \
+         row({ height: 40 }, box({ width: 40, height: 40, press: 'close-window' })), \
+         w.files({ height: 100 }), w.note({ grow: true })));";
+    let mut it = Drawn::new(&own(parts), "", (1000., 620.));
+    it.until_drawn();
+    let hides = |it: &Drawn| it.w.read_with(&it.cx, |s, _| s.hides_lights()).unwrap();
+    assert!(hides(&it));
+    let ask = rnote_client::script::CommandAsk {
+        program: "/bin/date".into(),
+        args: Vec::new(),
+        folder: "/".into(),
+        by_user: false,
+    };
+    for ask in [Some(ask), None] {
+        let hides_now = ask.is_none();
+        it.ws
+            .update(&mut it.cx, |w, cx| w.take_command(ask.clone(), cx));
+        it.cx.run_until_parked();
+        assert_eq!(hides(&it), hides_now);
     }
 }
 

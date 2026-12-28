@@ -129,6 +129,7 @@ impl Drawn {
         }
         if self.draws != draws {
             self.waiting.clear();
+            self.toggles.clear();
             self.failed = None;
             self.trees
                 .values_mut()
@@ -527,7 +528,6 @@ impl<'a> Painter<'a> {
         let el = el
             .id(id)
             .debug_selector(move || name.to_string())
-            .group(self.group.clone())
             // What is under it gets no click, and the note keeps the keyboard.
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default());
@@ -537,6 +537,7 @@ impl<'a> Painter<'a> {
                 None => el,
             };
         }
+        let el = el.group(self.group.clone());
         let el = match style.hover.clone() {
             Some(hover) => el.hover(move |el| wear(el, &hover, skin)),
             None => el,

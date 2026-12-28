@@ -57,6 +57,7 @@ The folder `examples/skins/xp` of rnote has a full skin with these parts.
 | `movesWindow` | `true` moves the window, and two clicks zoom it |
 
 A click never takes the keyboard from the note, so `bold` changes the text that you selected.
+The commands for words run only while the note has the keyboard.
 
 ## Other ways to do it
 
@@ -88,9 +89,10 @@ Each color can have a place, such as `["#3a93ff", 0.1]`.
 |---|---|
 | The drawing has a box for `close-window` | The buttons of the Mac go away |
 | The window is full screen, or it asks a question | The buttons of the Mac are back |
-| A box with `press` holds another one or a part of rnote | A notice says so |
+| A box with `press` holds another one, a part of rnote or `movesWindow` | A notice says so |
 | A fade has more than 2 colors | It works in `fill` of a box, not in a style or a state |
 | A switch closed the box with `files` | rnote does not put its own sidebar there |
+| You save a change of the skin | Each switch starts again as the skin says |
 
 ## What's next
 

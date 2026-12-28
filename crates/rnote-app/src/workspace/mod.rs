@@ -2869,8 +2869,14 @@ impl Workspace {
         let reader = self.reader_card(p, cx);
         let command = self.command_card(p, cx);
         let all: Vec<_> = reader.into_iter().chain(command).collect();
-        self.drawn
-            .update(cx, |d, _| d.has_question = !all.is_empty());
+        let has_question = !all.is_empty();
+        let had = self.drawn.update(cx, |d, _| {
+            std::mem::replace(&mut d.has_question, has_question)
+        });
+        // The buttons of the window come back with a question, and they are set before it.
+        if had != has_question {
+            Self::draw_next(cx);
+        }
         all
     }
 
