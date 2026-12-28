@@ -14,6 +14,8 @@ use crate::safe_fs::{
 };
 
 pub const EXT_CONFIG_FILE: &str = "config.ts";
+/// The most text of a draft that `check_draft` takes.
+pub const MAX_DRAFT_BYTES: usize = 4 * 1024 * 1024;
 /// The largest script that loads.
 pub const MAX_MODULE_BYTES: usize = 1024 * 1024;
 /// Why a write is refused when the file is not what the change starts from.
@@ -56,11 +58,30 @@ pub fn check_config_size(text: &str) -> Result<(), String> {
 /// Fails with the place and the reason when the user's own config does not compile. The check runs
 /// in a process that has no script socket, because the text can hold a password.
 pub fn check_own_config(text: &str) -> Result<(), String> {
+    check_config_size(text)?;
+    match ask_engine("check-config", text)? {
+        Some(why) if why.is_empty() => Ok(()),
+        Some(why) => Err(why),
+        None => Err("rnote cannot check config.ts.".into()),
+    }
+}
+
+/// Tries a draft of scripts in a process with no vault, network or commands. `draft` is JSON with
+/// `files` and `canvas`, and so is the answer.
+pub fn check_draft(draft: &str) -> Result<String, String> {
+    if draft.len() > MAX_DRAFT_BYTES {
+        return Err(format!("the files are larger than {MAX_DRAFT_BYTES} bytes"));
+    }
+    let answer = ask_engine("check-scripts", draft)?;
+    answer.ok_or_else(|| "rnote cannot check these scripts".into())
+}
+
+/// What the engine program prints in `role` for `text` on its stdin, or `None` when it fails.
+fn ask_engine(role: &str, text: &str) -> Result<Option<String>, String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    check_config_size(text)?;
     let mut child = Command::new(crate::client::engine_exe())
-        .arg("check-config")
+        .arg(role)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -74,13 +95,8 @@ pub fn check_own_config(text: &str) -> Result<(), String> {
         .write_all(text.as_bytes());
     let output = child.wait_with_output().map_err(io)?;
     written.map_err(io)?;
-    if !output.status.success() {
-        return Err("rnote cannot check config.ts.".into());
-    }
-    match String::from_utf8_lossy(&output.stdout) {
-        why if why.is_empty() => Ok(()),
-        why => Err(why.into()),
-    }
+    let answer = || String::from_utf8_lossy(&output.stdout).into_owned();
+    Ok(output.status.success().then(answer))
 }
 
 /// Writes the user's own config in `folder`. The target of a link gets the text. It does not

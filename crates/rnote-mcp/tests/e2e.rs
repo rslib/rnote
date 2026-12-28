@@ -124,6 +124,43 @@ fn disk(root: &Path, p: &str) -> String {
     std::fs::read_to_string(root.join(p)).unwrap()
 }
 
+/// An agent reads the guide and tries the scripts of the skill.
+async fn programs_rnote(a: &Agent) {
+    let topics = text_of(&a.call("guide", json!({})).await);
+    assert!(topics.contains("- `rules`: Set rules for the agents in a vault"));
+    let rules = text_of(&a.call("guide", json!({ "topic": "rules" })).await);
+    assert!(rules.starts_with("# Set rules for the agents"));
+    let no = a.err("guide", json!({ "topic": "nope" })).await;
+    assert!(no.starts_with("bad: there is no topic \"nope\""), "{no}");
+
+    let skill = include_str!("../../../skills/rnote/SKILL.md");
+    let block = |start: &str| {
+        let (_, text) = skill.split_once(start).unwrap();
+        text.split_once("```").unwrap().0
+    };
+    let config = block("```ts\n// .rnote/config.ts\n");
+    let import = "import { paper } from \"./skins/paper\";\n";
+    let with_skin = config.replace("yield* key(", "yield* paper();\n  yield* key(");
+    let mut files = json!({
+        "config.ts": format!("{import}{with_skin}"),
+        "skins/paper.ts": block("```ts\n// .rnote/skins/paper.ts\n"),
+    });
+    let canvas = ["canvas.plot(dot([{ x: 1, y: 2 }], { x: 'x', y: 'y' }));"];
+    let draft = json!({ "files": files, "canvas": canvas });
+    let checked = a.ok("check_scripts", draft).await;
+    assert_eq!(checked["problems"], json!([]), "{checked}");
+    assert_eq!(checked["loaded"]["commands"], json!(["hello"]));
+    assert_eq!(checked["drawn"], json!(["file"]));
+    assert_eq!(checked["canvas"][0]["rows"], 1);
+
+    files["config.ts"] = json!("import { config } from \"rnote\";\nnope();");
+    let checked = a.ok("check_scripts", json!({ "files": files })).await;
+    assert_eq!(
+        checked["problems"],
+        json!(["config.ts:2: nope is not defined"])
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_works_a_vault_over_mcp() {
     let engine = engine_exe();
@@ -176,6 +213,8 @@ async fn an_agent_works_a_vault_over_mcp() {
         "note_set_property",
         "settings_read",
         "settings_suggest",
+        "guide",
+        "check_scripts",
     ] {
         assert!(tools.iter().any(|n| n == t), "missing tool {t}");
     }
@@ -190,6 +229,8 @@ async fn an_agent_works_a_vault_over_mcp() {
 
     let list = a.ok("list", json!({})).await;
     assert_eq!(paths(&list, "path"), ["a.md", "b.md"]);
+    programs_rnote(&a).await;
+    assert!(!root.join(".rnote/config.ts").exists());
 
     a.ok(
         "create",

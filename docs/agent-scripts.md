@@ -1,0 +1,68 @@
+---
+page-type: howto
+---
+
+# Let an agent program rnote
+
+Ask an AI agent for a rule, a command, a plot or a new look, and it writes the script for you.
+rnote gives it the guide for your version and a way to try a draft before it saves it.
+
+```text
+Add a command to my rnote vault that opens a random note.
+Read the rnote guide first, and check the script before you save it.
+```
+
+## Before you begin
+
+- An agent with the tools of rnote, as in [Connect an AI agent to a vault](mcp.md).
+- An agent that can write files, such as Claude Code, because the tools of rnote do not write in `.rnote`.
+  Another agent gives you the text, and you put it in the file.
+
+## Steps
+
+1. Give the agent the skill, from the folder of the rnote source.
+   This command does it for Claude Code.
+
+   ```bash
+   cp -R skills/rnote ~/.claude/skills/
+   ```
+
+   The tools also work without the skill, but then the agent knows less about the steps.
+2. Ask for what you want.
+   The agent reads the `guide`, writes a draft and tries it with `check_scripts`.
+3. Read the change.
+   A bar over the note says that the scripts of the vault changed, and **Review** shows the files.
+4. Click **Allow**, and the change works at once.
+
+A plot goes in a note, so there is no bar for it.
+You click **Run** on the plot in place of that.
+
+## What the check sees
+
+The draft runs in a program of its own that stops after 20 seconds.
+
+| The check | What it does |
+|---|---|
+| Loads the config | An error has its file and line, and so has a part without `yield*` |
+| Runs the theme | Once in light and once in dark, and a value that is wrong is a problem |
+| Draws a skin | Each part once, with sample facts such as a secret note and a narrow window |
+| Draws a plot | Also the shapes of its own `draw` |
+
+The draft gets no notes, no network and no `cmd`.
+So a plot that reads your notes is empty in the check, and the commands and the rules only load.
+The check does not say if a look is good, so look at it in the app.
+
+## Edge cases
+
+| Case | What happens |
+|---|---|
+| You clicked **Always allow this vault** before | The change of the agent runs with no question |
+| The config runs `cmd` while it loads | The check says "no command can run here", but the config can still be right |
+| A skin has pictures | The agent names them with an empty text, and the check does not look in them |
+| The agent changes a rule for agents | It holds after you allow the scripts, and until then agents can do nothing in the vault |
+
+## What's next
+
+- [The config.ts file](config.md) lists what a config can add.
+- [Skins](skins.md) starts with colors and ends with your own pictures.
+- [Tools for agents](mcp-tools.md) lists what the two tools take and return.

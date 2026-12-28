@@ -37,10 +37,12 @@ declare module "rnote" {
     write(path: string, text: string): Effect.Effect<void, Error>;
     create(path: string, text: string): Effect.Effect<void, Error>;
     query(filter?: Record<string, unknown>): Effect.Effect<unknown[], Error>;
+    /** The paths of all files, or of those in `folder`, from the root of the vault. A note ends in `.md`. */
     list(folder?: string): Effect.Effect<string[], Error>;
   }
 
   export interface EditorService {
+    /** `path` starts at the root of the vault, such as `Sea/Harbor.md`. */
     open(path: string): Effect.Effect<void, Error>;
     insert(text: string): Effect.Effect<void, Error>;
     activeNote(): Effect.Effect<string | null, Error>;
@@ -429,7 +431,10 @@ declare module "rnote" {
   export function theme(
     values: ThemePatch | Handler<[input: ThemeInput], ThemePatch | null | void>,
   ): Part;
-  /** Binds a key to `ext:<command>` or to a built-in command, such as `new-note`. */
+  /**
+   * Binds a key to `ext:<command>` or to a built-in command, such as `new-note`. The key comes last,
+   * after `cmd`, `ctrl`, `alt` and `shift`, such as `cmd-shift-y`.
+   */
   export function key(stroke: string, command: string, options?: { when?: string }): Part;
   /** The daily note: its folder, name and template, or a function that gives its path. */
   export function daily(

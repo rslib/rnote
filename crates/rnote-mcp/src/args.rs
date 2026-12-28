@@ -1,5 +1,7 @@
 //! The arguments of each tool, as an agent sees them in the schema.
 
+use std::collections::BTreeMap;
+
 use rmcp::schemars;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -336,4 +338,21 @@ pub(super) struct SettingsSuggestArgs {
     /// A value by setting, such as `{"theme.light.page": "#fbf3e4", "theme.textSize": 18}`.
     /// Null goes back to the default. At most 64.
     pub(super) changes: Map<String, Value>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub(super) struct GuideArgs {
+    /// A topic of the list, such as `config`, `rules`, `canvas` or `skins`.
+    pub(super) topic: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub(super) struct CheckScriptsArgs {
+    /// The text of each file by its path in `.rnote`, such as `config.ts` or `skins/paper.ts`.
+    /// Give all files that the draft imports, and a picture with an empty text.
+    #[serde(default)]
+    pub(super) files: BTreeMap<String, String>,
+    /// The sources of canvas blocks, without the fences. They can import `lib/` from files.
+    #[serde(default)]
+    pub(super) canvas: Vec<String>,
 }

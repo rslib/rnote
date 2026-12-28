@@ -33,6 +33,7 @@ yield* theme({
 `mode` is `system`, `light` or `dark`.
 `base` is `rnote`, `Paper`, `Forest`, `Ocean` or `High contrast`.
 A font is the name of a font on this device, or `System` for the font of the system.
+On a Mac, `Georgia`, `Baskerville`, `Helvetica Neue` and `Menlo` are always there.
 
 ## Sizes
 

@@ -15,6 +15,7 @@ use gpui_kit::{
     AnyElement, App, Context, Div, Entity, EventEmitter, Global, ObjectFit, RenderImage,
     SharedString, WeakEntity, canvas, div, img, point, px, size,
 };
+pub use rnote_client::script::theme::DrawnPart as Part;
 use rnote_client::script::theme::{
     Fit, NodeStyle, Picture, Place, SkinDraws, SkinNode, SkinNodeKind,
 };
@@ -44,63 +45,6 @@ const KEEP_PICTURES: usize = 64 * 1024 * 1024;
 const MAX_PICTURES: usize = 256 * 1024 * 1024;
 /// The most times that a picture repeats in one box.
 const MAX_TILES: usize = 4096;
-
-/// A part that a function draws.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Part {
-    Window,
-    Note,
-    File,
-    Tab,
-    Settings,
-    SettingsPage,
-    Popup,
-}
-
-impl Part {
-    fn name(self) -> &'static str {
-        match self {
-            Part::Window => "window",
-            Part::Note => "note",
-            Part::File => "file",
-            Part::Tab => "tab",
-            Part::Settings => "settings",
-            Part::SettingsPage => "settingsPage",
-            Part::Popup => "popup",
-        }
-    }
-
-    /// The native parts that its tree can hold.
-    fn pieces(self) -> &'static [&'static str] {
-        match self {
-            Part::Window => &[
-                "search",
-                "lists",
-                "files",
-                "newNote",
-                "openSettings",
-                "tabs",
-                "note",
-            ],
-            Part::Note => &["body", "scroll"],
-            Part::File | Part::SettingsPage => &[],
-            Part::Settings => &["pages", "page", "search", "scopes", "back"],
-            Part::Popup => &["body"],
-            Part::Tab => &["close"],
-        }
-    }
-
-    /// The native part that its tree must hold, and how a skin writes it.
-    fn must_hold(self) -> Option<(&'static str, &'static str)> {
-        match self {
-            Part::Window => Some(("note", "w.note")),
-            Part::Note => Some(("body", "note.body")),
-            Part::Settings => Some(("page", "settings.page")),
-            Part::Popup => Some(("body", "popup.body")),
-            Part::File | Part::Tab | Part::SettingsPage => None,
-        }
-    }
-}
 
 struct Entry {
     /// What the tree was drawn from.
@@ -250,8 +194,7 @@ impl Drawn {
                 let trees = trees.map_err(|e| e.to_string());
                 let read = cx.background_spawn(async move {
                     trees.map(|trees| {
-                        let pieces = part.pieces();
-                        let read = trees.iter().map(|tree| SkinNode::read(tree, pieces));
+                        let read = trees.iter().map(|tree| part.read(tree));
                         read.collect::<Vec<_>>()
                     })
                 });
@@ -340,20 +283,7 @@ impl Drawn {
         trees.resize_with(count, || Err("the skin gave no box".into()));
         let mut failed = None;
         for ((id, data), tree) in asked.items.into_iter().zip(trees) {
-            let lost = |tree: &SkinNode| part.must_hold().filter(|(name, _)| !holds(tree, name));
-            let tree = match tree {
-                Ok(tree) => match lost(&tree) {
-                    Some((_, said)) => {
-                        failed = Some(format!("ui.{} must hold {said}", part.name()));
-                        None
-                    }
-                    None => Some(Rc::new(tree)),
-                },
-                Err(why) => {
-                    failed = Some(why);
-                    None
-                }
-            };
+            let tree = tree.map_err(|why| failed = Some(why)).ok().map(Rc::new);
             let used = self.clock;
             let entry = self.trees.entry((part, id)).or_insert(Entry {
                 data: Value::Null,
@@ -377,11 +307,6 @@ impl Drawn {
         }
         cx.notify();
     }
-}
-
-/// True when the tree holds the part `name`, or all that rnote draws.
-fn holds(tree: &SkinNode, name: &str) -> bool {
-    tree.has_piece(name) || tree.has_piece("before")
 }
 
 /// The paper that a skin puts behind the search or a message.

@@ -15,6 +15,8 @@ use crate::{EngineVault, Server, ServerConfig};
 
 /// How long the program stays with no window, so a window that opens again finds it warm.
 const IDLE: Duration = Duration::from_secs(30);
+/// How long a draft may take, with all its canvas blocks.
+const DRAFT_TIME: Duration = Duration::from_secs(20);
 
 /// Runs until the engine or the last window is gone. `args` are the root of the vault, its name
 /// and the path of the socket to listen on.
@@ -99,6 +101,42 @@ pub fn check_config() -> ! {
         "{}",
         config_problem(&text).unwrap_or_default()
     );
+    std::process::exit(0);
+}
+
+/// Tries the draft on stdin and prints what is wrong in it as JSON. It opens no vault.
+pub fn check_scripts() -> ! {
+    use crate::check::{Checked, Draft, DraftDir, check_draft};
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut text = String::new();
+    let limit = rnote_client::script::MAX_DRAFT_BYTES as u64;
+    let read = io::stdin().take(limit).read_to_string(&mut text);
+    let draft = read
+        .ok()
+        .and_then(|_| serde_json::from_str::<Draft>(&text).ok());
+    let (Some(draft), Ok(dir)) = (draft, DraftDir::new()) else {
+        std::process::exit(1);
+    };
+    let (send, checked) = std::sync::mpsc::channel();
+    let folder = dir.path().to_path_buf();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build();
+        if let Ok(rt) = rt {
+            let _ = send.send(rt.block_on(check_draft(draft, &folder)));
+        }
+    });
+    let checked = checked
+        .recv_timeout(DRAFT_TIME)
+        .unwrap_or_else(|_| Checked {
+            problems: vec!["the scripts took too long or stopped".into()],
+            ..Checked::default()
+        });
+    drop(dir);
+    let answer = serde_json::to_string(&checked).unwrap_or_default();
+    let _ = write!(io::stdout(), "{answer}");
     std::process::exit(0);
 }
 

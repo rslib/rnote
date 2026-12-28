@@ -117,6 +117,7 @@ yield* ui.noteText({
 | `task` | The box of a task | `color`, `fill`, `border`, `round`, `size`, `mark`, `indent`, `space` |
 | `code` | The box behind a code block and the size of its words | `fill`, `border`, `round`, `size`, `indent` |
 
+The `font` of a `heading` wins over the `headingFont` of `ui.theme`, so one of them is enough.
 `space` is the room above, and `indent` is the room from the left edge to the words, both in px.
 The `mark` of a task is `check` or `brush`, in the `color` of the task.
 

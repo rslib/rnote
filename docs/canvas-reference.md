@@ -41,7 +41,7 @@ An option is the name of a column or a function of the row.
 
 | Option | Sets |
 |---|---|
-| `fill`, `stroke` | The color, from a column or as a color such as `"#1b6ca8"` |
+| `fill`, `stroke` | The color, from a column or as a color such as `"#1b6ca8"`. A function can return either |
 | `opacity` | A number from 0 to 1 |
 | `text` | The label on the mark |
 | `tip` | The text while you point at it, else the columns of the plot |
