@@ -804,7 +804,7 @@ impl FlamePlot {
                 unit: unit.clone(),
                 facts: cell.change.is_none().then_some(fact).into_iter().collect(),
             };
-            tip_el(at, tip, p, window)
+            tip_el(at, tip, window, cx)
         });
         let label = |text: &'static str| {
             let label = div().px(px(14.)).py(px(3.)).text_color(fill(p.muted));

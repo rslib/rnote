@@ -11,16 +11,14 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, Undo};
-use gpui_kit::component::menu::ContextMenuExt;
-use gpui_kit::component::tooltip::Tooltip;
 
 use crate::peek::{LIST_PEEK, peeker};
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
-    MouseButton, PromptLevel, ScrollStrategy, Subscription, UniformListScrollHandle, Window,
-    WindowControlArea, div, px, uniform_list,
+    MouseButton, MouseDownEvent, PromptLevel, ScrollStrategy, Subscription,
+    UniformListScrollHandle, Window, WindowControlArea, div, px, uniform_list,
 };
 
 use crate::actions::{
@@ -28,8 +26,9 @@ use crate::actions::{
     TreeUndo, TreeUp,
 };
 use crate::commands::TREE;
+use crate::context_menu::{Items, open_menu};
 use crate::drawn::{GROUP, Painter, Part, Words};
-use crate::dress::Dress;
+use crate::dress::{Dress, hint};
 use crate::smoke;
 use crate::style::{
     AGENT_DOT, BADGE, BADGE_GAP, BADGES_W, FOOT_H, HEADER_H, MEDIUM, RECENT_GAP, RECENT_PAD_Y,
@@ -538,9 +537,7 @@ impl Sidebar {
                 .into_any_element();
         }
         let is_open = open_path == Some(row.path.as_str());
-        let menu_path = row.path.clone();
         let menu_open = matches!(row.kind, RowKind::Folder { open: true, .. });
-        let focus = self.focus.clone();
         let selector = format!("row-{}", row.path);
         let is_drawn = self.is_file_drawn(cx);
         let tree = match is_drawn {
@@ -662,10 +659,19 @@ impl Sidebar {
             })
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, _, window, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus, cx);
                     this.workspace.update(cx, |w, _| w.focus_note = false);
                     this.select(ix, cx);
+                    let items = match (folder, menu_open) {
+                        (true, true) => Items::default().action("Fold", TreeToggle),
+                        (true, false) => Items::default().action("Unfold", TreeToggle),
+                        (false, _) => Items::default()
+                            .action("Rename", TreeRename)
+                            .action("Move to Trash...", TreeDelete),
+                    };
+                    cx.stop_propagation();
+                    open_menu(&this.workspace.downgrade(), items, ev.position, window, cx);
                 }),
             )
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
@@ -678,19 +684,6 @@ impl Sidebar {
                 let path = row.path.clone();
                 d.hoverable_tooltip(move |_, cx| peek(&path, cx))
                     .tooltip_show_delay(LIST_PEEK)
-            })
-            .context_menu(move |menu, _, _| {
-                let menu = menu.action_context(focus.clone());
-                if folder {
-                    menu.menu(
-                        if menu_open { "Fold" } else { "Unfold" },
-                        Box::new(TreeToggle),
-                    )
-                } else {
-                    let _ = &menu_path;
-                    menu.menu("Rename", Box::new(TreeRename))
-                        .menu("Move to Trash...", Box::new(TreeDelete))
-                }
             });
         div()
             .w_full()
@@ -983,7 +976,7 @@ fn foot(status: String, agents: &[String], p: Skin) -> AnyElement {
                 .min_w_0()
                 .truncate()
                 .text_color(fill(p.muted))
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .tooltip(move |window, cx| hint(tip.clone(), window, cx))
                 .child(status),
         )
         .when(!agents.is_empty(), |d| d.child(badges))
@@ -1026,7 +1019,7 @@ fn badge(i: usize, name: &str, p: Skin) -> AnyElement {
         .text_color(fill(p.agent))
         .font_weight(MEDIUM)
         .child(letter)
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .tooltip(move |window, cx| hint(tip.clone(), window, cx))
         .into_any_element()
 }
 
@@ -1149,7 +1142,8 @@ impl Render for Sidebar {
         if fresh {
             window.on_next_frame(|_, cx| smoke::mark(cx, "tree"));
         }
-        let focused = self.focus.contains_focused(window, cx);
+        let focused = self.focus.contains_focused(window, cx)
+            || self.workspace.read(cx).has_menu_from(&self.focus, cx);
         let this = cx.entity();
         let list = match self.view {
             View::Files => uniform_list("files", count, move |range, _, cx| {
@@ -1233,9 +1227,7 @@ impl Render for Sidebar {
                                     .items_center()
                                     .gap(px(4.0))
                                     .cursor_pointer()
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(tip.clone()).build(window, cx)
-                                    })
+                                    .tooltip(move |window, cx| hint(tip.clone(), window, cx))
                                     .on_click(|_, window, cx| {
                                         window.dispatch_action(Box::new(OpenVault), cx);
                                     })

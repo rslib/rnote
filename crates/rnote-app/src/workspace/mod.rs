@@ -34,18 +34,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, AsyncWindowContext, Bounds, ClickEvent, Context, Entity, EntityId, Focusable,
-    Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, PlatformInput, Point,
-    SharedString, Subscription, Task, WeakEntity, Window, WindowControlArea, anchored, canvas,
-    deferred, div, px,
+    AnyElement, App, AsyncWindowContext, Bounds, ClickEvent, Context, DismissEvent, Entity,
+    EntityId, Focusable, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
+    PlatformInput, Point, SharedString, Subscription, Task, WeakEntity, Window, WindowControlArea,
+    anchored, canvas, deferred, div, px,
 };
 
 use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
 use crate::board_view::{BoardView, DROP_STEP};
+use crate::context_menu::{ContextMenu, Items, open_menu};
 use crate::drawn::{Drawn, GROUP, Painter, Part, SkinFailed, Words};
 use crate::dress::Dress;
 use crate::editor::canvas::{CanvasAsk, Canvases, source_hash};
@@ -367,6 +367,8 @@ pub struct Workspace {
     lines_in: Option<PaneId>,
     /// The card of the note a link under the pointer names, and where the pointer is.
     peek: Option<(Entity<Peek>, Point<Pixels>)>,
+    /// The open menu of a right click, and what waits for its end.
+    menu: Option<(Entity<ContextMenu>, Subscription)>,
     embeds: HashSet<String>,
     peek_task: Option<Task<()>>,
     /// The tab that a drag from this window carries.
@@ -674,6 +676,7 @@ impl Workspace {
             notice_task: None,
             lines_in: None,
             peek: None,
+            menu: None,
             embeds: HashSet::new(),
             peek_task: None,
             drag_out: None,
@@ -2853,10 +2856,86 @@ impl Workspace {
                         cx.new(|_| TabGhost(t.clone()))
                     })
                     .debug_selector(|| format!("tab-{id}-{path}"))
-                    .context_menu(tab_menu(me.clone(), (id, path.clone())))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            let items = this.tab_items(&at, cx);
+                            let host = cx.entity().downgrade();
+                            open_menu(&host, items, ev.position, window, cx);
+                        }),
+                    )
                     .into_any_element()
             })
             .collect()
+    }
+
+    /// The menu of tab `key`.
+    fn tab_items(&self, key: &EdKey, cx: &Context<Self>) -> Items {
+        let pane = self.layout.panes.iter().find(|p| p.id == key.0);
+        let place = pane.and_then(|p| Some((p.tabs.iter().position(|t| t == &key.1)?, p)));
+        let count = place.map_or(0, |(_, p)| p.tabs.len());
+        let at = place.map_or(0, |(at, _)| at);
+        let me = cx.entity().downgrade();
+        type Close = fn(&mut Workspace, PaneId, &str, &mut Context<Workspace>);
+        let close = |run: Close| {
+            let (me, (pane, path)) = (me.clone(), key.clone());
+            move |_: &mut Window, cx: &mut App| {
+                me.update(cx, |w, cx| run(w, pane, &path, cx)).ok();
+            }
+        };
+        let (from, moved) = (me.clone(), key.clone());
+        Items::default()
+            .item("Move tab to new window", move |window, cx| {
+                if let Some(me) = from.upgrade() {
+                    crate::shell::move_tab_to_window(me, Some(moved.clone()), window, cx);
+                }
+            })
+            .line()
+            .item(
+                "Close",
+                close(|w, pane, path, cx| w.close_tab_in(pane, path, cx)),
+            )
+            .item_if(
+                count > 1,
+                "Close others",
+                close(|w, pane, path, cx| w.close_others_in(pane, path, cx)),
+            )
+            .item_if(
+                at > 0,
+                "Close to the left",
+                close(|w, pane, path, cx| w.close_left_in(pane, path, cx)),
+            )
+            .item_if(
+                at + 1 < count,
+                "Close to the right",
+                close(|w, pane, path, cx| w.close_right_in(pane, path, cx)),
+            )
+            .item(
+                "Close all",
+                close(|w, pane, _, cx| w.close_all_in(pane, cx)),
+            )
+    }
+
+    /// True while a menu is open that came from the view with this focus.
+    pub fn has_menu_from(&self, focus: &gpui_kit::FocusHandle, cx: &App) -> bool {
+        let menu = self.menu.as_ref();
+        menu.is_some_and(|(menu, _)| menu.read(cx).is_from(focus))
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn has_menu(&self) -> bool {
+        self.menu.is_some()
+    }
+
+    /// Shows the menu of a right click over the window until it closes.
+    pub fn show_menu(&mut self, menu: Entity<ContextMenu>, cx: &mut Context<Self>) {
+        let closes = cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
+            this.menu = None;
+            cx.notify();
+        });
+        self.menu = Some((menu, closes));
+        cx.notify();
     }
 
     /// Takes the place that a skin gives the workspace, or `None` for the one of rnote.
@@ -3729,84 +3808,6 @@ pub fn click(
     );
 }
 
-/// The right-click menu of tab `key` in window `me`.
-fn tab_menu(
-    me: WeakEntity<Workspace>,
-    key: EdKey,
-) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
-    move |menu, _, cx| {
-        let (has_others, has_left, has_right) = me
-            .upgrade()
-            .and_then(|w| {
-                let pane = w.read(cx).layout.panes.iter().find(|p| p.id == key.0)?;
-                let idx = pane.tabs.iter().position(|t| t == &key.1)?;
-                Some((pane.tabs.len() > 1, idx > 0, idx + 1 < pane.tabs.len()))
-            })
-            .unwrap_or((false, false, false));
-
-        let close_me = me.clone();
-        let close_key = key.clone();
-        let others_me = me.clone();
-        let others_key = key.clone();
-        let left_me = me.clone();
-        let left_key = key.clone();
-        let right_me = me.clone();
-        let right_key = key.clone();
-        let all_me = me.clone();
-        let all_pane = key.0;
-        let move_me = me.clone();
-        let move_key = key.clone();
-
-        menu.item(
-            PopupMenuItem::new("Move tab to new window").on_click(move |_, window, cx| {
-                if let Some(me) = move_me.upgrade() {
-                    crate::shell::move_tab_to_window(me, Some(move_key.clone()), window, cx);
-                }
-            }),
-        )
-        .separator()
-        .item(PopupMenuItem::new("Close").on_click(move |_, _, cx| {
-            if let Some(me) = close_me.upgrade() {
-                me.update(cx, |w, cx| w.close_tab_in(close_key.0, &close_key.1, cx));
-            }
-        }))
-        .item(
-            PopupMenuItem::new("Close others")
-                .disabled(!has_others)
-                .on_click(move |_, _, cx| {
-                    if let Some(me) = others_me.upgrade() {
-                        me.update(cx, |w, cx| {
-                            w.close_others_in(others_key.0, &others_key.1, cx)
-                        });
-                    }
-                }),
-        )
-        .item(
-            PopupMenuItem::new("Close to the left")
-                .disabled(!has_left)
-                .on_click(move |_, _, cx| {
-                    if let Some(me) = left_me.upgrade() {
-                        me.update(cx, |w, cx| w.close_left_in(left_key.0, &left_key.1, cx));
-                    }
-                }),
-        )
-        .item(
-            PopupMenuItem::new("Close to the right")
-                .disabled(!has_right)
-                .on_click(move |_, _, cx| {
-                    if let Some(me) = right_me.upgrade() {
-                        me.update(cx, |w, cx| w.close_right_in(right_key.0, &right_key.1, cx));
-                    }
-                }),
-        )
-        .item(PopupMenuItem::new("Close all").on_click(move |_, _, cx| {
-            if let Some(me) = all_me.upgrade() {
-                me.update(cx, |w, cx| w.close_all_in(all_pane, cx));
-            }
-        }))
-    }
-}
-
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.query.drawn = true;
@@ -3952,6 +3953,7 @@ impl Render for Workspace {
                 }),
             )
             .child(main)
+            .children(self.menu.as_ref().map(|(menu, _)| menu.clone()))
             .when_some(self.peek.clone(), |d, (card, at)| {
                 let (at, anchor, room) = card_place(at, view_h);
                 d.child(deferred(

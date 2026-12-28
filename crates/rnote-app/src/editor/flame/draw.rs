@@ -1,7 +1,6 @@
 use std::rc::Rc;
 
 use gpui_kit::component::input::{Escape, Search};
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -16,6 +15,9 @@ use rnote_core::plot::flame::{
 
 use super::compare::{CHANGE_W, change_el, head_el};
 use super::{CLICK_SLOP, Drag, Drawn, FlamePlot, Hover, STEP, Seen, Under, WHOLE};
+use rnote_client::script::theme::SkinPart;
+
+use crate::dress::{Dress, hint};
 use crate::editor::canvas::{CanvasAsk, outline, paint_scene};
 use crate::editor::custom_blocks::{BlockStyle, EditSource, Press};
 use crate::style::{SCROLL_LINE, SEARCH_FILL};
@@ -282,7 +284,7 @@ impl FlamePlot {
             .text_color(fill(p.muted))
             .hover(move |d| d.text_color(fill(p.text)).bg(tint(p.text, SEARCH_FILL)))
             .child(Icon::default().data(icon.as_bytes()).size(px(13.)))
-            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+            .tooltip(move |window, cx| hint(tip, window, cx))
             .on_click(cx.listener(move |this, _, window, cx| {
                 run(this, window, cx);
                 window.refresh();
@@ -384,7 +386,7 @@ pub(super) fn boxes(
     let seen = Seen::default();
     let v = this.read(cx);
     let hover = v.hover.filter(|_| v.drag.is_none() && !v.over[1]);
-    let tip = hover.map(|h| tip_el(h.at, v.tip(&h), p, window));
+    let tip = hover.map(|h| tip_el(h.at, v.tip(&h), window, cx));
     let is_full = matches!(place, Place::Full);
     let paint = {
         let (view, painted) = (this.clone(), this.clone());
@@ -586,7 +588,9 @@ pub(in crate::editor) fn element(
 }
 
 /// The name of a box and its facts, beside the pointer.
-pub(super) fn tip_el(at: Point<Pixels>, tip: Tip, p: Skin, window: &Window) -> AnyElement {
+pub(super) fn tip_el(at: Point<Pixels>, tip: Tip, window: &Window, cx: &App) -> AnyElement {
+    let dress = Dress::new(SkinPart::Tip, cx);
+    let p = dress.inside(false);
     let is_low = at.y > window.viewport_size().height * 0.6;
     let (anchor, by) = match is_low {
         true => (Anchor::BottomLeft, point(px(14.), px(-10.))),
@@ -604,7 +608,9 @@ pub(super) fn tip_el(at: Point<Pixels>, tip: Tip, p: Skin, window: &Window) -> A
         .bg(fill(p.popup))
         .shadow_md()
         .text_size(px(p.sizes.ui(12.)))
-        .text_color(fill(p.text))
+        .text_color(fill(p.text));
+    let card = dress
+        .frame(card)
         .when(tip.change.is_some(), |d| d.w(px(CHANGE_W)))
         .child(div().font_weight(FontWeight::SEMIBOLD).child(tip.name))
         .children(tip.change.map(|c| change_el(&c, &tip.unit, p)))

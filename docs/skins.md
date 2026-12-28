@@ -67,6 +67,8 @@ It stays off until you select **Turn On Skin** or start rnote again.
 | `ui.settingGroup(style)` | The [box around a title and its rows](#boxes-and-controls-of-the-settings) | None |
 | `ui.controls(styles)` | The [buttons, boxes, switches and sliders](#boxes-and-controls-of-the-settings) of the settings | Their own |
 | `ui.result(style)` | The lines in the search | `hover`, `selected`, `pressed` |
+| `ui.menu(style)` | The menu of a right click and the other [open lists](#menus-and-hints) | `selected` |
+| `ui.tip(style)` | The [hint](#menus-and-hints) that shows while the mouse rests on a thing | None |
 | `ui.plot(style)` | The [colors of the plots](#colors-of-the-plots) | None |
 
 `selected` is the open note or the tab in front, and `focus` is the row that the arrow keys move.
@@ -118,8 +120,25 @@ Its `fill` is one color, and its corners are 14 px round at most.
 
 A `knob` also takes `width` and `height`, from 4 to 40 px.
 With `mark: "check"`, the `size` is the side of the box.
-The codes of the colors stay in a code font, and an open list has the look of rnote.
+The codes of the colors stay in a code font, and an open list has the style of [`ui.menu`](#menus-and-hints).
 The hint in an empty field has the `muted` color of the theme.
+
+## Menus and hints
+
+```ts
+yield* ui.menu({
+  fill: "#ffffff",
+  border: "#aca899",
+  round: 0,
+  selected: { fill: "#316ac5", color: "#ffffff" },
+});
+yield* ui.tip({ fill: "#ffffe1", color: "#000000", border: "#000000", round: 0 });
+```
+
+`ui.menu` is for the menu of a right click, the lists in the settings and the list that opens while you type in a note.
+Its `selected` is the row under the mouse or the one that the arrow keys mark.
+`ui.tip` is also for the facts beside the mouse in a plot or a flamegraph.
+The menus at the top of the screen have the look of your computer.
 
 ## Words of a note
 

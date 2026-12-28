@@ -559,6 +559,51 @@ fn a_right_click_on_a_tab_then_its_menu_item_moves_that_tab(cx: &mut TestAppCont
     );
 }
 
+#[gpui_kit::test]
+fn the_keys_of_a_menu_skip_what_is_off_and_escape_gives_the_keyboard_back(cx: &mut TestAppContext) {
+    setup(cx);
+    let (wa, a) = window(cx);
+    a.update(cx, |w, cx| {
+        w.open_note("A.md", cx);
+        w.keep_tab(0, "A.md", cx);
+        w.open_note("B.md", cx);
+    });
+    draw(wa, cx);
+    let mut vcx = VisualTestContext::from_window(wa.into(), cx);
+    let before = vcx.update(|window, cx| window.focused(cx));
+    let open = |vcx: &mut VisualTestContext| {
+        let tab = vcx.debug_bounds("tab-0-A.md").expect("the tab").center();
+        vcx.simulate_mouse_down(tab, MouseButton::Right, Modifiers::none());
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("context-menu").is_some());
+        tab
+    };
+    open(&mut vcx);
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("context-menu").is_none());
+    assert_eq!(vcx.update(|window, cx| window.focused(cx)), before);
+
+    // A press on an item that is off changes nothing, and one outside closes the menu.
+    open(&mut vcx);
+    let off = vcx
+        .debug_bounds("menu-Close to the left")
+        .expect("the item");
+    vcx.simulate_click(off.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("context-menu").is_some());
+    vcx.simulate_click(point(px(900.), px(600.)), Modifiers::none());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("context-menu").is_none());
+
+    // Close all, Close to the right, then over Close to the left to Close others.
+    open(&mut vcx);
+    vcx.simulate_keystrokes("up up up enter");
+    vcx.run_until_parked();
+    let tabs = a.read_with(cx, |w, _| w.layout.panes[0].tabs.clone());
+    assert_eq!(tabs, ["A.md"]);
+}
+
 /// Drags tab `selector` of `wa` to `to`, in window points, and lets go there.
 fn drag_tab(
     wa: WindowHandle<Shell>,

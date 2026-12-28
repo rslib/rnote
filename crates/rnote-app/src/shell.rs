@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -24,6 +23,7 @@ use crate::actions::{
 };
 use crate::commands::{self, When};
 use crate::drawn::{Painter, Part, SkinOpens};
+use crate::dress::hint;
 use crate::editor::flame::{FlameEvent, FlamePlot};
 use crate::finder::{Command, Finder, FinderEvent};
 use crate::fonts::tabular;
@@ -1287,7 +1287,7 @@ impl Shell {
                     .rounded(px(p.sizes.radius))
                     .text_size(px(p.sizes.small()))
                     .cursor_pointer()
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .tooltip(move |window, cx| hint(tip.clone(), window, cx))
                     .when(is_active, |d| {
                         d.bg(fill(p.page))
                             .border_1()
@@ -1332,7 +1332,7 @@ impl Shell {
             .cursor_pointer()
             .text_color(fill(p.muted))
             .hover(move |s| s.bg(fill(p.page)).text_color(fill(p.text)))
-            .tooltip(|window, cx| Tooltip::new("Open vault").build(window, cx))
+            .tooltip(|window, cx| hint("Open vault", window, cx))
             .on_click(|_, window, cx| {
                 window.dispatch_action(Box::new(OpenVault), cx);
             })

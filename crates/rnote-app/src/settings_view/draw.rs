@@ -920,19 +920,21 @@ impl SettingsView {
             return None;
         };
         let (setting, values) = row.choice()?;
+        let dress = Dress::new(SkinPart::Menu, cx);
+        let on = fill(tones.on);
         let values = values.iter().enumerate().map(|(at, value)| {
             let (name, pick) = (value.clone(), value.clone());
-            div()
+            dress
+                .row(div().rounded(px(p.sizes.corner(5.))))
                 .id(("value", at))
                 .debug_selector(move || format!("value-{name}"))
-                .h(px(28.))
+                .h(px(dress.height(28.)))
                 .px(px(9.))
                 .flex()
                 .items_center()
-                .rounded(px(p.sizes.corner(5.)))
                 .cursor_pointer()
-                .when(at == menu.at, |d| d.bg(fill(tones.on)))
-                .hover(|d| d.bg(fill(tones.on)))
+                .when(at == menu.at, |d| dress.lit(d, on))
+                .hover(|d| dress.lit(d, on))
                 .child(value.clone())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
@@ -948,7 +950,7 @@ impl SettingsView {
             .bg(fill(p.page))
             .shadow_md()
             .occlude()
-            .map(|d| tones.list(d, p, cx))
+            .map(|d| dress.frame(tones.list(d, p, cx)))
             .children(values);
         let list = deferred(anchored().snap_to_window_with_margin(px(8.)).child(list));
         let top = tones.field_height(30.) + 2.;
@@ -1119,9 +1121,9 @@ fn nav_box(name: &'static str, on: bool, narrow: bool, p: Skin, tones: Tones) ->
         .border_1()
         .border_color(tint(p.line, 0.))
         .when(narrow, |d| {
-            d.justify_center().px_0().tooltip(move |window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new(name).build(window, cx)
-            })
+            d.justify_center()
+                .px_0()
+                .tooltip(move |window, cx| crate::dress::hint(name, window, cx))
         })
         .when(on, |d| d.bg(fill(tones.on)).font_weight(MEDIUM))
         .hover(|d| d.bg(fill(tones.on)))

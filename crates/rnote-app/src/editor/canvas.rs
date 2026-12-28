@@ -13,6 +13,7 @@ use gpui_kit::{
     TextAlign, TextRun, WeakEntity, Window, canvas, div, font, linear_color_stop, linear_gradient,
     pattern_slash, point, px, quad, rgb, size, transparent_black,
 };
+use rnote_client::script::theme::SkinPart;
 use rnote_client::script::{CanvasAct, CanvasEvent, DrawAsk, PlotSpot, Script, ToScript};
 use rnote_core::plot::{Anchor, Drawing, Form, Paint, Plot, PlotLook, Scene, Shape, layout_plot};
 use rnote_core::{Hash, QueryRow};
@@ -22,6 +23,7 @@ use super::custom_blocks::{
     BlockStyle, CELL_PAD, ERROR_H, EditSource, LOADING, Press, ROW_H, empty_row, wrap,
 };
 use super::flame::{self, FlamePlot};
+use crate::dress::Dress;
 use crate::theme::{Skin, fill, tint, window_font};
 use crate::workspace::{Approval, escaped};
 
@@ -1054,7 +1056,7 @@ impl CanvasBlock {
                             outline(form, bounds.origin, zoom, fill(p.text), window);
                         });
                     }
-                    paint_tip(&hover, bounds, p, window, cx);
+                    paint_tip(&hover, bounds, window, cx);
                 }
             },
         );
@@ -1295,7 +1297,8 @@ fn paint_shape(shape: &Shape, origin: Point<Pixels>, zoom: f32, window: &mut Win
             if size < MIN_TEXT {
                 return;
             }
-            let line = shape_text(text.clone().into(), size, color, window, cx);
+            let family = window_font(cx);
+            let line = shape_text(text.clone().into(), family, size, color, window);
             let left = match anchor {
                 Anchor::Start => px(0.0),
                 Anchor::Middle => line.width / 2.0,
@@ -1389,14 +1392,14 @@ pub(super) fn outline(
 
 fn shape_text(
     text: SharedString,
+    family: SharedString,
     size: f32,
     color: Hsla,
     window: &mut Window,
-    cx: &App,
 ) -> ShapedLine {
     let run = TextRun {
         len: text.len(),
-        font: font(window_font(cx)),
+        font: font(family),
         color,
         background_color: None,
         underline: None,
@@ -1408,18 +1411,26 @@ fn shape_text(
 }
 
 /// The tip beside the pointer, kept inside the block.
-fn paint_tip(hover: &Hover, bounds: Bounds<Pixels>, p: Skin, window: &mut Window, cx: &mut App) {
+fn paint_tip(hover: &Hover, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
     if hover.tip.is_empty() {
         return;
     }
+    let dress = Dress::new(SkinPart::Tip, cx);
+    let p = dress.inside(false);
+    let look = &dress.style().plain;
+    let ground = dress.ground().unwrap_or(fill(p.page).into());
+    let line = look.sides.map_or(1., |[top, ..]| top);
+    let own_font = look.font.as_deref().map(crate::theme::family);
+    let family = own_font.unwrap_or_else(|| window_font(cx));
+    let size = p.sizes.small();
     let lines: Vec<ShapedLine> = hover
         .tip
         .iter()
         .take(TIP_LINES)
-        .map(|l| shape_text(l.clone(), p.sizes.small(), fill(p.text), window, cx))
+        .map(|l| shape_text(l.clone(), family.clone(), size, fill(p.text), window))
         .collect();
     let widest = lines.iter().fold(px(0.0), |w, l| w.max(l.width));
-    let area = size(
+    let area = gpui_kit::size(
         widest + px(2.0 * TIP_PAD),
         px(lines.len() as f32 * LINE_H + 2.0 * TIP_PAD),
     );
@@ -1441,9 +1452,9 @@ fn paint_tip(hover: &Hover, bounds: Bounds<Pixels>, p: Skin, window: &mut Window
     window.paint_layer(tip, |window| {
         window.paint_quad(boxy(
             tip,
-            0.0,
-            fill(p.page).into(),
-            Some((fill(p.line), 1.0)),
+            look.corner().unwrap_or(0.),
+            ground,
+            Some((fill(p.line), line)),
         ));
         for (i, line) in lines.iter().enumerate() {
             let at = origin + point(px(TIP_PAD), px(TIP_PAD + i as f32 * LINE_H));

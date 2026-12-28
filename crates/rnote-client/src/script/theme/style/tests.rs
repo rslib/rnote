@@ -338,3 +338,17 @@ fn a_group_of_the_settings_has_its_title_above_or_on_the_border() {
     assert_eq!(values.styles(), &Styles::default());
     assert!(problems[0].contains("one color"), "{problems:?}");
 }
+
+#[test]
+fn an_open_list_has_a_marked_row_and_a_hint_has_no_states() {
+    let marked = json!({ "fill": "#112233", "selected": { "color": "#accent" } });
+    let (values, problems) = styled("menu", marked);
+    assert!(problems.is_empty(), "{problems:?}");
+    let style = values.styles().of(SkinPart::Menu);
+    assert!(style.plain.fill.is_some() && style.has(PartState::Selected));
+    for (part, state) in [("menu", "hover"), ("tip", "selected")] {
+        let (_, problems) = styled(part, json!({ state: { "color": "#accent" } }));
+        assert_eq!(problems.len(), 1, "{part}");
+        assert!(problems[0].contains(&format!("ui.{part} has no {state:?}")));
+    }
+}

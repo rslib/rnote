@@ -42,7 +42,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui_kit::component::menu::ShowContextMenu;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, AvailableSpace, BorderStyle, Bounds, ClipboardItem, ContentMask, Context,
@@ -56,6 +56,7 @@ use rnote_editor::motion::{self, Motion};
 use rnote_editor::{Buffer, Conflict, Editor, Replace, Selection, Selections, changed_range};
 use rnote_pdf::PdfService;
 
+use crate::context_menu::{Items, open_menu};
 use crate::style::{
     FIND_CURRENT, FIND_GAP, FIND_INSET, FIND_MATCH, FIND_PAD_X, FIND_PAD_Y, FIND_W,
 };
@@ -2972,7 +2973,6 @@ impl Render for EditorView {
                 }
             });
         }
-        let menu_view = view.clone();
         let paint_view = view.clone();
         let field = self.render_find(cx);
         let popup = self.render_completion(cx);
@@ -3137,33 +3137,54 @@ impl Render for EditorView {
             )
             .children(field)
             .children(popup);
-        if let Some(host) = self.part_host.clone().filter(|_| self.can_make_part) {
-            body.context_menu(move |menu, window, cx| {
-                let host = host.clone();
-                let editor = menu_view.clone();
-                let at = editor.read(cx).hit(window.mouse_position(), false);
-                let copied = editor.read(cx).editor.copy();
-                let copier = editor.clone();
-                menu.when(!copied.is_empty(), |m| {
-                    m.item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
-                        copier.update(cx, |e, cx| e.write_clip(copied.clone(), cx))
-                    }))
-                })
-                .item(
-                    PopupMenuItem::new("Make secret").on_click(move |_, window, cx| {
-                        host.update(cx, |w, cx| w.make_at(editor.clone(), at, window, cx))
-                            .ok();
-                    }),
-                )
-            })
-            .into_any_element()
-        } else {
-            body.into_any_element()
-        }
+        body.when(self.part_host.is_some() && self.can_make_part, |body| {
+            body.on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_menu(this.hit(ev.position, false), ev.position, window, cx);
+                }),
+            )
+            .on_action(cx.listener(|this, _: &ShowContextMenu, window, cx| {
+                let head = this.head();
+                if let Some(caret) = this.caret_rect(head, this.upstream) {
+                    this.open_menu(head, caret.bottom_left(), window, cx);
+                }
+            }))
+        })
     }
 }
 
 impl EditorView {
+    /// The menu of a right click on the byte `byte`, at `at` in the window.
+    fn open_menu(
+        &mut self,
+        byte: usize,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.part_host.clone() else {
+            return;
+        };
+        let (editor, copier) = (cx.entity(), cx.entity());
+        let copied = self.editor.copy();
+        let items = match copied.is_empty() {
+            true => Items::default(),
+            false => Items::default().item("Copy", move |_, cx| {
+                copier.update(cx, |e, cx| e.write_clip(copied.clone(), cx));
+            }),
+        };
+        let maker = host.clone();
+        let items = items.item("Make secret", move |window, cx| {
+            let editor = editor.clone();
+            maker
+                .update(cx, |w, cx| w.make_at(editor, byte, window, cx))
+                .ok();
+        });
+        open_menu(&host, items, at, window, cx);
+    }
+
     /// The palette of the app, or the light one where no theme is set (tests).
     fn skin(cx: &App) -> Skin {
         cx.try_global::<Look>()

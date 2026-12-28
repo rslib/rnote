@@ -376,6 +376,15 @@ export const piggy = skin("Piggy", {
       );
     });
     yield* ui.result({ size: 18, round: 16, selected: { fill: "#e7d8ff" }, hover: { fill: "#f1e8ff" } });
+    yield* ui.menu({
+      fill: "#faf7ff",
+      color: INK,
+      border: LINE,
+      round: 16,
+      size: 15,
+      selected: { fill: "#e7d8ff", round: 11 },
+    });
+    yield* ui.tip({ fill: "#ffd3e5", color: INK, border: PINK, round: 12, bold: true });
     yield* ui.button({ round: 12, hover: { fill: "#e8def9", color: INK }, pressed: { fill: "#d9c9f5" } });
   },
 });

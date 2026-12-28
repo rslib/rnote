@@ -10,9 +10,10 @@ use gpui_kit::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, ScrollStrategy,
     SharedString, Subscription, UniformListScrollHandle, Window, div, px, uniform_list,
 };
-use rnote_client::script::theme::{FontName, SAME};
+use rnote_client::script::theme::{FontName, SAME, SkinPart};
 
 use super::drag::Pick;
+use crate::dress::Dress;
 use crate::fonts::{self, FontNames};
 use crate::theme::{Look, fill};
 use crate::workspace::bare;
@@ -137,8 +138,10 @@ impl FontList {
 
     fn rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let look = cx.global::<Look>();
-        let p = look.skin();
+        let on = fill(look.skin().text.over(look.skin().page, 9));
         let window_font = look.fonts.window.clone();
+        let dress = Dress::new(SkinPart::Menu, cx);
+        let p = dress.inside(false);
         range
             .map(|at| {
                 let name = self.all[self.found[at]].clone();
@@ -159,9 +162,9 @@ impl FontList {
                     .px(px(9.))
                     .flex()
                     .items_center()
-                    .rounded(px(p.sizes.corner(5.)))
+                    .map(|d| dress.row(d.rounded(px(p.sizes.corner(5.)))))
                     .cursor_pointer()
-                    .when(at == self.at, |d| d.bg(fill(p.text.over(p.page, 9))))
+                    .when(at == self.at, |d| dress.lit(d, on))
                     .child(
                         div()
                             .min_w_0()
@@ -187,7 +190,8 @@ impl FontList {
 
 impl Render for FontList {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<Look>().skin();
+        let dress = Dress::new(SkinPart::Menu, cx);
+        let p = dress.inside(false);
         let this = cx.entity();
         let count = self.found.len();
         let height = px(ROW_H * count.clamp(1, ROWS) as f32);
@@ -217,6 +221,7 @@ impl Render for FontList {
             .bg(fill(p.page))
             .shadow_md()
             .occlude()
+            .map(|d| dress.frame(d))
             .child(
                 div()
                     .flex()

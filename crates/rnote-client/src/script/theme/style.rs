@@ -25,6 +25,10 @@ pub enum SkinPart {
     /// The line of a slider. Its `color` is the part up to the knob.
     ControlSlider,
     ControlKnob,
+    /// An open list, such as the menu of a right click. `selected` is the row under the mouse.
+    Menu,
+    /// The hint that shows while the mouse rests on a thing.
+    Tip,
 }
 
 /// A state with a look of its own over the plain one.
@@ -38,7 +42,7 @@ pub enum PartState {
     Pressed,
 }
 
-const STYLED_COUNT: usize = SkinPart::ControlKnob as usize + 1;
+const STYLED_COUNT: usize = SkinPart::Tip as usize + 1;
 const STATE_COUNT: usize = PartState::Pressed as usize + 1;
 
 const STATES: [(&str, PartState); STATE_COUNT] = [
@@ -49,7 +53,7 @@ const STATES: [(&str, PartState); STATE_COUNT] = [
 ];
 
 impl SkinPart {
-    const ALL: [(&str, SkinPart); 8] = [
+    const ALL: [(&str, SkinPart); 10] = [
         ("file", SkinPart::File),
         ("tab", SkinPart::Tab),
         ("button", SkinPart::Button),
@@ -58,6 +62,8 @@ impl SkinPart {
         ("settingTitle", SkinPart::SettingTitle),
         ("result", SkinPart::Result),
         ("settingGroup", SkinPart::SettingGroup),
+        ("menu", SkinPart::Menu),
+        ("tip", SkinPart::Tip),
     ];
     /// The parts in `ui.controls`.
     const CONTROLS: [(&str, SkinPart); 4] = [
@@ -75,11 +81,12 @@ impl SkinPart {
             SkinPart::Setting => state == PartState::Hover,
             SkinPart::Button => matches!(state, PartState::Hover | PartState::Pressed),
             SkinPart::ControlField => state == PartState::Focus,
-            SkinPart::ControlSwitch => state == PartState::Selected,
+            SkinPart::ControlSwitch | SkinPart::Menu => state == PartState::Selected,
             SkinPart::SettingTitle
             | SkinPart::SettingGroup
             | SkinPart::ControlSlider
-            | SkinPart::ControlKnob => false,
+            | SkinPart::ControlKnob
+            | SkinPart::Tip => false,
         }
     }
 
@@ -95,7 +102,12 @@ impl SkinPart {
             SkinPart::ControlSwitch => &[MARK],
             SkinPart::ControlSlider => &[KNOB],
             SkinPart::ControlKnob => &[WIDTH, HEIGHT],
-            SkinPart::Tab | SkinPart::Button | SkinPart::SettingTitle | SkinPart::Result => &[],
+            SkinPart::Tab
+            | SkinPart::Button
+            | SkinPart::SettingTitle
+            | SkinPart::Result
+            | SkinPart::Menu
+            | SkinPart::Tip => &[],
         }
     }
 }
