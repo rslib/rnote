@@ -8,6 +8,14 @@ pub enum SkinPart {
     File,
     Tab,
     Button,
+    /// A line in the list of the settings.
+    SettingsPage,
+    /// A row on a page of the settings.
+    Setting,
+    /// The title over a group of rows in the settings.
+    SettingTitle,
+    /// A line in the search.
+    Result,
 }
 
 /// A state with a look of its own over the plain one.
@@ -21,7 +29,7 @@ pub enum PartState {
     Pressed,
 }
 
-const STYLED_COUNT: usize = SkinPart::Button as usize + 1;
+const STYLED_COUNT: usize = SkinPart::Result as usize + 1;
 const STATE_COUNT: usize = PartState::Pressed as usize + 1;
 
 const STATES: [(&str, PartState); STATE_COUNT] = [
@@ -36,18 +44,27 @@ impl SkinPart {
         ("file", SkinPart::File),
         ("tab", SkinPart::Tab),
         ("button", SkinPart::Button),
+        ("settingsPage", SkinPart::SettingsPage),
+        ("setting", SkinPart::Setting),
+        ("settingTitle", SkinPart::SettingTitle),
+        ("result", SkinPart::Result),
     ];
 
     fn has(self, state: PartState) -> bool {
         match self {
             SkinPart::File => true,
-            SkinPart::Tab => state != PartState::Focus,
+            SkinPart::Tab | SkinPart::SettingsPage | SkinPart::Result => state != PartState::Focus,
+            SkinPart::Setting => state == PartState::Hover,
+            SkinPart::SettingTitle => false,
             SkinPart::Button => matches!(state, PartState::Hover | PartState::Pressed),
         }
     }
 
     fn has_height(self) -> bool {
-        self == SkinPart::File
+        matches!(
+            self,
+            SkinPart::File | SkinPart::SettingsPage | SkinPart::Setting
+        )
     }
 }
 
@@ -271,7 +288,7 @@ pub struct Styles {
 }
 
 /// The parts that only a function draws.
-const DRAWN: [&str; 2] = ["window", "note"];
+const DRAWN: [&str; 4] = ["window", "note", "settings", "popup"];
 
 impl Styles {
     pub fn of(&self, part: SkinPart) -> &Style {

@@ -106,6 +106,10 @@ impl Appearance {
         }
     }
 
+    pub fn has_offer(&self) -> bool {
+        self.offer.is_some()
+    }
+
     pub fn has_popup(&self) -> bool {
         self.popup.is_some()
     }

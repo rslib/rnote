@@ -8,6 +8,7 @@ use gpui_kit::{
     App, Entity, HeadlessAppContext, MouseMoveEvent, PlatformInput, Window, WindowHandle, point,
     px, size,
 };
+use rnote_client::script::settings::Page;
 use serde_json::{Value, json};
 
 use super::skin;
@@ -326,6 +327,37 @@ fn take_example(name: &str, call: &str, room: (f32, f32)) {
         .unwrap();
     it.click(12., 12.);
     it.shot(name);
+    take_rooms(&mut it, name);
+}
+
+/// The other rooms of the window: the settings and the search.
+fn take_rooms(it: &mut Drawn, name: &str) {
+    it.w.update(&mut it.cx, |shell, window, cx| {
+        shell.toggle_settings(window, cx);
+    })
+    .unwrap();
+    it.until_drawn();
+    it.shot(&format!("{name}-settings"));
+    it.w.update(&mut it.cx, |shell, window, cx| {
+        let view = shell.settings().unwrap().clone();
+        view.update(cx, |view, cx| view.go_to(Page::Notes, window, cx));
+    })
+    .unwrap();
+    it.until_drawn();
+    it.shot(&format!("{name}-settings-notes"));
+    it.w.update(&mut it.cx, |shell, window, cx| {
+        shell.toggle_settings(window, cx);
+    })
+    .unwrap();
+    it.draw();
+    let find = Box::new(crate::actions::OpenFinder);
+    it.cx
+        .update_window(it.w.into(), |_, window, cx| {
+            window.dispatch_action(find, cx)
+        })
+        .unwrap();
+    it.until_drawn();
+    it.shot(&format!("{name}-search"));
 }
 
 #[test]

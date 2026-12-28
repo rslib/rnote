@@ -92,6 +92,11 @@ impl Dress {
         self.styles.of(self.part).has_color()
     }
 
+    /// True when the skin says if the words are bold.
+    pub fn has_weight(&self) -> bool {
+        self.styles.of(self.part).plain.bold.is_some()
+    }
+
     pub fn has_border(&self) -> bool {
         self.styles.of(self.part).has_border()
     }

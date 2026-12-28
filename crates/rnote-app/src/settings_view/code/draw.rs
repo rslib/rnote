@@ -1,7 +1,7 @@
 //! How the Configuration page looks.
 
 use super::super::SettingsView;
-use super::super::draw::{Tones, boxed, press};
+use super::super::draw::{Cards, boxed, press};
 use crate::theme::{Look, Skin, fill, tint};
 use gpui_kit::component::input::{
     Editor, Enter, Escape, GutterStyle, IndentInline, MoveDown, MoveUp, Paste, Redo, Undo,
@@ -24,7 +24,7 @@ impl SettingsView {
         &self,
         notes: Vec<AnyElement>,
         p: Skin,
-        tones: Tones,
+        tones: &Cards,
         cx: &mut Context<Self>,
     ) -> Div {
         let problems = self.code_problems(self.scope);
@@ -41,7 +41,7 @@ impl SettingsView {
             .children(self.code_question(p, cx))
             .child(div().relative().flex_1().min_h_0().children(pane))
             .child(self.code_state(problems, p, cx))
-            .children(self.code_list(p, tones, cx))
+            .children(self.code_list(p, tones.tones, cx))
     }
 
     fn code_pane(
@@ -105,6 +105,12 @@ impl SettingsView {
     }
 
     /// The bar over the text: about a text that cannot be saved, or a file that changed.
+    /// The question about the text of the config shows.
+    pub(in super::super) fn asks_code(&self) -> bool {
+        let buffer = self.code.buffer(self.scope);
+        self.code.asks || buffer.is_some_and(|buffer| buffer.conflict)
+    }
+
     fn code_question(&self, p: Skin, cx: &mut Context<Self>) -> Option<Div> {
         let buffer = self.code.buffer(self.scope)?;
         let (id, text, buttons): (_, _, [(&'static str, Run); 2]) = if self.code.asks {

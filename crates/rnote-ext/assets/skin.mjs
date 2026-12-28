@@ -11,6 +11,12 @@ const PARTS = {
   button: {},
   window: { draws: true, pieces: ["search", "lists", "files", "newNote", "openSettings", "tabs", "note"] },
   note: { draws: true, pieces: ["body", "scroll"] },
+  settings: { draws: true, pieces: ["pages", "page", "search", "scopes", "back"] },
+  settingsPage: { draws: true },
+  setting: {},
+  settingTitle: {},
+  popup: { draws: true, pieces: ["body"] },
+  result: {},
 };
 /** The native parts that a drawn tab can hold. */
 PARTS.tab.pieces = ["close"];
@@ -80,7 +86,7 @@ export function image(path, { fit = "cover" } = {}) {
 }
 
 /** The native parts that take what the skin puts in them in place of their own words. */
-const HOLD = ["search", "newNote", "openSettings"];
+const HOLD = ["search", "newNote", "openSettings", "back"];
 const pieceOf = (name) =>
   Object.assign(
     (...all) => {

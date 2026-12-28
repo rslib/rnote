@@ -171,6 +171,8 @@ impl SettingsView {
         }));
         if let Some(open) = &open {
             events.push(cx.subscribe_in(&open.workspace, window, Self::on_workspace));
+            let drawn = open.workspace.read(cx).drawn.clone();
+            events.push(cx.observe(&drawn, |_, _, cx| cx.notify()));
             // The View menu turns a skin off with no run of the scripts.
             events.push(
                 cx.observe_global_in::<crate::theme::Look>(window, |this, window, cx| {

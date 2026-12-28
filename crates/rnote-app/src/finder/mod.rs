@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
-use gpui_kit::component::{Icon, IconName};
+use gpui_kit::component::{Icon, IconName, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Action, AnyElement, App, BoxShadow, ClickEvent, Context, Div, Entity, EventEmitter,
@@ -20,8 +20,11 @@ use gpui_kit::{
     Subscription, Task, Window, div, hsla, point, px,
 };
 use rnote_client::proto::Op;
+use rnote_client::script::theme::{PartState, SkinPart};
 use serde::Deserialize;
 
+use crate::drawn::{Drawn, Paper};
+use crate::dress::Dress;
 use crate::engine::{EngineError, NoteText};
 use crate::paths::Paths;
 use crate::theme::{Look, Skin, fill, tint, window_font};
@@ -157,6 +160,8 @@ pub struct Finder {
     preview: Option<Preview>,
     preview_task: Option<Task<()>>,
     scroll: ScrollHandle,
+    /// What the skins of the window drew.
+    drawn: Option<(Entity<Drawn>, Subscription)>,
     _input_sub: Subscription,
     _focus_sub: Subscription,
 }
@@ -180,6 +185,11 @@ impl Finder {
         cx: &mut Context<Self>,
     ) -> Finder {
         Finder::build(Mode::All, paths, commands, call, window, cx)
+    }
+
+    pub fn set_drawn(&mut self, drawn: Entity<Drawn>, cx: &mut Context<Self>) {
+        let events = cx.observe(&drawn, |_, _, cx| cx.notify());
+        self.drawn = Some((drawn, events));
     }
 
     /// A box over the template files `paths`; Return gives `FinderEvent::PickTemplate`.
@@ -233,6 +243,7 @@ impl Finder {
             search_task: None,
             preview: None,
             preview_task: None,
+            drawn: None,
             scroll: ScrollHandle::new(),
             _input_sub: sub,
             _focus_sub: focus_sub,
@@ -505,6 +516,7 @@ impl Finder {
             }
         };
         let selected = ix == self.selected;
+        let dress = Dress::new(SkinPart::Result, cx);
         div()
             .id(match row {
                 Row::Note(i) => ("finder-note", i).into(),
@@ -522,7 +534,13 @@ impl Finder {
             .px(px(10.0))
             .py(px(8.0))
             .rounded(px(p.sizes.corner(7.0)))
-            .when(selected, |d| d.bg(tint(p.text, SELECTED)))
+            .map(|d| dress.plain(d, p.text))
+            .when(selected, |d| {
+                dress.state(d, PartState::Selected, SELECTED, None)
+            })
+            .when(!selected && dress.has(PartState::Hover), |d| {
+                d.hover(|d| dress.again(d, PartState::Hover))
+            })
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 let Some(index) = this.rows().iter().position(|r| *r == row) else {
                     return;
@@ -816,22 +834,9 @@ impl Render for Finder {
             spread_radius: px(0.0),
             inset: false,
         }];
-        let panel = div()
-            .id("finder-box")
-            .w_full()
-            .max_w(px(BOX_MAX_W))
-            .bg(fill(p.page))
-            .rounded(px(p.sizes.corner(10.0)))
-            .border_1()
-            .border_color(tint(p.text, 0.08))
-            .shadow(shadow)
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .font_family(window_font(cx))
-            .text_size(px(p.sizes.ui(ROW_PX)))
-            .text_color(fill(p.text))
-            .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(FinderEvent::Dismiss)))
+        let drawn = self.drawn.as_ref().map(|(drawn, _)| drawn.clone());
+        let paper = drawn.and_then(|drawn| Paper::new("search", &drawn, cx));
+        let body = v_flex()
             .child(query_row)
             .child(
                 div()
@@ -841,6 +846,28 @@ impl Render for Finder {
                     .child(self.render_preview(&p)),
             )
             .child(hints);
+        let panel = div()
+            .id("finder-box")
+            .w_full()
+            .max_w(px(BOX_MAX_W))
+            .when(paper.is_none(), |d| {
+                d.bg(fill(p.page))
+                    .rounded(px(p.sizes.corner(10.0)))
+                    .border_1()
+                    .border_color(tint(p.text, 0.08))
+                    .overflow_hidden()
+            })
+            .shadow(shadow)
+            .flex()
+            .flex_col()
+            .font_family(window_font(cx))
+            .text_size(px(p.sizes.ui(ROW_PX)))
+            .text_color(fill(p.text))
+            .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(FinderEvent::Dismiss)))
+            .child(match &paper {
+                Some(paper) => paper.around(body, p, cx),
+                None => body,
+            });
         div()
             .key_context(FINDER)
             .capture_action(cx.listener(Self::on_up))

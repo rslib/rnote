@@ -12,8 +12,8 @@ use std::time::Duration;
 use gpui_kit::component::h_flex;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Div, EventEmitter, Global, ObjectFit, RenderImage, SharedString,
-    WeakEntity, canvas, div, img, point, px, size,
+    AnyElement, App, Context, Div, Entity, EventEmitter, Global, ObjectFit, RenderImage,
+    SharedString, WeakEntity, canvas, div, img, point, px, size,
 };
 use rnote_client::script::theme::{
     Fit, NodeStyle, Picture, Place, SkinDraws, SkinNode, SkinNodeKind,
@@ -52,6 +52,9 @@ pub enum Part {
     Note,
     File,
     Tab,
+    Settings,
+    SettingsPage,
+    Popup,
 }
 
 impl Part {
@@ -61,6 +64,9 @@ impl Part {
             Part::Note => "note",
             Part::File => "file",
             Part::Tab => "tab",
+            Part::Settings => "settings",
+            Part::SettingsPage => "settingsPage",
+            Part::Popup => "popup",
         }
     }
 
@@ -77,8 +83,21 @@ impl Part {
                 "note",
             ],
             Part::Note => &["body", "scroll"],
-            Part::File => &[],
+            Part::File | Part::SettingsPage => &[],
+            Part::Settings => &["pages", "page", "search", "scopes", "back"],
+            Part::Popup => &["body"],
             Part::Tab => &["close"],
+        }
+    }
+
+    /// The native part that its tree must hold, and how a skin writes it.
+    fn must_hold(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Part::Window => Some(("note", "w.note")),
+            Part::Note => Some(("body", "note.body")),
+            Part::Settings => Some(("page", "settings.page")),
+            Part::Popup => Some(("body", "popup.body")),
+            Part::File | Part::Tab | Part::SettingsPage => None,
         }
     }
 }
@@ -319,16 +338,15 @@ impl Drawn {
         trees.resize_with(count, || Err("the skin gave no box".into()));
         let mut failed = None;
         for ((id, data), tree) in asked.items.into_iter().zip(trees) {
+            let lost = |tree: &SkinNode| part.must_hold().filter(|(name, _)| !holds(tree, name));
             let tree = match tree {
-                Ok(tree) if part == Part::Window && !holds(&tree, "note") => {
-                    failed = Some("ui.window must hold w.note".into());
-                    None
-                }
-                Ok(tree) if part == Part::Note && !holds(&tree, "body") => {
-                    failed = Some("ui.note must hold note.body".into());
-                    None
-                }
-                Ok(tree) => Some(Rc::new(tree)),
+                Ok(tree) => match lost(&tree) {
+                    Some((_, said)) => {
+                        failed = Some(format!("ui.{} must hold {said}", part.name()));
+                        None
+                    }
+                    None => Some(Rc::new(tree)),
+                },
                 Err(why) => {
                     failed = Some(why);
                     None
@@ -362,6 +380,34 @@ impl Drawn {
 /// True when the tree holds the part `name`, or all that rnote draws.
 fn holds(tree: &SkinNode, name: &str) -> bool {
     tree.has_piece(name) || tree.has_piece("before")
+}
+
+/// The paper that a skin puts behind the search or a message.
+pub struct Paper {
+    tree: Rc<SkinNode>,
+    drawn: WeakEntity<Drawn>,
+}
+
+impl Paper {
+    pub fn new(kind: &str, drawn: &Entity<Drawn>, cx: &mut App) -> Option<Paper> {
+        let data = serde_json::json!({ "kind": kind });
+        let tree = drawn.update(cx, |d, cx| d.tree(Part::Popup, kind, data, cx))?;
+        let drawn = drawn.downgrade();
+        Some(Paper { tree, drawn })
+    }
+
+    /// `body` on the paper.
+    pub fn around(&self, body: Div, p: Skin, cx: &mut App) -> Div {
+        let mut body = Some(body.w_full());
+        let mut painter = Painter {
+            skin: p,
+            drawn: self.drawn.clone(),
+            fills: &["body", "before"],
+            in_col: false,
+            piece: &mut |_, _, _, _| body.take().map(IntoElement::into_any_element),
+        };
+        painter.paint(&self.tree, cx).w_full()
+    }
 }
 
 struct Asked {
