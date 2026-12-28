@@ -180,16 +180,17 @@ impl Cards {
 
     pub fn segment(
         &self,
-        name: &'static str,
+        name: impl Into<SharedString>,
         id: impl FnOnce() -> String + 'static,
         on: bool,
         p: Skin,
     ) -> Stateful<Div> {
+        let name = name.into();
         if self.button.is_none() {
             return segment(name, id, on, p);
         }
-        let el = div().id(name).debug_selector(id).tab_stop(true).focusable();
-        let el = button_box(el, &SharedString::new_static(name), p);
+        let el = div().id(name.clone()).debug_selector(id);
+        let el = button_box(el.tab_stop(true).focusable(), &name, p);
         let el = el.h(px(self.button.height(26.)));
         self.pressable(self.button.plain(el, p.text), on, p)
     }
@@ -272,7 +273,7 @@ impl Cards {
     }
 
     /// The knob of a switch, or its check mark, in the box of the switch.
-    fn switch(&self, el: Stateful<Div>, on: bool, p: Skin) -> Stateful<Div> {
+    pub fn switch(&self, el: Stateful<Div>, on: bool, p: Skin) -> Stateful<Div> {
         let dress = &self.switch;
         let look = &dress.style().plain;
         let state = on.then_some(PartState::Selected);
@@ -1072,7 +1073,13 @@ impl SettingsView {
             is_title(i)
                 || matches!(
                     row,
-                    Item::Row(_) | Item::Themes(_) | Item::Part(_) | Item::More | Item::Share
+                    Item::Row(_)
+                        | Item::Skins
+                        | Item::SkinOption(_)
+                        | Item::Themes(_)
+                        | Item::Part(_)
+                        | Item::More
+                        | Item::Share
                 )
         };
         if !cards.has_group() || !is_member(i) {
@@ -1153,13 +1160,14 @@ pub(crate) fn segments(p: Skin, tones: Tones) -> Div {
 }
 
 pub(crate) fn segment(
-    name: &'static str,
+    name: impl Into<SharedString>,
     id: impl FnOnce() -> String + 'static,
     on: bool,
     p: Skin,
 ) -> Stateful<Div> {
+    let name = name.into();
     div()
-        .id(name)
+        .id(name.clone())
         .debug_selector(id)
         .tab_stop(true)
         .focusable()

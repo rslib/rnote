@@ -46,6 +46,33 @@ export default config(function* () {
 
 Save a file, and the window changes at once.
 
+## Pick a skin
+
+rnote comes with the skins Scroll, Windows XP, Game and Piggy.
+Click one on the [Appearance page](settings.md#the-appearance-page) of the settings, or add it in the config.
+
+```ts
+import { config } from "rnote";
+import { piggy } from "rnote/skins";
+
+export default config(function* () {
+  yield* piggy({ look: "moon" });
+});
+```
+
+| Name | Options | The first value is the default |
+|---|---|---|
+| `scroll` | `coast` | `true` or `false` |
+| `xp` | `desktop` | `false` or `true` |
+| `game` | `party` | `true` or `false` |
+| `piggy` | `look` | `"pals"` or `"moon"` |
+| `plain` | None | The look of rnote, for a vault when all vaults have a skin |
+
+The page also shows your own skins with their options.
+**This vault** has those in `.rnote/skins`, and **All vaults** has those in `~/.config/rnote/skins`.
+A picture beside the file with its name, such as `quiet.png`, is the picture of its card.
+rnote takes PNG, JPG and WebP up to 16 MB, and 960 x 600 px fits the card.
+
 ## Turn a skin off
 
 Select **View > Turn Off Skin**, or type its name after Cmd+K.

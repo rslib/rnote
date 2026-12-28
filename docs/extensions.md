@@ -84,7 +84,7 @@ Your own scripts cannot import from `lib/`, because it is a folder of the vault.
 
 ## Types in your editor
 
-Your editor knows the types of `"rnote"`, `"rnote/skin"` and `"effect"` with no install, because the app writes `rnote.d.ts`, `effect.d.ts` and `tsconfig.json` next to `config.ts`.
+Your editor knows the types of `"rnote"`, `"rnote/skin"`, `"rnote/skins"` and `"effect"` with no install, because the app writes `rnote.d.ts`, `effect.d.ts` and `tsconfig.json` next to `config.ts`.
 It also writes a `.gitignore` for them there when there is none, so git shows only your own scripts.
 It makes these files again when they are gone, but it keeps your changes to `tsconfig.json` and `.gitignore`.
 

@@ -6,6 +6,8 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::ConfigScope;
+
 mod in_use;
 mod node;
 mod parts;
@@ -425,8 +427,8 @@ pub struct ThemeValues {
     sizes: [Option<f32>; SIZE_COUNT],
     styles: Styles,
     draws: SkinDraws,
-    /// The values without those of a skin, when there is one.
-    plain: Option<Box<ThemeValues>>,
+    /// The values without those of a skin, when there is one, and whose scripts give it.
+    plain: Option<(ConfigScope, Box<ThemeValues>)>,
 }
 
 impl ThemeValues {
@@ -440,18 +442,27 @@ impl ThemeValues {
         let (mut out, problems) = Self::merge(calls.iter().filter(is_used));
         if skins().next().is_some() {
             let plain = calls.iter().filter(|call| call.skin.is_none());
-            out.plain = Some(Box::new(Self::merge(plain).0));
+            let scope = match in_vault {
+                true => ConfigScope::Vault,
+                false => ConfigScope::Global,
+            };
+            out.plain = Some((scope, Box::new(Self::merge(plain).0)));
         }
         (out, problems)
     }
 
     /// The values with no skin.
     pub fn without_skin(&self) -> &ThemeValues {
-        self.plain.as_deref().unwrap_or(self)
+        self.plain.as_ref().map_or(self, |(_, plain)| plain)
     }
 
     pub fn has_skin(&self) -> bool {
         self.plain.is_some()
+    }
+
+    /// The scope whose scripts give the skin.
+    pub fn skin_scope(&self) -> Option<ConfigScope> {
+        self.plain.as_ref().map(|(scope, _)| *scope)
     }
 
     pub fn styles(&self) -> &Styles {
@@ -591,7 +602,7 @@ impl ThemeValues {
     /// Leaves out each font that `has` does not know, and says so.
     pub fn drop_missing_fonts(&mut self, has: &dyn Fn(&str) -> bool) -> Vec<String> {
         let mut gone = Vec::new();
-        if let Some(plain) = &mut self.plain {
+        if let Some((_, plain)) = &mut self.plain {
             plain.drop_missing_fonts(has);
         }
         for font in self.fonts.iter_mut().chain(self.styles.fonts()) {

@@ -7,7 +7,7 @@ mod rules;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rnote_core::config::PasswordSource;
@@ -19,6 +19,7 @@ use rquickjs::{
 use serde_json::Value as JsonValue;
 use tokio::sync::oneshot;
 
+use rnote_client::script::skins;
 use rnote_client::script::{
     AllowRule, DailyNoteSpec, EverySpec, ExtError, ExtManifest, HttpRequest, LogEntry,
     MAX_MODULE_BYTES, PointerEvent, Proposal, ProposedFile, Saved, SkinAsk, SurfaceKind,
@@ -59,8 +60,16 @@ const LAST_CALLS: Duration = Duration::from_secs(1);
 const VIRTUAL_EFFECT: &str = "effect";
 const VIRTUAL_RNOTE: &str = "rnote";
 const VIRTUAL_SKIN: &str = "rnote/skin";
+pub(crate) const VIRTUAL_SKINS: &str = "rnote/skins";
 pub(crate) const SKIN_SDK: &str =
     r#"export { box, clock, col, fade, image, label, row, skin } from "rnote:skin";"#;
+/// The root of the skins that come with rnote.
+pub(crate) const SKINS_ROOT: &str = "skins";
+pub(crate) const SKINS_SDK: &str = r#"export { scroll } from "rnote-mod:/skins/scroll/scroll.ts";
+export { xp } from "rnote-mod:/skins/xp/xp.ts";
+export { game } from "rnote-mod:/skins/game/game.ts";
+export { piggy } from "rnote-mod:/skins/piggy/piggy.ts";
+export { plain } from "rnote-mod:/skins/plain.ts";"#;
 pub(crate) const MOD_PREFIX: &str = "rnote-mod:/";
 /// The root of the modules that an import of `lib/` gives.
 pub(crate) const LIB_ROOT: &str = "lib";
@@ -122,6 +131,25 @@ impl ModuleRoot {
         Self {
             dir: files.lib.clone(),
             files: Some(files.clone()),
+            own: None,
+        }
+    }
+
+    /// The skins that come with rnote. Their files are in the program.
+    fn skins() -> Self {
+        static FILES: LazyLock<Arc<ModuleFiles>> = LazyLock::new(|| {
+            let dir = Path::new(skins::INSIDE);
+            let files = skins::SCRIPTS.iter();
+            Arc::new(ModuleFiles {
+                lib: PathBuf::new(),
+                files: files
+                    .map(|(path, text)| (dir.join(path), text.to_string()))
+                    .collect(),
+            })
+        });
+        Self {
+            dir: skins::INSIDE.into(),
+            files: Some(FILES.clone()),
             own: None,
         }
     }
@@ -427,6 +455,7 @@ impl Generation {
                 (VIRTUAL_EFFECT, EFFECT_BUNDLE),
                 (VIRTUAL_RNOTE, RNOTE_SDK),
                 (VIRTUAL_SKIN, SKIN_SDK),
+                (VIRTUAL_SKINS, SKINS_SDK),
             ],
         };
         runtime.set_loader(resolver, loader).await;
@@ -1299,6 +1328,8 @@ impl ExtRuntime {
         if let Some(files) = modules.iter().find_map(|m| m.files.as_ref()) {
             roots.insert(LIB_ROOT.into(), ModuleRoot::lib(files));
         }
+
+        roots.insert(SKINS_ROOT.into(), ModuleRoot::skins());
 
         let _reload_guard = self.reload_lock.lock().await;
         *self.own_files.lock().unwrap_or_else(|e| e.into_inner()) = own.files;

@@ -30,8 +30,11 @@ The settings do not change such a value, and a click goes to its line on the **C
 
 ## The Appearance page
 
-The **Appearance** page writes the call of [`theme()`](theme.md) for you.
+The **Appearance** page writes the skin and the call of [`theme()`](theme.md) for you.
 
+- A click on a [skin](skins.md#pick-a-skin) turns it on, and its options are below the cards.
+  **Open skins folder** shows the folder for your own skins.
+- "Set by the skin" marks a value that the skin gives, and a click shows its line in the config.
 - The sample at the top shows a value while you move it.
   The file changes when you let go.
 - A click on a part of the sample goes to its color.

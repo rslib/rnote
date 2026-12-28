@@ -59,7 +59,7 @@ export default config(function* () {
 - Add each part with `yield*`.
   A part without it is an error.
 - There is one `config.ts` in a vault, with one `config(function* () { ... })`.
-- Scripts import `rnote`, `rnote/skin`, `effect` and files of `.rnote`, and nothing from npm.
+- Scripts import `rnote`, `rnote/skin`, `rnote/skins`, `effect` and files of `.rnote`, and nothing from npm.
 
 ## A skin
 
@@ -76,6 +76,7 @@ export const paper = skin("Paper", {
 ```
 
 Then add `yield* paper();` to the config, with `import { paper } from "./skins/paper";`.
+For a skin that comes with rnote, use `import { piggy } from "rnote/skins";` with `scroll`, `xp`, `game` or `piggy`.
 Start with `ui.theme`, `ui.file`, `ui.tab` and `ui.noteText`.
 Draw the window with `ui.window` last.
 Look at the app or ask the owner for a picture, because the check does not see if a look is good.
@@ -90,7 +91,7 @@ Never make or edit these files yourself, because rnote writes them.
 
 | File in `.rnote` | What it has |
 |---|---|
-| `rnote.d.ts` | `"rnote"` and `"rnote/skin"`, the same text as the topics `types` and `skin-types` |
+| `rnote.d.ts` | `"rnote"`, `"rnote/skin"` and `"rnote/skins"`, the same text as the topics `types` and `skin-types` |
 | `effect.d.ts` | `"effect"` |
 
 Search these files for a name in place of a guess.

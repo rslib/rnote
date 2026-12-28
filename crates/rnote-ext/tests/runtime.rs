@@ -3070,6 +3070,71 @@ async fn the_functions_of_a_skin_draw() {
 }
 
 #[tokio::test]
+async fn a_config_takes_the_skins_that_come_with_rnote() {
+    let own = r#"import { skin } from "rnote/skin";
+import { piggy } from "rnote/skins";
+export const own = skin("Own", { *setup(ui) { yield* piggy({ look: "moon" }); } });"#;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("own.ts"), own).unwrap();
+    let config = |import: &str, call: &str, global| ModuleSource {
+        name: "config.ts".into(),
+        source: format!("{import}\nexport default function* () {{ yield* {call}; }}"),
+        base_dir: Some(dir.path().into()),
+        files: None,
+        global,
+    };
+    let skins = "import { game, piggy, plain, scroll, xp } from \"rnote/skins\";";
+    let own = "import { own } from \"./own\";";
+    for (import, call, skin) in [
+        (skins, "scroll({ coast: false })", "Scroll"),
+        (skins, "xp()", "Windows XP"),
+        (skins, "game()", "Game"),
+        (skins, "piggy()", "Piggy"),
+        (own, "own()", "Own"),
+    ] {
+        for global in [true, false] {
+            let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+            let config = config(import, call, global);
+            rt.reload_modules(&[config]).await.unwrap();
+            let calls = rt.eval_theme("light", json!({})).await.unwrap();
+            assert!(calls.iter().all(|c| c.problem.is_none()), "{calls:?}");
+            assert_eq!(calls[0].skin.as_deref(), Some(skin));
+        }
+    }
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    rt.reload_modules(&[config(own, "own()", false)])
+        .await
+        .unwrap();
+    let calls = rt.eval_theme("light", json!({})).await.unwrap();
+    let file = json!({ "index": 0, "depth": 0, "title": "Crew", "isOpen": true });
+    let trees = rt.draw_skin(ask(&calls, "file", vec![file])).await.unwrap();
+    let node = SkinNode::read(&trees[0], &[], false).unwrap();
+    let mut pictures = Vec::new();
+    node.pictures(&mut pictures);
+    assert!(!pictures.is_empty());
+    for path in &pictures {
+        assert!(
+            rnote_client::script::skins::picture(path).is_some(),
+            "{path:?}"
+        );
+    }
+    assert!(!rt.has_new_picture());
+
+    // The plain one of a vault takes the place of the one of all vaults.
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let both = [
+        config(skins, "piggy()", true),
+        config(skins, "plain()", false),
+    ];
+    rt.reload_modules(&both).await.unwrap();
+    let calls = rt.eval_theme("light", json!({})).await.unwrap();
+    let (values, problems) = ThemeValues::read(&calls);
+    assert_eq!(problems, Vec::<String>::new());
+    assert!(values.has_skin() && values.draws() == &Default::default());
+    assert_eq!(values.colors(false), ThemeValues::default().colors(false));
+}
+
+#[tokio::test]
 async fn a_skin_from_lib_shows_the_pictures_beside_it() {
     let dir = tempfile::tempdir().unwrap();
     let lib = dir.path().join("lib");

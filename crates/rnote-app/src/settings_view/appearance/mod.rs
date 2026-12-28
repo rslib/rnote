@@ -26,9 +26,10 @@ use font_list::FontList;
 use offer::Offer;
 use picker::Picker;
 use sample::Sample;
+use skins::Skins;
 use slider::Slider;
 
-pub(super) use change::Undo;
+pub(super) use change::{Before, Undo};
 pub(super) use draw::PAGE_W;
 
 mod change;
@@ -39,6 +40,7 @@ mod offer;
 mod picker;
 pub(super) mod rows;
 mod sample;
+pub(super) mod skins;
 mod slider;
 
 struct ColorField {
@@ -94,6 +96,7 @@ pub(super) struct Appearance {
     offer: Option<Offer>,
     /// The list of the vault that `offer` came from.
     pub offers_rev: u64,
+    pub(super) skins: Skins,
     pub(super) fonts: Option<Arc<FontNames>>,
     /// No skin changes the sliders, as the settings ask for something.
     pub is_plain: Rc<Cell<bool>>,
@@ -165,6 +168,7 @@ impl Appearance {
             return false;
         };
         match item {
+            Item::Skins | Item::SkinOption(_) => self.skins.holds_focus(item, window),
             Item::Themes(_) => controls.bases.iter().any(|h| h.is_focused(window)),
             Item::Part(row) => match row.part {
                 Part::Color { name, .. } => self.color_field(name).is_some_and(|field| {
@@ -180,6 +184,7 @@ impl Appearance {
     /// The control that takes the keyboard in the row, when it is one of its own.
     pub fn handle(&self, item: &Item, cx: &App) -> Option<FocusHandle> {
         match item {
+            Item::Skins | Item::SkinOption(_) => self.skins.handle(item),
             Item::Themes(None) => {
                 let at = BASES.iter().position(|b| b == self.now.values.base())?;
                 Some(self.controls.as_ref()?.bases[at].clone())
@@ -206,6 +211,7 @@ impl SettingsView {
             self.look.given = Some(given.clone());
         }
         if self.needs_theme() {
+            self.read_skins();
             self.look.now = self.theme(None);
             if self.look.code.is_some() {
                 self.look.code = Some(self.shown_code());
@@ -254,6 +260,7 @@ impl SettingsView {
             self.look.controls = Some(self.make_controls(window, cx));
             self.list_fonts(window, cx);
         }
+        self.show_skins(window, cx);
         self.drop_lost_popup();
         // A load that ends in the middle of a move leaves the move as it is.
         let values = self.look.tried();
@@ -605,6 +612,12 @@ impl SettingsView {
                 slider.update(cx, |slider, cx| slider.cancel(cx));
             }
             "left" | "right" => {
+                let skin = (self.look.skins).beside(&self.items, key == "left", window);
+                if let Some(skin) = skin {
+                    window.focus(&skin, cx);
+                    cx.notify();
+                    return true;
+                }
                 let bases = &controls.bases;
                 let Some(at) = bases.iter().position(|h| h.is_focused(window)) else {
                     return false;

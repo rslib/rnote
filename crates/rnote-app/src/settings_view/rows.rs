@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 
 use super::SettingsView;
 use super::appearance::rows::{PartRow, Side};
+use super::appearance::skins::OptionRow;
 use super::files::ConfigText;
 use crate::actions::key_list;
 use crate::sidebar::agent_name;
@@ -24,6 +25,9 @@ pub(super) enum Item {
     Row(Row),
     /// A title with a control at its end.
     Head(SharedString, Side),
+    /// The skins that the scope can have.
+    Skins,
+    SkinOption(OptionRow),
     /// The built-in themes, or the link to the code that picks one.
     Themes(Option<Link>),
     Part(PartRow),
@@ -50,7 +54,13 @@ impl Item {
     pub fn is_theme(&self) -> bool {
         matches!(
             self,
-            Self::Head(..) | Self::Themes(_) | Self::Part(_) | Self::More | Self::Share
+            Self::Head(..)
+                | Self::Skins
+                | Self::SkinOption(_)
+                | Self::Themes(_)
+                | Self::Part(_)
+                | Self::More
+                | Self::Share
         )
     }
 }

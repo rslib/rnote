@@ -8,6 +8,7 @@ use gpui_kit::{App, Context, EntityId, Window};
 use rnote_client::proto::{SettingsOutcome, SettingsSuggestion};
 use rnote_client::script::config_edit::{self, Change, Config, Current};
 use rnote_client::script::settings::Setting;
+use rnote_client::script::skins::{self, Skin};
 use rnote_client::script::theme::Part;
 use rnote_client::script::{
     ConfigAnswer, ConfigChange, ConfigHashes, ConfigScope, Script, read_global_config,
@@ -16,7 +17,7 @@ use rnote_client::script::{
 use rnote_core::Hash;
 
 use super::SettingsView;
-use super::appearance::Undo;
+use super::appearance::{Before, Undo};
 use crate::style::home_short;
 use crate::workspace::ensure_config;
 
@@ -53,6 +54,8 @@ impl ConfigText {
 pub(super) struct Files {
     pub vault: Arc<ConfigText>,
     pub global: Arc<ConfigText>,
+    /// The skins in the folder of the vault, then in the one of all vaults.
+    skins: [Vec<Skin>; 2],
     /// The scripts of the vault may run after each change.
     pub always: bool,
     /// They may use the internet.
@@ -60,6 +63,13 @@ pub(super) struct Files {
 }
 
 impl Files {
+    pub fn skins(&self, scope: ConfigScope) -> &[Skin] {
+        match scope {
+            ConfigScope::Vault => &self.skins[0],
+            ConfigScope::Global => &self.skins[1],
+        }
+    }
+
     pub fn hashes(&self) -> ConfigHashes {
         ConfigHashes {
             vault: self.vault.hash,
@@ -87,7 +97,7 @@ pub(super) enum EditKind {
         offer: Option<SettingsSuggestion>,
     },
     /// Takes the last change of the theme back. It gets its changes when it is next.
-    Undo,
+    Undo(Option<Before>),
     /// The whole text, as it was typed on the page of the file.
     Code {
         text: String,
@@ -151,6 +161,9 @@ impl SettingsView {
         let old = old.map(|files| (files.vault.clone(), files.global.clone()));
         let (old_vault, old_global) = old.unzip();
         let read = cx.background_executor().spawn(async move {
+            let of_vault = vault.as_ref().map(|(root, ..)| skins::in_vault(root));
+            let own = own_dir.as_deref().map(skins::in_folder);
+            let skins = [of_vault, own].map(Option::unwrap_or_default);
             let global = own_dir.map_or(Ok(None), |dir| read_global_config(&dir));
             let (config, always, network) = match vault {
                 Some((root, code, network)) => (
@@ -163,6 +176,7 @@ impl SettingsView {
             Files {
                 vault: ConfigText::renew(old_vault, config),
                 global: ConfigText::renew(old_global, global),
+                skins,
                 always,
                 network,
             }
@@ -200,7 +214,8 @@ impl SettingsView {
         };
         let (vault, global) = (changed(|f| &f.vault), changed(|f| &f.global));
         let same = old.as_ref().is_some_and(|old| {
-            !vault && !global && (old.always, old.network) == (new.always, new.network)
+            let is_same = !vault && !global && old.skins == new.skins;
+            is_same && (old.always, old.network) == (new.always, new.network)
         });
         let scopes = [(vault, ConfigScope::Vault), (global, ConfigScope::Global)];
         let settled = facts || (self.settled && !vault && !global);
@@ -250,9 +265,14 @@ impl SettingsView {
         };
         let adds = edit.changes.iter().any(|(_, value)| value.is_some());
         let start = if adds { config_edit::STARTER } else { "" };
-        let new = match typed {
-            Some((typed, ..)) => Ok(typed.clone()),
-            None => config_edit::change(text.unwrap_or(start), &edit.changes),
+        let before = match &edit.kind {
+            EditKind::Undo(Some(before)) => before.text(file.hash),
+            _ => None,
+        };
+        let new = match (typed, before) {
+            (Some((typed, ..)), _) => Ok(typed.clone()),
+            (_, Some(before)) => Ok(before.to_string()),
+            _ => config_edit::change(text.unwrap_or(start), &edit.changes),
         };
         let new = match new {
             Ok(new) if Some(new.as_str()) == text => return self.wrote(Ok(None), window, cx),
@@ -266,7 +286,8 @@ impl SettingsView {
             text: new.clone(),
         };
         let script = edit.script.clone().or_else(|| self.script(cx));
-        let back = Undo::new(scope, &file.config, &edit.changes);
+        let before = text.map(|text| Before::new(text, &new));
+        let back = Undo::new(scope, &file.config, &edit.changes, before);
         if let Some(EditKind::Theme { undo, .. }) = self.edits.front_mut().map(|e| &mut e.kind) {
             *undo = Some(back);
         }
@@ -384,7 +405,7 @@ impl SettingsView {
                         undo.into_iter().for_each(|undo| self.keep_undo(undo));
                         said
                     }
-                    EditKind::Undo => {
+                    EditKind::Undo(_) => {
                         // The change shows where it was made.
                         self.scope = edit.scope;
                         "Undone".into()
@@ -413,11 +434,12 @@ impl SettingsView {
                     EditKind::Setting(setting) => self.put_back(setting, window, cx),
                     EditKind::Theme { .. } => {
                         // The undo behind it was for this change, not for the one before.
-                        (self.edits).pop_front_if(|next| matches!(next.kind, EditKind::Undo));
+                        (self.edits).pop_front_if(|next| matches!(next.kind, EditKind::Undo(_)));
                     }
-                    EditKind::Undo => self.keep_undo(Undo {
+                    EditKind::Undo(before) => self.keep_undo(Undo {
                         scope: edit.scope,
                         changes: edit.changes,
+                        before,
                     }),
                     EditKind::Code { id, .. } => {
                         self.wrote_code(edit.scope, id, Err(why), window, cx);

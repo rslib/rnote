@@ -1313,3 +1313,18 @@ declare module "rnote/skin" {
     },
   ): (options?: Partial<SkinValues<O>>) => Part;
 }
+
+declare module "rnote/skins" {
+  import type { Part } from "rnote";
+
+  /** Quiet paper with the title of the note in the margin. `coast` draws hills behind it. */
+  export function scroll(options?: { coast?: boolean }): Part;
+  /** The blue windows of 2001. `desktop` puts the meadow around them. */
+  export function xp(options?: { desktop?: boolean }): Part;
+  /** The quest log of a game. `party` shows the agents that are here. */
+  export function game(options?: { party?: boolean }): Part;
+  /** A pink pig that watches your tasks. `moon` is the dark one, who sleeps. */
+  export function piggy(options?: { look?: "pals" | "moon" }): Part;
+  /** The look of rnote, for a vault when all vaults have a skin. */
+  export function plain(): Part;
+}

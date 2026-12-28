@@ -5,7 +5,9 @@
 
 mod fade;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::io::Cursor;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -19,6 +21,8 @@ use gpui_kit::{
     SharedString, Size, Stateful, Task, WeakEntity, Window, WindowControlArea, canvas, div, point,
     px, size,
 };
+use rnote_client::safe_fs::read_limited;
+use rnote_client::script::skins::MAX_PICTURE_BYTES;
 pub use rnote_client::script::theme::DrawnPart as Part;
 use rnote_client::script::theme::{
     Fit, NodeStyle, Picture, Place, Press, SkinDraws, SkinNode, SkinNodeKind, StyleLook,
@@ -47,6 +51,7 @@ const TRIES: u32 = 2;
 const WAIT: Duration = Duration::from_millis(300);
 /// The longest side of a picture on the screen and in its file, in px.
 const MAX_SIDE: u32 = 4096 - 2 * FRAME;
+const PREVIEW_SIDE: u32 = 640;
 /// The frame that `framed` puts around a picture.
 const FRAME: u32 = 1;
 const MAX_FILE_SIDE: u32 = 16_384;
@@ -893,15 +898,15 @@ fn mover(el: Div) -> Div {
         .on_mouse_down(MouseButton::Left, press)
 }
 
-/// `image` with sides up to `MAX_SIDE`. A clear pixel does not change the color of the others.
-fn smaller(mut image: image::RgbaImage) -> image::RgbaImage {
+/// `image` with sides up to `most`. A clear pixel does not change the color of the others.
+fn smaller(mut image: image::RgbaImage, most: u32) -> image::RgbaImage {
     let part = |c: u8, of: u8| ((u32::from(c) * u32::from(of) + 127) / 255) as u8;
     for px in image.pixels_mut() {
         let [r, g, b, a] = px.0;
         px.0 = [part(r, a), part(g, a), part(b, a), a];
     }
     let mut image = image::DynamicImage::from(image)
-        .thumbnail(MAX_SIDE, MAX_SIDE)
+        .thumbnail(most, most)
         .into_rgba8();
     let whole = |c: u8, of: u8| (u32::from(c) * 255 / u32::from(of).max(1)).min(255) as u8;
     for px in image.pixels_mut() {
@@ -1190,13 +1195,37 @@ impl Pictures {
     }
 }
 
+/// The picture of a file in a size for a small preview.
+pub(crate) fn preview(path: &std::path::Path) -> Result<Arc<RenderImage>, String> {
+    load(path, PREVIEW_SIDE)
+}
+
+/// `image` over all of a box, with round corners.
+pub(crate) fn cover(image: Arc<RenderImage>, round: f32) -> impl IntoElement {
+    shown(image, Some(ObjectFit::Cover), [round; 4])
+}
+
 fn read(path: &std::path::Path) -> Result<Arc<RenderImage>, String> {
+    load(path, MAX_SIDE)
+}
+
+/// The picture with sides up to `most`.
+fn load(path: &std::path::Path, most: u32) -> Result<Arc<RenderImage>, String> {
     // One at a time, because a big one takes up to `MAX_LOAD`.
     static LOADS: Mutex<()> = Mutex::new(());
     let _one = LOADS.lock().unwrap_or_else(|e| e.into_inner());
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let wrong = |e: String| format!("The skin cannot show {name}: {e}");
-    let reader = image::ImageReader::open(path).map_err(|e| wrong(e.to_string()))?;
+    let bytes = match rnote_client::script::skins::picture(path) {
+        Some(bytes) => Cow::Borrowed(bytes),
+        None => {
+            let read = std::fs::File::open(path);
+            let read = read.and_then(|file| read_limited(&file, MAX_PICTURE_BYTES));
+            let bytes = read.map_err(|e| wrong(e.to_string()))?;
+            Cow::Owned(bytes.ok_or_else(|| wrong("it is too big".into()))?)
+        }
+    };
+    let reader = image::ImageReader::new(Cursor::new(bytes));
     let mut reader = reader
         .with_guessed_format()
         .map_err(|e| wrong(e.to_string()))?;
@@ -1207,11 +1236,11 @@ fn read(path: &std::path::Path) -> Result<Arc<RenderImage>, String> {
     reader.limits(limits);
     let image = reader.decode().map_err(|e| wrong(e.to_string()))?;
     let has_alpha = image.color().has_alpha();
-    let is_big = image.width().max(image.height()) > MAX_SIDE;
+    let is_big = image.width().max(image.height()) > most;
     let mut bytes = match (is_big, has_alpha) {
         // A picture in gray is four times as big in colors, so it gets smaller first.
-        (true, false) => framed(&image.thumbnail(MAX_SIDE, MAX_SIDE).into_rgba8()),
-        (true, true) => framed(&smaller(image.into_rgba8())),
+        (true, false) => framed(&image.thumbnail(most, most).into_rgba8()),
+        (true, true) => framed(&smaller(image.into_rgba8(), most)),
         (false, _) => framed(&image.into_rgba8()),
     };
     if has_alpha {
@@ -1294,7 +1323,7 @@ mod tests {
                 [0; 4]
             })
         });
-        let small = smaller(image);
+        let small = smaller(image, MAX_SIDE);
         assert_eq!(small.width(), MAX_SIDE);
         let [r, g, b, a] = small.get_pixel(9, 0).0;
         assert!(r.abs_diff(200) < 3 && g.abs_diff(100) < 3 && b.abs_diff(50) < 3 && a > 100);

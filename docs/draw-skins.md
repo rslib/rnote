@@ -35,7 +35,7 @@ export const paper = skin("Paper sheet", {
 });
 ```
 
-The folder `examples/skins` of rnote has three full skins with pictures: `scroll`, `xp` and `game`.
+The folder `examples/skins` of rnote has four full skins with pictures, which are `scroll`, `xp`, `game` and `piggy`.
 
 ## Before you begin
 

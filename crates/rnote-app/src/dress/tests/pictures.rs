@@ -545,7 +545,8 @@ fn the_scroll() {
 
 #[test]
 fn windows_of_2001() {
-    take_example("xp", "{ desktop: true }", (1440., 900.));
+    take_example("xp", "{ desktop: true }", (1400., 880.));
+    take_example("xp", "", (1440., 900.));
     take_example("xp", "", (700., 620.));
 }
 
@@ -1045,7 +1046,15 @@ fn open_settings(it: &mut Drawn) -> Entity<crate::settings_view::SettingsView> {
         shell.settings().unwrap().clone()
     });
     it.until_drawn();
-    view.unwrap()
+    let view = view.unwrap();
+    for _ in 0..400 {
+        if view.read_with(&it.cx, |view, _| view.is_settled()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        it.until_drawn();
+    }
+    view
 }
 
 #[test]
@@ -1247,7 +1256,7 @@ fn a_slider_with_a_wide_knob_goes_to_its_end() {
     let parts = "yield* ui.window((w, before) => before()); \
          yield* ui.controls({ slider: { fill: '#00ff00', round: 0, sides: 0, \
          knob: { fill: '#0000ff', width: 40, height: 40, round: 0 } } });";
-    let mut it = Drawn::new(&own(parts), "", (1200., 1400.));
+    let mut it = Drawn::new(&own(parts), "", (1200., 1700.));
     it.until_drawn();
     open_settings(&mut it);
     let (_, y) = spot(&mut it, LINE).expect("the first slider");
@@ -1274,7 +1283,7 @@ fn the_controls_stay_readable_when_a_skin_says_little() {
     let parts = "yield* ui.window((w, before) => before()); \
          yield* ui.controls({ button: { fill: '#ff0000', color: '#ffffff' }, \
          field: { fill: '#000080', color: '#00ff00', size: 24, sides: 0 } });";
-    let mut it = Drawn::new(&own(parts), "", (1200., 900.));
+    let mut it = Drawn::new(&own(parts), "", (1200., 1200.));
     it.until_drawn();
     let view = open_settings(&mut it);
     it.shot("settings-little");
@@ -1290,7 +1299,7 @@ fn the_controls_stay_readable_when_a_skin_says_little() {
     let mut points = image.enumerate_pixels();
     // The fonts are under the colors, and each is a list to choose from.
     let (x, y, _) = points
-        .find(|(x, y, px)| *x > 600 && *y > 1500 && px.0[..3] == [0, 0, 128])
+        .find(|(x, y, px)| *x > 600 && *y > 2000 && px.0[..3] == [0, 0, 128])
         .expect("the text font");
     let before = words(&mut it);
     it.click(x as f32 / 2. + 10., y as f32 / 2. + 10.);
