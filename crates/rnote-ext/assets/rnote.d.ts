@@ -919,6 +919,36 @@ declare module "rnote/skin" {
     /** The least height of a row in px, from 20 to 80. */
     height?: number;
   }
+  /** The box around a title of the settings and the rows under it. */
+  export interface GroupStyle extends Omit<Look, "fill"> {
+    fill?: Color;
+    /** Where the title is: `above` the box, or on its `border`. */
+    title?: "above" | "border";
+  }
+  /** What you can click and type in on the pages of the settings. */
+  export interface ControlStyles {
+    /** `selected` is the one that is on among buttons side by side, such as This vault. */
+    button?: LineStyle;
+    /** The boxes to type in or to choose from. */
+    field?: Look & {
+      /** The keyboard is in it. */
+      focus?: Look;
+      /** From 20 to 80 px. It is never lower than the words. */
+      height?: number;
+    };
+    /** `color` is the knob or the check mark. */
+    switch?: Look & {
+      /** `check` makes it a box of `size` px with a check mark. */
+      mark?: "knob" | "check";
+      /** The switch is on. */
+      selected?: Look;
+    };
+    /** `fill` is the line, and `color` its part up to the knob. */
+    slider?: Look & {
+      /** `width` and `height` are from 4 to 40 px. */
+      knob?: Look & { width?: number; height?: number };
+    };
+  }
 
   export interface PlotStyle {
     /** 2 to 8 colors, one for each name in the order of the plot. */
@@ -1172,8 +1202,8 @@ declare module "rnote/skin" {
     title: string;
     /** `true` when there is little room beside the list of the pages. */
     isNarrow: boolean;
-    /** The list of the pages. `ui.settingsPage` draws each line. */
-    pages: Piece;
+    /** The list of the pages, or tabs with `flow: "row"`. `ui.settingsPage` draws each one. */
+    pages: (style?: BoxStyle & { flow?: "row" | "col" }) => Drawing;
     /** The rows of the page. The settings must have it. */
     page: Piece;
     search: Piece;
@@ -1192,6 +1222,8 @@ declare module "rnote/skin" {
     kind: "search" | "message";
     /** What is in it. The popup must have it. */
     body: Piece;
+    /** Closes it, as Escape does. */
+    close: ButtonPiece;
   }
 
   /** What `setup` changes. A later line wins, name by name. */
@@ -1221,6 +1253,10 @@ declare module "rnote/skin" {
     setting(style: SettingStyle): Part;
     /** The titles over the groups of rows in the settings. */
     settingTitle(style: Look): Part;
+    /** The box around each title of the settings and its rows. */
+    settingGroup(style: GroupStyle): Part;
+    /** The buttons, boxes, switches and sliders of the settings. Those of a question stay. */
+    controls(styles: ControlStyles): Part;
     /** What is behind the search and the messages. A question has its own look. */
     popup(draw: Draw<Popup>): Part;
     /** The lines in the search. */

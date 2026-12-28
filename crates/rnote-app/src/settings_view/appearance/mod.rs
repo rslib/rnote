@@ -1,5 +1,7 @@
 //! The Appearance page: the theme of the scope with a live sample.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -93,6 +95,8 @@ pub(super) struct Appearance {
     /// The list of the vault that `offer` came from.
     pub offers_rev: u64,
     pub(super) fonts: Option<Arc<FontNames>>,
+    /// No skin changes the sliders, as the settings ask for something.
+    pub is_plain: Rc<Cell<bool>>,
     /// What the scripts gave last, for the values that code sets.
     given: Option<ThemeValues>,
 }
@@ -318,7 +322,8 @@ impl SettingsView {
                     });
                 }
                 Kind::Size { name, .. } => {
-                    let slider = cx.new(|cx| Slider::new(name, window, cx));
+                    let slider =
+                        cx.new(|cx| Slider::new(name, self.look.is_plain.clone(), window, cx));
                     events.push(cx.subscribe_in(
                         &slider,
                         window,

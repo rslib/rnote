@@ -405,10 +405,42 @@ impl Paper {
     }
 
     /// `body` on the paper, which draws nothing out of its own box.
-    pub fn around(&self, body: Div, p: Skin, cx: &mut App) -> Div {
+    /// `close` runs with a click on the close button that the skin placed.
+    pub fn around(
+        &self,
+        body: Div,
+        p: Skin,
+        close: impl Fn(&mut Window, &mut App) + 'static,
+        cx: &mut App,
+    ) -> Div {
         let mut body = Some(body.w_full());
-        let mut piece =
-            |_: &str, _: &NodeStyle, _, _: &mut App| body.take().map(IntoElement::into_any_element);
+        let mut close = Some(close);
+        let mut piece = |name: &str, _: &NodeStyle, own: Vec<AnyElement>, _: &mut App| {
+            if name != "close" {
+                return body.take().map(IntoElement::into_any_element);
+            }
+            let close = close.take()?;
+            let has_own = !own.is_empty();
+            let button = div()
+                .id("popup-close")
+                .debug_selector(|| "popup-close".into())
+                // A click counts on the whole box that the skin gave it.
+                .flex()
+                .flex_grow(1.)
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|d| d.opacity(0.7))
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .on_click(move |_, window, cx| close(window, cx))
+                .children(own)
+                .when(!has_own, |d| {
+                    d.child(gpui_kit::component::Icon::new(
+                        gpui_kit::component::IconName::Close,
+                    ))
+                });
+            Some(button.into_any_element())
+        };
         let fills = &["body", "before"];
         let mut painter = Painter::new(p, self.drawn.clone(), fills, &mut piece);
         let paper = painter.paint(&self.tree, cx).w_full();

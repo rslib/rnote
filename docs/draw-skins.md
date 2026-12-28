@@ -94,16 +94,18 @@ A box can also be a [button](skin-buttons.md).
 | `ui.tab` | `title`, `path`, `index`, `isOpen`, `isPreview`, `isSecret` | `close` |
 | `ui.settings` | `vault`, `title`, `isNarrow` | `pages`, `page`, `search`, `scopes`, `back` |
 | `ui.settingsPage` | `title`, `index`, `isOpen` | None |
-| `ui.popup` | `kind` | `body` |
+| `ui.popup` | `kind` | `body`, `close` |
 
 - `ui.window` also gets `hasPanel` and `isNarrow`, and it can place `newNote`, `openSettings`, `panel` and `status`.
 - `ui.file` also gets `isFolder`, `isUnfolded`, `count` and `isSecret`.
 - `ui.settingsPage` draws each line in `pages`, the list of the settings.
+  `settings.pages({ flow: "row" })` puts them side by side, as tabs.
 - `scopes` is the choice between this vault and all vaults.
 - `ui.popup` is the box of the search and of a message, and its `kind` is `search` or `message`.
+  `popup.close` is a button that closes it.
 
 Give a part of rnote a style to size it, such as `w.files({ grow: true })`.
-`w.search`, `w.newNote`, `w.openSettings` and `settings.back` can hold your own things, such as `w.newNote("New")`.
+`w.search`, `w.newNote`, `w.openSettings`, `settings.back` and `popup.close` can hold your own things, such as `w.newNote("New")`.
 
 ## Other ways to do it
 

@@ -868,7 +868,13 @@ impl Render for Finder {
             .text_color(fill(p.text))
             .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(FinderEvent::Dismiss)))
             .child(match &paper {
-                Some(paper) => paper.around(body, p, cx),
+                Some(paper) => {
+                    let me = cx.weak_entity();
+                    let close = move |_: &mut Window, cx: &mut App| {
+                        me.update(cx, |_, cx| cx.emit(FinderEvent::Dismiss)).ok();
+                    };
+                    paper.around(body, p, close, cx)
+                }
                 None => body,
             });
         div()

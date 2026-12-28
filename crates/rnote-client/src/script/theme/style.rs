@@ -16,12 +16,21 @@ pub enum SkinPart {
     SettingTitle,
     /// A line in the search.
     Result,
+    /// A title of the settings with the rows under it.
+    SettingGroup,
+    ControlButton,
+    /// A box to type in or to choose from.
+    ControlField,
+    ControlSwitch,
+    /// The line of a slider. Its `color` is the part up to the knob.
+    ControlSlider,
+    ControlKnob,
 }
 
 /// A state with a look of its own over the plain one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartState {
-    /// The note that is open, or the tab in front.
+    /// The note that is open, the tab in front, or a switch that is on.
     Selected,
     /// The row that the arrow keys move.
     Focus,
@@ -29,7 +38,7 @@ pub enum PartState {
     Pressed,
 }
 
-const STYLED_COUNT: usize = SkinPart::Result as usize + 1;
+const STYLED_COUNT: usize = SkinPart::ControlKnob as usize + 1;
 const STATE_COUNT: usize = PartState::Pressed as usize + 1;
 
 const STATES: [(&str, PartState); STATE_COUNT] = [
@@ -40,7 +49,7 @@ const STATES: [(&str, PartState); STATE_COUNT] = [
 ];
 
 impl SkinPart {
-    const ALL: [(&str, SkinPart); STYLED_COUNT] = [
+    const ALL: [(&str, SkinPart); 8] = [
         ("file", SkinPart::File),
         ("tab", SkinPart::Tab),
         ("button", SkinPart::Button),
@@ -48,23 +57,46 @@ impl SkinPart {
         ("setting", SkinPart::Setting),
         ("settingTitle", SkinPart::SettingTitle),
         ("result", SkinPart::Result),
+        ("settingGroup", SkinPart::SettingGroup),
+    ];
+    /// The parts in `ui.controls`.
+    const CONTROLS: [(&str, SkinPart); 4] = [
+        ("button", SkinPart::ControlButton),
+        ("field", SkinPart::ControlField),
+        ("switch", SkinPart::ControlSwitch),
+        ("slider", SkinPart::ControlSlider),
     ];
 
     fn has(self, state: PartState) -> bool {
         match self {
             SkinPart::File => true,
             SkinPart::Tab | SkinPart::SettingsPage | SkinPart::Result => state != PartState::Focus,
+            SkinPart::ControlButton => state != PartState::Focus,
             SkinPart::Setting => state == PartState::Hover,
-            SkinPart::SettingTitle => false,
             SkinPart::Button => matches!(state, PartState::Hover | PartState::Pressed),
+            SkinPart::ControlField => state == PartState::Focus,
+            SkinPart::ControlSwitch => state == PartState::Selected,
+            SkinPart::SettingTitle
+            | SkinPart::SettingGroup
+            | SkinPart::ControlSlider
+            | SkinPart::ControlKnob => false,
         }
     }
 
-    fn has_height(self) -> bool {
-        matches!(
-            self,
-            SkinPart::File | SkinPart::SettingsPage | SkinPart::Setting
-        )
+    /// The names that only some parts have.
+    fn own_names(self) -> &'static [&'static str] {
+        match self {
+            SkinPart::File
+            | SkinPart::SettingsPage
+            | SkinPart::Setting
+            | SkinPart::ControlButton
+            | SkinPart::ControlField => &[HEIGHT],
+            SkinPart::SettingGroup => &[TITLE],
+            SkinPart::ControlSwitch => &[MARK],
+            SkinPart::ControlSlider => &[KNOB],
+            SkinPart::ControlKnob => &[WIDTH, HEIGHT],
+            SkinPart::Tab | SkinPart::Button | SkinPart::SettingTitle | SkinPart::Result => &[],
+        }
     }
 }
 
@@ -152,6 +184,11 @@ pub const STYLE_NAMES: [&str; 10] = [
 /// The border when a skin gives no `sides`.
 const THIN: [f32; 4] = [1.0; 4];
 const HEIGHT: &str = "height";
+const WIDTH: &str = "width";
+const TITLE: &str = "title";
+const MARK: &str = "mark";
+const KNOB: &str = "knob";
+const KNOB_SIZES: (f32, f32) = (4.0, 40.0);
 const HEIGHTS: (f32, f32) = (20.0, 80.0);
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -160,6 +197,12 @@ pub struct Style {
     states: [StyleLook; STATE_COUNT],
     /// The height of the part, in px.
     pub height: Option<f32>,
+    /// The width of a knob, in px.
+    pub width: Option<f32>,
+    /// The title of a group is on its border, not above it.
+    pub has_title_in: bool,
+    /// A switch is a box with a check mark.
+    pub is_check: bool,
 }
 
 impl Style {
@@ -193,6 +236,35 @@ impl Style {
 
     pub fn has_fill(&self) -> bool {
         self.looks().any(|look| look.fill.is_some())
+    }
+
+    /// Takes a name that only some parts have.
+    fn take_own(
+        &mut self,
+        what: &str,
+        name: &str,
+        value: &Value,
+        is_knob: bool,
+        problem: &mut impl FnMut(String),
+    ) {
+        let sizes = if is_knob { KNOB_SIZES } else { HEIGHTS };
+        let mut no = |need: &str| problem(wrong(what, name, need, value));
+        match (name, value.as_str()) {
+            (HEIGHT, _) => set(&mut self.height, number(value, sizes), || {
+                no(&between(sizes));
+            }),
+            (WIDTH, _) => set(&mut self.width, number(value, sizes), || {
+                no(&between(sizes));
+            }),
+            (TITLE, Some("above")) => self.has_title_in = false,
+            (TITLE, Some("border")) => self.has_title_in = true,
+            (TITLE, _) => no("\"above\" or \"border\""),
+            (MARK, Some("knob")) => self.is_check = false,
+            (MARK, Some("check")) => self.is_check = true,
+            (MARK, _) => no("\"knob\" or \"check\""),
+            // The slider read its knob as a part of its own.
+            _ => {}
+        }
     }
 
     /// A state with more colors in its fade than a style can paint.
@@ -279,7 +351,6 @@ impl NoteText {
 
     fn take(&mut self, values: &Map<String, Value>, problem: &mut impl FnMut(String)) {
         const WHAT: &str = "ui.noteText";
-        const MARK: &str = "mark";
         const GAPS: (f32, f32) = (8.0, 100.0);
         for (name, value) in values {
             if name == "align" {
@@ -352,6 +423,7 @@ pub struct Styles {
 /// The most colors that a skin gives to the names in a plot.
 pub const MOST_PLOT_COLORS: usize = 8;
 const PLOT: &str = "plot";
+const CONTROLS: &str = "controls";
 
 /// The colors of the plots.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -434,15 +506,52 @@ impl Styles {
             }
             return;
         }
-        let Some((_, styled)) = SkinPart::ALL.iter().find(|(name, _)| *name == part) else {
-            return problem(format!("a skin has no part {part:?}"));
-        };
         let what = format!("ui.{part}");
+        if part == CONTROLS {
+            let Some(values) = values.as_object() else {
+                return problem(format!("{what} needs an object, not {}", show(values)));
+            };
+            for (name, value) in values {
+                match SkinPart::CONTROLS.iter().find(|(known, _)| known == name) {
+                    Some((_, styled)) => {
+                        self.take_part(*styled, &format!("{what} {name}"), value, problem);
+                    }
+                    None => {
+                        let near = nearest(name, SkinPart::CONTROLS.iter().map(|c| c.0));
+                        problem(format!("{what} has no {name:?}.{near}"));
+                    }
+                }
+            }
+            return;
+        }
+        match SkinPart::ALL.iter().find(|(name, _)| *name == part) {
+            Some((_, styled)) => self.take_part(*styled, &what, values, problem),
+            None => problem(format!("a skin has no part {part:?}")),
+        }
+    }
+
+    fn take_part(
+        &mut self,
+        styled: SkinPart,
+        what: &str,
+        values: &Value,
+        problem: &mut impl FnMut(String),
+    ) {
         let Some(values) = values.as_object() else {
             return problem(format!("{what} needs an object, not {}", show(values)));
         };
-        let style = &mut self.parts[*styled as usize];
+        if let (SkinPart::ControlSlider, Some(knob)) = (styled, values.get(KNOB)) {
+            self.take_part(
+                SkinPart::ControlKnob,
+                &format!("{what} {KNOB}"),
+                knob,
+                &mut *problem,
+            );
+        }
+        let style = &mut self.parts[styled as usize];
         let states = STATES.iter().filter(|(_, state)| styled.has(*state));
+        let own = styled.own_names();
+        let is_knob = styled == SkinPart::ControlKnob;
         for (name, value) in values {
             if let Some((_, state)) = states.clone().find(|(state, _)| state == name) {
                 let what = format!("{what} {name}");
@@ -455,19 +564,19 @@ impl Styles {
                     }
                     None => problem(format!("{what} needs an object, not {}", show(value))),
                 }
-            } else if name == HEIGHT && styled.has_height() {
-                set(&mut style.height, number(value, HEIGHTS), || {
-                    problem(wrong(&what, name, &between(HEIGHTS), value));
-                });
+            } else if own.contains(&name.as_str()) {
+                style.take_own(what, name, value, is_knob, problem);
             } else {
-                let height = styled.has_height().then_some(HEIGHT);
                 let names = STYLE_NAMES
                     .iter()
                     .copied()
                     .chain(states.clone().map(|s| s.0));
-                let names = names.chain(height);
-                style.plain.take(&what, name, value, names, problem);
+                let names = names.chain(own.iter().copied());
+                style.plain.take(what, name, value, names, problem);
             }
+        }
+        if styled == SkinPart::SettingGroup && style.plain.fade.is_some() {
+            problem(format!("{what}: fill takes one color, not a fade"));
         }
         if style.has_long_fade() {
             problem(format!(

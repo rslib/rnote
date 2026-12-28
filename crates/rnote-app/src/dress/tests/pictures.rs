@@ -779,7 +779,7 @@ fn the_box_of_a_code_block_ends_at_its_last_line() {
 /// The settings with the pages at the left and red under the rest.
 const SETTINGS: &str = "yield* ui.window((w, before) => before()); \
      yield* ui.settings((s) => row({ align: 'stretch', fill: '#ff0000' }, \
-     col({ width: 200 }, s.back({ height: 40 }, 'Back'), s.pages), \
+     col({ width: 200 }, s.back({ height: 40 }, box()), s.pages), \
      col({ grow: true, pad: [300, 0, 0, 0] }, label(s.title), s.page({ height: 100 })))); \
      yield* ui.settingsPage({ height: 40 }, (page) => label(page.title));";
 
@@ -804,7 +804,7 @@ fn a_skin_draws_the_settings_and_the_pages_work() {
         it.click(60., 40. + 40. * (i as f32 + 0.5));
         assert_eq!(page(&it), one);
     }
-    it.click(20., 20.);
+    it.click(150., 20.);
     let is_open =
         it.w.update(&mut it.cx, |shell, _, _| shell.settings().is_some());
     assert!(!is_open.unwrap());
@@ -850,6 +850,9 @@ fn no_skin_changes_the_settings_while_they_ask_for_a_password() {
     let window = "yield* ui.window((w, before) => before());";
     let skinned = format!(
         "{SETTINGS} yield* ui.setting({{ opacity: 0 }}); yield* ui.settingTitle({{ opacity: 0 }}); \
+         yield* ui.settingGroup({{ fill: '#ff0000', title: 'border' }}); \
+         yield* ui.controls({{ button: {{ opacity: 0 }}, field: {{ opacity: 0 }}, \
+         switch: {{ opacity: 0 }}, slider: {{ opacity: 0, knob: {{ opacity: 0 }} }} }}); \
          yield* ui.popup((popup) => box({{ fill: '#ff0000' }}, popup.body, \
          box({{ fill: '#ff0000', width: 2000, height: 2000, at: {{ right: 0, bottom: 0 }} }})));"
     );
@@ -891,6 +894,95 @@ fn the_list_of_the_settings_has_a_style_in_the_place_of_rnote() {
     it.click(100., y);
     let page = view.read_with(&it.cx, |view, _| view.page());
     assert_eq!(page, Page::ALL[1]);
+}
+
+/// The first point with this color, in px of the window.
+fn spot(it: &mut Drawn, color: [u8; 3]) -> Option<(f32, f32)> {
+    let image = it.cx.capture_screenshot(it.w.into()).unwrap();
+    let mut pixels = image.enumerate_pixels();
+    let (x, y, _) = pixels.find(|(_, _, pixel)| pixel.0[..3] == color)?;
+    Some((x as f32 / 2., y as f32 / 2.))
+}
+
+#[test]
+fn the_pages_of_the_settings_are_tabs_in_a_row() {
+    let parts = "yield* ui.window((w, before) => before()); \
+         yield* ui.settings((s) => col({ align: 'stretch' }, s.pages({ flow: 'row' }), s.page)); \
+         yield* ui.settingsPage({ height: 40 }, (page) => \
+         box({ width: 100, height: 40, fill: page.isOpen ? '#ff0000' : '#ffffff' }));";
+    let mut it = Drawn::new(&own(parts), "", (1200., 700.));
+    it.until_drawn();
+    let view = open_settings(&mut it);
+    for (i, one) in Page::ALL.into_iter().enumerate().rev() {
+        it.click(100. * i as f32 + 50., 20.);
+        it.until_drawn();
+        assert_eq!(view.read_with(&it.cx, |view, _| view.page()), one);
+        assert!(is_red(&mut it, 100 * i as u32 + 50, 20));
+    }
+}
+
+#[test]
+fn the_controls_of_the_settings_wear_a_skin() {
+    const BUTTON: [u8; 3] = [255, 0, 0];
+    const PICKED: [u8; 3] = [255, 0, 255];
+    const FIELD: [u8; 3] = [0, 255, 255];
+    const LINE: [u8; 3] = [0, 255, 0];
+    const KNOB: [u8; 3] = [0, 0, 255];
+    const SWITCH: [u8; 3] = [255, 255, 0];
+    const GROUP: [u8; 3] = [17, 34, 51];
+    let parts = "yield* ui.window((w, before) => before()); \
+         yield* ui.settingGroup({ title: 'border', border: '#112233', sides: 2 }); \
+         yield* ui.controls({ button: { fill: '#ff0000', selected: { fill: '#ff00ff' } }, \
+         field: { fill: '#00ffff' }, switch: { mark: 'check', fill: '#ffff00' }, \
+         slider: { fill: '#00ff00', knob: { fill: '#0000ff', width: 20, height: 20 } } });";
+    let mut it = Drawn::new(&own(parts), "", (1200., 1400.));
+    it.until_drawn();
+    let view = open_settings(&mut it);
+    let pages = [
+        (
+            Page::Appearance,
+            vec![BUTTON, PICKED, FIELD, LINE, KNOB, GROUP],
+        ),
+        (Page::Scripts, vec![BUTTON, SWITCH, GROUP]),
+    ];
+    for (page, colors) in pages {
+        it.w.update(&mut it.cx, |_, window, cx| {
+            view.update(cx, |view, cx| view.go_to(page, window, cx));
+        })
+        .unwrap();
+        it.until_drawn();
+        it.shot(&format!("settings-controls-{}", page.title()));
+        for color in colors {
+            assert!(spot(&mut it, color).is_some(), "{page:?} {color:?}");
+        }
+    }
+}
+
+#[test]
+fn a_popup_of_a_skin_has_a_button_that_closes_it() {
+    const RED: [u8; 3] = [255, 0, 0];
+    let parts = "yield* ui.window((w, before) => before()); \
+         yield* ui.popup((popup) => col(popup.close({ width: 40, height: 40, \
+         fill: '#ff0000' }, box()), popup.body));";
+    let mut it = Drawn::new(&own(parts), "", (1000., 620.));
+    it.until_drawn();
+    let close = |it: &mut Drawn| {
+        it.until_drawn();
+        it.shot("popup-close");
+        let (x, y) = spot(it, RED).expect("the button");
+        it.click(x + 20., y + 20.);
+        assert_eq!(spot(it, RED), None);
+    };
+    let find = Box::new(crate::actions::OpenFinder);
+    it.cx
+        .update_window(it.w.into(), |_, window, cx| {
+            window.dispatch_action(find, cx)
+        })
+        .unwrap();
+    close(&mut it);
+    let view = open_settings(&mut it);
+    view.update(&mut it.cx, |view, cx| view.say("Saved.".into(), false, cx));
+    close(&mut it);
 }
 
 #[test]

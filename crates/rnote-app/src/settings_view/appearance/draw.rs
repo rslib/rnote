@@ -9,7 +9,7 @@ use gpui_kit::{
 use rnote_client::script::theme::{BASES, Base, COLOR_COUNT, ColorName, FontName, Mode, Part};
 
 use super::super::SettingsView;
-use super::super::draw::{Cards, OPEN, boxed, press, segment, segments};
+use super::super::draw::{Cards, OPEN, press};
 use super::super::rows::{Act, Item, Link};
 use super::Popup;
 use super::rows::{PartRow, PartValue, Side};
@@ -89,23 +89,23 @@ impl SettingsView {
                 ];
                 let modes = modes.map(|(name, value, mode)| {
                     let id = move || format!("mode-{value}");
-                    let button = segment(name, id, mode == now, p);
+                    let button = tones.segment(name, id, mode == now, p);
                     press(button, cx, move |this, window, cx| {
                         this.pick_mode(value, window, cx);
                     })
                 });
-                Some(segments(p, tones.tones).children(modes).into_any_element())
+                Some(tones.segments(p).children(modes).into_any_element())
             }
             Side::Colors => {
                 let sets = [("Light", "light", false), ("Dark", "dark", true)];
                 let sets = sets.map(|(name, id, dark)| {
                     let is_on = dark == self.look.dark;
-                    let button = segment(name, move || format!("colors-{id}"), is_on, p);
+                    let button = tones.segment(name, move || format!("colors-{id}"), is_on, p);
                     press(button, cx, move |this, window, cx| {
                         this.show_mode(dark, window, cx);
                     })
                 });
-                Some(segments(p, tones.tones).children(sets).into_any_element())
+                Some(tones.segments(p).children(sets).into_any_element())
             }
             Side::Code => {
                 let text = match self.look.code {
@@ -121,6 +121,11 @@ impl SettingsView {
                 Some(link.into_any_element())
             }
         };
+        if tones.has_title_in() {
+            let side = control.map(|side| div().px(px(6.)).bg(fill(p.page)).child(side));
+            let row = h_flex().justify_between();
+            return tones.title_in(row.child(tones.title_words(title, p)).children(side), p);
+        }
         h_flex()
             .when(i > 0, |d| d.mt(px(20.)))
             .mb(px(8.))
@@ -308,18 +313,18 @@ impl SettingsView {
                         let fix = press(fix, cx, move |this, window, cx| {
                             this.fix_color(name, window, cx);
                         });
-                        Some(boxed(fix, &"Fix".into(), p).h(px(SWATCH)))
+                        Some(tones.button(fix, &"Fix".into(), SWATCH, p))
                     }
                     (false, true) => Some(reset()),
                     _ => None,
                 };
                 card.children(before)
                     .children(self.swatch(name, fill(*color), p, cx))
-                    .children(self.hex(name, p))
+                    .children(self.hex(name, p, tones))
             }
             (PartValue::Font(label), Part::Font(name)) => card
                 .when(row.is_own, |d| d.child(reset()))
-                .child(self.font_button(i, name, label, p, cx)),
+                .child(self.font_button(i, name, label, p, tones, cx)),
             (_, Part::Size(name)) => card
                 .when(row.is_own, |d| d.child(reset()))
                 .children(self.look.slider(name).cloned()),
@@ -362,7 +367,7 @@ impl SettingsView {
         Some(swatch.children(popup))
     }
 
-    fn hex(&self, name: ColorName, p: Skin) -> Option<Div> {
+    fn hex(&self, name: ColorName, p: Skin, tones: &Cards) -> Option<Div> {
         let field = self.look.color_field(name)?;
         let id = Part::Color { dark: false, name }.setting().name;
         let is_wrong = self.look.wrong.contains(&name);
@@ -372,12 +377,13 @@ impl SettingsView {
                 .debug_selector(move || format!("hex-{id}"))
                 .flex_none()
                 .w(px(HEX_W))
-                .h(px(BUTTON_H))
                 .px(px(8.))
                 .rounded(px(p.sizes.corner(6.)))
                 .border_1()
                 .border_color(fill(if is_wrong { p.error } else { p.line }))
                 .bg(fill(p.page))
+                .map(|d| tones.field(d, BUTTON_H, false, p))
+                .when(is_wrong, |d| d.border_color(fill(p.error)))
                 .child(input.font_family(fonts::MONO).text_color(fill(p.text))),
         )
     }
@@ -388,6 +394,7 @@ impl SettingsView {
         name: FontName,
         label: &SharedString,
         p: Skin,
+        tones: &Cards,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let id = Part::Font(name).setting().name;
@@ -408,12 +415,12 @@ impl SettingsView {
             .justify_between()
             .gap(px(6.))
             .w(px(FONT_W))
-            .h(px(BUTTON_H))
             .px(px(8.))
             .rounded(px(p.sizes.corner(7.)))
             .border_1()
             .border_color(fill(p.line))
             .bg(fill(p.page))
+            .map(|d| tones.field(d, BUTTON_H, popup.is_some(), p))
             .hover(|d| d.border_color(fill(p.muted)))
             .focus_visible(|d| d.border_color(fill(p.text)));
         press(button, cx, move |this, window, cx| {
@@ -477,7 +484,7 @@ impl SettingsView {
                 .flex_none()
         };
         let small = |d: Stateful<Div>, text: &'static str| {
-            boxed(d, &SharedString::new_static(text), p).h(px(BUTTON_H))
+            tones.button(d, &SharedString::new_static(text), BUTTON_H, p)
         };
         let copy = button("copy-theme").track_focus(&self.handles[i].clone().tab_stop(true));
         let copy = press(copy, cx, |this, _, cx| this.copy_theme(cx));

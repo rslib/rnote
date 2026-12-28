@@ -64,12 +64,14 @@ It stays off until you select **Turn On Skin** or start rnote again.
 | `ui.settingsPage(style)` | The lines in the list of the settings | `hover`, `selected`, `pressed` |
 | `ui.setting(style)` | The rows on a page of the settings | `hover` |
 | `ui.settingTitle(style)` | The titles over the groups of these rows | None |
+| `ui.settingGroup(style)` | The [box around a title and its rows](#boxes-and-controls-of-the-settings) | None |
+| `ui.controls(styles)` | The [buttons, boxes, switches and sliders](#boxes-and-controls-of-the-settings) of the settings | Their own |
 | `ui.result(style)` | The lines in the search | `hover`, `selected`, `pressed` |
 | `ui.plot(style)` | The [colors of the plots](#colors-of-the-plots) | None |
 
 `selected` is the open note or the tab in front, and `focus` is the row that the arrow keys move.
 When a part is in more than one state, the later one in the table wins.
-`ui.button` does not change the buttons of a question for a password or an approval.
+`ui.button` and `ui.controls` do not change a question for a password or an approval.
 
 ## Style
 
@@ -91,6 +93,30 @@ A theme color follows light and dark.
 A state takes the same names except `height`, and it changes only the ones that it has.
 A row is never lower than its words.
 Give the part itself the `sides` of its widest state when the words must not move.
+
+## Boxes and controls of the settings
+
+```ts
+yield* ui.settingGroup({ title: "border", border: "#line", round: 4 });
+yield* ui.controls({
+  button: { round: 3, height: 25, selected: { bold: true } },
+  field: { fill: "#ffffff", focus: { border: "#accent" } },
+  switch: { mark: "check", size: 15 },
+  slider: { fill: "#line", color: "#accent", knob: { width: 11, height: 21, round: 2 } },
+});
+```
+
+The `title` of a group is `above` its box or on the `border`, and its `fill` is one color.
+
+| Control | Names of its own | States |
+|---|---|---|
+| `button` | `height` | `hover`, `selected`, `pressed` |
+| `field` | `height` | `focus` |
+| `switch` | `mark` is `knob` or `check`, and `color` is the color of the mark | `selected`, when it is on |
+| `slider` | `fill` is the line, `color` is its part up to the knob, and `knob` is a style | None |
+
+A `knob` also takes `width` and `height`, from 4 to 40 px.
+With `mark: "check"`, the `size` is the side of the box.
 
 ## Words of a note
 

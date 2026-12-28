@@ -1,4 +1,4 @@
-import { box, type BoxStyle, type Child, clock, col, type Color, type Command, type Drawing, fade, image, label, row, skin, type Toggle } from "rnote/skin";
+import { box, type BoxStyle, type ButtonStyle, type Child, clock, col, type Color, type Command, type Drawing, fade, image, label, row, skin, type Toggle } from "rnote/skin";
 
 const meadow = image("meadow.jpg");
 const picture = (name: string) => image(`${name}.png`, { fit: "contain" });
@@ -19,6 +19,13 @@ const icon = (name: keyof typeof art, side: number, style: BoxStyle = {}) =>
 
 const FACE = "#ece9d8";
 const LINK = "#215dc6";
+const BUTTON: ButtonStyle = {
+  round: 3,
+  border: "#003c74",
+  fill: fade(["#ffffff", "#e5e2d3"]),
+  hover: { fill: fade(["#fff7e0", "#fbd58a"]) },
+  pressed: { fill: "#dedbca" },
+};
 const titleBar = fade([
   ["#0958d8", 0],
   ["#3a93ff", 0.09],
@@ -28,15 +35,21 @@ const titleBar = fade([
   ["#0347c4", 1],
 ]);
 
+const captionStyle = (from: Color, to: Color): BoxStyle => ({
+  width: 22,
+  height: 22,
+  round: 3,
+  border: "#ffffff",
+  fill: fade([from, to]),
+});
+const RED = captionStyle("#ee8a6a", "#d0401c");
+const cross = () => icon("close", 16, { at: { left: 2, top: 2 } });
+
 /** One of the three buttons at the right of a title. */
-const caption = (press: Command, from: Color, to: Color, ...inside: Child[]) =>
+const caption = (press: Command, style: BoxStyle, ...inside: Child[]) =>
   box(
     {
-      width: 22,
-      height: 22,
-      round: 3,
-      border: "#ffffff",
-      fill: fade([from, to]),
+      ...style,
       press,
       hover: { opacity: 0.86 },
       pressed: { opacity: 0.68 },
@@ -44,25 +57,25 @@ const caption = (press: Command, from: Color, to: Color, ...inside: Child[]) =>
     ...inside,
   );
 
+const BLUE = captionStyle("#5a8ff0", "#2456d6");
 const captions = () =>
   row(
     { gap: 3 },
-    caption("minimize-window", "#5a8ff0", "#2456d6", box({ at: { left: 4, bottom: 4 }, width: 8, height: 3, fill: "#ffffff" })),
+    caption("minimize-window", BLUE, box({ at: { left: 4, bottom: 4 }, width: 8, height: 3, fill: "#ffffff" })),
     caption(
       "zoom-window",
-      "#5a8ff0",
-      "#2456d6",
+      BLUE,
       box({ at: { left: 4, top: 4 }, width: 12, height: 12, border: "#ffffff", sides: [3, 1, 1, 1] }),
     ),
-    caption("close-window", "#ee8a6a", "#d0401c", icon("close", 16, { at: { left: 2, top: 2 } })),
+    caption("close-window", RED, cross()),
   );
 
 /** A window with its blue frame, round `body`. */
-const frame = (title: string, style: BoxStyle, body: Drawing, buttons?: Drawing) =>
+const frame = (title: string, style: BoxStyle, body: Drawing, buttons: Drawing, movesWindow = true) =>
   col(
     { round: [8, 8, 0, 0], fill: "#0b4fd8", shadow: true, ...style },
     row(
-      { height: 30, pad: [0, 5, 0, 7], gap: 7, round: [7, 7, 0, 0], fill: titleBar, movesWindow: buttons !== undefined },
+      { height: 30, pad: [0, 5, 0, 7], gap: 7, round: [7, 7, 0, 0], fill: titleBar, movesWindow },
       icon("write", 17),
       label(title, { grow: true, font: "Trebuchet MS", bold: true, size: 14, color: "#ffffff" }),
       buttons,
@@ -333,40 +346,51 @@ export const xp = skin("XP", {
         `${s.title} - Settings`,
         s.vault,
         s.isNarrow,
-        row(
-          { align: "stretch", fill: FACE },
-          pane(fold("Settings", s.toggle("pages"), {}, s.search({ height: 34, size: 12 }), s.pages)),
-          col(
-            { grow: true, pad: [14, 20, 12, 20], gap: 10 },
-            row({ spread: "between" }, label(s.title, { size: 22, bold: true, font: "Trebuchet MS", color: "#003399" }), s.scopes),
-            box({ grow: true, fill: "#ffffff", border: "#919b9c", pad: [6, 18] }, s.page),
-            row(
-              { spread: "end" },
-              row(
-                {
-                  width: 82,
-                  height: 25,
-                  spread: "center",
-                  round: 3,
-                  border: "#003c74",
-                  fill: fade(["#ffffff", "#e5e2d3"]),
-                  press: "toggle-settings",
-                  hover: { fill: fade(["#fff7e0", "#fbd58a"]) },
-                  pressed: { fill: "#dedbca" },
-                },
-                label("OK", { size: 12 }),
-              ),
-            ),
+        col(
+          { fill: FACE, pad: [16, 16, 12, 16] },
+          s.pages({ flow: "row" }),
+          box({ grow: true, fill: "#ffffff", border: "#919b9c", pad: [10, 18, 0, 18] }, s.page),
+          row(
+            { pad: [12, 0, 0, 0], gap: 10 },
+            s.search({ width: 210, size: 12 }),
+            s.scopes,
+            box({ grow: true }),
+            row({ ...BUTTON, width: 86, height: 26, spread: "center", press: "toggle-settings" }, label("OK", { size: 12 })),
           ),
         ),
       ),
     );
-    yield* ui.settingsPage({ height: 26, size: 12, color: LINK, selected: { bold: true, fill: "#c1d2f5" }, hover: { color: "#428eff" } });
-    yield* ui.setting({ height: 48, size: 13, border: "#e4e1d2", sides: [0, 0, 1, 0] });
-    yield* ui.settingTitle({ size: 13, bold: true, color: LINK });
+    yield* ui.settingsPage({ height: 28 }, (page) =>
+      row(
+        {
+          height: page.isOpen ? 28 : 25,
+          pad: [0, 14],
+          size: 12,
+          round: [3, 3, 0, 0],
+          fill: page.isOpen ? "#ffffff" : fade(["#ffffff", "#ecebe5"]),
+          border: "#919b9c",
+          sides: [1, 1, 0, 1],
+        },
+        page.isOpen && box({ at: { top: -1, left: -1, right: -1 }, height: 3, round: [3, 3, 0, 0], fill: "#ffc73c" }),
+        label(page.title),
+      ),
+    );
+    yield* ui.setting({ height: 40, size: 13, bold: false });
+    yield* ui.settingTitle({ size: 13, bold: false, color: "#003399" });
+    yield* ui.settingGroup({ title: "border", border: "#bcc7d8", round: 4 });
+    yield* ui.controls({
+      button: { ...BUTTON, height: 25, size: 12, selected: { bold: true, border: "#e68b2c" } },
+      field: { fill: "#ffffff", border: "#7f9db9", round: 0, height: 24, size: 12, focus: { border: "#316ac5" } },
+      switch: { mark: "check", size: 15, round: 0, border: "#1c5180", color: "#21a121", fill: fade(["#dcdcd7", "#ffffff"]) },
+      slider: {
+        fill: "#aeb9cc",
+        color: "#003399",
+        knob: { width: 11, height: 21, round: 2, border: "#1c5180", fill: fade(["#ffffff", "#c1d2f5"]) },
+      },
+    });
 
     yield* ui.popup((popup) =>
-      frame(popup.kind === "search" ? "Search notes" : "rnote", {}, box({ fill: FACE }, popup.body)),
+      frame(popup.kind === "search" ? "Search notes" : "rnote", {}, box({ fill: FACE }, popup.body), popup.close(RED, cross()), false),
     );
     yield* ui.result({ size: 13, round: 0, selected: { fill: "#316ac5", color: "#ffffff" }, hover: { fill: "#c9d8f4" } });
     yield* ui.button({ round: 3, hover: { fill: "#ffffff" }, pressed: { fill: "#dedbca" } });

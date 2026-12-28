@@ -328,3 +328,19 @@ fn a_box_has_four_corners() {
     assert!(round(json!([8, 8])).is_err());
     assert!(round(json!(41)).is_err());
 }
+
+#[test]
+fn only_the_pages_of_the_settings_have_a_flow() {
+    let read = |name: &str, flow: &str| {
+        let style = json!({ "flow": flow });
+        let tree = json!({ "kind": "piece", "text": name, "style": style, "children": [] });
+        SkinNode::read(&tree, &["pages", "page"], true).map(|node| node.style.is_flow_row)
+    };
+    assert_eq!(read("pages", "row"), Ok(true));
+    assert_eq!(read("pages", "col"), Ok(false));
+    assert!(read("pages", "left").is_err());
+    let why = read("page", "row").unwrap_err();
+    assert!(why.contains("only the pages"), "{why}");
+    let why = drawn(json!({ "flow": "row" })).unwrap_err();
+    assert!(why.contains("\"flow\""), "{why}");
+}

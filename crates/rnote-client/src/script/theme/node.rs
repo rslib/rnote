@@ -62,7 +62,7 @@ impl DrawnPart {
             DrawnPart::Note => &["body", "scroll"],
             DrawnPart::File | DrawnPart::SettingsPage => &[],
             DrawnPart::Settings => &["pages", "page", "search", "scopes", "back"],
-            DrawnPart::Popup => &["body"],
+            DrawnPart::Popup => &["body", "close"],
             DrawnPart::Tab => &["close"],
         }
     }
@@ -180,6 +180,8 @@ pub struct NodeStyle {
     pub disabled: Option<StyleLook>,
     /// The mouse moves the window by it.
     pub moves_window: bool,
+    /// The pages of the settings are side by side.
+    pub is_flow_row: bool,
 }
 
 /// What a click on a box does.
@@ -321,6 +323,9 @@ impl SkinNode {
             _ => return Err(format!("a skin cannot draw {}", show(value))),
         };
         let style = NodeStyle::read(name, &value["style"], within.takes_clicks)?;
+        if style.is_flow_row && value["text"] != "pages" {
+            return Err("only the pages of the settings have a flow".into());
+        }
         let has_press = style.press.is_some();
         if within.in_press && (has_press || matches!(kind, SkinNodeKind::Piece(_))) {
             return Err("a box with press cannot hold another one, or a part of rnote".into());
@@ -353,10 +358,17 @@ impl SkinNode {
         })
     }
 
+    /// The place of the native part `name` in the tree.
+    pub fn piece(&self, name: &str) -> Option<&SkinNode> {
+        if matches!(&self.kind, SkinNodeKind::Piece(piece) if piece == name) {
+            return Some(self);
+        }
+        self.children.iter().find_map(|child| child.piece(name))
+    }
+
     /// True when the tree holds the native part `name`.
     pub fn has_piece(&self, name: &str) -> bool {
-        matches!(&self.kind, SkinNodeKind::Piece(piece) if piece == name)
-            || self.children.iter().any(|child| child.has_piece(name))
+        self.piece(name).is_some()
     }
 
     /// True when a click puts something on that is off now.
@@ -442,6 +454,11 @@ impl NodeStyle {
                 "at" => match at(value) {
                     Some(at) => out.at = Some(at),
                     None => no(need("an object with top, right, bottom or left")),
+                },
+                "flow" if what == "piece" => match value.as_str() {
+                    Some("row") => out.is_flow_row = true,
+                    Some("col") => out.is_flow_row = false,
+                    _ => no(need("\"row\" or \"col\"")),
                 },
                 "shadow" | "movesWindow" => match value.as_bool() {
                     Some(is) if name == "shadow" => out.has_shadow = is,
