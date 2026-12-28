@@ -247,6 +247,7 @@ impl SettingsView {
             .py(px(4.))
             .gap(px(12.))
             .map(|d| tones.row(d, first, last, p))
+            .map(|d| tones.hover(d))
     }
 
     fn words(&self, row: &PartRow, p: Skin) -> Div {

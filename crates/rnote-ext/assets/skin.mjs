@@ -87,12 +87,12 @@ export function image(path, { fit = "cover" } = {}) {
 }
 
 /** The native parts that take what the skin puts in them in place of their own words. */
-const HOLD = ["search", "newNote", "openSettings", "back"];
-const pieceOf = (name) =>
+const HOLD = { window: ["search", "newNote", "openSettings"], settings: ["back"] };
+const pieceOf = (part, name) =>
   Object.assign(
     (...all) => {
       const { style, children } = boxOf("piece")(...all);
-      if (children.length > 0 && !HOLD.includes(name)) throw new TypeError(`${name} cannot hold anything`);
+      if (children.length > 0 && !HOLD[part]?.includes(name)) throw new TypeError(`${name} cannot hold anything`);
       return node("piece", style, { text: name, children });
     },
     { piece: true },
@@ -100,7 +100,7 @@ const pieceOf = (name) =>
 
 /** Draws `part` for each of `items` with the functions `draws`, the first one below the others. */
 function drawAll(part, draws, items) {
-  const pieces = Object.fromEntries((PARTS[part].pieces ?? []).map((name) => [name, pieceOf(name)]));
+  const pieces = Object.fromEntries((PARTS[part].pieces ?? []).map((name) => [name, pieceOf(part, name)]));
   const one = (item) => {
     const data = Object.freeze({ ...item, ...pieces });
     const start = () => node("piece", {}, { text: "before" });

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use gpui_kit::{App, FontWeight, Hsla, Styled, px, transparent_black};
-use rnote_client::script::theme::{PartState, SkinPart, StyleLook, Styles};
+use rnote_client::script::theme::{PartState, SkinPart, Style, StyleLook, Styles};
 
 use crate::theme::{Color, Look, Skin, fill, tint};
 
@@ -26,6 +26,22 @@ impl Dress {
             part,
             skin: look.skin(),
         }
+    }
+
+    /// A part that no skin may change.
+    pub fn none(part: SkinPart, cx: &App) -> Dress {
+        Dress {
+            styles: Arc::default(),
+            ..Dress::new(part, cx)
+        }
+    }
+
+    pub fn is_none(&self) -> bool {
+        *self.styles.of(self.part) == Style::default()
+    }
+
+    pub fn has_size(&self) -> bool {
+        self.styles.of(self.part).biggest_text().is_some()
     }
 
     /// The part in no state. `color` is for the words when the skin has none.

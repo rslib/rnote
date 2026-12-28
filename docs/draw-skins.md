@@ -98,7 +98,7 @@ A box takes each name of a [style](skins.md#style), and these.
 - `ui.popup` is the box of the search and of a message, and its `kind` is `search` or `message`.
 
 Give a part of rnote a style to size it, such as `w.files({ grow: true })`.
-`search`, `newNote`, `openSettings` and `back` can hold your own things, such as `w.newNote("New")`.
+`w.search`, `w.newNote`, `w.openSettings` and `settings.back` can hold your own things, such as `w.newNote("New")`.
 
 ## Other ways to do it
 

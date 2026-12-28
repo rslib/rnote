@@ -136,6 +136,7 @@ yield* ui.plot({
 | `flames` | The boxes of a [flamegraph](flamegraph.md), or those of `colors` without it | 2 to 8 colors |
 
 A [canvas](canvas.md) that names its own colors keeps them.
+A [comparison of two runs](flamegraph-compare.md) stays blue and red.
 A PDF has the colors of rnote.
 
 ## Options

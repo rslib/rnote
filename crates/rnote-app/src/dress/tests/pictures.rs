@@ -662,12 +662,13 @@ fn a_skin_draws_the_settings_and_the_pages_work() {
     assert!(!is_open.unwrap());
 }
 
-#[test]
-fn rnote_draws_the_settings_while_they_ask_for_a_password() {
-    let mut it = Drawn::new(&own(SETTINGS), "", (1200., 700.));
+/// The settings that ask for a password and tell that one was wrong.
+fn asking_settings(parts: &str) -> Vec<u8> {
+    let mut it = Drawn::new(&own(parts), "", (1200., 700.));
     it.until_drawn();
     let view = open_settings(&mut it);
-    assert!(is_red(&mut it, 1100, 100));
+    let is_drawn = parts.contains("ui.settings(");
+    assert_eq!(is_red(&mut it, 1100, 100), is_drawn);
     let root = it.vault.read_with(&it.cx, |v, _| PathBuf::from(&v.path));
     crate::secret::MainPassword::setup(&root, "first".into()).unwrap();
     let vault = it.vault.clone();
@@ -681,10 +682,67 @@ fn rnote_draws_the_settings_while_they_ask_for_a_password() {
     })
     .unwrap();
     it.draw();
-    assert!(
-        !is_red(&mut it, 1100, 100),
-        "the question has the look of rnote"
+    it.w.update(&mut it.cx, |_, window, cx| {
+        view.update(cx, |view, cx| view.say("Wrong password.".into(), true, cx));
+        window.blur(cx);
+    })
+    .unwrap();
+    it.until_drawn();
+    it.shot(if is_drawn {
+        "settings-ask"
+    } else {
+        "settings-ask-plain"
+    });
+    let image = it.cx.capture_screenshot(it.w.into()).unwrap();
+    image.into_raw()
+}
+
+#[test]
+fn no_skin_changes_the_settings_while_they_ask_for_a_password() {
+    let window = "yield* ui.window((w, before) => before());";
+    let skinned = format!(
+        "{SETTINGS} yield* ui.setting({{ opacity: 0 }}); yield* ui.settingTitle({{ opacity: 0 }}); \
+         yield* ui.popup((popup) => box({{ fill: '#ff0000' }}, popup.body, \
+         box({{ fill: '#ff0000', width: 2000, height: 2000, at: {{ right: 0, bottom: 0 }} }})));"
     );
+    let (own, plain) = (asking_settings(&skinned), asking_settings(window));
+    // The edges of letters can differ a bit from one run to the next.
+    let is_same = |(a, b): (&u8, &u8)| a.abs_diff(*b) <= 16;
+    assert_eq!(own.len(), plain.len());
+    assert!(
+        own.iter().zip(&plain).all(is_same),
+        "it looks as with no skin"
+    );
+}
+
+#[test]
+fn a_frame_around_the_settings_keeps_all_of_them() {
+    let parts = "yield* ui.window((w, before) => before()); \
+         yield* ui.settings((s, before) => box({ fill: '#ff0000', pad: 20 }, before()));";
+    let mut it = Drawn::new(&own(parts), "", (1200., 700.));
+    it.until_drawn();
+    let view = open_settings(&mut it);
+    it.shot("settings-frame");
+    assert!(is_red(&mut it, 10, 300) && !is_red(&mut it, 1100, 300));
+    // The second page in the list of rnote.
+    it.click(100., 20. + 44. + 28. + 10. + 45.);
+    let page = view.read_with(&it.cx, |view, _| view.page());
+    assert_eq!(page, Page::ALL[1]);
+}
+
+#[test]
+fn the_list_of_the_settings_has_a_style_in_the_place_of_rnote() {
+    let parts = "yield* ui.window((w, before) => before()); \
+         yield* ui.settingsPage({ height: 40, fill: '#ff0000' });";
+    let mut it = Drawn::new(&own(parts), "", (1200., 700.));
+    it.until_drawn();
+    let view = open_settings(&mut it);
+    it.shot("settings-nav");
+    let y = 44. + 28. + 10. + 40. * 1.5;
+    assert!(is_red(&mut it, 180, y as u32));
+    it.click(100., y);
+    let page = view.read_with(&it.cx, |view, _| view.page());
+    assert_eq!(page, Page::ALL[1]);
 }
 
 #[test]

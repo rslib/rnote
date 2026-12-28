@@ -280,6 +280,8 @@ pub struct PlotLook {
     pub series: Vec<u32>,
     /// The colors that numbers run through, from low to high.
     pub ramp: Vec<u32>,
+    /// The colors for less and for more than before.
+    pub change: [u32; 2],
 }
 
 impl PlotLook {
@@ -306,6 +308,7 @@ impl PlotLook {
             text,
             muted,
             line,
+            change: [series[0], series[series.len() - 1]],
             series: series.into(),
             ramp: ramp.into(),
         }

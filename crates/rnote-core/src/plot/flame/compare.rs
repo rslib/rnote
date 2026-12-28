@@ -114,13 +114,7 @@ fn sign(delta: f64) -> &'static str {
 impl FlameColors {
     /// The color of a change by its [`Change::strength`]: blue for less, red for more.
     pub fn change(&self, strength: f64) -> u32 {
-        let series = &self.look.series;
-        let end = if strength < 0.0 {
-            series.first()
-        } else {
-            series.last()
-        };
-        let end = end.copied().unwrap_or(self.look.text);
+        let end = self.look.change[usize::from(strength >= 0.0)];
         mix(self.gray(HATCH), end, strength.abs().min(1.0))
     }
 }
@@ -305,7 +299,7 @@ mod tests {
     use super::super::tests::{at, look, nums, rows, view, words};
     use super::super::{Flame, FlameSpot, paper};
     use super::*;
-    use crate::plot::PlotSettings;
+    use crate::plot::{PlotLook, PlotSettings};
 
     const BEFORE: Versus = Versus {
         run: Run::Before,
@@ -333,6 +327,17 @@ mod tests {
 
     fn ratio(t: &FlameTree, stack: &str) -> String {
         t.change(at(t, stack)).unwrap().ratio()
+    }
+
+    #[test]
+    fn less_is_blue_and_more_is_red_with_any_colors_of_the_boxes() {
+        let colors = |look: &PlotLook| {
+            let colors = two().colors(&PlotSettings::default(), look).unwrap();
+            [-1.0, 1.0].map(|strength| colors.change(strength))
+        };
+        let mut pale = look();
+        pale.series = vec![0xC0CFC8, 0xC9D3B0];
+        assert_eq!(colors(&pale), [0x338CED, 0xEB6263]);
     }
 
     #[test]

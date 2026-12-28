@@ -2872,7 +2872,10 @@ impl Workspace {
     pub fn questions(&mut self, p: Skin, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let reader = self.reader_card(p, cx);
         let command = self.command_card(p, cx);
-        reader.into_iter().chain(command).collect()
+        let all: Vec<_> = reader.into_iter().chain(command).collect();
+        self.drawn
+            .update(cx, |d, _| d.has_question = !all.is_empty());
+        all
     }
 
     fn is_note_drawn(&self, cx: &App) -> bool {

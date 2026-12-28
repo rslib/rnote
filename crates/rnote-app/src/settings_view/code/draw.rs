@@ -104,13 +104,13 @@ impl SettingsView {
         }))
     }
 
-    /// The bar over the text: about a text that cannot be saved, or a file that changed.
     /// The question about the text of the config shows.
     pub(in super::super) fn asks_code(&self) -> bool {
         let buffer = self.code.buffer(self.scope);
         self.code.asks || buffer.is_some_and(|buffer| buffer.conflict)
     }
 
+    /// The bar over the text: about a text that cannot be saved, or a file that changed.
     fn code_question(&self, p: Skin, cx: &mut Context<Self>) -> Option<Div> {
         let buffer = self.code.buffer(self.scope)?;
         let (id, text, buttons): (_, _, [(&'static str, Run); 2]) = if self.code.asks {

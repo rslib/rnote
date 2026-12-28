@@ -125,6 +125,8 @@ pub struct Drawn {
     /// What the window still needs, the newest last.
     waiting: Vec<(Part, String, Value)>,
     is_asking: bool,
+    /// The window asks the user something, so no skin draws a box that is over it.
+    pub has_question: bool,
     /// Goes up with each connection, so an answer for the one before does not count.
     epoch: u64,
     /// How often the question of now got no answer.
@@ -390,13 +392,16 @@ pub struct Paper {
 
 impl Paper {
     pub fn new(kind: &str, drawn: &Entity<Drawn>, cx: &mut App) -> Option<Paper> {
+        if drawn.read(cx).has_question {
+            return None;
+        }
         let data = serde_json::json!({ "kind": kind });
         let tree = drawn.update(cx, |d, cx| d.tree(Part::Popup, kind, data, cx))?;
         let drawn = drawn.downgrade();
         Some(Paper { tree, drawn })
     }
 
-    /// `body` on the paper.
+    /// `body` on the paper, which draws nothing out of its own box.
     pub fn around(&self, body: Div, p: Skin, cx: &mut App) -> Div {
         let mut body = Some(body.w_full());
         let mut painter = Painter {
@@ -406,7 +411,8 @@ impl Paper {
             in_col: false,
             piece: &mut |_, _, _, _| body.take().map(IntoElement::into_any_element),
         };
-        painter.paint(&self.tree, cx).w_full()
+        let paper = painter.paint(&self.tree, cx).w_full();
+        div().w_full().relative().overflow_hidden().child(paper)
     }
 }
 

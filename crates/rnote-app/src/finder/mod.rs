@@ -541,6 +541,9 @@ impl Finder {
             .when(!selected && dress.has(PartState::Hover), |d| {
                 d.hover(|d| dress.again(d, PartState::Hover))
             })
+            .when(dress.has(PartState::Pressed), |d| {
+                d.active(|d| dress.again(d, PartState::Pressed))
+            })
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 let Some(index) = this.rows().iter().position(|r| *r == row) else {
                     return;
