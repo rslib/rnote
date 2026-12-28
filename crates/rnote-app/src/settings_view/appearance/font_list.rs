@@ -10,19 +10,20 @@ use gpui_kit::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, ScrollStrategy,
     SharedString, Subscription, UniformListScrollHandle, Window, div, px, uniform_list,
 };
-use rnote_client::script::theme::{FontName, SAME};
+use rnote_client::script::theme::{FontName, SAME, SkinPart};
 
 use super::drag::Pick;
+use crate::dress::Dress;
 use crate::fonts::{self, FontNames};
-use crate::theme::{Look, fill};
+use crate::theme::{Look, fill, line_of};
 use crate::workspace::bare;
 
 pub const LIST_W: f32 = 260.0;
 const ROW_H: f32 = 28.0;
 const ROWS: usize = 9;
+/// The size of the names.
+const NAME: f32 = 14.0;
 const SEARCH_H: f32 = 30.0;
-/// The most that the list takes, with its edges.
-pub const HEIGHT: f32 = SEARCH_H + ROW_H * ROWS as f32 + 14.0;
 /// These have no letters, so their own name in them says nothing.
 const SYMBOLS: [&str; 7] = [
     "Bodoni Ornaments",
@@ -137,10 +138,12 @@ impl FontList {
 
     fn rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let look = cx.global::<Look>();
-        let p = look.skin();
+        let on = fill(look.skin().text.over(look.skin().page, 9));
         let window_font = look.fonts.window.clone();
+        let dress = Dress::new(SkinPart::Menu, cx);
         range
             .map(|at| {
+                let p = dress.inside(at == self.at);
                 let name = self.all[self.found[at]].clone();
                 let is_plain = name == SAME
                     || name == fonts::SYSTEM
@@ -155,19 +158,19 @@ impl FontList {
                     .id(("font", at))
                     .debug_selector(move || format!("font-{id}"))
                     .w_full()
-                    .h(px(ROW_H))
+                    .h(px(height_of(&dress, ROW_H)))
                     .px(px(9.))
                     .flex()
                     .items_center()
-                    .rounded(px(p.sizes.corner(5.)))
+                    .map(|d| dress.row(d.rounded(px(p.sizes.corner(5.)))))
                     .cursor_pointer()
-                    .when(at == self.at, |d| d.bg(fill(p.text.over(p.page, 9))))
+                    .when(at == self.at, |d| dress.lit(d, on))
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
                             .font_family(family)
-                            .text_size(px(p.sizes.ui(14.)))
+                            .text_size(px(p.sizes.ui(NAME)))
                             .child(name),
                     )
                     // A list that scrolls under a still pointer marks nothing.
@@ -185,12 +188,30 @@ impl FontList {
     }
 }
 
+/// The most that the list takes, with its edges.
+pub fn height(cx: &App) -> f32 {
+    let dress = Dress::new(SkinPart::Menu, cx);
+    height_of(&dress, SEARCH_H) + height_of(&dress, ROW_H) * ROWS as f32 + 14.
+}
+
+/// `own`, or more when the words of a skin need it.
+fn height_of(dress: &Dress, own: f32) -> f32 {
+    match dress.is_none() {
+        true => own,
+        false => {
+            let words = |is_marked| line_of(dress.inside(is_marked).sizes.ui(NAME));
+            dress.height(own).max(words(false)).max(words(true))
+        }
+    }
+}
+
 impl Render for FontList {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<Look>().skin();
+        let dress = Dress::new(SkinPart::Menu, cx);
+        let p = dress.inside(false);
         let this = cx.entity();
         let count = self.found.len();
-        let height = px(ROW_H * count.clamp(1, ROWS) as f32);
+        let height = px(height_of(&dress, ROW_H) * count.clamp(1, ROWS) as f32);
         let list = match count {
             0 => div()
                 .h(height)
@@ -217,11 +238,12 @@ impl Render for FontList {
             .bg(fill(p.page))
             .shadow_md()
             .occlude()
+            .map(|d| dress.frame(d))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .h(px(SEARCH_H))
+                    .h(px(height_of(&dress, SEARCH_H)))
                     .px(px(9.))
                     .mb(px(4.))
                     .border_b_1()

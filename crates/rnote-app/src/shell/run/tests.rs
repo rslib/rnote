@@ -1,5 +1,5 @@
 use gpui_kit::component::input::{Redo, Undo};
-use gpui_kit::{Action, TestAppContext, WindowHandle};
+use gpui_kit::{Action, Modifiers, TestAppContext, VisualTestContext, WindowHandle};
 
 use super::*;
 use crate::editor::Format;
@@ -194,6 +194,23 @@ fn help_opens_the_pages_and_the_keyboard_page(cx: &mut TestAppContext) {
     run(win, KeyboardShortcuts, cx);
     let page = win.read_with(cx, |s, cx| s.settings().map(|v| v.read(cx).page()));
     assert_eq!(page.unwrap(), Some(Page::Keyboard));
+}
+
+#[gpui_kit::test]
+fn the_menu_of_a_file_renames_that_file(cx: &mut TestAppContext) {
+    let (win, _) = open(&["A.md", "B.md"], cx);
+    draw(win, cx);
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+    let row = vcx.debug_bounds("row-A.md").expect("the row").center();
+    vcx.simulate_mouse_down(row, MouseButton::Right, Modifiers::none());
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+    let renames = win.read_with(&vcx, |s, cx| {
+        let sidebar = &s.open.as_ref().unwrap().sidebar;
+        sidebar.read(cx).renames().map(str::to_string)
+    });
+    assert_eq!(renames.unwrap().as_deref(), Some("A.md"));
 }
 
 #[gpui_kit::test]

@@ -7,8 +7,10 @@ use gpui_kit::{
 use rnote_pages::{Citations, Look as PageLook, Paper, Setup};
 
 use super::{DESK_PAD, Doc, Export, PAGE_GAP, PagesEvent, PagesView};
+use crate::dress::Dress;
 use crate::settings_view::{Tones, boxed, segment, segments};
 use crate::theme::{Look, Skin, fill, window_font};
+use rnote_client::script::theme::SkinPart;
 use rnote_core::is_style_path;
 
 const BAR_H: f32 = 44.0;
@@ -258,6 +260,13 @@ impl PagesView {
         tones: Tones,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let dress = Dress::new(SkinPart::Menu, cx);
+        let on = fill(tones.on);
+        let height = if dress.is_none() {
+            28.
+        } else {
+            dress.height(28.)
+        };
         let files = self.live.iter().flat_map(|l| l.files.iter());
         let files = files.filter(|path| is_style_path(path)).take(STYLE_FILES);
         let files: Vec<&str> = files.collect();
@@ -274,23 +283,24 @@ impl PagesView {
         let rows = STYLES.into_iter().chain(files).enumerate();
         let rows = rows.map(|(i, (style, name, sample))| {
             let name = SharedString::from(name.to_string());
+            let p = dress.inside(style == *now);
             let id = format!("pages-style-{name}");
             h_flex()
                 .id(("pages-style", i))
                 .debug_selector(move || id)
                 .flex_none()
-                .h(px(28.))
+                .h(px(height))
                 .px(px(8.))
                 .gap(px(18.))
                 .items_center()
                 .justify_between()
-                .rounded(px(p.sizes.corner(5.)))
+                .map(|d| dress.row(d.rounded(px(p.sizes.corner(5.)))))
                 .tab_stop(true)
                 .focusable()
                 .cursor_pointer()
-                .when(style == *now, |d| d.bg(fill(tones.on)))
-                .hover(|d| d.bg(fill(tones.on)))
-                .focus_visible(|d| d.bg(fill(tones.on)))
+                .when(style == *now, |d| dress.lit(d, on))
+                .hover(|d| dress.lit(d, on))
+                .focus_visible(|d| dress.lit(d, on))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.styles_open = false;
                     this.change_setup(|s| s.citations = style.clone(), cx);
@@ -307,6 +317,7 @@ impl PagesView {
             .rounded(px(p.sizes.corner(7.)))
             .border_1()
             .border_color(fill(p.line))
+            .map(|d| dress.frame(d))
             .children(rows)
     }
 

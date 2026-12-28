@@ -11,6 +11,9 @@ use super::papers::{PaperItem, paper_completions};
 use super::{
     COMPLETION_MAX, EditorEvent, EditorView, blocks, lower, markdown_edit, note_title, subpath_text,
 };
+use rnote_client::script::theme::SkinPart;
+
+use crate::dress::Dress;
 use crate::style::{FIND_GAP, FIND_PAD_X};
 use crate::theme;
 
@@ -571,7 +574,12 @@ impl EditorView {
         let c = self.completion.as_ref()?;
         let caret = self.caret_rect(self.head(), self.upstream)?;
         let o = self.frame.bounds.origin;
-        let p = Self::skin(cx);
+        let dress = Dress::new(SkinPart::Menu, cx);
+        let is_plain = dress.is_none();
+        let height = |p: theme::Skin| match is_plain {
+            true => p.sizes.ui(COMPLETION_ROW),
+            false => dress.height(p.sizes.ui(COMPLETION_ROW)),
+        };
         let w = match c.trigger.kind {
             TriggerKind::Cite => px(COMPLETION_CITE_W).min(self.frame.bounds.size.width),
             _ => px(COMPLETION_W),
@@ -582,21 +590,26 @@ impl EditorView {
         let y = caret.origin.y - o.y + caret.size.height + px(COMPLETION_GAP);
         let rows = c.items.iter().enumerate().map(|(i, item)| {
             let picked = i == c.selected;
-            div()
+            let p = dress.inside(picked);
+            // The bar shows the picked row only while no skin marks it.
+            let bar = if picked && is_plain { p.text } else { p.page };
+            dress
+                .row(div())
                 .id(("rnote-completion-row", i))
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(FIND_GAP))
-                .h(px(p.sizes.ui(COMPLETION_ROW)))
+                .h(px(height(p)))
                 .px(px(FIND_PAD_X))
-                .border_l(px(COMPLETION_BAR))
-                .border_color(if picked {
-                    theme::fill(p.text)
-                } else {
-                    theme::fill(p.page)
+                .when(is_plain, |d| {
+                    d.border_l(px(COMPLETION_BAR))
+                        .border_color(theme::fill(bar))
                 })
                 .text_color(theme::fill(if picked { p.text } else { p.muted }))
+                .when(picked && !is_plain, |d| {
+                    dress.lit(d, theme::tint(p.text, 0.09))
+                })
                 .cursor(CursorStyle::PointingHand)
                 .on_mouse_down(
                     MouseButton::Left,
@@ -618,6 +631,7 @@ impl EditorView {
                         .child(d)
                 }))
         });
+        let p = dress.inside(false);
         Some(
             div()
                 .id("rnote-completion")
@@ -636,6 +650,8 @@ impl EditorView {
                 .cursor(CursorStyle::Arrow)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_scroll(|_, _, cx| cx.stop_propagation())
+                .map(|d| dress.frame(d))
+                .when(!is_plain, |d| d.p(px(4.)))
                 .children(rows),
         )
     }

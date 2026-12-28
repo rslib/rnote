@@ -393,6 +393,16 @@ export const xp = skin("XP", {
       frame(popup.kind === "search" ? "Search notes" : "rnote", {}, box({ fill: FACE }, popup.body), popup.close(RED, cross()), false),
     );
     yield* ui.result({ size: 13, round: 0, selected: { fill: "#316ac5", color: "#ffffff" }, hover: { fill: "#c9d8f4" } });
+    yield* ui.menu({
+      fill: "#ffffff",
+      color: "#000000",
+      border: "#aca899",
+      round: 0,
+      font: "Tahoma",
+      size: 12,
+      selected: { fill: "#316ac5", color: "#ffffff", round: 0 },
+    });
+    yield* ui.tip({ fill: "#ffffe1", color: "#000000", border: "#000000", round: 0, font: "Tahoma", size: 11 });
     yield* ui.button({ round: 3, hover: { fill: "#ffffff" }, pressed: { fill: "#dedbca" } });
   },
 });

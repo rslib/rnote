@@ -903,6 +903,10 @@ declare module "rnote/skin" {
     /** The tab in front. */
     selected?: Look;
   }
+  export interface MenuStyle extends Look {
+    /** The row under the mouse or the one that the arrow keys mark. */
+    selected?: Look;
+  }
   export interface FileStyle extends TabStyle {
     /** The row that the arrow keys move. */
     focus?: Look;
@@ -1285,6 +1289,10 @@ declare module "rnote/skin" {
     popup(draw: Draw<Popup>): Part;
     /** The lines in the search. */
     result(style: TabStyle): Part;
+    /** The menu of a right click and each open list. `selected` is the marked row. */
+    menu(style: MenuStyle): Part;
+    /** The hint that shows while the mouse rests on a thing. */
+    tip(style: Look): Part;
     /** The colors of the plots and flamegraphs on the screen. A PDF keeps those of rnote. */
     plot(style: PlotStyle): Part;
   }

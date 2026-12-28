@@ -2,9 +2,11 @@
 
 use std::sync::Arc;
 
+use gpui_kit::component::text::Text;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
-    App, Background, FontWeight, Hsla, Styled, linear_color_stop, linear_gradient, px,
-    transparent_black,
+    AnyView, App, Background, FontWeight, Hsla, Styled, Window, linear_color_stop, linear_gradient,
+    px, transparent_black,
 };
 use rnote_client::script::theme::{Fade, PartState, SkinPart, Style, StyleLook, Styles};
 
@@ -12,6 +14,8 @@ use crate::theme::{Color, Look, Skin, fill, tint};
 
 /// How strong the icons and counts of a row are in the color of a skin.
 const FADED: f32 = 0.7;
+/// How strong the mark of a row in an open list is when the skin has none.
+const MARKED: u8 = 9;
 
 /// The style that the skin in use gives one part, for one frame.
 #[derive(Clone)]
@@ -26,11 +30,11 @@ pub const MOST_SLICE_ROUND: f32 = 14.;
 
 impl Dress {
     pub fn new(part: SkinPart, cx: &App) -> Dress {
-        let look = cx.global::<Look>();
+        let look = cx.try_global::<Look>();
         Dress {
-            styles: look.styles.clone(),
+            styles: look.map_or_else(Arc::default, |look| look.styles.clone()),
             part,
-            skin: look.skin(),
+            skin: look.map_or_else(Skin::default, Look::skin),
         }
     }
 
@@ -84,6 +88,77 @@ impl Dress {
         let round = look.round.map(|r| r.map(|r| r.min(MOST_SLICE_ROUND)));
         look.round = round.map(|r| ends(r, [first, first, last, last]));
         self.wear(el, &look)
+    }
+
+    /// The box of an open list or of a hint, over what `el` has.
+    pub fn frame<E: Styled>(&self, el: E) -> E {
+        let look = &self.style().plain;
+        let el = match look.border.is_some() && look.sides.is_none() {
+            true => el.border_1(),
+            false => el,
+        };
+        self.wear(el, look)
+    }
+
+    /// The colors for what is in an open list or a hint, or on its marked row.
+    pub fn inside(&self, is_marked: bool) -> Skin {
+        let mut skin = self.skin;
+        let to = &mut skin.palette;
+        let style = self.style();
+        let marked = is_marked.then(|| style.state(PartState::Selected));
+        let looks = || marked.into_iter().chain([&style.plain]);
+        if let Some(ink) = looks().find_map(|look| look.fill) {
+            (to.page, to.popup) = (self.skin.ink(ink), self.skin.ink(ink));
+        }
+        if let Some(ink) = looks().find_map(|look| look.color) {
+            to.text = self.skin.ink(ink);
+            to.muted = to.text.over(to.page, (FADED * 100.) as u8);
+        }
+        if let Some(ink) = style.plain.border {
+            to.line = self.skin.ink(ink);
+        }
+        if let Some(size) = looks().find_map(|look| look.size) {
+            skin.sizes.ui_size = size;
+        }
+        skin
+    }
+
+    /// The fill, for a thing that paints itself.
+    pub fn ground(&self) -> Option<Background> {
+        let look = &self.style().plain;
+        let fade = look.fade.as_ref().map(|fade| gradient(fade, self.skin));
+        fade.or_else(|| Some(fill(self.skin.ink(look.fill?)).into()))
+    }
+
+    /// A row of an open list, with room for the border of the marked one.
+    pub fn row<E: Styled>(&self, el: E) -> E {
+        let look = self.style().state(PartState::Selected);
+        let el = match look.border {
+            Some(_) => sides(
+                el.border_color(transparent_black()),
+                look.sides.unwrap_or([1.; 4]),
+            ),
+            None => el,
+        };
+        self.wear(
+            el,
+            &StyleLook {
+                round: look.round,
+                ..StyleLook::default()
+            },
+        )
+    }
+
+    /// The marked row of an open list. `own` is its fill when the skin has none for the list.
+    pub fn lit<E: Styled>(&self, el: E, own: Hsla) -> E {
+        let own = match self.style().plain.fill {
+            Some(_) => {
+                let p = self.inside(false);
+                fill(p.text.over(p.page, MARKED))
+            }
+            None => own,
+        };
+        self.again(el.bg(own), PartState::Selected)
     }
 
     /// Only the corners of the part, for a thing that fills it.
@@ -188,6 +263,12 @@ impl Dress {
     fn wear<E: Styled>(&self, el: E, look: &StyleLook) -> E {
         wear(el, look, self.skin)
     }
+}
+
+/// The hint with `text` that shows while the mouse rests on a thing.
+pub fn hint(text: impl Into<Text>, window: &mut Window, cx: &mut App) -> AnyView {
+    let dress = Dress::new(SkinPart::Tip, cx);
+    dress.frame(Tooltip::new(text)).build(window, cx)
 }
 
 /// Puts a look on `el`.

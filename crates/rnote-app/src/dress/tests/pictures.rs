@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 use rnote_client::proto::{Event, Presence};
 use rnote_client::script::settings::Page;
-use rnote_client::script::theme::{SkinNode, SkinNodeKind};
+use rnote_client::script::theme::{FontName, SkinNode, SkinNodeKind};
 use serde_json::{Value, json};
 
 use super::skin;
@@ -342,6 +342,55 @@ impl Drawn {
             .unwrap();
     }
 
+    fn key(&mut self, key: &'static str) {
+        let key = gpui_kit::Keystroke::parse(key).unwrap();
+        self.cx
+            .update_window(self.w.into(), |_, window, cx| {
+                window.dispatch_keystroke(key, cx);
+            })
+            .unwrap();
+        self.draw();
+    }
+
+    fn right_press(&mut self, x: f32, y: f32) {
+        let at = point(px(x), px(y));
+        self.cx
+            .update_window(self.w.into(), |_, window, cx| {
+                let down = gpui_kit::MouseDownEvent {
+                    button: gpui_kit::MouseButton::Right,
+                    position: at,
+                    click_count: 1,
+                    ..Default::default()
+                };
+                window.dispatch_event(PlatformInput::MouseDown(down), cx);
+            })
+            .unwrap();
+        self.cx.run_until_parked();
+    }
+
+    /// Presses the right button at a point, then rests the mouse over the row `below` it.
+    fn right_click(&mut self, x: f32, y: f32, below: f32) {
+        self.right_press(x, y);
+        self.draw();
+        self.move_to(x + 30., y + below);
+    }
+
+    /// Moves the mouse and waits for what shows after a while.
+    fn move_to(&mut self, x: f32, y: f32) {
+        let moved = MouseMoveEvent {
+            position: point(px(x), px(y)),
+            ..Default::default()
+        };
+        self.cx
+            .update_window(self.w.into(), |_, window, cx| {
+                window.dispatch_event(PlatformInput::MouseMove(moved), cx);
+            })
+            .unwrap();
+        self.draw();
+        self.cx.advance_clock(std::time::Duration::from_secs(1));
+        self.draw();
+    }
+
     fn current(&self) -> Option<String> {
         let current = |w: &Workspace, _: &App| w.current().map(str::to_string);
         self.ws.read_with(&self.cx, current)
@@ -398,7 +447,25 @@ fn take_example(name: &str, call: &str, room: (f32, f32)) {
         .unwrap();
     it.click(12., 12.);
     it.shot(name);
+    take_menu(&mut it, name, room);
     take_rooms(&mut it, name);
+}
+
+/// The menu of a tab, which is at another place in each skin.
+fn take_menu(it: &mut Drawn, name: &str, (width, height): (f32, f32)) {
+    let places = (1..height as i32 / 12).flat_map(|y| (1..width as i32 / 40).map(move |x| (x, y)));
+    for (x, y) in places {
+        let (x, y) = (x as f32 * 40., y as f32 * 12.);
+        it.right_press(x, y);
+        if it.ws.read_with(&it.cx, |w, _| w.has_menu()) {
+            it.move_to(x + 30., y + 50.);
+            break;
+        }
+    }
+    assert!(it.ws.read_with(&it.cx, |w, _| w.has_menu()));
+    it.shot(&format!("{name}-menu"));
+    it.key("escape");
+    assert!(!it.ws.read_with(&it.cx, |w, _| w.has_menu()));
 }
 
 /// The other rooms of the window: the settings and the search.
@@ -409,6 +476,14 @@ fn take_rooms(it: &mut Drawn, name: &str) {
     .unwrap();
     it.until_drawn();
     it.shot(&format!("{name}-settings"));
+    it.w.update(&mut it.cx, |shell, window, cx| {
+        let view = shell.settings().unwrap().clone();
+        view.update(cx, |view, cx| view.open_fonts(FontName::Code, window, cx));
+    })
+    .unwrap();
+    it.until_drawn();
+    it.shot(&format!("{name}-settings-list"));
+    it.key("escape");
     it.w.update(&mut it.cx, |shell, window, cx| {
         let view = shell.settings().unwrap().clone();
         view.update(cx, |view, cx| view.go_to(Page::Notes, window, cx));
@@ -446,6 +521,12 @@ fn take_rooms(it: &mut Drawn, name: &str) {
         is_drawn && w.drawn.read(cx).is_settled(cx)
     });
     it.shot(&format!("{name}-plots-end"));
+    let room = it
+        .cx
+        .update_window(it.w.into(), |_, window, _| window.viewport_size());
+    let room = room.unwrap();
+    it.move_to(room.width.as_f32() * 0.4, room.height.as_f32() * 0.68);
+    it.shot(&format!("{name}-tip"));
     let find = Box::new(crate::actions::OpenFinder);
     it.cx
         .update_window(it.w.into(), |_, window, cx| {
@@ -752,6 +833,21 @@ fn the_parts_of_a_drawn_window_work() {
     let left = it.ws.read_with(&it.cx, tabs);
     assert_ne!(left.as_deref(), Some("Old maps.md"));
     it.shot("parts");
+}
+
+#[test]
+fn the_menus_of_rnote() {
+    let mut it = Drawn::new(&own(""), "", (1000., 620.));
+    it.draw();
+    let (x, y) = crate::style::first_tab_point(1000.);
+    it.right_click(x, y, 50.);
+    it.shot("menu-tab");
+    it.click(700., 500.);
+    it.right_click(80., 200., 15.);
+    it.shot("menu-file");
+    it.click(700., 500.);
+    it.move_to(40., 605.);
+    it.shot("menu-tip");
 }
 
 #[test]

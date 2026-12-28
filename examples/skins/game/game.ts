@@ -339,6 +339,16 @@ export const game = skin("Game", {
 
     yield* ui.popup((popup) => sheet({ pad: popup.kind === "search" ? 16 : 14 }, popup.body));
     yield* ui.result({ size: 18, round: 0, selected: { fill: fade(["#872c1e", "#631d12"]), color: "#fff3dc" }, hover: { fill: "#d9b678" } });
+    yield* ui.menu({
+      fill: fade(["#f0d9a5", "#e2c284"]),
+      color: "#3a2413",
+      border: "#8a5a2c",
+      sides: 2,
+      round: 3,
+      size: 16,
+      selected: { fill: fade(["#872c1e", "#631d12"]), color: "#fff3dc", round: 1 },
+    });
+    yield* ui.tip({ fill: "#1a2529", color: "#f0d9a5", border: "#a9843f", round: 2, size: 14 });
     yield* ui.button({ round: 3, hover: { fill: "#d9b678" }, pressed: { fill: "#c79f5c" } });
   },
 });

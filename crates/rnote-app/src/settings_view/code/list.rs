@@ -9,9 +9,11 @@ use gpui_kit::{
     point, px, size,
 };
 use rnote_client::script::complete::{Found, Item, complete, take};
+use rnote_client::script::theme::SkinPart;
 
 use super::super::SettingsView;
 use super::super::draw::Tones;
+use crate::dress::Dress;
 use crate::style::MEDIUM;
 use crate::theme::{Look, Skin, fill};
 
@@ -130,7 +132,8 @@ impl SettingsView {
         let list = self.code.list.as_ref()?;
         let editor = self.code.buffer(self.scope)?.editor.clone();
         let items = list.found.items.iter();
-        let heights = items.map(|item| 2. * ROW_PAD + line_height(p) * lines(item) as f32);
+        let line = line_height(&Dress::new(SkinPart::Menu, cx));
+        let heights = items.map(|item| 2. * ROW_PAD + line * lines(item) as f32);
         let sizes: Vec<_> = heights.map(|h| size(px(0.), px(h))).collect();
         let height = sizes.iter().map(|s| s.height).sum::<gpui_kit::Pixels>();
         let height = (height + px(2. * PAD)).min(px(HEIGHT));
@@ -143,7 +146,7 @@ impl SettingsView {
             };
             let shown = range.filter_map(|i| Some((i, list.found.items.get(i)?)));
             let rows = shown.map(|(i, item)| {
-                row(item, i == list.marked, p, tones, cx)
+                row(item, i == list.marked, tones, cx)
                     .id(("item", i))
                     .debug_selector(move || format!("item-{i}"))
                     .on_mouse_down(
@@ -159,6 +162,7 @@ impl SettingsView {
             rows.collect()
         };
         let rows = v_virtual_list(cx.entity(), "code-rows", Rc::new(sizes), rows);
+        let dress = Dress::new(SkinPart::Menu, cx);
         let list_el = v_flex()
             .id("code-list")
             .debug_selector(|| "code-list".into())
@@ -173,6 +177,7 @@ impl SettingsView {
             .text_size(px(p.sizes.ui(12.5)))
             .shadow_lg()
             .occlude()
+            .map(|d| dress.frame(d))
             .child(rows.track_scroll(&list.scroll).size_full());
         let typed = list.typed as f32;
         let code_font = font(cx.global::<Look>().fonts.code.clone());
@@ -211,12 +216,16 @@ fn lines(item: &Item) -> usize {
     1 + usize::from(item.kind.len() > SHORT_TYPE)
 }
 
-fn line_height(p: Skin) -> f32 {
-    p.sizes.ui(17.)
+/// The same for each row, as a skin can give the marked one bigger words.
+fn line_height(dress: &Dress) -> f32 {
+    let of = |is_marked| dress.inside(is_marked).sizes.ui(17.);
+    of(false).max(of(true))
 }
 
-fn row(item: &Item, marked: bool, p: Skin, tones: Tones, cx: &mut Context<SettingsView>) -> Div {
+fn row(item: &Item, marked: bool, tones: Tones, cx: &mut Context<SettingsView>) -> Div {
     let code = cx.global::<Look>().fonts.code.clone();
+    let dress = Dress::new(SkinPart::Menu, cx);
+    let (p, on) = (dress.inside(marked), fill(tones.on));
     let kind = || {
         div()
             .font_family(code.clone())
@@ -261,11 +270,11 @@ fn row(item: &Item, marked: bool, p: Skin, tones: Tones, cx: &mut Context<Settin
         .w_full()
         .px(px(8.))
         .py(px(ROW_PAD))
-        .line_height(px(line_height(p)))
-        .rounded(px(p.sizes.corner(5.)))
+        .line_height(px(line_height(&dress)))
+        .map(|d| dress.row(d.rounded(px(p.sizes.corner(5.)))))
         .cursor_pointer()
-        .when(marked, |d| d.bg(fill(tones.on)))
-        .hover(|d| d.bg(fill(tones.on)))
+        .when(marked, |d| dress.lit(d, on))
+        .hover(|d| dress.lit(d, on))
         .child(first)
         .when(!is_short, |d| d.child(kind()))
 }

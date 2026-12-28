@@ -9,6 +9,7 @@ mod board_markdown;
 mod board_rough;
 mod board_view;
 mod commands;
+mod context_menu;
 mod drawn;
 mod dress;
 mod editor;

@@ -19,6 +19,8 @@ const PARTS = {
   controls: {},
   popup: { draws: true, pieces: ["body", "close"] },
   result: {},
+  menu: {},
+  tip: {},
   plot: {},
 };
 /** The native parts that a drawn tab can hold. */

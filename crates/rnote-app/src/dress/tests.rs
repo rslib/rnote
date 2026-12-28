@@ -118,3 +118,42 @@ fn a_row_is_never_lower_than_its_words(cx: &mut TestAppContext) {
     let low = dress(cx, json!({ "height": 20 }));
     assert_eq!(low.height(28.0), crate::theme::line_of(13.0));
 }
+
+#[gpui_kit::test]
+fn what_is_in_a_list_can_be_read_on_its_ground(cx: &mut TestAppContext) {
+    let list = |style: Value| {
+        let values = skin(&[("menu", style)]);
+        (Look::new(&values, false), SkinPart::Menu)
+    };
+    let menu = |(look, part): (Look, SkinPart), cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            cx.set_global(look);
+            Dress::new(part, cx)
+        })
+    };
+    let none = menu(list(json!({})), cx);
+    assert_eq!(none.inside(true), none.skin);
+    assert_eq!(none.frame(plain()), plain());
+    let on = tint(none.skin.text, 0.07);
+    assert_eq!(none.lit(plain(), on), plain().bg(on));
+
+    let style = json!({
+        "fill": "#ffffff", "color": "#000000", "border": "#112233",
+        "selected": { "fill": "#0000ff", "color": "#ffffff" },
+    });
+    let dress = menu(list(style), cx);
+    let (rest, marked) = (dress.inside(false), dress.inside(true));
+    assert_eq!((rest.text, rest.page), (Color(0), Color(0xffffff)));
+    assert_eq!((marked.text, marked.page), (Color(0xffffff), Color(0xff)));
+    assert_eq!(rest.line, Color(0x112233));
+    assert!(marked.muted != rest.muted && marked.muted != marked.page);
+    let blue = plain()
+        .bg(fill(Color(0xff)))
+        .text_color(fill(Color(0xffffff)));
+    assert_eq!(dress.lit(plain(), on), blue);
+
+    // With no look for the marked row, it stands out from the ground of the skin.
+    let dark = menu(list(json!({ "fill": "#1e1e1e", "color": "#ffffff" })), cx);
+    let lit = plain().bg(fill(Color(0xffffff).over(Color(0x1e1e1e), MARKED)));
+    assert_eq!(dark.lit(plain(), on), lit);
+}

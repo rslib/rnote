@@ -115,6 +115,9 @@ export const scroll = skin("Scroll", {
       hover: { color: "#accent" },
     });
 
+    yield* ui.menu({ fill: "#f6f2e6", border: "#9d8f73", round: 1, size: 15, selected: { fill: "#e8dcc8", color: "#accent", round: 0 } });
+    yield* ui.tip({ fill: "#292820", color: "#f6f2e6", border: "#292820", round: 1 });
+
     yield* ui.note((note) =>
       box(
         note.body({ pad: [0, 96, 0, 0] }),
