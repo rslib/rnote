@@ -106,7 +106,7 @@ pub fn check_config() -> ! {
 
 /// Tries the draft on stdin and prints what is wrong in it as JSON. It opens no vault.
 pub fn check_scripts() -> ! {
-    use crate::check::{Checked, Draft, DraftDir, check_draft};
+    use crate::check::Draft;
     std::panic::set_hook(Box::new(|_| {}));
     let mut text = String::new();
     let limit = rnote_client::script::MAX_DRAFT_BYTES as u64;
@@ -114,9 +114,19 @@ pub fn check_scripts() -> ! {
     let draft = read
         .ok()
         .and_then(|_| serde_json::from_str::<Draft>(&text).ok());
-    let (Some(draft), Ok(dir)) = (draft, DraftDir::new()) else {
+    let checked = draft.and_then(|draft| check_in(draft, DRAFT_TIME).ok());
+    let answer = checked.and_then(|checked| serde_json::to_string(&checked).ok());
+    let Some(answer) = answer else {
         std::process::exit(1);
     };
+    let _ = write!(io::stdout(), "{answer}");
+    std::process::exit(0);
+}
+
+/// Tries `draft` for at most `time`. A script can still run after that, until the process ends.
+fn check_in(draft: crate::check::Draft, time: Duration) -> io::Result<crate::check::Checked> {
+    use crate::check::{Checked, DraftDir, check_draft};
+    let dir = DraftDir::new()?;
     let (send, checked) = std::sync::mpsc::channel();
     let folder = dir.path().to_path_buf();
     std::thread::spawn(move || {
@@ -128,16 +138,10 @@ pub fn check_scripts() -> ! {
             let _ = send.send(rt.block_on(check_draft(draft, &folder)));
         }
     });
-    let checked = checked
-        .recv_timeout(DRAFT_TIME)
-        .unwrap_or_else(|_| Checked {
-            problems: vec!["the scripts took too long or stopped".into()],
-            ..Checked::default()
-        });
-    drop(dir);
-    let answer = serde_json::to_string(&checked).unwrap_or_default();
-    let _ = write!(io::stdout(), "{answer}");
-    std::process::exit(0);
+    Ok(checked.recv_timeout(time).unwrap_or_else(|_| Checked {
+        problems: vec!["the scripts took too long or stopped".into()],
+        ..Checked::default()
+    }))
 }
 
 /// Runs only the user's scripts. Closing stdin ends the whole attempt, even during a JS loop.
@@ -197,4 +201,20 @@ pub fn password(mut args: impl Iterator<Item = OsString>) -> ! {
     let _ = writeln!(out, "{line}");
     let _ = out.flush();
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_draft_that_never_ends_stops() {
+        let draft = crate::check::Draft {
+            canvas: vec!["while (true) {}".into(); 3],
+            ..Default::default()
+        };
+        let checked = check_in(draft, Duration::from_millis(200)).unwrap();
+        assert!(!checked.ok);
+        assert_eq!(checked.problems, ["the scripts took too long or stopped"]);
+    }
 }

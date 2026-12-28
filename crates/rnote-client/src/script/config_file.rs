@@ -59,7 +59,7 @@ pub fn check_config_size(text: &str) -> Result<(), String> {
 /// in a process that has no script socket, because the text can hold a password.
 pub fn check_own_config(text: &str) -> Result<(), String> {
     check_config_size(text)?;
-    match ask_engine("check-config", text)? {
+    match ask_engine("check-config", text).map_err(io)? {
         Some(why) if why.is_empty() => Ok(()),
         Some(why) => Err(why),
         None => Err("rnote cannot check config.ts.".into()),
@@ -72,12 +72,15 @@ pub fn check_draft(draft: &str) -> Result<String, String> {
     if draft.len() > MAX_DRAFT_BYTES {
         return Err(format!("the files are larger than {MAX_DRAFT_BYTES} bytes"));
     }
-    let answer = ask_engine("check-scripts", draft)?;
-    answer.ok_or_else(|| "rnote cannot check these scripts".into())
+    match ask_engine("check-scripts", draft) {
+        Ok(Some(answer)) => Ok(answer),
+        Ok(None) => Err("rnote cannot check these scripts".into()),
+        Err(e) => Err(format!("rnote cannot check these scripts: {e}")),
+    }
 }
 
 /// What the engine program prints in `role` for `text` on its stdin, or `None` when it fails.
-fn ask_engine(role: &str, text: &str) -> Result<Option<String>, String> {
+fn ask_engine(role: &str, text: &str) -> io::Result<Option<String>> {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let mut child = Command::new(crate::client::engine_exe())
@@ -85,16 +88,15 @@ fn ask_engine(role: &str, text: &str) -> Result<Option<String>, String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
-        .map_err(io)?;
+        .spawn()?;
     // The other side reads all of it before it prints.
     let written = child
         .stdin
         .take()
         .expect("piped stdin")
         .write_all(text.as_bytes());
-    let output = child.wait_with_output().map_err(io)?;
-    written.map_err(io)?;
+    let output = child.wait_with_output()?;
+    written?;
     let answer = || String::from_utf8_lossy(&output.stdout).into_owned();
     Ok(output.status.success().then(answer))
 }

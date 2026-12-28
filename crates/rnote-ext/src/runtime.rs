@@ -578,7 +578,7 @@ fn name_files(err: ExtError, modules: &[ModuleSource]) -> ExtError {
             let mark = if module.global { "global:" } else { "" };
             text = text.replace(&format!("{MOD_PREFIX}{idx}/"), mark);
         }
-        text
+        text.replace(&format!("{MOD_PREFIX}{LIB_ROOT}/"), "lib/")
     };
     match err {
         ExtError::Js(text) => ExtError::Js(name(text)),

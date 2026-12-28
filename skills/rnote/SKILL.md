@@ -17,6 +17,7 @@ The tools of `rnote-mcp` have the guide and the check, so do not guess a name.
 3. Write the draft.
 4. Call `check_scripts` with all files of the draft and fix each problem.
    Do it again until `ok` is true.
+   What is in `unchecked` needs the notes, the network or the owner, so read that part again but do not take it out.
 5. Save the files in `.rnote`.
    A plot goes in a note, in a `canvas` fence.
 6. Tell the owner what changed.
@@ -89,5 +90,8 @@ Look at the app or ask the owner for a picture, because the check does not see i
 - It loads the config, runs the theme in light and dark, and draws each part of a skin with sample facts.
 - It writes nothing, and it does not run your commands, rules or timers.
 - The draft sees an empty vault, has no network and cannot run `cmd`.
+  What comes after such a line is not tried, and `unchecked` names it.
+- Only files that the config or a block imports run.
+  An empty `drawn` means that no function of a skin ran.
 - Name each picture with an empty text, so the check knows that it is there.
 - It does not check types, so read `types` before you use a new name.

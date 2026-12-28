@@ -1333,14 +1333,16 @@ impl Server {
     }
 
     #[tool(
-        description = "Try a draft of scripts before you save it. It loads the config, runs the theme, draws each part of a skin and each canvas block with sample facts, and changes nothing. The draft sees an empty vault, has no network and cannot run cmd. Returns {ok, problems, loaded, drawn, canvas, log}, with the file and line of a problem."
+        description = "Try a draft of scripts before you save it. It loads the config, runs the theme, draws each part of a skin and each canvas block with sample facts, and changes nothing. The draft sees an empty vault, has no network and cannot run cmd. Returns {ok, problems, unchecked, loaded, drawn, canvas, log}, with the file and line of a problem. unchecked says what it could not try, which is no error of yours."
     )]
     async fn check_scripts(&self, Parameters(a): Parameters<CheckScriptsArgs>) -> CallToolResult {
         let draft = serde_json::json!({ "files": a.files, "canvas": a.canvas }).to_string();
-        // Each one is a process, so an agent that asks for many waits.
-        static ONE: Mutex<()> = Mutex::const_new(());
-        let _one = ONE.lock().await;
-        let check = move || rnote_client::script::check_draft(&draft);
+        // Each one is a process, so an agent that asks for many waits, also when it cancels.
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let check = move || {
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            rnote_client::script::check_draft(&draft)
+        };
         match tokio::task::spawn_blocking(check).await {
             Ok(Ok(checked)) => CallToolResult::success(vec![ContentBlock::text(checked)]),
             Ok(Err(e)) => tool_error(bad(e)),

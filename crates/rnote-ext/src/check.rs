@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder};
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -11,11 +11,15 @@ use std::time::Duration;
 
 use rnote_client::safe_fs::RNOTE_DIR;
 use rnote_client::script::theme::{DrawnPart, ThemeValues, default_palette};
-use rnote_client::script::{CanvasEvent, DrawAsk, EXT_CONFIG_FILE, ExtError, LogLevel, SkinAsk};
+use rnote_client::script::{
+    CanvasEvent, DrawAsk, EXT_CONFIG_FILE, ExtError, ExtManifest, KeyBindingSpec, LogLevel, SkinAsk,
+};
+use rnote_core::VaultConfig;
 use rnote_core::plot::{Plot, PlotLook, layout_plot};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use crate::discover::{DiscoveredExtensions, discover_extensions};
 use crate::runtime::places;
@@ -24,10 +28,21 @@ use crate::{CanvasRuntime, ExtRuntime, NoopHost};
 /// The most problems and lines of the log that one answer has.
 const MAX_LINES: usize = 50;
 const MAX_CANVASES: usize = 20;
+const MAX_FILES: usize = 500;
+const MAX_DEPTH: usize = 10;
 /// How long one canvas block may take to draw.
 const DRAW_TIME: Duration = Duration::from_secs(5);
+/// How long a block that drew must do nothing more, because its last plot counts.
+const QUIET_TIME: Duration = Duration::from_millis(300);
 /// The room of a note in px, for the layout of a plot.
 const PLOT_ROOM: f32 = 640.0;
+
+/// The errors of a script that needs what a draft does not get.
+const LIMITS: [&str; 3] = [
+    "note not found: ",
+    "denied: network access disabled",
+    "no command can run here",
+];
 
 /// What an agent wants to know about before it saves it.
 #[derive(Debug, Default, Deserialize)]
@@ -43,6 +58,9 @@ pub struct Draft {
 pub struct Checked {
     pub ok: bool,
     pub problems: Vec<String>,
+    /// What needs the vault, the network or the owner's own config, so it can still be right.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<String>,
     /// What the config adds, by the kind of part.
     #[serde(skip_serializing_if = "Value::is_null")]
     pub loaded: Value,
@@ -59,9 +77,13 @@ pub struct Checked {
 
 impl Checked {
     fn no(&mut self, why: impl ToString) {
-        let why = why.to_string();
-        if self.problems.len() < MAX_LINES && !self.problems.contains(&why) {
-            self.problems.push(why);
+        let why = in_one_line(&why.to_string());
+        let list = match LIMITS.iter().any(|limit| why.contains(limit)) {
+            true => &mut self.unchecked,
+            false => &mut self.problems,
+        };
+        if list.len() < MAX_LINES && !list.contains(&why) {
+            list.push(why);
         }
     }
 }
@@ -111,12 +133,11 @@ pub async fn check_draft(draft: Draft, dir: &Path) -> Checked {
     }
     // The folder is of no use to the agent, and it is not where the files go.
     let folder = format!("{}/", dir.join(RNOTE_DIR).display());
-    for line in out.problems.iter_mut().chain(&mut out.log) {
+    let lines = out.problems.iter_mut().chain(&mut out.unchecked);
+    for line in lines.chain(&mut out.log) {
         *line = line.replace(&folder, "");
     }
-    out.problems
-        .iter_mut()
-        .for_each(|why| *why = in_one_line(why));
+
     out.ok = out.problems.is_empty();
     out
 }
@@ -139,6 +160,9 @@ fn place(draft: &Draft, dir: &Path) -> Result<DiscoveredExtensions, String> {
     if draft.canvas.len() > MAX_CANVASES {
         return Err(format!("the most is {MAX_CANVASES} canvas blocks"));
     }
+    if draft.files.len() > MAX_FILES {
+        return Err(format!("the most is {MAX_FILES} files"));
+    }
     for (name, text) in &draft.files {
         let rel = Path::new(name);
         let rel = rel.strip_prefix(RNOTE_DIR).unwrap_or(rel);
@@ -146,10 +170,17 @@ fn place(draft: &Draft, dir: &Path) -> Result<DiscoveredExtensions, String> {
         if rel.as_os_str().is_empty() || !rel.components().all(is_plain) {
             return Err(format!("{name:?} is not a path in the {RNOTE_DIR} folder"));
         }
+        if rel.components().count() > MAX_DEPTH {
+            return Err(format!("{name:?} is in {MAX_DEPTH} folders or more"));
+        }
         let path = dir.join(RNOTE_DIR).join(rel);
         let made = fs::create_dir_all(path.parent().expect("it is in a folder"));
-        made.and_then(|()| fs::write(&path, text))
-            .map_err(|e| format!("{name}: {e}"))?;
+        let file = made.and_then(|()| fs::File::create_new(&path));
+        file.and_then(|mut file| file.write_all(text.as_bytes()))
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::AlreadyExists => format!("{name:?} is there two times"),
+                _ => format!("{name}: {e}"),
+            })?;
     }
     discover_extensions(dir, None).map_err(|e| e.to_string())
 }
@@ -160,7 +191,10 @@ async fn try_scripts(
     out: &mut Checked,
 ) -> Result<(), ExtError> {
     if found.modules.is_empty() {
-        if draft.canvas.is_empty() {
+        let names = draft.files.keys().map(Path::new);
+        let mut names = names.map(|name| name.strip_prefix(RNOTE_DIR).unwrap_or(name));
+        // A canvas block can only import from `lib/`.
+        if draft.canvas.is_empty() || names.any(|name| !name.starts_with("lib")) {
             out.no(format!(
                 "nothing runs these files, so give the {EXT_CONFIG_FILE} that imports them too"
             ));
@@ -181,8 +215,46 @@ async fn try_scripts(
         .rev()
         .map(line_of)
         .collect();
-    out.loaded = named(serde_json::to_value(loaded?).unwrap_or_default());
+    let loaded = loaded?;
+    loaded
+        .keys
+        .iter()
+        .for_each(|key| try_key(key, &loaded, out));
+    out.loaded = serde_json::to_value(&loaded).unwrap_or_default();
+    let usual = serde_json::to_value(VaultConfig::default()).unwrap_or_default();
+    if let Some(settings) = out.loaded["settings"].as_object_mut() {
+        settings.retain(|name, value| usual[name] != *value);
+    }
+    out.loaded = named(out.loaded.take());
     tried
+}
+
+/// The app leaves out a key that it cannot read, and says nothing.
+fn try_key(key: &KeyBindingSpec, loaded: &ExtManifest, out: &mut Checked) {
+    if !key.key.split_whitespace().all(is_stroke) {
+        let key = &key.key;
+        out.no(format!(
+            "key: {key:?} is not a key; write it such as cmd-shift-y"
+        ));
+    }
+    if let Some(name) = key.command.strip_prefix("ext:")
+        && !loaded.commands.iter().any(|command| command == name)
+    {
+        let why = format!("key: there is no command {name:?} here, so the owner must have it");
+        out.unchecked.push(why);
+    }
+}
+
+fn is_stroke(stroke: &str) -> bool {
+    // The last key can be `-` itself.
+    let (modifiers, key) = match stroke.strip_suffix("--") {
+        Some(modifiers) => (modifiers, "-"),
+        None => stroke.rsplit_once('-').unwrap_or(("", stroke)),
+    };
+    let mut modifiers = modifiers.split('-').filter(|m| !m.is_empty());
+    let is_modifier = |m| matches!(m, "cmd" | "ctrl" | "alt" | "shift" | "fn" | "secondary");
+    let is_name = !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric());
+    stroke == "-" || modifiers.all(is_modifier) && (is_name || key.chars().count() == 1)
 }
 
 fn line_of(entry: &rnote_client::script::LogEntry) -> String {
@@ -224,10 +296,12 @@ async fn try_look(rt: &ExtRuntime, out: &mut Checked) -> Result<(), ExtError> {
             if !draws.has(part.name()) {
                 continue;
             }
+            let items = samples(part);
+            let count = items.len();
             let ask = SkinAsk {
                 sources: draws.sources.clone(),
                 part: part.name().into(),
-                items: samples(part),
+                items,
             };
             let trees = match rt.draw_skin(ask).await {
                 Ok(trees) => trees,
@@ -241,7 +315,9 @@ async fn try_look(rt: &ExtRuntime, out: &mut Checked) -> Result<(), ExtError> {
                 .iter()
                 .filter_map(|tree| part.read(tree).err())
                 .collect();
-            if failed.is_empty() && !out.drawn.contains(&part.name()) {
+            if trees.len() != count {
+                out.no(format!("ui.{} gave no box", part.name()));
+            } else if failed.is_empty() && !out.drawn.contains(&part.name()) {
                 out.drawn.push(part.name());
             }
             failed.iter().for_each(|why| out.no(why));
@@ -310,10 +386,8 @@ async fn try_canvases(
         let (send, mut events) = mpsc::channel(16);
         let rt = CanvasRuntime::start(Arc::new(NoopHost), files.clone(), send)?;
         rt.run(0, source);
-        let drawn = tokio::time::timeout(DRAW_TIME, drawn(&rt, &mut events)).await;
-        let drawn = drawn.unwrap_or_else(|_| Err("it took too long".into()));
         let name = format!("canvas {}", n + 1);
-        match drawn {
+        match drawn(&rt, &mut events).await {
             Ok(plot) => out.canvas.push(json!({
                 "block": n + 1,
                 "marks": plot.marks.len(),
@@ -326,18 +400,26 @@ async fn try_canvases(
     Ok(())
 }
 
-/// The first plot of the block, with the shapes that its script draws.
+/// The last plot of the block, with the shapes that its script draws.
 async fn drawn(
     rt: &CanvasRuntime,
     events: &mut mpsc::Receiver<CanvasEvent>,
 ) -> Result<Plot, String> {
-    while let Some(event) = events.recv().await {
-        match event {
+    let end = Instant::now() + DRAW_TIME;
+    let mut last = None;
+    loop {
+        let quiet = Instant::now() + QUIET_TIME;
+        let until = last.as_ref().map_or(end, |_| quiet.min(end));
+        let Ok(event) = tokio::time::timeout_at(until, events.recv()).await else {
+            return last.ok_or("it took too long".into());
+        };
+        match event.ok_or("it stopped")? {
             CanvasEvent::Plot { seq, plot, .. } => {
                 let look = PlotLook::new(false, 0xFFFFFF, 0x191919, 0x666666, 0xE7E7E7);
                 let mut scene = layout_plot(&plot, PLOT_ROOM, None, &look)?;
                 if scene.slots.is_empty() {
-                    return Ok(plot);
+                    last = Some(plot);
+                    continue;
                 }
                 let ask = DrawAsk {
                     block: 0,
@@ -345,9 +427,10 @@ async fn drawn(
                     slots: scene.slots.clone(),
                     frame: scene.frame,
                 };
-                if let Some(shapes) = rt.draw(ask).await {
+                // Without shapes an event tells why, or a newer plot comes.
+                if let Ok(Some(shapes)) = tokio::time::timeout_at(end, rt.draw(ask)).await {
                     scene.fill(shapes, &look)?;
-                    return Ok(plot);
+                    last = Some(plot);
                 }
             }
             CanvasEvent::Error { message, .. } => return Err(message),
@@ -355,7 +438,6 @@ async fn drawn(
             _ => {}
         }
     }
-    Err("it stopped".into())
 }
 
 #[cfg(test)]

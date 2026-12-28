@@ -67,17 +67,18 @@ Two tools help an agent to program rnote, such as a rule, a command, a plot or a
 | Tool | What it does |
 |---|---|
 | `guide` | Returns the text of a `topic`: a page of these docs, `types`, `skin-types` or `example-skin`. Without `topic` it lists them all. The text is of the version of rnote that runs. |
-| `check_scripts` | Tries a draft and changes nothing. `files` has the text of each file by its path in `.rnote`, and `canvas` has the sources of canvas blocks. It returns `{ ok, problems, loaded, drawn, canvas, log }`. |
+| `check_scripts` | Tries a draft and changes nothing. `files` has the text of each file by its path in `.rnote`, and `canvas` has the sources of canvas blocks. It returns `{ ok, problems, unchecked, loaded, drawn, canvas, log }`. |
 
 | Field of the reply | Holds |
 |---|---|
 | `problems` | Each error with its file and line, at most 50 |
+| `unchecked` | What needs the notes, the network, `cmd` or a command of the owner, so it can still be right |
 | `loaded` | The commands, keys, rules and other parts that the config adds |
 | `drawn` | The parts of the window that a function of a skin drew with sample facts. A style has no line here, but a wrong value in it is a problem |
 | `canvas` | For each block that drew, its number and the count of its marks and rows |
 | `log` | What the scripts wrote with `console` |
 
-A draft can have 20 canvas blocks and 4 MiB of text, and it stops after 20 seconds.
+A draft can have 500 files, 20 canvas blocks and 4 MiB of text, and it stops after 20 seconds.
 Both tools work with no vault, so they take no `vault`.
 
 ## Paper tools

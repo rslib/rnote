@@ -49,7 +49,8 @@ The draft runs in a program of its own that stops after 20 seconds.
 | Draws a plot | Also the shapes of its own `draw` |
 
 The draft gets no notes, no network and no `cmd`.
-So a plot that reads your notes is empty in the check, and the commands and the rules only load.
+When a script needs one of these, the reply names it in `unchecked`, and what comes after it is not tried.
+The commands, the rules and the timers only load, and a file that no script imports does not run at all.
 The check does not say if a look is good, so look at it in the app.
 
 ## Edge cases
@@ -57,7 +58,8 @@ The check does not say if a look is good, so look at it in the app.
 | Case | What happens |
 |---|---|
 | You clicked **Always allow this vault** before | The change of the agent runs with no question |
-| The config runs `cmd` while it loads | The check says "no command can run here", but the config can still be right |
+| The config runs `cmd` while it loads | `unchecked` says so, and the config after that line is not tried |
+| A key has a name that rnote does not know, such as `cmd-retrun` | The check does not see it, and the key does nothing |
 | A skin has pictures | The agent names them with an empty text, and the check does not look in them |
 | The agent changes a rule for agents | It holds after you allow the scripts, and until then agents can do nothing in the vault |
 
