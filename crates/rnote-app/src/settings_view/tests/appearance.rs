@@ -444,8 +444,11 @@ export const own = skin("Own", { *setup(ui) { yield* ui.theme({ textSize: 20 });
     let text = text.replace("textSize: 18 });\n", "textSize: 18 });\n  yield* own();\n");
     let text = format!("import {{ own }} from \"./own\";\n{text}");
     std::fs::write(d.root.join(".rnote/config.ts"), text).unwrap();
-    wait(&d, cx, "the skin", |cx| part(&view, "textSize", cx) == "20");
-    for (off, size) in [(true, "18*"), (false, "20")] {
+    let by_skin = "20 Set by code";
+    wait(&d, cx, "the skin", |cx| {
+        part(&view, "textSize", cx) == by_skin
+    });
+    for (off, size) in [(true, "18*"), (false, by_skin)] {
         cx.update(|cx| crate::theme::turn_skin(off, cx));
         cx.run_until_parked();
         assert_eq!(part(&view, "textSize", cx), size);
