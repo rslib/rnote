@@ -595,6 +595,7 @@ fn the_keys_of_a_menu_skip_what_is_off_and_escape_gives_the_keyboard_back(cx: &m
     vcx.simulate_click(point(px(900.), px(600.)), Modifiers::none());
     vcx.run_until_parked();
     assert!(vcx.debug_bounds("context-menu").is_none());
+    assert!(vcx.update(|window, cx| window.focused(cx)).is_some());
 
     // Close all, Close to the right, then over Close to the left to Close others.
     open(&mut vcx);

@@ -499,7 +499,7 @@ impl SettingsView {
             }
         });
         window.focus(&list.focus_handle(cx), cx);
-        self.make_room(Part::Font(name), font_list::HEIGHT);
+        self.make_room(Part::Font(name), font_list::height(cx));
         self.look.popup = Some((Popup::Font(name, list), events));
         cx.notify();
     }

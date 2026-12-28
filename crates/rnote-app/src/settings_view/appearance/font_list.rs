@@ -24,8 +24,6 @@ const ROWS: usize = 9;
 /// The size of the names.
 const NAME: f32 = 14.0;
 const SEARCH_H: f32 = 30.0;
-/// The most that the list takes, with its edges.
-pub const HEIGHT: f32 = SEARCH_H + ROW_H * ROWS as f32 + 14.0;
 /// These have no letters, so their own name in them says nothing.
 const SYMBOLS: [&str; 7] = [
     "Bodoni Ornaments",
@@ -188,6 +186,12 @@ impl FontList {
             })
             .collect()
     }
+}
+
+/// The most that the list takes, with its edges.
+pub fn height(cx: &App) -> f32 {
+    let dress = Dress::new(SkinPart::Menu, cx);
+    height_of(&dress, SEARCH_H) + height_of(&dress, ROW_H) * ROWS as f32 + 14.
 }
 
 /// `own`, or more when the words of a skin need it.

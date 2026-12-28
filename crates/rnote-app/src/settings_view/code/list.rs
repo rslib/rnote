@@ -132,8 +132,8 @@ impl SettingsView {
         let list = self.code.list.as_ref()?;
         let editor = self.code.buffer(self.scope)?.editor.clone();
         let items = list.found.items.iter();
-        let own = Dress::new(SkinPart::Menu, cx).inside(false);
-        let heights = items.map(|item| 2. * ROW_PAD + line_height(own) * lines(item) as f32);
+        let line = line_height(&Dress::new(SkinPart::Menu, cx));
+        let heights = items.map(|item| 2. * ROW_PAD + line * lines(item) as f32);
         let sizes: Vec<_> = heights.map(|h| size(px(0.), px(h))).collect();
         let height = sizes.iter().map(|s| s.height).sum::<gpui_kit::Pixels>();
         let height = (height + px(2. * PAD)).min(px(HEIGHT));
@@ -216,8 +216,10 @@ fn lines(item: &Item) -> usize {
     1 + usize::from(item.kind.len() > SHORT_TYPE)
 }
 
-fn line_height(p: Skin) -> f32 {
-    p.sizes.ui(17.)
+/// The same for each row, as a skin can give the marked one bigger words.
+fn line_height(dress: &Dress) -> f32 {
+    let of = |is_marked| dress.inside(is_marked).sizes.ui(17.);
+    of(false).max(of(true))
 }
 
 fn row(item: &Item, marked: bool, tones: Tones, cx: &mut Context<SettingsView>) -> Div {
@@ -268,7 +270,7 @@ fn row(item: &Item, marked: bool, tones: Tones, cx: &mut Context<SettingsView>) 
         .w_full()
         .px(px(8.))
         .py(px(ROW_PAD))
-        .line_height(px(line_height(p)))
+        .line_height(px(line_height(&dress)))
         .map(|d| dress.row(d.rounded(px(p.sizes.corner(5.)))))
         .cursor_pointer()
         .when(marked, |d| dress.lit(d, on))
