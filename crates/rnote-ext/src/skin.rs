@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use rnote_client::script::skins;
+use rnote_client::script::skins::{self, MAX_PICTURE_BYTES};
 use rnote_client::script::theme::SkinSource;
 use rnote_client::script::{ExtError, SkinAsk};
 use rquickjs::loader::Loader;
@@ -36,7 +36,6 @@ const PART_TIME: Duration = Duration::from_millis(50);
 const CALL_TIME: Duration = Duration::from_millis(250);
 /// How long the files of a skin may take to load, with the first setup.
 const LOAD_TIME: Duration = Duration::from_secs(2);
-const MAX_PICTURE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The pictures that one runtime remembers, to see which ones change.
 const MAX_SEEN: usize = 1000;

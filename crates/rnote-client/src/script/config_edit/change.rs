@@ -418,9 +418,11 @@ impl<'a> File<'a> {
         (at..at, format!("{}{line}{mark}", self.line_end(end)))
     }
 
-    pub(super) fn has_comment(&self, span: Range<usize>) -> bool {
+    /// Where the first comment in `span` starts.
+    pub(super) fn comment_in(&self, span: Range<usize>) -> Option<usize> {
         let first = self.all.partition_point(|t| t.start < span.start);
         let mut inside = self.all[first..].iter().take_while(|t| t.start < span.end);
-        inside.any(|t| matches!(t.kind, TokKind::LineComment | TokKind::BlockComment))
+        let first = inside.find(|t| matches!(t.kind, TokKind::LineComment | TokKind::BlockComment));
+        first.map(|t| t.start)
     }
 }

@@ -68,9 +68,10 @@ export default config(function* () {
 | `piggy` | `look` | `"pals"` or `"moon"` |
 | `plain` | None | The look of rnote, for a vault when all vaults have a skin |
 
-The page also shows the skins in `.rnote/skins` with their options.
+The page also shows your own skins with their options.
+**This vault** has those in `.rnote/skins`, and **All vaults** has those in `~/.config/rnote/skins`.
 A picture beside the file with its name, such as `quiet.png`, is the picture of its card.
-rnote takes PNG, JPG and WebP, and 960 x 600 px fits the card.
+rnote takes PNG, JPG and WebP up to 16 MB, and 960 x 600 px fits the card.
 
 ## Turn a skin off
 

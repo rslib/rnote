@@ -21,6 +21,8 @@ use gpui_kit::{
     SharedString, Size, Stateful, Task, WeakEntity, Window, WindowControlArea, canvas, div, point,
     px, size,
 };
+use rnote_client::safe_fs::read_limited;
+use rnote_client::script::skins::MAX_PICTURE_BYTES;
 pub use rnote_client::script::theme::DrawnPart as Part;
 use rnote_client::script::theme::{
     Fit, NodeStyle, Picture, Place, Press, SkinDraws, SkinNode, SkinNodeKind, StyleLook,
@@ -1216,7 +1218,12 @@ fn load(path: &std::path::Path, most: u32) -> Result<Arc<RenderImage>, String> {
     let wrong = |e: String| format!("The skin cannot show {name}: {e}");
     let bytes = match rnote_client::script::skins::picture(path) {
         Some(bytes) => Cow::Borrowed(bytes),
-        None => Cow::Owned(std::fs::read(path).map_err(|e| wrong(e.to_string()))?),
+        None => {
+            let read = std::fs::File::open(path);
+            let read = read.and_then(|file| read_limited(&file, MAX_PICTURE_BYTES));
+            let bytes = read.map_err(|e| wrong(e.to_string()))?;
+            Cow::Owned(bytes.ok_or_else(|| wrong("it is too big".into()))?)
+        }
     };
     let reader = image::ImageReader::new(Cursor::new(bytes));
     let mut reader = reader

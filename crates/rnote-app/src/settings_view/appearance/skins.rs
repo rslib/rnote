@@ -12,8 +12,8 @@ use gpui_kit::{
     relative,
 };
 use rnote_client::script::ConfigScope;
-use rnote_client::script::config_edit::{BUILT_IN, Choice, Current, Made, PLACE, SKIN};
-use rnote_client::script::skins::{self, PLAIN, Skin as Found};
+use rnote_client::script::config_edit::{BUILT_IN, Choice, Current, Made, SKIN};
+use rnote_client::script::skins::{self, PLAIN, Picture, Skin as Found};
 use rnote_client::script::theme::{ColorName, Part, ThemeValues};
 use serde_json::{Map, Value, json};
 
@@ -43,7 +43,7 @@ struct Card {
     from: String,
     /// The scope whose folder has it. `None` for one that comes with rnote.
     home: Option<ConfigScope>,
-    picture: Option<PathBuf>,
+    picture: Option<Picture>,
 }
 
 impl Card {
@@ -102,12 +102,12 @@ struct InUse {
 #[derive(Default)]
 pub struct Skins {
     all: InUse,
-    /// The scripts of the vault have a skin that no text says.
-    is_hidden: bool,
+    /// The scope whose scripts give a skin that its config does not say.
+    hidden: Option<ConfigScope>,
     /// Of the cards, then of the controls of each option.
     handles: Vec<FocusHandle>,
     /// `None` while a picture loads, and for a file that is none.
-    pictures: HashMap<PathBuf, Option<Arc<RenderImage>>>,
+    pictures: HashMap<Picture, Option<Arc<RenderImage>>>,
 }
 
 fn is_plain(skin: &Value) -> bool {
@@ -233,12 +233,7 @@ impl SettingsView {
             None => Err(None),
             Some(Current::Code { line }) => Err(Some(line)),
             Some(Current::Unset) => Ok(None),
-            Some(Current::Plain { mut value, line }) => {
-                if let Some(value) = value.as_object_mut() {
-                    value.remove(PLACE);
-                }
-                Ok(Some((value, (line > 0).then_some(line))))
-            }
+            Some(Current::Plain { value, line }) => Ok(Some((value, (line > 0).then_some(line)))),
         }
     }
 
@@ -263,6 +258,7 @@ impl SettingsView {
                     cards,
                     below,
                     link: link(home, line),
+                    place: Some((home, line)),
                     ..InUse::default()
                 };
             }
@@ -275,21 +271,22 @@ impl SettingsView {
             Some(now) if !is_plain(now) => cards.iter().position(|card| is_it(card, now)),
             _ => Some(0),
         };
-        let is_hidden = now.is_none() && in_vault && self.look.skins.is_hidden;
+        let hidden = self.look.skins.hidden.filter(|of| in_vault || *of == scope);
+        let hidden = hidden.filter(|_| now.is_none());
         let line = line.flatten();
         let link = match on {
-            _ if is_hidden => link(scope, None),
+            _ if hidden.is_some() => hidden.and_then(|of| link(of, None)),
             None => link(home, line),
             _ => None,
         };
-        let place = match is_hidden {
-            true => Some((scope, None)),
-            false => now.is_some().then_some((home, line)),
+        let place = match hidden {
+            Some(of) => Some((of, None)),
+            None => now.is_some().then_some((home, line)),
         };
         InUse {
             cards,
             place,
-            on: on.filter(|_| !is_hidden),
+            on: on.filter(|_| hidden.is_none()),
             now,
             below,
             link,
@@ -339,12 +336,9 @@ impl SettingsView {
     pub(super) fn read_skins(&mut self) {
         // While a change is on its way, what was true before it stays.
         if self.knows_vault_facts() {
-            let has_one = self.facts.theme.as_ref().is_some_and(ThemeValues::has_skin);
-            let is_said = [ConfigScope::Vault, ConfigScope::Global]
-                .map(|scope| self.skin_in(scope))
-                .iter()
-                .any(|said| !matches!(said, Ok(None)));
-            self.look.skins.is_hidden = has_one && !is_said;
+            let given = self.facts.theme.as_ref();
+            let given = given.and_then(ThemeValues::skin_scope);
+            self.look.skins.hidden = given.filter(|of| matches!(self.skin_in(*of), Ok(None)));
         }
         self.look.skins.all = self.skins_in_use();
     }
@@ -393,23 +387,38 @@ impl SettingsView {
             .cards
             .iter()
             .filter_map(|card| card.picture.clone());
-        let new: Vec<PathBuf> = paths
-            .filter(|path| !look.pictures.contains_key(path))
+        let new: Vec<Picture> = paths
+            .filter(|picture| !look.pictures.contains_key(picture))
             .collect();
-        for path in new {
-            look.pictures.insert(path.clone(), None);
-            cx.spawn_in(window, async move |this, cx| {
-                let file = path.clone();
-                let read = cx.background_spawn(async move { drawn::preview(&file) });
-                let image = read.await.ok();
-                this.update(cx, |this, cx| {
-                    this.look.skins.pictures.insert(path, image);
-                    cx.notify();
-                })
-                .ok();
-            })
-            .detach();
+        if new.is_empty() {
+            return;
         }
+        // The file of a picture changed, so the old one goes.
+        let is_old = |old: &Picture| new.iter().any(|new| new.path == old.path);
+        let old = look.pictures.extract_if(|picture, _| is_old(picture));
+        for image in old.filter_map(|(_, image)| image) {
+            cx.drop_image(image, None);
+        }
+        let all = new.iter().cloned();
+        look.pictures.extend(all.map(|picture| (picture, None)));
+        // One after the other, as a load is big and takes a thread.
+        cx.spawn_in(window, async move |this, cx| {
+            for picture in new {
+                let path = picture.path.clone();
+                let read = cx.background_spawn(async move { drawn::preview(&path) });
+                let image = read.await.ok();
+                let is_open = this.update(cx, |this, cx| {
+                    if let Some(place) = this.look.skins.pictures.get_mut(&picture) {
+                        *place = image;
+                        cx.notify();
+                    }
+                });
+                if is_open.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     fn pick_skin(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -418,14 +427,23 @@ impl SettingsView {
             theme::turn_skin(false, cx);
         }
         let skins = &self.look.skins;
-        if skins.all.on == Some(at) {
+        if skins.all.on == Some(at) && self.next_skin().is_none() {
             return;
         }
         let change = (SKIN.to_string(), skins.pick(at, self.scope));
         self.change_theme(vec![change], SAVED.into(), window, cx);
     }
 
-    fn set_skin_option(
+    /// What a change that still waits gives the scope as its skin.
+    fn next_skin(&self) -> Option<Option<&Value>> {
+        let edits = self.edits.iter().rev();
+        let changes = edits.filter(|edit| edit.scope == self.scope);
+        let mut changes = changes.flat_map(|edit| &edit.changes);
+        let change = changes.find(|(path, _)| path == SKIN)?;
+        Some(change.1.as_ref())
+    }
+
+    pub(in super::super) fn set_skin_option(
         &mut self,
         name: &str,
         to: Value,
@@ -434,6 +452,15 @@ impl SettingsView {
     ) {
         let all = &self.look.skins.all;
         let (Some(made), Some(now)) = (self.look.skins.made(), &all.now) else {
+            return;
+        };
+        let next = match self.next_skin() {
+            Some(next) => next.or(all.below.as_ref()),
+            None => Some(now),
+        };
+        // The page can still show the options of the skin before the next one.
+        let is_same = |next: &&Value| ["name", "from"].iter().all(|of| next[of] == now[of]);
+        let Some(now) = next.filter(is_same) else {
             return;
         };
         let mut skin = now.clone();
@@ -448,7 +475,8 @@ impl SettingsView {
         if skin == *now {
             return;
         }
-        let is_below = all.below.as_ref() == Some(&skin);
+        // The same path of an own skin is another file in each scope.
+        let is_below = skin["from"] == BUILT_IN && all.below.as_ref() == Some(&skin);
         let change = (SKIN.to_string(), (!is_below).then_some(skin));
         self.change_theme(vec![change], SAVED.into(), window, cx);
     }
@@ -716,6 +744,14 @@ impl Skins {
 
     pub fn link(&self) -> Option<&str> {
         self.all.link.as_ref().map(|link| link.0.as_ref())
+    }
+
+    /// The width of each loaded picture with the name `name`.
+    pub fn width_of(&self, name: &str) -> Vec<u32> {
+        let all = self.pictures.iter();
+        let all = all.filter(|(picture, _)| picture.path.ends_with(name));
+        all.filter_map(|(_, image)| Some(image.as_ref()?.size(0).width.0 as u32))
+            .collect()
     }
 
     pub fn has_loaded(&self) -> bool {

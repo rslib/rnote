@@ -130,6 +130,7 @@ fn the_values_without_the_skin_are_those_of_the_config() {
     assert_eq!((size(&values), size(plain)), (20.0, 18.0));
     assert_eq!(plain.size(SizeName::Radius), 6.0);
     assert_eq!(plain.styles(), &Styles::default());
+    assert_eq!(values.skin_scope(), Some(ConfigScope::Vault));
     assert!(!plain.has_skin());
 
     let mut fonts = values;

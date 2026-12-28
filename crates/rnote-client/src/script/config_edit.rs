@@ -15,7 +15,7 @@ mod paste;
 mod skin;
 
 pub use paste::{Pasted, read_pasted};
-pub use skin::{BUILT_IN, Choice, FOLDER, Made, PLACE, SKIN, skins_in};
+pub use skin::{BUILT_IN, Choice, FOLDER, Made, SKIN, skins_in};
 
 /// The text of a new `config.ts`, for the first [`set`].
 pub const STARTER: &str =
@@ -52,8 +52,6 @@ pub struct Config {
     /// Why no edit of this file is possible.
     pub refused: Option<Refused>,
     skin: Current,
-    /// The number of calls before the one of the skin.
-    pub skin_place: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]

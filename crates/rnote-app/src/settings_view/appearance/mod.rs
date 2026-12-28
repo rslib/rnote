@@ -29,7 +29,7 @@ use sample::Sample;
 use skins::Skins;
 use slider::Slider;
 
-pub(super) use change::Undo;
+pub(super) use change::{Before, Undo};
 pub(super) use draw::PAGE_W;
 
 mod change;

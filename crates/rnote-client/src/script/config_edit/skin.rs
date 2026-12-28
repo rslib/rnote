@@ -10,8 +10,6 @@ pub const SKIN: &str = "skin";
 pub const BUILT_IN: &str = "rnote/skins";
 /// Starts the modules of the skins of a user.
 pub const FOLDER: &str = "./skins/";
-/// The field of a new value of [`SKIN`] that says how many calls come before it.
-pub const PLACE: &str = "at";
 
 /// What a file can use a skin as.
 pub(super) struct SkinName<'a> {
@@ -62,7 +60,6 @@ struct Want {
     name: String,
     from: String,
     options: Value,
-    place: Option<usize>,
 }
 
 impl Want {
@@ -82,7 +79,6 @@ impl Want {
             name,
             from,
             options,
-            place: value[PLACE].as_u64().map(|n| n as usize),
         })
     }
 
@@ -148,20 +144,33 @@ impl<'a> File<'a> {
         Ok(Some((place, value)))
     }
 
-    /// The skin and the number of calls before it.
-    pub(super) fn skin(&self) -> (Current, usize) {
+    pub(super) fn skin(&self) -> Current {
         match self.skin_site() {
-            Ok(None) => (Current::Unset, 0),
+            Ok(None) => Current::Unset,
             Ok(Some((place, value))) => {
                 let line = self.line(self.sites[place].first);
-                (Current::Plain { value, line }, place)
+                Current::Plain { value, line }
             }
-            Err(line) => (Current::Code { line }, 0),
+            Err(line) => Current::Code { line },
         }
     }
 
     /// The edits that make `want` the only skin of the file, or that take the skin out.
     fn put_skin(&self, want: Option<&Want>) -> Result<Vec<Edit>, Refused> {
+        let edits = self.skin_edits(want)?;
+        match edits
+            .iter()
+            .find_map(|(span, _)| self.comment_in(span.clone()))
+        {
+            Some(at) => refuse(format!(
+                "The comment in line {} would go with the old skin, so change the skin there.",
+                self.line_at(at)
+            )),
+            None => Ok(edits),
+        }
+    }
+
+    fn skin_edits(&self, want: Option<&Want>) -> Result<Vec<Edit>, Refused> {
         self.body()?;
         let site = match self.skin_site() {
             Ok(found) => found.map(|(place, _)| &self.sites[place]),
@@ -171,14 +180,6 @@ impl<'a> File<'a> {
                 ));
             }
         };
-        if let Some(site) = site
-            && self.has_comment(self.inside(site))
-        {
-            let line = self.line(site.first);
-            return refuse(format!(
-                "The skin in line {line} has a comment between its brackets, so change it there."
-            ));
-        }
         let Some(want) = want else {
             return Ok(match site {
                 Some(site) => {
@@ -197,19 +198,7 @@ impl<'a> File<'a> {
         };
         let call = want.call(&local);
         let Some(site) = site else {
-            let call = format!("yield* {call}");
-            let next = want.place.and_then(|place| self.sites.get(place));
-            edits.push(match next {
-                Some(next) => {
-                    let at = self.tokens[next.first].start;
-                    let gap = match self.starts_line(at) {
-                        true => format!("{}{}", self.line_end(at), self.indent(at)),
-                        false => " ".into(),
-                    };
-                    (at..at, format!("{call};{gap}"))
-                }
-                None => self.add_call(&call)?,
-            });
+            edits.push(self.add_call(&format!("yield* {call}"))?);
             return Ok(edits);
         };
         if site.name != local && same.is_some() {
@@ -223,6 +212,10 @@ impl<'a> File<'a> {
     fn import_skin(&self, want: &Want, old: Option<&Site>) -> (String, Vec<Edit>) {
         let old = old.map(|site| (site, self.skins[site.name].at));
         let is_free = |name: &String| {
+            // A later change of a setting imports it with its own name.
+            if Setting::of(name).is_some() {
+                return false;
+            }
             let all = self.words.get(name.as_str());
             let mut all = all.into_iter().flatten();
             all.all(|&i| old.is_some_and(|(site, at)| i == at || i == site.first + 2))

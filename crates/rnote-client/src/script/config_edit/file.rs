@@ -277,7 +277,7 @@ impl<'a> File<'a> {
         self.kind(i) == Some(TokKind::Ident)
     }
 
-    fn line_at(&self, at: usize) -> usize {
+    pub(super) fn line_at(&self, at: usize) -> usize {
         self.line_starts.partition_point(|&start| start <= at)
     }
 
@@ -559,8 +559,15 @@ impl<'a> File<'a> {
         let skin = self.skins.get(name).map(|skin| skin.at);
         let imported = self.imported(name).or(skin);
         let mut uses = Uses::default();
+        let others = self.imports.iter().filter(|import| !import.of_rnote);
+        let others = others.flat_map(|import| &import.specs);
+        // In `theme as sea` the file does not have the name `theme`.
+        let renamed: Vec<usize> = others
+            .filter(|spec| spec.first < spec.last && !spec.is_type)
+            .map(|spec| spec.first)
+            .collect();
         for &i in self.words.get(name).into_iter().flatten() {
-            if imported == Some(i) {
+            if imported == Some(i) || renamed.contains(&i) {
                 continue;
             }
             let before = i.checked_sub(1).map_or("", |i| self.text(i));
@@ -816,12 +823,10 @@ impl<'a> File<'a> {
             }
         }
         calls.sort_by_key(|(at, _)| *at);
-        let (skin, skin_place) = self.skin();
         Config {
             calls: calls.into_iter().map(|(_, call)| call).collect(),
             refused: self.body().err(),
-            skin,
-            skin_place,
+            skin: self.skin(),
         }
     }
 

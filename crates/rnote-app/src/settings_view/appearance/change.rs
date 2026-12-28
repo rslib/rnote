@@ -2,10 +2,11 @@
 
 use gpui_kit::{ClipboardItem, Context, SharedString, Window};
 use rnote_client::script::ConfigScope;
-use rnote_client::script::config_edit::{self, Change, PLACE, SKIN};
+use rnote_client::script::config_edit::{self, Change};
 use rnote_client::script::theme::{
     BASES, Color, ColorName, FontName, Part, SAME, SYSTEM, Source, ThemeValues, readable,
 };
+use rnote_core::Hash;
 use serde_json::Value;
 
 use super::super::SettingsView;
@@ -24,27 +25,53 @@ const LONGEST_NAME: usize = 40;
 pub struct Undo {
     pub scope: ConfigScope,
     pub changes: Vec<Change>,
+    /// `None` when there was no file.
+    pub before: Option<Before>,
+}
+
+/// The whole text before a change, with its comments and its blank lines.
+pub struct Before {
+    text: String,
+    /// Of the text that the change left.
+    after: Hash,
+}
+
+impl Before {
+    pub fn new(text: &str, after: &str) -> Self {
+        Self {
+            text: text.into(),
+            after: rnote_core::hash(after.as_bytes()),
+        }
+    }
+
+    /// The text, while the file with the hash `now` still has what the change left.
+    pub fn text(&self, now: Option<Hash>) -> Option<&str> {
+        (now == Some(self.after)).then_some(&self.text)
+    }
 }
 
 impl Undo {
     /// What brings back the text of `file` after `changes`.
-    pub fn new(scope: ConfigScope, file: &config_edit::Config, changes: &[Change]) -> Self {
-        let before = |(path, _): &Change| {
+    pub fn new(
+        scope: ConfigScope,
+        file: &config_edit::Config,
+        changes: &[Change],
+        before: Option<Before>,
+    ) -> Self {
+        let said = |(path, _): &Change| {
             let value = match file.get(path) {
                 config_edit::Current::Plain { value, .. } => Some(value),
                 _ => None,
             };
-            let value = value.map(|mut value| {
-                if path == SKIN {
-                    value[PLACE] = file.skin_place.into();
-                }
-                value
-            });
             (path.clone(), value)
         };
-        let mut changes: Vec<Change> = changes.iter().map(before).collect();
+        let mut changes: Vec<Change> = changes.iter().map(said).collect();
         in_order(&mut changes);
-        Self { scope, changes }
+        Self {
+            scope,
+            changes,
+            before,
+        }
     }
 }
 
@@ -401,7 +428,7 @@ impl SettingsView {
         let edit = Edit {
             scope: self.scope,
             changes: Vec::new(),
-            kind: EditKind::Undo,
+            kind: EditKind::Undo(None),
             script: self.script(cx),
         };
         self.push_edit(edit, window, cx);
@@ -412,11 +439,11 @@ impl SettingsView {
         let Some(edit) = self.edits.front_mut() else {
             return;
         };
-        if matches!(edit.kind, EditKind::Undo)
+        if let EditKind::Undo(before) = &mut edit.kind
             && edit.changes.is_empty()
             && let Some(undo) = self.look.undo.pop()
         {
-            (edit.scope, edit.changes) = (undo.scope, undo.changes);
+            (edit.scope, edit.changes, *before) = (undo.scope, undo.changes, undo.before);
         }
     }
 

@@ -100,22 +100,38 @@ fn a_skin_goes_in_changes_and_goes_out() {
 }
 
 #[test]
-fn a_skin_comes_back_in_its_place() {
-    let theme = "  yield* theme({ base: \"Ink\" });\n";
-    let import = "import { quiet } from \"./skins/quiet\";\n";
-    for body in [
-        format!("  yield* quiet();\n{theme}"),
-        format!("{theme}  yield* quiet();\n"),
+fn a_comment_does_not_go_with_a_skin() {
+    let import = "import { piggy } from \"rnote/skins\";\n";
+    let theirs = "import { a, /* mine */ piggy } from \"rnote/skins\";\n";
+    let own = "import { quiet } from \"./skins/quiet\"; // mine\n";
+    let next = skin("xp", "./skins/xp", json!({}));
+    for (import, body, line) in [
+        (import, "  yield* piggy({ /* mine */ });\n", 5),
+        (import, "  /* mine */ yield* piggy();\n", 0),
+        (import, "  yield* /* mine */ piggy();\n", 5),
+        (theirs, "  yield* piggy();\n", 2),
+        (own, "  yield* quiet();\n", 0),
     ] {
-        let src = with(import, &body);
-        let old = read(&src);
-        let Current::Plain { mut value, .. } = old.get(SKIN) else {
-            panic!("a plain skin");
-        };
-        value[PLACE] = old.skin_place.into();
-        let without = put(&src, None).unwrap();
-        assert_eq!(put(&without, Some(value)).unwrap(), src);
+        let src = with(import, body);
+        for value in [None, Some(next.clone())] {
+            match put(&src, value) {
+                Ok(out) => assert!(out.contains("mine"), "{src}\n{out}"),
+                Err(why) => assert!(why.0.contains(&format!("line {line} would go")), "{why}"),
+            }
+        }
+        let is_kept = line == 0;
+        assert_eq!(put(&src, None).is_ok(), is_kept, "{src}");
     }
+}
+
+#[test]
+fn a_skin_does_not_take_the_name_of_a_setting() {
+    let theme = skin("theme", "./skins/theme", json!({}));
+    let src = "import { config } from \"rnote\";\n\nexport default config(function* () {\n});\n";
+    let out = put(src, Some(theme.clone())).unwrap();
+    assert!(out.contains("import { theme as theme2 } from"), "{out}");
+    let out = set(&out, "theme.textSize", &json!(18)).unwrap();
+    assert_eq!(now(&out), Some(theme));
 }
 
 #[test]
@@ -147,9 +163,6 @@ fn a_skin_that_code_decides_about_stays() {
             assert!(why.contains("sets the skin with code"), "{why}");
         }
     }
-    let src = with(import, "  yield* piggy({ /* mine */ });\n");
-    let why = put(&src, None).unwrap_err().0;
-    assert!(why.contains("has a comment"), "{why}");
 }
 
 #[test]
