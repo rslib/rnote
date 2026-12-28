@@ -2586,6 +2586,12 @@ fn the_words_of_a_task_keep_their_room_with_a_thin_em_space() {
         let x = laid.position(6).x;
         assert!((x - want).abs() < px(0.5), "{x:?} {want:?}");
     }
+    let style = EditorStyle {
+        text_family: crate::fonts::UI.into(),
+        ..EditorStyle::sample()
+    };
+    view.update(cx, |e, cx| e.set_style(style, cx));
+    assert_eq!(laid_of(&view, 1, cx).indent(), px(0.0));
 }
 
 #[test]

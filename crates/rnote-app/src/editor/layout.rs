@@ -403,6 +403,8 @@ const BULLET: &str = "\u{2022} ";
 /// An em space, the slot the task box is drawn in: a box of the cap height (about 0.7 em)
 /// leaves about one space after it.
 const TASK_SLOT: &str = "\u{2003}";
+/// A narrower slot, as a part of the text size, leaves no room for the box.
+const THIN_SLOT: f32 = 0.9;
 /// The task box side as a part of the text size: about the cap height.
 const TASK_BOX: f32 = 0.7;
 
@@ -1264,8 +1266,12 @@ impl LaidLine {
             _ if is_code => style.code.indent,
             (true, _) => style.quote_indent,
             (_, Some(_)) => {
-                let room = style.task_indent.unwrap_or(st.size);
-                (room - slot_width(&st, window)).max(px(0.0))
+                let slot = slot_width(&st, window);
+                let room = match style.task_indent {
+                    None if slot >= st.size * THIN_SLOT => slot,
+                    room => room.unwrap_or(st.size),
+                };
+                (room - slot).max(px(0.0))
             }
             _ => px(0.0),
         };

@@ -106,6 +106,7 @@ A box can also be a [button](skin-buttons.md).
   `popup.close` is a button that closes it.
 - Nothing of `ui.popup` shows outside its own box.
   For a picture above the popup, give the box no `fill` and some `pad` at the top, and put `popup.body` in a second box with the `fill`.
+  A `shadow` on that box needs a `pad` of about 22 around it.
 
 Give a part of rnote a style to size it, such as `w.files({ grow: true })`.
 `w.search`, `w.newNote`, `w.openSettings`, `settings.back` and `popup.close` can hold your own things, such as `w.newNote("New")`.
