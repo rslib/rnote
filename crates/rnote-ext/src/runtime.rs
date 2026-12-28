@@ -1699,6 +1699,9 @@ impl ExtRuntime {
             first.load = generation.id;
             draws.for_each(|draw| draw.load = generation.id);
             self.keep_skins(&generation)?;
+        } else if calls.iter().all(|call| call.problem.is_none()) {
+            // A skin that fails still shows what it drew before.
+            self.skins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         Ok(calls)
     }
@@ -1713,6 +1716,12 @@ impl ExtRuntime {
             skins.drain(..old);
         }
         Ok(())
+    }
+
+    /// True when a picture that a skin shows changed on the disk. It reads the disk.
+    pub fn has_new_picture(&self) -> bool {
+        let skins = self.skins.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        skins.last().is_some_and(|(_, skin)| skin.has_new_picture())
     }
 
     /// The trees that the functions of the skins give for `ask`.

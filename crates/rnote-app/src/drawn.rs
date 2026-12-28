@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::component::h_flex;
 use gpui_kit::prelude::*;
@@ -17,11 +18,11 @@ use gpui_kit::{
 use rnote_client::script::theme::{
     Fit, NodeStyle, Picture, Place, SkinDraws, SkinNode, SkinNodeKind,
 };
-use rnote_client::script::{Script, SkinAsk};
+use rnote_client::script::{ExtError, Script, SkinAsk};
 use serde_json::Value;
 
 use crate::dress::wear;
-use crate::theme::{Look, Skin};
+use crate::theme::{self, Skin};
 
 /// The most trees of one part that one question asks for.
 const ASK_MOST: usize = 100;
@@ -30,8 +31,17 @@ const KEEP: usize = 4096;
 const KEEP_LEFT: usize = 2048;
 /// The group of a part, whose nodes have a look while the mouse is over all of it.
 pub const GROUP: &str = "skin-part";
-/// The longest side of a picture, in px.
+/// The times that a question which got no answer goes out again, and the wait before the first.
+const TRIES: u32 = 2;
+const WAIT: Duration = Duration::from_millis(300);
+/// The longest side of a picture on the screen and in its file, in px.
 const MAX_SIDE: u32 = 4096;
+const MAX_FILE_SIDE: u32 = 16_384;
+/// The most memory that one picture takes while it loads.
+const MAX_LOAD: u64 = 256 * 1024 * 1024;
+/// The memory of all pictures. Over the first, those that no window shows go.
+const KEEP_PICTURES: usize = 64 * 1024 * 1024;
+const MAX_PICTURES: usize = 256 * 1024 * 1024;
 /// The most times that a picture repeats in one box.
 const MAX_TILES: usize = 4096;
 
@@ -88,12 +98,18 @@ pub struct SkinFailed(pub String);
 /// The trees of one window.
 #[derive(Default)]
 pub struct Drawn {
+    /// The vault of the window. Another one can be in front, with skins of its own.
+    root: PathBuf,
     script: Option<Script>,
     draws: Arc<SkinDraws>,
     trees: HashMap<(Part, String), Entry>,
     /// What the window still needs, the newest last.
     waiting: Vec<(Part, String, Value)>,
     is_asking: bool,
+    /// Goes up with each connection, so an answer for the one before does not count.
+    epoch: u64,
+    /// How often the question of now got no answer.
+    tries: u32,
     /// Goes up with each tree that the window reads.
     clock: u64,
     /// The last problem, which is told once.
@@ -103,18 +119,36 @@ pub struct Drawn {
 impl EventEmitter<SkinFailed> for Drawn {}
 
 impl Drawn {
-    pub fn set_script(&mut self, script: Option<Script>) {
+    pub fn new(root: PathBuf) -> Self {
+        Drawn {
+            root,
+            ..Drawn::default()
+        }
+    }
+
+    /// Takes the connection to the scripts. What an old one drew stays until the new one draws.
+    pub fn set_script(&mut self, script: Option<Script>, cx: &mut Context<Self>) {
         self.script = script;
-        self.is_asking = false;
+        self.epoch += 1;
+        (self.is_asking, self.tries) = (false, 0);
+        self.draw_again(cx);
+    }
+
+    /// Asks for each tree again when the window next reads it.
+    pub fn draw_again(&mut self, cx: &mut Context<Self>) {
+        self.trees
+            .values_mut()
+            .for_each(|entry| entry.is_old = true);
+        cx.notify();
     }
 
     /// Takes the skins of the look in use.
     fn sync(&mut self, cx: &App) {
-        let draws = &cx.global::<Look>().draws;
-        if Arc::ptr_eq(&self.draws, draws) {
+        let draws = theme::draws_of(&self.root, cx);
+        if Arc::ptr_eq(&self.draws, &draws) {
             return;
         }
-        if self.draws != *draws {
+        if self.draws != draws {
             self.waiting.clear();
             self.failed = None;
             self.trees
@@ -122,12 +156,12 @@ impl Drawn {
                 .for_each(|entry| entry.is_old = true);
             self.trees.retain(|(part, _), _| draws.has(part.name()));
         }
-        self.draws = draws.clone();
+        self.draws = draws;
     }
 
     /// True when a function of the skin draws `part`.
-    pub fn draws(part: Part, cx: &App) -> bool {
-        cx.global::<Look>().draws.has(part.name())
+    pub fn draws(&self, part: Part, cx: &App) -> bool {
+        theme::draws_of(&self.root, cx).has(part.name())
     }
 
     /// The tree of the thing `id` with this data, or the last one while a new one is on its way.
@@ -169,7 +203,7 @@ impl Drawn {
             *part == Part::Window && entry.tree.is_some() && !entry.is_old
         });
         let pictures = cx.try_global::<Pictures>();
-        let is_loaded = pictures.is_none_or(|all| all.0.values().all(|one| one.image.is_some()));
+        let is_loaded = pictures.is_none_or(|all| !all.is_loading());
         has_window && is_loaded && !self.is_asking && self.waiting.is_empty()
     }
 
@@ -179,9 +213,20 @@ impl Drawn {
             return;
         }
         self.is_asking = true;
+        let epoch = self.epoch;
         cx.spawn(async move |this, cx| {
-            while let Ok(Some((part, asked, trees))) = this.update(cx, |this, _| this.question()) {
-                let trees = trees.await.map_err(|e| e.to_string());
+            while let Ok(Some((part, asked, trees))) =
+                this.update(cx, |this, _| this.question(epoch))
+            {
+                let trees = trees.await;
+                if matches!(&trees, Err(ExtError::Timeout(_) | ExtError::Host(_)))
+                    && let Ok(Some(wait)) =
+                        this.update(cx, |this, _| this.put_back(part, &asked, epoch))
+                {
+                    cx.background_executor().timer(wait).await;
+                    continue;
+                }
+                let trees = trees.map_err(|e| e.to_string());
                 let read = cx.background_spawn(async move {
                     trees.map(|trees| {
                         let pieces = part.pieces();
@@ -191,7 +236,7 @@ impl Drawn {
                 });
                 let read = read.await;
                 if this
-                    .update(cx, |this, cx| this.take(part, asked, read, cx))
+                    .update(cx, |this, cx| this.take(part, asked, read, epoch, cx))
                     .is_err()
                 {
                     return;
@@ -205,11 +250,15 @@ impl Drawn {
     #[allow(clippy::type_complexity)]
     fn question(
         &mut self,
+        epoch: u64,
     ) -> Option<(
         Part,
         Asked,
-        impl Future<Output = Result<Vec<Value>, rnote_client::script::ExtError>> + use<>,
+        impl Future<Output = Result<Vec<Value>, ExtError>> + use<>,
     )> {
+        if self.epoch != epoch {
+            return None;
+        }
         let script = self.script.clone();
         let (Some(script), Some((part, ..))) = (script, self.waiting.last()) else {
             self.is_asking = false;
@@ -235,16 +284,33 @@ impl Drawn {
         Some((part, asked, script.skin(ask)))
     }
 
+    /// Keeps a question that got no answer for later. Gives how long to wait for that.
+    fn put_back(&mut self, part: Part, asked: &Asked, epoch: u64) -> Option<Duration> {
+        if self.epoch != epoch || asked.draws != self.draws || self.tries == TRIES {
+            return None;
+        }
+        self.tries += 1;
+        for (id, data) in &asked.items {
+            let is_there = self.waiting.iter().any(|(p, i, _)| *p == part && i == id);
+            if !is_there {
+                self.waiting.push((part, id.clone(), data.clone()));
+            }
+        }
+        Some(WAIT * self.tries)
+    }
+
     fn take(
         &mut self,
         part: Part,
         asked: Asked,
         trees: Result<Vec<Result<SkinNode, String>>, String>,
+        epoch: u64,
         cx: &mut Context<Self>,
     ) {
-        if asked.draws != self.draws {
+        if asked.draws != self.draws || self.epoch != epoch {
             return;
         }
+        self.tries = 0;
         let count = asked.items.len();
         let mut trees = match trees {
             Ok(trees) => trees,
@@ -494,56 +560,125 @@ fn tiles(image: Arc<RenderImage>) -> impl IntoElement {
 
 /// The pictures of the skins, for all windows.
 #[derive(Default)]
-struct Pictures(HashMap<PathBuf, Loaded>);
+struct Pictures {
+    /// By the file, then by its stamp.
+    all: HashMap<PathBuf, HashMap<String, Loaded>>,
+    /// Goes up with each picture that a window reads.
+    clock: u64,
+}
 
+#[derive(Default)]
 struct Loaded {
-    stamp: String,
     /// `None` while it loads and when it is no picture.
     image: Option<Arc<RenderImage>>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    is_done: bool,
+    used: u64,
 }
 
 impl Global for Pictures {}
 
+fn weight(image: &RenderImage) -> usize {
+    let size = image.size(0);
+    size.width.0 as usize * size.height.0 as usize * 4
+}
+
 impl Pictures {
-    /// The picture, or the one that it takes the place of while it loads.
+    #[cfg(test)]
+    fn is_loading(&self) -> bool {
+        self.all
+            .values()
+            .flat_map(HashMap::values)
+            .any(|one| !one.is_done)
+    }
+
+    fn weight(&self) -> usize {
+        let all = self.all.values().flat_map(HashMap::values);
+        all.filter_map(|one| one.image.as_deref()).map(weight).sum()
+    }
+
+    /// The picture, or an older one of the same file while it loads.
     fn get(picture: &Picture, drawn: &WeakEntity<Drawn>, cx: &mut App) -> Option<Arc<RenderImage>> {
-        let all = &mut cx.default_global::<Pictures>().0;
-        let entry = all.entry(picture.path.clone()).or_insert(Loaded {
-            stamp: String::new(),
-            image: None,
+        let pictures = cx.default_global::<Pictures>();
+        pictures.clock += 1;
+        let clock = pictures.clock;
+        let stamps = pictures.all.entry(picture.path.clone()).or_default();
+        let mut is_new = false;
+        let entry = stamps.entry(picture.stamp.clone()).or_insert_with(|| {
+            is_new = true;
+            Loaded::default()
         });
-        let image = entry.image.clone();
-        if entry.stamp != picture.stamp {
-            entry.stamp.clone_from(&picture.stamp);
+        entry.used = clock;
+        let image = entry.image.clone().or_else(|| {
+            let old = stamps.values().filter(|one| one.image.is_some());
+            old.max_by_key(|one| one.used)?.image.clone()
+        });
+        if is_new {
             let (picture, drawn) = (picture.clone(), drawn.clone());
             cx.spawn(async move |cx| {
                 let path = picture.path.clone();
                 let image = cx.background_spawn(async move { read(&path) }).await;
-                cx.update(|cx| {
-                    let all = &mut cx.default_global::<Pictures>().0;
-                    let entry = all.get_mut(&picture.path);
-                    let entry = entry.filter(|entry| entry.stamp == picture.stamp);
-                    let old = entry.and_then(|entry| {
-                        let new = image.as_ref().ok().cloned();
-                        std::mem::replace(&mut entry.image, new)
-                    });
-                    if let Some(old) = old {
-                        cx.drop_image(old, None);
-                    }
-                    drawn
-                        .update(cx, |_, cx| {
-                            if let Err(why) = image {
-                                cx.emit(SkinFailed(why));
-                            }
-                            cx.notify();
-                        })
-                        .ok();
-                    cx.refresh_windows();
-                });
+                let shown = cx.update(|cx| Self::put(&picture, image, &drawn, cx));
+                // Each window reads what it shows before the others go.
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                cx.update(|cx| Self::sweep(shown, cx));
             })
             .detach();
         }
         image
+    }
+
+    /// Keeps what `picture` loaded as. Gives the clock from before the windows draw it.
+    fn put(
+        picture: &Picture,
+        image: Result<Arc<RenderImage>, String>,
+        drawn: &WeakEntity<Drawn>,
+        cx: &mut App,
+    ) -> u64 {
+        let pictures = cx.default_global::<Pictures>();
+        let all = pictures.weight();
+        let image = image.and_then(|image| match all + weight(&image) > MAX_PICTURES {
+            true => Err("The pictures of the skin need too much memory".to_string()),
+            false => Ok(image),
+        });
+        let stamps = pictures.all.get_mut(&picture.path);
+        if let Some(entry) = stamps.and_then(|stamps| stamps.get_mut(&picture.stamp)) {
+            (entry.image, entry.is_done) = (image.as_ref().ok().cloned(), true);
+        }
+        let clock = pictures.clock;
+        let told = drawn.update(cx, |_, cx| {
+            if let Err(why) = image {
+                cx.emit(SkinFailed(why));
+            }
+            cx.notify();
+        });
+        // The window can be gone.
+        told.ok();
+        cx.refresh_windows();
+        clock
+    }
+
+    /// Drops what no window read since `shown`: the older ones of a file, and all of them when
+    /// there are too many.
+    fn sweep(shown: u64, cx: &mut App) {
+        let pictures = cx.default_global::<Pictures>();
+        let is_full = pictures.weight() > KEEP_PICTURES;
+        let mut old = Vec::new();
+        pictures.all.retain(|_, stamps| {
+            let newest = stamps.values().map(|one| one.used).max();
+            stamps.retain(|_, one| {
+                let is_older = Some(one.used) != newest;
+                let stays = one.used > shown || !one.is_done || !(is_full || is_older);
+                if !stays {
+                    old.extend(one.image.take());
+                }
+                stays
+            });
+            !stamps.is_empty()
+        });
+        for image in old {
+            cx.drop_image(image, None);
+        }
     }
 }
 
@@ -551,9 +686,14 @@ fn read(path: &std::path::Path) -> Result<Arc<RenderImage>, String> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let wrong = |e: String| format!("The skin cannot show {name}: {e}");
     let reader = image::ImageReader::open(path).map_err(|e| wrong(e.to_string()))?;
-    let reader = reader
+    let mut reader = reader
         .with_guessed_format()
         .map_err(|e| wrong(e.to_string()))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_FILE_SIDE);
+    limits.max_image_height = Some(MAX_FILE_SIDE);
+    limits.max_alloc = Some(MAX_LOAD);
+    reader.limits(limits);
     let mut image = reader.decode().map_err(|e| wrong(e.to_string()))?;
     if image.width().max(image.height()) > MAX_SIDE {
         image = image.resize(MAX_SIDE, MAX_SIDE, image::imageops::FilterType::Triangle);

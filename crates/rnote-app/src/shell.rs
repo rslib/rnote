@@ -23,7 +23,7 @@ use crate::actions::{
     ToggleSettings,
 };
 use crate::commands::{self, When};
-use crate::drawn::{Drawn, Painter, Part};
+use crate::drawn::{Painter, Part};
 use crate::editor::flame::{FlameEvent, FlamePlot};
 use crate::finder::{Command, Finder, FinderEvent};
 use crate::fonts::tabular;
@@ -1360,7 +1360,7 @@ impl Shell {
 
     /// Cmd+Shift+S or the sidebar button: hides or shows the sidebar beside the page on a
     /// wide window, opens or closes it over the page on a narrow one.
-    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let avail_w = window.viewport_size().width.as_f32() - self.vault_rail_width(cx);
         if sidebar_docked(avail_w) {
             let hide = !self.sidebar_hidden(cx);
@@ -2068,7 +2068,9 @@ impl Shell {
     /// The window as a skin draws it. The sidebar and the workspace learn their places.
     fn window_skin(&self, docked: bool, notes: bool, cx: &mut App) -> Option<Rc<SkinNode>> {
         let o = self.open.as_ref().filter(|_| notes)?;
-        let tree = Drawn::draws(Part::Window, cx).then(|| {
+        let ws = o.workspace.read(cx);
+        let is_drawn = ws.drawn.read(cx).draws(Part::Window, cx) && !ws.makes_password();
+        let tree = is_drawn.then(|| {
             let data = serde_json::json!({
                 "vault": o.vault.read(cx).title(),
                 "hasSidebar": docked,
@@ -2101,13 +2103,20 @@ impl Shell {
     ) -> AnyElement {
         // A skin that forgets the files still has them.
         let is_beside = docked && !tree.has_piece("files") && !tree.has_piece("before");
-        let beside = || div().h_full().flex_none().child(o.sidebar.clone());
+        let docked_files = |files: Entity<Sidebar>| div().h_full().flex_none().child(files);
+        let questions = o.workspace.update(cx, |w, cx| w.questions(p, cx));
         let mut main = Some(main);
+        // A view that is twice on the screen would share its state.
+        let mut files = Some(o.sidebar.clone());
+        let (mut lists, mut tabs) = (Some(()), Some(()));
+        let mut count = 0;
         let mut piece = |name: &str, style: &NodeStyle, own: Vec<AnyElement>, cx: &mut App| {
             let has_own = !own.is_empty();
+            count += 1;
+            let id = (SharedString::from(name.to_string()), count as usize);
             let button = |action: fn() -> Box<dyn Action>| {
                 h_flex()
-                    .id(SharedString::from(name.to_string()))
+                    .id(id.clone())
                     .cursor_pointer()
                     .gap(px(if style.gap > 0.0 { style.gap } else { 8.0 }))
                     .hover(|d| d.opacity(0.7))
@@ -2122,17 +2131,17 @@ impl Shell {
                     .into_any_element(),
                 "before" => h_flex()
                     .size_full()
-                    .when(docked, |d| d.child(beside()))
+                    .children(files.take().filter(|_| docked).map(docked_files))
                     .children(main.take())
                     .into_any_element(),
-                "files" => div()
-                    .size_full()
-                    .child(o.sidebar.clone())
-                    .into_any_element(),
-                "lists" => (o.sidebar)
-                    .update(cx, |s, cx| s.view_tabs(p, cx))
-                    .into_any_element(),
-                "tabs" => (o.workspace).update(cx, |w, cx| w.placed_tabs(style.gap, cx)),
+                "files" => div().size_full().child(files.take()?).into_any_element(),
+                "lists" => lists.take().map(|()| {
+                    let lists = o.sidebar.update(cx, |s, cx| s.view_tabs(p, cx));
+                    lists.into_any_element()
+                })?,
+                "tabs" => tabs
+                    .take()
+                    .map(|()| (o.workspace).update(cx, |w, cx| w.placed_tabs(style.gap, cx)))?,
                 "search" => button(|| Box::new(OpenFinder))
                     .w_full()
                     .when(!has_own, |d| {
@@ -2155,24 +2164,37 @@ impl Shell {
             piece: &mut piece,
         };
         let tree = painter.paint(tree, cx).size_full();
-        let strip = div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .w_full()
-            .h(px(HEADER_H))
-            .window_control_area(WindowControlArea::Drag);
-        h_flex()
-            .size_full()
-            .when(is_beside, |d| d.child(beside()))
+        let strip = || {
+            div()
+                .w_full()
+                .h(px(HEADER_H))
+                .window_control_area(WindowControlArea::Drag)
+        };
+        let is_asking = !questions.is_empty();
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            // Under the buttons of the window.
+            .when(is_asking, |d| d.child(strip().flex_none()))
+            .children(questions)
             .child(
-                div()
+                h_flex()
+                    .w_full()
                     .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .relative()
-                    .child(strip)
-                    .child(tree),
+                    .min_h_0()
+                    .when(is_beside, |d| d.child(docked_files(o.sidebar.clone())))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .relative()
+                            // A skin must not draw over the questions.
+                            .overflow_hidden()
+                            .child(strip().absolute().top_0().left_0())
+                            .child(tree),
+                    ),
             )
             .into_any_element()
     }
@@ -2289,35 +2311,38 @@ impl Render for Shell {
         };
         let skin = self.window_skin(docked, notes, cx);
         let row = h_flex().flex_1().w_full().min_h_0().children(rail);
+        let over = |o: &Open| {
+            div()
+                .absolute()
+                .top_0()
+                .left(px(rail_w))
+                .h_full()
+                .w(px(SIDEBAR_W))
+                .bg(fill(p.sidebar))
+                .occlude()
+                .shadow(vec![gpui_kit::BoxShadow {
+                    color: tint(Color(0x000000), 0.18),
+                    offset: gpui_kit::point(px(0.0), px(0.0)),
+                    blur_radius: px(24.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                }])
+                .child(o.sidebar.clone())
+        };
         let mut overlay = None;
         let row = match &self.open {
             _ if !notes => row.children(settings),
             Some(o) if skin.is_some() => {
-                let main = main(o).into_any_element();
+                let main = main(o);
+                let has_files = skin.as_ref().is_some_and(|tree| tree.has_piece("files"));
+                overlay = (self.overlay && !has_files).then(|| over(o));
                 row.children(skin.map(|tree| self.skinned(o, &tree, docked, main, p, cx)))
             }
             Some(o) if docked => row
                 .child(div().h_full().flex_none().child(o.sidebar.clone()))
                 .child(main(o)),
             Some(o) => {
-                overlay = self.overlay.then(|| {
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left(px(rail_w))
-                        .h_full()
-                        .w(px(SIDEBAR_W))
-                        .bg(fill(p.sidebar))
-                        .occlude()
-                        .shadow(vec![gpui_kit::BoxShadow {
-                            color: tint(Color(0x000000), 0.18),
-                            offset: gpui_kit::point(px(0.0), px(0.0)),
-                            blur_radius: px(24.0),
-                            spread_radius: px(0.0),
-                            inset: false,
-                        }])
-                        .child(o.sidebar.clone())
-                });
+                overlay = self.overlay.then(|| over(o));
                 row.child(main(o))
             }
             None => row.child(

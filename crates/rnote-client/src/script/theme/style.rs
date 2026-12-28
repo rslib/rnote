@@ -166,7 +166,7 @@ pub enum Words {
 }
 
 const WORDS: [(&str, Words, &[&str]); 7] = [
-    ("title", Words::Title, HEADING_NAMES),
+    ("title", Words::Title, TITLE_NAMES),
     ("heading", Words::Heading, HEADING_NAMES),
     ("heading2", Words::Heading2, HEADING_NAMES),
     ("heading3", Words::Heading3, HEADING_NAMES),
@@ -184,6 +184,7 @@ const WORDS: [(&str, Words, &[&str]); 7] = [
         ],
     ),
 ];
+const TITLE_NAMES: &[&str] = &["color", "font", "size", "bold", "italic"];
 const HEADING_NAMES: &[&str] = &["color", "font", "size", "bold", "italic", "space"];
 const NOTE_TEXT: &str = "noteText";
 

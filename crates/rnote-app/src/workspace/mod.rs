@@ -259,6 +259,8 @@ pub struct Workspace {
     layout_of_skin: Option<SkinLayout>,
     /// The room of the panes on the screen, when a skin gives it.
     room: Option<gpui_kit::Size<Pixels>>,
+    /// The room of the only page in the box that a skin draws round it.
+    page_room: Option<gpui_kit::Size<Pixels>>,
     /// The notes by path, for the number of the open one, with the tree that they are of.
     numbers: Option<(u64, Vec<String>)>,
     secrets: secret::Keys,
@@ -432,6 +434,8 @@ struct ExtState {
     /// The command that waits for the user's answer.
     command: Option<CommandAsk>,
     shown_command: Option<rnote_core::Hash>,
+    /// The version of the pictures of the skins.
+    pictures: u64,
     /// The note and the panes that the window shows, as the scripts know them.
     note: Option<String>,
     panes: Value,
@@ -534,7 +538,8 @@ impl Workspace {
             cx.notify();
         });
         let events = cx.subscribe(&vault, Self::on_vault_event);
-        let drawn = cx.new(|_| Drawn::default());
+        let root = PathBuf::from(&vault.read(cx).path);
+        let drawn = cx.new(|_| Drawn::new(root));
         cx.observe(&drawn, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&drawn, |this, _, failed: &SkinFailed, cx| {
             this.set_notice(failed.0.clone(), cx);
@@ -596,6 +601,7 @@ impl Workspace {
             drawn,
             layout_of_skin: None,
             room: None,
+            page_room: None,
             numbers: None,
             secrets: secret::Keys::default(),
             vault,
@@ -2657,6 +2663,7 @@ impl Workspace {
         let id = v.id;
         let me = cx.entity().downgrade();
         let dress = &Dress::new(SkinPart::Tab, cx);
+        let is_skinned = self.drawn.read(cx).draws(Part::Tab, cx);
         v.tabs
             .iter()
             .enumerate()
@@ -2675,17 +2682,19 @@ impl Workspace {
                 let mid_path = path.clone();
                 let at = (id, path.clone());
                 let late = self.eds.late.contains(&at) || self.secrets.is_late(&at);
-                let data = json!({
-                    "title": name,
-                    "path": path,
-                    "index": i,
-                    "isOpen": active,
-                    "isPreview": preview,
-                    "isSecret": rnote_core::is_sealed_path(path),
+                let tree = is_skinned.then(|| {
+                    let data = json!({
+                        "title": name,
+                        "path": path,
+                        "index": i,
+                        "isOpen": active,
+                        "isPreview": preview,
+                        "isSecret": rnote_core::is_sealed_path(path),
+                    });
+                    let drawn = &self.drawn;
+                    drawn.update(cx, |d, cx| d.tree(Part::Tab, path, data, cx))
                 });
-                let tree = self
-                    .drawn
-                    .update(cx, |d, cx| d.tree(Part::Tab, path, data, cx));
+                let tree = tree.flatten();
                 let is_drawn = tree.is_some();
                 let group_name = match is_drawn {
                     true => SharedString::from(GROUP),
@@ -2842,27 +2851,46 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// True when a skin draws what is behind the note and gives its room.
-    fn is_clear(&self, cx: &App) -> bool {
-        self.layout_of_skin.is_some() || Drawn::draws(Part::Note, cx)
+    /// True while the user makes a password. A skin could put words over the fields then, so
+    /// rnote draws the window.
+    pub fn makes_password(&self) -> bool {
+        let mut panes = self.layout.panes.iter();
+        let is_page = |path: &String| path == secret::NEW || path == secret::CHANGE;
+        self.secrets.is_making() || panes.any(|p| p.tabs.get(p.active).is_some_and(is_page))
     }
 
-    /// `body`, which tells how much room it got when a skin gives it.
-    fn measured(&self, body: AnyElement, is_clear: bool, cx: &Context<Self>) -> AnyElement {
-        if !is_clear {
-            return body;
-        }
+    /// The questions that need an answer, for the place where no skin can hide them.
+    pub fn questions(&mut self, p: Skin, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let reader = self.reader_card(p, cx);
+        let command = self.command_card(p, cx);
+        reader.into_iter().chain(command).collect()
+    }
+
+    fn is_note_drawn(&self, cx: &App) -> bool {
+        self.drawn.read(cx).draws(Part::Note, cx) && !self.makes_password()
+    }
+
+    /// True when a skin draws what is behind the note.
+    fn is_clear(&self, cx: &App) -> bool {
+        self.layout_of_skin.is_some() || self.is_note_drawn(cx)
+    }
+
+    /// `el`, which tells how much room it got.
+    fn measured(
+        &self,
+        el: AnyElement,
+        room: fn(&mut Self) -> &mut Option<gpui_kit::Size<Pixels>>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let me = cx.weak_entity();
-        let had = self.room;
         let measure = canvas(
             move |bounds, _, cx| {
-                if had != Some(bounds.size) {
-                    me.update(cx, |w, cx| {
-                        w.room = Some(bounds.size);
+                me.update(cx, |w, cx| {
+                    if room(w).replace(bounds.size) != Some(bounds.size) {
                         cx.notify();
-                    })
-                    .ok();
-                }
+                    }
+                })
+                .ok();
             },
             |_, (), _, _| {},
         );
@@ -2870,7 +2898,7 @@ impl Workspace {
             .size_full()
             .relative()
             .child(measure.absolute().inset_0())
-            .child(body)
+            .child(el)
             .into_any_element()
     }
 
@@ -2882,9 +2910,10 @@ impl Workspace {
         p: Skin,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if !Drawn::draws(Part::Note, cx) {
+        if !self.is_note_drawn(cx) {
             return body;
         }
+        let body = self.measured(body, |w| &mut w.page_room, cx);
         let Some(path) = v.tabs.get(v.active) else {
             return body;
         };
@@ -3742,7 +3771,7 @@ impl Render for Workspace {
         let is_skinned = self.layout_of_skin.is_some();
         let docked = is_skinned || sidebar_beside(window_w, self.sidebar_hidden);
         let is_clear = self.is_clear(cx);
-        let area = match self.room.filter(|_| is_clear) {
+        let area = match self.room.filter(|_| is_skinned) {
             Some(room) => PaneArea {
                 w: room.width.as_f32(),
                 h: room.height.as_f32(),
@@ -3753,7 +3782,13 @@ impl Render for Workspace {
             },
         };
         self.area = Some(area);
-        let (root, panes) = self.pane_views(area, cx);
+        let (root, mut panes) = self.pane_views(area, cx);
+        if let (Node::Pane(id), Some(room)) = (&root, self.page_room)
+            && self.is_note_drawn(cx)
+            && let Some(pane) = panes.iter_mut().find(|pane| pane.id == *id)
+        {
+            pane.width = room.width.as_f32();
+        }
         let open: HashSet<EdKey> = panes
             .iter()
             .flat_map(|v| v.tabs.iter().map(move |t| (v.id, t.clone())))
@@ -3794,8 +3829,10 @@ impl Render for Workspace {
             .filter(|_| !is_placed)
             .map(|v| self.strip(Some(v), &f, cx));
         // The cards of the page must know what is over them.
-        let reader = self.reader_card(p, cx);
-        let command = self.command_card(p, cx);
+        let questions = match is_skinned {
+            true => Vec::new(),
+            false => self.questions(p, cx),
+        };
         let drawn = layout::rects_of(&root);
         let lines_in = self
             .lines_in
@@ -3805,13 +3842,9 @@ impl Render for Workspace {
         let body = match lone {
             Some(v) => {
                 let body = self.pane(v, &f, window, cx);
-                let body = self.measured(body, is_clear, cx);
                 self.in_note_skin(v, body, p, cx)
             }
-            None => {
-                let body = self.node(&root, &panes, &f, window, cx);
-                self.measured(body, is_clear, cx)
-            }
+            None => self.node(&root, &panes, &f, window, cx),
         };
         if self.embeds != previous {
             self.vault.update(cx, |v, cx| v.trim_later(cx));
@@ -3831,9 +3864,19 @@ impl Render for Workspace {
             .min_w_0()
             .h_full()
             .children(header)
-            .children(reader)
-            .children(command)
-            .child(div().flex_1().min_h_0().child(body));
+            .children(questions)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    // A skin must not draw over the questions. The shell clips the skin of a window.
+                    .when(is_clear && !is_skinned, |d| d.overflow_hidden())
+                    .child(body),
+            );
+        let main = match is_skinned {
+            true => self.measured(main.into_any_element(), |w| &mut w.room, cx),
+            false => main.into_any_element(),
+        };
         h_flex()
             .track_focus(&self.focus)
             .flex_1()

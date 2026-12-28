@@ -7,6 +7,8 @@ use super::*;
 /// The most nodes in one tree.
 const MAX_NODES: usize = 512;
 const MAX_DEPTH: usize = 32;
+/// The letters of a label, and those with room between them in one tree.
+const MAX_LETTERS: usize = 2000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SkinNodeKind {
@@ -87,13 +89,22 @@ const NODE_NAMES: [&str; 10] = [
 const SPACE: (f32, f32) = (0.0, 2000.0);
 const EDGES: [&str; 4] = ["top", "right", "bottom", "left"];
 
+/// What a tree may still hold.
+struct Left {
+    nodes: usize,
+    spaced: usize,
+}
+
 impl SkinNode {
     /// Reads a tree as the function gave it. `pieces` are the native parts that it may hold.
     pub fn read(value: &Value, pieces: &[&str]) -> Result<SkinNode, String> {
         if let Some(why) = value["error"].as_str() {
             return Err(why.into());
         }
-        let mut left = MAX_NODES;
+        let mut left = Left {
+            nodes: MAX_NODES,
+            spaced: MAX_LETTERS,
+        };
         Self::read_in(value, pieces, MAX_DEPTH, &mut left)
     }
 
@@ -101,33 +112,46 @@ impl SkinNode {
         value: &Value,
         pieces: &[&str],
         depth: usize,
-        left: &mut usize,
+        left: &mut Left,
     ) -> Result<SkinNode, String> {
-        if *left == 0 || depth == 0 {
+        if left.nodes == 0 || depth == 0 {
             return Err(format!(
                 "a skin draws at most {MAX_NODES} boxes in one part, {MAX_DEPTH} deep"
             ));
         }
-        *left -= 1;
+        left.nodes -= 1;
         let text = || value["text"].as_str().unwrap_or_default().to_string();
         let name = value["kind"].as_str().unwrap_or_default();
         let kind = match name {
             "row" => SkinNodeKind::Row,
             "col" => SkinNodeKind::Col,
             "box" => SkinNodeKind::Box,
-            "label" => SkinNodeKind::Label(text()),
+            "label" => {
+                let text = value["text"].as_str().unwrap_or_default();
+                SkinNodeKind::Label(text.chars().take(MAX_LETTERS).collect())
+            }
             "piece" if value["text"] == "before" || pieces.iter().any(|p| value["text"] == *p) => {
                 SkinNodeKind::Piece(text())
             }
             _ => return Err(format!("a skin cannot draw {}", show(value))),
         };
+        let style = NodeStyle::read(name, &value["style"])?;
+        if let SkinNodeKind::Label(text) = &kind
+            && style.spacing > 0.0
+        {
+            // Each of these letters is a box on the screen.
+            let spaced = left.spaced.checked_sub(text.chars().count());
+            left.spaced = spaced.ok_or_else(|| {
+                format!("a skin spaces at most {MAX_LETTERS} letters in one part")
+            })?;
+        }
         let children = value["children"].as_array().map_or(&[][..], Vec::as_slice);
         let children = children
             .iter()
             .map(|child| Self::read_in(child, pieces, depth - 1, left));
         Ok(SkinNode {
             kind,
-            style: Box::new(NodeStyle::read(name, &value["style"])?),
+            style: Box::new(style),
             children: children.collect::<Result<_, _>>()?,
         })
     }
@@ -335,6 +359,15 @@ mod tests {
             |tree, _| json!({ "kind": "box", "style": {}, "children": [tree] }),
         );
         assert!(read(deep).unwrap_err().contains("32 deep"));
+        let long = json!({ "kind": "label", "style": {}, "text": "x".repeat(3000) });
+        let SkinNodeKind::Label(text) = read(long).unwrap().kind else {
+            panic!("no label");
+        };
+        assert_eq!(text.len(), MAX_LETTERS);
+        let spaced =
+            json!({ "kind": "label", "style": { "spacing": 1 }, "text": "x".repeat(1500) });
+        let two = json!({ "kind": "row", "style": {}, "children": [spaced.clone(), spaced] });
+        assert!(read(two).unwrap_err().contains("at most 2000 letters"));
         let wide = vec![styled(json!({})); 600];
         let wide = json!({ "kind": "row", "style": {}, "children": wide });
         assert!(read(wide).unwrap_err().contains("at most 512"));

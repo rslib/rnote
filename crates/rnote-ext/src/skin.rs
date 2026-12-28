@@ -2,6 +2,7 @@
 //! so a slow command never holds up a row, and they get none of the services of a config.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -17,10 +18,17 @@ use crate::runtime::{
     EFFECT_BUNDLE, JS_MEMORY_LIMIT, JS_STACK_LIMIT, LogBuffer, MOD_PREFIX, ModLoader, ModResolver,
     ModuleRoot, SKIN_SDK, format_js_error, install_polyfills,
 };
+use crate::watch::is_picture;
 
 /// The module that `BOOT` is.
 const DRAW: &str = "rnote:draw";
 const BOOT: &str = include_str!("../assets/skin_draw.mjs");
+const NO_TIMERS: &str = r#"
+delete globalThis.__rnote_polyfills;
+globalThis.setTimeout = globalThis.setImmediate = () => {
+  throw new Error("a skin has no timers");
+};
+"#;
 /// How long the functions may take for one part, and for all that one call asks for.
 const PART_TIME: Duration = Duration::from_millis(50);
 const CALL_TIME: Duration = Duration::from_millis(250);
@@ -28,29 +36,56 @@ const CALL_TIME: Duration = Duration::from_millis(250);
 const LOAD_TIME: Duration = Duration::from_secs(2);
 const MAX_PICTURE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// The pictures that one runtime remembers, to see which ones change.
+const MAX_SEEN: usize = 1000;
+
 type Answer = Result<JsonValue, ExtError>;
+/// The pictures that the skins asked for, by their module and path, with what was found.
+type Seen = Arc<Mutex<HashMap<(String, String), Option<Found>>>>;
+
+/// The full path of a picture, and a text that changes with the file.
+#[derive(Debug, Clone, PartialEq)]
+struct Found {
+    path: String,
+    stamp: String,
+}
 
 /// The skins of one load of the scripts. A drop ends the thread.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct SkinRuntime {
     send: mpsc::Sender<(SkinAsk, oneshot::Sender<Answer>)>,
+    roots: Arc<HashMap<String, ModuleRoot>>,
+    seen: Seen,
 }
 
 impl SkinRuntime {
     pub(crate) fn start(roots: Arc<HashMap<String, ModuleRoot>>) -> Result<Self, ExtError> {
         let (send, asks) = mpsc::channel::<(SkinAsk, oneshot::Sender<Answer>)>();
+        let seen = Seen::default();
+        let (own_roots, own_seen) = (roots.clone(), seen.clone());
         std::thread::Builder::new()
             .name("rnote-skin".into())
             .stack_size(4 * 1024 * 1024)
             .spawn(move || {
                 let mut engine = None;
                 for (ask, answer) in asks {
-                    let drawn = draw(&mut engine, &roots, &ask);
+                    let drawn = draw(&mut engine, &own_roots, &ask).map(|mut trees| {
+                        place_pictures(&mut trees, &ask, &own_roots, &own_seen);
+                        trees
+                    });
                     let _ = answer.send(drawn);
                 }
             })
             .map_err(|e| ExtError::Io(e.to_string()))?;
-        Ok(Self { send })
+        Ok(Self { send, roots, seen })
+    }
+
+    /// True when a picture is not what the last drawing found.
+    pub(crate) fn has_new_picture(&self) -> bool {
+        let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        seen.iter().any(|((module, path), found)| {
+            find_picture(&self.roots, module, path).ok().as_ref() != found.as_ref()
+        })
     }
 
     /// A tree for each item of `ask`.
@@ -154,7 +189,6 @@ impl Engine {
         });
         let watch = clock.clone();
         runtime.set_interrupt_handler(Some(Box::new(move || watch.check())));
-        let pictures = roots.clone();
         let loader = || ModLoader {
             roots: roots.clone(),
             sdk: vec![
@@ -183,15 +217,8 @@ impl Engine {
                 logs,
                 Instant::now(),
             )?;
-            let picture = move |ctx: Ctx<'_>, module: String, path: String| {
-                find_picture(&pictures, &module, &path)
-                    .map(|(path, stamp)| vec![path, stamp])
-                    .map_err(|e| rquickjs::Exception::throw_message(&ctx, &e))
-            };
-            let picture = Function::new(ctx.clone(), picture).map_err(err)?;
-            ctx.globals()
-                .set("__rnote_skin_picture", picture)
-                .map_err(err)?;
+            // A drawing is there at once, so a timer has no use and only takes memory.
+            ctx.eval::<(), _>(NO_TIMERS).map_err(err)?;
             run(&ctx, &mut modules, DRAW)
         })?;
         Ok(Self {
@@ -231,7 +258,9 @@ impl Engine {
                 let what = format!("ui.{} of the skin took too long", ask.part);
                 Err(ExtError::Timeout(what))
             }
-            Err(ExtError::Js(text)) if text.contains("out of memory") => {
+            Err(ExtError::Js(text))
+                if text.contains("out of memory") || text.contains("Allocation failed") =>
+            {
                 Err(ExtError::Timeout("the skin needs too much memory".into()))
             }
             drawn => drawn,
@@ -247,17 +276,78 @@ fn run(ctx: &Ctx<'_>, modules: &mut ModLoader, module: &str) -> Result<(), ExtEr
     run().catch(ctx).map_err(|e| js(ctx, e))
 }
 
-/// The full path of the picture `path`, from the folder of `module`, and what changes with it.
+/// Puts the file of each picture in `trees`. A tree with a picture that is not there becomes
+/// its error. The functions give only names, so none can show a file from outside its folder.
+fn place_pictures(
+    trees: &mut JsonValue,
+    ask: &SkinAsk,
+    roots: &HashMap<String, ModuleRoot>,
+    seen: &Seen,
+) {
+    let mut found = HashMap::new();
+    let mut find = |module: &str, path: &str| -> Result<Found, String> {
+        let root_of = |module: &str| module.split_once('/').map(|(id, _)| id.to_string());
+        let is_asked = |source: &SkinSource| root_of(&source.module) == root_of(module);
+        if !ask.sources.iter().any(is_asked) {
+            return Err(NO_FOLDER.into());
+        }
+        let key = (module.to_string(), path.to_string());
+        let found = found.entry(key.clone()).or_insert_with(|| {
+            let found = find_picture(roots, module, path);
+            let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.len() < MAX_SEEN || seen.contains_key(&key) {
+                seen.insert(key, found.as_ref().ok().cloned());
+            }
+            found
+        });
+        found.clone()
+    };
+    for tree in trees.as_array_mut().into_iter().flatten() {
+        if let Err(why) = place_in(tree, &mut find) {
+            *tree = serde_json::json!({ "error": why });
+        }
+    }
+}
+
+fn place_in(
+    node: &mut JsonValue,
+    find: &mut impl FnMut(&str, &str) -> Result<Found, String>,
+) -> Result<(), String> {
+    if let Some(fill) = node.pointer_mut("/style/fill")
+        && fill.is_object()
+    {
+        let text = |name: &str| fill[name].as_str().unwrap_or_default();
+        let found = find(text("module"), text("image")).map_err(|why| match text("at") {
+            "" => why,
+            at => format!("{at}: {why}"),
+        })?;
+        *fill = serde_json::json!({
+            "image": found.path, "stamp": found.stamp, "fit": fill["fit"],
+        });
+    }
+    let children = node.get_mut("children").and_then(JsonValue::as_array_mut);
+    children
+        .into_iter()
+        .flatten()
+        .try_for_each(|child| place_in(child, find))
+}
+
+const NO_FOLDER: &str = "a picture needs a skin in a file";
+
+/// The full path of the picture `path`, from the folder of `module`, and its stamp.
 fn find_picture(
     roots: &HashMap<String, ModuleRoot>,
     module: &str,
     path: &str,
-) -> Result<(String, String), String> {
+) -> Result<Found, String> {
+    if !is_picture(Path::new(path)) {
+        return Err(format!("{path:?} is not a png, jpg, webp or gif"));
+    }
     let root = module.split_once('/').and_then(|(id, rest)| {
         let folder = rest.rsplit_once('/').map_or("", |(folder, _)| folder);
         Some((roots.get(id)?, folder))
     });
-    let (root, folder) = root.ok_or("a picture needs a skin in a file")?;
+    let (root, folder) = root.ok_or(NO_FOLDER)?;
     let rel = path.strip_prefix("./").unwrap_or(path);
     let rel = match folder {
         "" => rel.to_string(),
@@ -274,5 +364,6 @@ fn find_picture(
     let changed = changed.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
     let stamp = format!("{}-{}", changed.unwrap_or_default().as_nanos(), meta.len());
     let path = found.to_str().ok_or("the path of a picture must be text")?;
-    Ok((path.into(), stamp))
+    let path = path.into();
+    Ok(Found { path, stamp })
 }

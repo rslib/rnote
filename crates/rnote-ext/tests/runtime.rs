@@ -3053,7 +3053,10 @@ async fn the_functions_of_a_skin_draw() {
     let node = SkinNode::read(&trees[0], &[]).unwrap();
     let mut pictures = Vec::new();
     node.pictures(&mut pictures);
-    assert_eq!(pictures, [paper]);
+    assert_eq!(pictures, std::slice::from_ref(&paper));
+    assert!(!rt.has_new_picture());
+    std::fs::write(paper, [1, 2, 3, 4]).unwrap();
+    assert!(rt.has_new_picture());
     let trees = rt.draw_skin(ask(&calls, "window", vec![json!({ "vault": "Sea" })]));
     let trees = trees.await.unwrap();
     let window = SkinNode::read(&trees[0], &["files", "note"]).unwrap();
@@ -3084,8 +3087,21 @@ async fn a_skin_that_cannot_draw_says_why() {
         ),
         (
             "box({ fill: image(\"../config.ts\") })",
+            "is not a png, jpg, webp or gif",
+        ),
+        (
+            "box({ fill: image(\"../../own.png\") })",
             "there is no picture",
         ),
+        (
+            "box({ fill: { image: \"/a/b.png\", stamp: \"1\", fit: \"cover\" } })",
+            "a picture needs a skin in a file",
+        ),
+        (
+            "row(box(\"a\"), box({ fill: { image: \"b.png\", module: \"7/x.ts\", fit: \"cover\" } }))",
+            "a picture needs a skin in a file",
+        ),
+        ("{ setTimeout(() => {}, 1); }", "a skin has no timers"),
         ("{ for (;;); }", "ui.file of the skin took too long"),
     ] {
         let (_dir, rt, calls) = drawn_skin(&skin(draw)).await;

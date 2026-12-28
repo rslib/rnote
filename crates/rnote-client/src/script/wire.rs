@@ -201,6 +201,8 @@ pub enum FromScript {
 pub struct ScriptState {
     /// Goes up with each load that worked, so the same number means the same scripts.
     pub load: u64,
+    /// Goes up when a picture of a skin changed.
+    pub pictures: u64,
     pub manifest: ExtManifest,
     /// The version of the vault's scripts that waits for the answer of the user.
     pub waiting: Option<Hash>,

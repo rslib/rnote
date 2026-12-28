@@ -237,6 +237,7 @@ impl Drawn {
         let mut still = 0;
         for _ in 0..1000 {
             self.vault.update(&mut self.cx, |_, cx| cx.notify());
+            self.cx.advance_clock(std::time::Duration::from_millis(50));
             self.draw();
             let is_done = self.ws.read_with(&self.cx, |w, cx| is_done(w, cx));
             still = if is_done { still + 1 } else { 0 };
@@ -372,6 +373,97 @@ fn a_skin_can_put_a_frame_around_what_rnote_draws() {
     let mut it = Drawn::new(&own(parts), "", (1000., 620.));
     it.until_drawn();
     it.shot("frame");
+}
+
+/// Red all over the window and out of it, with the note under it.
+const COVER: &str = "yield* ui.window((w) => box(w.note(), w.files(), w.files(), \
+     box({ fill: '#ff0000', at: { top: -300, left: -300, right: 0, bottom: 0 } })));";
+
+fn is_red(it: &mut Drawn, x: u32, y: u32) -> bool {
+    let image = it.cx.capture_screenshot(it.w.into()).unwrap();
+    let px = image.get_pixel(x * 2, y * 2).0;
+    px[0] > 200 && px[1] < 60 && px[2] < 60
+}
+
+#[test]
+fn a_skin_cannot_hide_a_question() {
+    let mut it = Drawn::new(&own(COVER), "", (1000., 620.));
+    it.until_drawn();
+    assert!(is_red(&mut it, 500, 50) && is_red(&mut it, 500, 600));
+    let ask = rnote_client::script::CommandAsk {
+        program: "/bin/echo".into(),
+        args: vec!["hi".into()],
+        folder: "/tmp".into(),
+        by_user: false,
+    };
+    let ws = it.ws.clone();
+    ws.update(&mut it.cx, |w, cx| w.take_command(Some(ask), cx));
+    it.draw();
+    assert!(!is_red(&mut it, 500, 50), "the question shows");
+    assert!(is_red(&mut it, 500, 600));
+    ws.update(&mut it.cx, |w, cx| w.take_command(None, cx));
+    it.draw();
+    assert!(is_red(&mut it, 500, 50));
+    let vault = it.vault.clone();
+    vault.update(&mut it.cx, |v, _| v.config.lock_after_ms = Some(60_000));
+    ws.update(&mut it.cx, |w, cx| w.new_secret(cx));
+    it.draw();
+    assert!(!is_red(&mut it, 500, 600), "the page of a new password");
+}
+
+#[test]
+fn the_box_of_a_note_can_reach_into_the_window() {
+    let parts = "yield* ui.window((w) => col({ pad: [100, 0, 0, 0] }, w.tabs({ at: { top: 0 } }), \
+         w.note({ grow: true }))); \
+         yield* ui.note((note) => box(note.body(), \
+         box({ at: { top: -60, left: 0 }, width: 900, height: 40, fill: '#ff0000' })));";
+    let mut it = Drawn::new(&own(parts), "", (1000., 620.));
+    it.until_drawn();
+    assert!(is_red(&mut it, 500, 60));
+}
+
+#[test]
+fn a_new_connection_draws_the_skin_again() {
+    let mut it = Drawn::new(&own(COVER), "", (1000., 620.));
+    it.until_drawn();
+    let script = it.ws.read_with(&it.cx, |w, _| w.script().unwrap());
+    let drawn = it.ws.read_with(&it.cx, |w, _| w.drawn.clone());
+    drawn.update(&mut it.cx, |d, cx| d.set_script(None, cx));
+    it.draw();
+    assert!(is_red(&mut it, 500, 600), "what it drew stays");
+    let is_settled = |it: &Drawn| drawn.read_with(&it.cx, |d, cx| d.is_settled(cx));
+    assert!(!is_settled(&it));
+    drawn.update(&mut it.cx, |d, cx| d.set_script(Some(script), cx));
+    it.until_drawn();
+}
+
+#[test]
+fn a_skin_that_never_ends_stops_with_a_notice() {
+    let mut it = Drawn::new(
+        &own("yield* ui.window((w) => { for (;;); });"),
+        "",
+        (1000., 620.),
+    );
+    it.until("no notice", |w, cx| {
+        let notice = w.notice(cx).map(|(text, _)| text);
+        notice.is_some_and(|text| text.contains("took too long"))
+    });
+}
+
+#[test]
+fn a_narrow_window_shows_the_files_over_the_skin() {
+    let parts = "yield* ui.window((w) => box({ fill: '#ff0000' }, w.hasSidebar && w.files(), \
+         w.note({ pad: 300 })));";
+    let mut it = Drawn::new(&own(parts), "", (500., 620.));
+    it.until_drawn();
+    assert!(is_red(&mut it, 100, 400));
+    it.w.update(&mut it.cx, |shell, window, cx| {
+        shell.toggle_sidebar(window, cx);
+        cx.notify();
+    })
+    .unwrap();
+    it.draw();
+    assert!(!is_red(&mut it, 100, 400), "the files are over it");
 }
 
 #[test]

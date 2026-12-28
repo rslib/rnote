@@ -110,9 +110,13 @@ yield* ui.tab((tab, before) => row({ pad: [0, 12], border: "#line" }, before()))
 | A function fails or takes too long | The last good drawing stays, and a notice says why |
 | A row is not drawn yet | It shows the name of the file |
 | The note is in a split | Each half shows with no `ui.note` around it |
-| A picture is over 16 MB or outside the folder of the skin | A notice says so |
+| The window is too narrow for the sidebar and `hasSidebar` is `false` | The key for the sidebar shows the one of rnote over the skin |
+| A picture is over 16 MB, over 16,384 px or outside the folder of the skin | A notice says so |
+| A label has more than 2,000 letters | The rest does not show |
 
-Questions for a password or an approval always look like rnote.
+A question for an approval is above the skin, so no skin can hide it.
+While you make a new password, rnote draws the window and the note itself.
+The page that opens a secret note is in `note`, and it looks like rnote.
 
 ## What's next
 

@@ -66,6 +66,11 @@ impl Session {
 }
 
 impl Keys {
+    /// True while the form of a new password is in a note.
+    pub(super) fn is_making(&self) -> bool {
+        self.make.is_some()
+    }
+
     fn offered(&self) -> Option<(&EdKey, &Open)> {
         let id = self.offer?;
         self.part

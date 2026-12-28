@@ -75,7 +75,8 @@ const FITS = ["cover", "contain", "stretch", "tile"];
 export function image(path, { fit = "cover" } = {}) {
   if (typeof path !== "string" || path.trim() === "") throw new TypeError("image needs the path of a picture");
   if (!FITS.includes(fit)) throw new TypeError(`fit must be ${FITS.map((f) => JSON.stringify(f)).join(" or ")}`);
-  return { ...(host.picture?.(host.module(), path) ?? { image: path }), fit };
+  // rnote finds the file later, from the folder of this module.
+  return { image: path, module: host.module(), at: host.line(), fit };
 }
 
 /** The native parts that take what the skin puts in them in place of their own words. */

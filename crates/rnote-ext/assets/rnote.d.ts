@@ -869,7 +869,7 @@ declare module "rnote/skin" {
     opacity?: number;
     /** The name of a font on this device, or `System`. */
     font?: string;
-    /** The size of the words in px, from 9 to 48. */
+    /** The size of the words in px, from 9 to 96. */
     size?: number;
     bold?: boolean;
     italic?: boolean;
@@ -901,8 +901,8 @@ declare module "rnote/skin" {
     /** When the arrows that fold a heading show. */
     folds?: "always" | "hover";
     /** The first heading, when it is the name of the note. */
-    title?: Heading;
-    /** All headings. `heading2` and `heading3` change it for one level. */
+    title?: Omit<Heading, "space">;
+    /** All headings. `heading2` changes level 2, and `heading3` level 3 and lower. */
     heading?: Heading;
     heading2?: Heading;
     heading3?: Heading;
@@ -973,7 +973,7 @@ declare module "rnote/skin" {
     (...children: Child[]): Drawing;
   }
   /** `false`, `null` and `undefined` draw nothing, so `isOpen && dot` works. */
-  export type Child = Drawing | Piece | string | number | boolean | null | undefined | readonly Child[];
+  export type Child = Drawing | Piece | ButtonPiece | string | number | boolean | null | undefined | readonly Child[];
   interface BoxOf {
     (style: BoxStyle, ...children: Child[]): Drawing;
     (...children: Child[]): Drawing;
@@ -984,7 +984,7 @@ declare module "rnote/skin" {
   export const col: BoxOf;
   /** Holds things on top of each other. */
   export const box: BoxOf;
-  /** Words on one line. */
+  /** Words on one line, at most 2,000 letters. */
   export function label(text: string | number, style?: LabelStyle): Drawing;
 
   /** Gives one box for the part. `before()` is what the part looked like without this function. */

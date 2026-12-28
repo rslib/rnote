@@ -12,10 +12,6 @@ connect({
   inConfig: () => false,
   // A config that a skin imports adds nothing here.
   add: () => undefined,
-  picture: (module, path) => {
-    const [image, stamp] = globalThis.__rnote_skin_picture(module, path);
-    return { image, stamp };
-  },
   said: (error) => {
     const at = PLACE.exec(error?.stack ?? "");
     const why = String(error?.message ?? error);

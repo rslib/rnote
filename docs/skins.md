@@ -103,9 +103,10 @@ yield* ui.noteText({
 | `align` | Where the text starts in a wide note | `center` or `left` |
 | `gap` | The height of an empty line, in px | 8 to 100 |
 | `folds` | When the arrows that fold a heading show | `always` or `hover` |
-| `title` | The first heading, when it is the name of the note | `color`, `font`, `size`, `bold`, `italic`, `space` |
-| `heading` | All headings | The same as `title` |
-| `heading2` and `heading3` | One level of headings, over `heading` | The same as `title` |
+| `title` | The first heading, when it is the name of the note | `color`, `font`, `size`, `bold`, `italic` |
+| `heading` | All headings | Those of `title`, and `space` |
+| `heading2` | The headings of level 2, over `heading` | The same as `heading` |
+| `heading3` | The headings of level 3 and lower, over `heading` | The same as `heading` |
 | `quote` | A quote and the bar at its left | `color`, `font`, `bold`, `italic`, `border`, `indent` |
 | `done` | The words of a task that is done | `color` |
 | `task` | The box of a task | `color`, `fill`, `border`, `round`, `size`, `mark`, `indent`, `space` |

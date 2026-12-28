@@ -290,6 +290,8 @@ struct Frame {
 /// The source editor of one note.
 pub struct EditorView {
     editor: Editor,
+    /// The mouse went down on the scroll bar of a skin.
+    holds_bar: bool,
     style: EditorStyle,
     wrap_width: Pixels,
     laid_width: Pixels,
@@ -549,6 +551,7 @@ impl EditorView {
             can_make_part: false,
             new_part: None,
             make_line: None,
+            holds_bar: false,
             part_lines: HashMap::new(),
             parts: RefCell::default(),
             last_head: 0,

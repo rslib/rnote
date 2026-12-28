@@ -199,7 +199,7 @@ fn a_skin_of_the_vault_that_never_worked_still_hides_the_own_one() {
 fn the_words_of_a_note_have_looks() {
     let text = json!({
         "align": "left", "gap": 30, "folds": "hover",
-        "title": { "size": 76, "space": 12 },
+        "title": { "size": 76 }, "heading": { "space": 12 },
         "quote": { "italic": true, "indent": 28, "border": "#accent" },
         "task": { "mark": "brush", "size": 18, "indent": 39 },
     });

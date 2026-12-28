@@ -28,7 +28,7 @@ use crate::actions::{
     TreeUndo, TreeUp,
 };
 use crate::commands::TREE;
-use crate::drawn::{Drawn, GROUP, Painter, Part, Words};
+use crate::drawn::{GROUP, Painter, Part, Words};
 use crate::dress::Dress;
 use crate::smoke;
 use crate::style::{
@@ -165,11 +165,16 @@ impl Sidebar {
         drawn.update(cx, |d, cx| d.tree(Part::File, &row.path, data, cx))
     }
 
+    fn is_file_drawn(&self, cx: &App) -> bool {
+        let drawn = self.workspace.read(cx).drawn.read(cx);
+        drawn.draws(Part::File, cx)
+    }
+
     /// Asks for the rows near `range` that a scroll shows next.
     fn draw_ahead(&self, range: &Range<usize>, open: Option<&str>, focused: bool, cx: &mut App) {
         const AHEAD: usize = 40;
         // The list measures its first row alone.
-        if !Drawn::draws(Part::File, cx) || range.len() < 2 {
+        if range.len() < 2 || !self.is_file_drawn(cx) {
             return;
         }
         let end = (range.end + AHEAD).min(self.rows.len());
@@ -537,7 +542,7 @@ impl Sidebar {
         let menu_open = matches!(row.kind, RowKind::Folder { open: true, .. });
         let focus = self.focus.clone();
         let selector = format!("row-{}", row.path);
-        let is_drawn = Drawn::draws(Part::File, cx);
+        let is_drawn = self.is_file_drawn(cx);
         let tree = match is_drawn {
             true => self.drawn_row(ix, open_path, focused, cx),
             false => None,

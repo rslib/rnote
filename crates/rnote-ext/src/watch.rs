@@ -36,7 +36,7 @@ fn is_ignored_watch_name(name: &str) -> bool {
 }
 
 /// True for a picture that a skin can show.
-fn is_picture(path: &Path) -> bool {
+pub(crate) fn is_picture(path: &Path) -> bool {
     const NAMES: [&str; 5] = ["png", "jpg", "jpeg", "webp", "gif"];
     let name = path.extension().and_then(|name| name.to_str());
     name.is_some_and(|name| NAMES.iter().any(|known| name.eq_ignore_ascii_case(known)))
