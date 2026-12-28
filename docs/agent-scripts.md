@@ -20,11 +20,11 @@ Read the rnote guide first, and check the script before you save it.
 
 ## Steps
 
-1. Give the agent the skill, from the folder of the rnote source.
-   This command does it for Claude Code.
+1. Give the agent [the skill](agent-skills.md).
+   This command does it for each agent tool on your machine.
 
    ```bash
-   cp -R skills/rnote ~/.claude/skills/
+   rnote skills install
    ```
 
    The tools also work without the skill, but then the agent knows less about the steps.

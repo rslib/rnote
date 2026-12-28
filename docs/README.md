@@ -48,6 +48,7 @@ Pick the thing you want to do.
 |---|---|
 | [Connect an AI agent to a vault](mcp.md) | Setup and the first change |
 | [Tools for agents](mcp-tools.md) | Each tool, what it takes and what it refuses |
+| [Give your agents the skills of rnote](agent-skills.md) | One command for Claude Code, Codex, Cursor and others |
 | [Let an agent program rnote](agent-scripts.md) | A rule, a command, a plot or a skin that an agent writes and checks |
 | [Set rules for the agents](rules.md) | What agents may see and change |
 | [Let a bot answer for you](bots.md) | A program of yours that accepts or refuses changes |

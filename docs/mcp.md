@@ -60,7 +60,7 @@ When you leave out `--vault`, each tool call must name a vault.
 ## What's next
 
 - [Tools for agents](mcp-tools.md): each tool, what it takes and what it refuses.
+- [Give your agents the skills of rnote](agent-skills.md): one command for each agent tool.
 - [Let an agent program rnote](agent-scripts.md): rules, commands, plots and skins that it writes.
 - [Set rules for the agents](rules.md): what they may see and change.
 - [Let an agent read one secret note](secret-access.md).
-- [The glossary](../GLOSSARY.md): the words the project uses.
