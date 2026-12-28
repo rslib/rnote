@@ -389,13 +389,22 @@ pub type PieceOf<'a> =
 pub struct Painter<'a> {
     pub skin: Skin,
     pub drawn: WeakEntity<Drawn>,
-    /// The native parts that take the room that is left when the skin gives them no size.
+    /// The native parts that take all the room there is in a direction with no size.
     pub fills: &'static [&'static str],
+    /// The things that it paints now go one below the other.
+    pub in_col: bool,
     pub piece: &'a mut PieceOf<'a>,
 }
 
 impl Painter<'_> {
     pub fn paint(&mut self, node: &SkinNode, cx: &mut App) -> Div {
+        let in_col = std::mem::replace(&mut self.in_col, matches!(node.kind, SkinNodeKind::Col));
+        let el = self.paint_in(node, in_col, cx);
+        self.in_col = in_col;
+        el
+    }
+
+    fn paint_in(&mut self, node: &SkinNode, in_col: bool, cx: &mut App) -> Div {
         let style = &node.style;
         let el = self.boxed(node, cx);
         let el = match &node.kind {
@@ -434,10 +443,13 @@ impl Painter<'_> {
             SkinNodeKind::Label(text) => label(el, text, style.spacing),
             SkinNodeKind::Piece(name) => {
                 let children = self.children(node, cx);
-                let has_size = style.width.is_some() || style.height.is_some();
-                let is_free = !has_size && self.fills.contains(&name.as_str());
+                let fills = self.fills.contains(&name.as_str());
+                let along = if in_col { style.height } else { style.width };
                 el.flex()
-                    .when(is_free, |el| el.flex_1().min_w_0().min_h_0())
+                    .when(fills, |el| el.self_stretch())
+                    .when(fills && along.is_none(), |el| {
+                        el.flex_1().min_w_0().min_h_0()
+                    })
                     .children((self.piece)(name, style, children, cx))
             }
         };

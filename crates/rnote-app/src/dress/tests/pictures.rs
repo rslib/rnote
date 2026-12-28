@@ -429,6 +429,26 @@ fn the_box_of_a_note_can_reach_into_the_window() {
 }
 
 #[test]
+fn the_note_fills_a_plain_row_and_a_column() {
+    for own_window in [
+        "row(w.files({ width: 200 }), w.note)",
+        "col(w.note({ width: 990 }))",
+        "col({ align: 'start' }, w.note())",
+        "row(b({ height: 610 }))",
+    ] {
+        let parts = format!(
+            "yield* ui.window((w, b) => {own_window}); \
+             yield* ui.note((note) => row({{ fill: '#ff0000' }}, note.body({{ width: 20 }})));"
+        );
+        let mut it = Drawn::new(&own(&parts), "", (1000., 620.));
+        it.until_drawn();
+        for (x, y) in [(900, 100), (900, 590)] {
+            assert!(is_red(&mut it, x, y), "{own_window} at {x}, {y}");
+        }
+    }
+}
+
+#[test]
 fn a_new_connection_draws_the_skin_again() {
     let mut it = Drawn::new(&own(COVER), "", (1000., 620.));
     it.until_drawn();

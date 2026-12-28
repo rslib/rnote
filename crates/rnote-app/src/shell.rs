@@ -2133,7 +2133,14 @@ impl Shell {
                 "before" => h_flex()
                     .size_full()
                     .children(files.take().filter(|_| docked).map(docked_files))
-                    .children(main.take())
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(div().absolute().inset_0().flex().children(main.take())),
+                    )
                     .into_any_element(),
                 "files" => div().size_full().child(files.take()?).into_any_element(),
                 "lists" => lists.take().map(|()| {
@@ -2163,6 +2170,7 @@ impl Shell {
             skin: p,
             drawn: o.workspace.read(cx).drawn.downgrade(),
             fills: &["note", "before"],
+            in_col: false,
             piece: &mut piece,
         };
         let tree = painter.paint(tree, cx).size_full();

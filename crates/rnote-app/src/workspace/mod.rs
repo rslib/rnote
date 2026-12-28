@@ -2787,6 +2787,7 @@ impl Workspace {
                                 skin: p,
                                 drawn: self.drawn.downgrade(),
                                 fills: &[],
+                                in_col: false,
                                 piece: &mut |name, _, _, _| match name {
                                     "close" => close.take(),
                                     "before" => {
@@ -2949,6 +2950,7 @@ impl Workspace {
             skin: p,
             drawn,
             fills: &["body", "before"],
+            in_col: false,
             piece: &mut piece,
         };
         let el = painter.paint(&tree, cx).size_full();

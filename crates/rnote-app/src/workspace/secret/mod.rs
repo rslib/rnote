@@ -255,6 +255,8 @@ impl Workspace {
             .is_some_and(|k| !open(k) || self.layout.current() != Some(&k.1))
         {
             self.secrets.panel = None;
+            // The skin can draw the window again.
+            cx.notify();
         }
         if self.secrets.panel.is_none()
             && !self
