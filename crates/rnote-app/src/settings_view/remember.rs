@@ -67,7 +67,7 @@ impl SettingsView {
         }
     }
 
-    pub(super) fn toggle_remember(
+    pub(crate) fn toggle_remember(
         &mut self,
         on: bool,
         window: &mut Window,

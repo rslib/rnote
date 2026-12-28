@@ -8,6 +8,7 @@ use gpui_kit::{
     App, Entity, HeadlessAppContext, MouseMoveEvent, PlatformInput, Window, WindowHandle, point,
     px, size,
 };
+use rnote_client::script::settings::Page;
 use serde_json::{Value, json};
 
 use super::skin;
@@ -147,6 +148,48 @@ We leave at first light, when the wind turns to the east. Two stops for water, t
 
 > \u{201c}The sea does not wait for a finished plan.\u{201d}
 ";
+const REPORT: &str = r##"# Passage report
+
+## Wind, 9 days
+
+```canvas
+const wind = [[9, 7], [14, 11], [12, 16], [17, 20], [15, 12], [19, 16], [14, 18], [10, 13], [12, 9]];
+const rows = wind.flatMap(([forecast, measured], i) => [
+  { day: i + 1, knots: forecast, what: "Forecast" },
+  { day: i + 1, knots: measured, what: "Measured" },
+]);
+canvas.plot([
+  line(rows, { x: "day", y: "knots", stroke: "what" }),
+  dot(rows, { x: "day", y: "knots", fill: "what" }),
+]);
+```
+
+## Daily log
+
+| Day | Distance | Weather |
+|---|---|---|
+| 1 | 82 nmi | Clear |
+| 2 | 111 nmi | Cloudy |
+| 3 | 138 nmi | Rain |
+
+```python
+water = 12
+for day in range(1, 10):
+    water -= 1
+```
+
+## Where the time went
+
+```canvas
+const hours = [
+  { stack: "Passage;Under way;Sailing;Reaching", h: 96 },
+  { stack: "Passage;Under way;Sailing;Beating", h: 48 },
+  { stack: "Passage;Under way;Drift", h: 36 },
+  { stack: "Passage;At rest", h: 36 },
+];
+canvas.plot(flamegraph(hours, { path: "stack", value: "h" }));
+```
+"##;
 const FILES: [&str; 6] = [
     "Voyage plan.md",
     "Crew.md",
@@ -240,6 +283,10 @@ impl Drawn {
             self.cx.advance_clock(std::time::Duration::from_millis(50));
             self.draw();
             let is_done = self.ws.read_with(&self.cx, |w, cx| is_done(w, cx));
+            let faces = |w: &Workspace, _: &App| w.canvases().map(|all| all.faces());
+            let faces = self.ws.read_with(&self.cx, faces).unwrap_or_default();
+            let error = faces.iter().find(|face| face.starts_with("error"));
+            assert_eq!(error, None, "{what}");
             still = if is_done { still + 1 } else { 0 };
             if still == 20 {
                 return;
@@ -326,6 +373,62 @@ fn take_example(name: &str, call: &str, room: (f32, f32)) {
         .unwrap();
     it.click(12., 12.);
     it.shot(name);
+    take_rooms(&mut it, name);
+}
+
+/// The other rooms of the window: the settings and the search.
+fn take_rooms(it: &mut Drawn, name: &str) {
+    it.w.update(&mut it.cx, |shell, window, cx| {
+        shell.toggle_settings(window, cx);
+    })
+    .unwrap();
+    it.until_drawn();
+    it.shot(&format!("{name}-settings"));
+    it.w.update(&mut it.cx, |shell, window, cx| {
+        let view = shell.settings().unwrap().clone();
+        view.update(cx, |view, cx| view.go_to(Page::Notes, window, cx));
+    })
+    .unwrap();
+    it.until_drawn();
+    it.shot(&format!("{name}-settings-notes"));
+    it.w.update(&mut it.cx, |shell, window, cx| {
+        shell.toggle_settings(window, cx);
+    })
+    .unwrap();
+    it.draw();
+    let ws = it.ws.clone();
+    let body = NoteBody::Text(REPORT.into(), vault::text_hash(REPORT).into());
+    it.vault
+        .update(&mut it.cx, |v, _| v.notes.insert("Crew.md".into(), body));
+    ws.update(&mut it.cx, |w, cx| {
+        for block in REPORT.split("```canvas\n").skip(1) {
+            let (source, _) = block.split_once("\n```").unwrap();
+            w.canvases().unwrap().user_edited("", source);
+        }
+        w.open_note("Crew.md", cx);
+    });
+    it.until("the plots did not draw", |w, cx| {
+        let faces = w.canvases().unwrap().faces();
+        faces.contains(&"drawn".into()) && w.drawn.read(cx).is_settled(cx)
+    });
+    it.shot(&format!("{name}-plots"));
+    ws.update(&mut it.cx, |w, cx| {
+        let editor = w.focused_editor().unwrap();
+        editor.update(cx, |ed, cx| ed.scroll_to_line(18, cx));
+    });
+    it.until("the flamegraph did not draw", |w, cx| {
+        let is_drawn = !w.canvases().unwrap().flames().is_empty();
+        is_drawn && w.drawn.read(cx).is_settled(cx)
+    });
+    it.shot(&format!("{name}-plots-end"));
+    let find = Box::new(crate::actions::OpenFinder);
+    it.cx
+        .update_window(it.w.into(), |_, window, cx| {
+            window.dispatch_action(find, cx)
+        })
+        .unwrap();
+    it.until_drawn();
+    it.shot(&format!("{name}-search"));
 }
 
 #[test]
@@ -523,6 +626,203 @@ fn a_narrow_window_shows_the_files_over_the_skin() {
     .unwrap();
     it.draw();
     assert!(!is_red(&mut it, 100, 400), "the files are over it");
+}
+
+#[test]
+fn the_box_of_a_code_block_ends_at_its_last_line() {
+    let parts = "yield* ui.window((w, before) => before()); \
+         yield* ui.noteText({ code: { fill: '#ff0000', round: 0 } });";
+    let mut it = Drawn::new(&own(parts), "", (1000., 620.));
+    it.until_drawn();
+    let red = [("Crew.md", "A\n\n```\n```"), ("Supplies.md", "A\n\n```\nx")].map(|(note, text)| {
+        let body = NoteBody::Text(text.into(), vault::text_hash(text).into());
+        it.vault
+            .update(&mut it.cx, |v, _| v.notes.insert(note.into(), body));
+        let ws = it.ws.clone();
+        ws.update(&mut it.cx, |w, cx| w.open_note(note, cx));
+        it.until_drawn();
+        let image = it.cx.capture_screenshot(it.w.into()).unwrap();
+        let is_red = |y: &u32| image.get_pixel(1400, *y).0[..3] == [255, 0, 0];
+        (0..image.height()).filter(is_red).count()
+    });
+    assert!(red[0] > 0);
+    assert_eq!(red[0], red[1], "with and without the closing fence");
+}
+
+/// The settings with the pages at the left and red under the rest.
+const SETTINGS: &str = "yield* ui.window((w, before) => before()); \
+     yield* ui.settings((s) => row({ align: 'stretch', fill: '#ff0000' }, \
+     col({ width: 200 }, s.back({ height: 40 }, 'Back'), s.pages), \
+     col({ grow: true, pad: [300, 0, 0, 0] }, label(s.title), s.page({ height: 100 })))); \
+     yield* ui.settingsPage({ height: 40 }, (page) => label(page.title));";
+
+fn open_settings(it: &mut Drawn) -> Entity<crate::settings_view::SettingsView> {
+    let view = it.w.update(&mut it.cx, |shell, window, cx| {
+        shell.toggle_settings(window, cx);
+        shell.settings().unwrap().clone()
+    });
+    it.until_drawn();
+    view.unwrap()
+}
+
+#[test]
+fn a_skin_draws_the_settings_and_the_pages_work() {
+    let mut it = Drawn::new(&own(SETTINGS), "", (1200., 700.));
+    it.until_drawn();
+    let view = open_settings(&mut it);
+    it.shot("settings-parts");
+    assert!(is_red(&mut it, 1100, 100));
+    let page = |it: &Drawn| view.read_with(&it.cx, |view, _| view.page());
+    for (i, one) in Page::ALL.into_iter().enumerate().skip(1) {
+        it.click(60., 40. + 40. * (i as f32 + 0.5));
+        assert_eq!(page(&it), one);
+    }
+    it.click(20., 20.);
+    let is_open =
+        it.w.update(&mut it.cx, |shell, _, _| shell.settings().is_some());
+    assert!(!is_open.unwrap());
+}
+
+/// The settings that ask for a password and tell that one was wrong.
+fn asking_settings(parts: &str) -> Vec<u8> {
+    let mut it = Drawn::new(&own(parts), "", (1200., 700.));
+    it.until_drawn();
+    let view = open_settings(&mut it);
+    let is_drawn = parts.contains("ui.settings(");
+    assert_eq!(is_red(&mut it, 1100, 100), is_drawn);
+    let root = it.vault.read_with(&it.cx, |v, _| PathBuf::from(&v.path));
+    crate::secret::MainPassword::setup(&root, "first".into()).unwrap();
+    let vault = it.vault.clone();
+    vault.update(&mut it.cx, |v, cx| {
+        cx.set_global(crate::vault::remember::store::Fake::default());
+        v.remember.refresh(cx.weak_entity(), cx);
+    });
+    it.draw();
+    it.w.update(&mut it.cx, |_, window, cx| {
+        view.update(cx, |view, cx| view.toggle_remember(true, window, cx));
+    })
+    .unwrap();
+    it.draw();
+    it.w.update(&mut it.cx, |_, window, cx| {
+        view.update(cx, |view, cx| view.say("Wrong password.".into(), true, cx));
+        window.blur(cx);
+    })
+    .unwrap();
+    it.until_drawn();
+    it.shot(if is_drawn {
+        "settings-ask"
+    } else {
+        "settings-ask-plain"
+    });
+    let image = it.cx.capture_screenshot(it.w.into()).unwrap();
+    image.into_raw()
+}
+
+#[test]
+fn no_skin_changes_the_settings_while_they_ask_for_a_password() {
+    let window = "yield* ui.window((w, before) => before());";
+    let skinned = format!(
+        "{SETTINGS} yield* ui.setting({{ opacity: 0 }}); yield* ui.settingTitle({{ opacity: 0 }}); \
+         yield* ui.popup((popup) => box({{ fill: '#ff0000' }}, popup.body, \
+         box({{ fill: '#ff0000', width: 2000, height: 2000, at: {{ right: 0, bottom: 0 }} }})));"
+    );
+    let (own, plain) = (asking_settings(&skinned), asking_settings(window));
+    // The edges of letters can differ a bit from one run to the next.
+    let is_same = |(a, b): (&u8, &u8)| a.abs_diff(*b) <= 16;
+    assert_eq!(own.len(), plain.len());
+    assert!(
+        own.iter().zip(&plain).all(is_same),
+        "it looks as with no skin"
+    );
+}
+
+#[test]
+fn a_frame_around_the_settings_keeps_all_of_them() {
+    let parts = "yield* ui.window((w, before) => before()); \
+         yield* ui.settings((s, before) => box({ fill: '#ff0000', pad: 20 }, before()));";
+    let mut it = Drawn::new(&own(parts), "", (1200., 700.));
+    it.until_drawn();
+    let view = open_settings(&mut it);
+    it.shot("settings-frame");
+    assert!(is_red(&mut it, 10, 300) && !is_red(&mut it, 1100, 300));
+    // The second page in the list of rnote.
+    it.click(100., 20. + 44. + 28. + 10. + 45.);
+    let page = view.read_with(&it.cx, |view, _| view.page());
+    assert_eq!(page, Page::ALL[1]);
+}
+
+#[test]
+fn the_list_of_the_settings_has_a_style_in_the_place_of_rnote() {
+    let parts = "yield* ui.window((w, before) => before()); \
+         yield* ui.settingsPage({ height: 40, fill: '#ff0000' });";
+    let mut it = Drawn::new(&own(parts), "", (1200., 700.));
+    it.until_drawn();
+    let view = open_settings(&mut it);
+    it.shot("settings-nav");
+    let y = 44. + 28. + 10. + 40. * 1.5;
+    assert!(is_red(&mut it, 180, y as u32));
+    it.click(100., y);
+    let page = view.read_with(&it.cx, |view, _| view.page());
+    assert_eq!(page, Page::ALL[1]);
+}
+
+#[test]
+fn a_skin_draws_what_is_behind_the_search() {
+    let parts = "yield* ui.window((w, before) => before()); \
+         yield* ui.popup((popup) => col({ fill: '#ff0000' }, \
+         box({ height: 60 }), popup.body));";
+    let mut it = Drawn::new(&own(parts), "", (1000., 620.));
+    it.until_drawn();
+    let find = Box::new(crate::actions::OpenFinder);
+    it.cx
+        .update_window(it.w.into(), |_, window, cx| {
+            window.dispatch_action(find, cx)
+        })
+        .unwrap();
+    it.until_drawn();
+    let image = it.cx.capture_screenshot(it.w.into()).unwrap();
+    let is_red = |y: &u32| {
+        let px = image.get_pixel(1000, *y).0;
+        px[0] > 200 && px[1] < 60 && px[2] < 60
+    };
+    let red = (0..image.height()).filter(is_red).count();
+    assert!(red >= 100, "{red} red px over the search");
+}
+
+#[test]
+fn a_skin_must_place_the_page_of_the_settings_and_the_body_of_a_popup() {
+    for (parts, why) in [
+        (
+            "yield* ui.settings((s) => col(s.pages));",
+            "ui.settings must hold settings.page",
+        ),
+        (
+            "yield* ui.popup((p) => label(p.kind));",
+            "ui.popup must hold popup.body",
+        ),
+    ] {
+        let mut it = Drawn::new(&own(parts), "", (1000., 620.));
+        it.w.update(&mut it.cx, |shell, window, cx| {
+            shell.toggle_settings(window, cx)
+        })
+        .unwrap();
+        if parts.contains("popup") {
+            let find = Box::new(crate::actions::OpenFinder);
+            it.w.update(&mut it.cx, |shell, window, cx| {
+                shell.toggle_settings(window, cx)
+            })
+            .unwrap();
+            it.cx
+                .update_window(it.w.into(), |_, window, cx| {
+                    window.dispatch_action(find, cx)
+                })
+                .unwrap();
+        }
+        it.until("no notice", |w, cx| {
+            let notice = w.notice(cx).map(|(text, _)| text);
+            notice.is_some_and(|text| text.contains(why))
+        });
+    }
 }
 
 #[test]

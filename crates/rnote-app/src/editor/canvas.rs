@@ -1137,7 +1137,23 @@ fn boxed(
 pub(super) fn plot_look(p: Skin) -> PlotLook {
     let c = p.page.0;
     let dark = (c >> 16 & 0xff) + (c >> 8 & 0xff) + (c & 0xff) < 3 * 128;
-    PlotLook::new(dark, p.page.0, p.text.0, p.muted.0, p.line.0)
+    let mut look = PlotLook::new(dark, p.page.0, p.text.0, p.muted.0, p.line.0);
+    if let Some(colors) = p.plots.colors.all() {
+        look.series = colors.iter().map(|color| color.0).collect();
+    }
+    if let Some(ramp) = p.plots.ramp {
+        look.ramp = ramp.map(|color| color.0).into();
+    }
+    look
+}
+
+/// As `plot_look`, with the colors for the boxes of a flamegraph.
+pub(super) fn flame_look(p: Skin) -> PlotLook {
+    let mut look = plot_look(p);
+    if let Some(colors) = p.plots.flames.all() {
+        look.series = colors.iter().map(|color| color.0).collect();
+    }
+    look
 }
 
 fn hsla(p: Paint) -> Hsla {

@@ -1,26 +1,35 @@
 //! How the settings look.
 
+use std::ops::Deref;
+use std::rc::Rc;
+
 use gpui_kit::component::input::{Search, Undo};
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Div, FocusHandle, Focusable, FontWeight, MouseButton, SharedString,
-    Stateful, Window, WindowControlArea, anchored, deferred, div, px,
+    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, Hsla, MouseButton,
+    SharedString, Stateful, Styled, Window, WindowControlArea, anchored, deferred, div, px,
+    relative, transparent_black,
 };
 use rnote_client::script::ConfigScope;
 use rnote_client::script::settings::Page;
+use rnote_client::script::theme::{NodeStyle, PartState, SkinNode, SkinPart};
 
 use super::appearance::PAGE_W;
 use super::rows::{Act, Control, Item, Row};
 use super::{SettingsEvent, SettingsView};
+use crate::drawn::{Drawn, GROUP, Painter, Paper, Part};
+use crate::dress::Dress;
 use crate::style::{LIGHTS_END, MEDIUM};
-use crate::theme::{Color, Look, Skin, fill, tint};
+use crate::theme::{Color, Look, Skin, fill, line_of, tint};
 use crate::workspace::bare;
 
 const NAV_W: f32 = 196.0;
 /// The nav with icons only, in a window narrower than `NARROW`.
 const NAV_ICONS_W: f32 = 54.0;
 const NARROW: f32 = 700.0;
+/// A skin hears of a narrow window earlier, as its list shows the names of the pages.
+const NARROW_SKIN: f32 = 1000.0;
 const BAR_H: f32 = 44.0;
 const COLUMN_W: f32 = 640.0;
 const FIELD_W: f32 = 168.0;
@@ -72,16 +81,89 @@ pub(crate) struct Tones {
     pub card: Color,
     /// The knob of a switch that is on.
     knob: Color,
+    /// A skin drew what is behind the boxes, so they have a line and no ground.
+    is_open: bool,
 }
 
 impl Tones {
+    /// The same over what a skin drew.
+    fn on_skin(self) -> Self {
+        Self {
+            is_open: true,
+            ..self
+        }
+    }
+
+    /// The box of a field or of buttons that belong together.
+    fn field<E: Styled>(self, el: E, p: Skin) -> E {
+        match self.is_open {
+            true => el.border_1().border_color(fill(p.line)),
+            false => el.bg(fill(self.on)),
+        }
+    }
+
     pub fn new(p: Skin, dark: bool) -> Self {
         let white = Color(0xFF_FFFF);
         Self {
             on: p.text.over(p.page, 9),
             card: if dark { p.text.over(p.page, 3) } else { p.page },
             knob: if is_light(p.accent) { p.page } else { white },
+            is_open: false,
         }
+    }
+}
+
+/// How the rows of the settings look.
+pub(super) struct Cards {
+    pub tones: Tones,
+    dress: Dress,
+    /// The look of the title of a group.
+    pub title: Dress,
+    /// A skin drew what is behind the rows.
+    is_drawn: bool,
+}
+
+impl Cards {
+    /// The ground of a box with rows.
+    pub fn ground(&self) -> Hsla {
+        match self.is_drawn {
+            true => transparent_black(),
+            false => fill(self.tones.card),
+        }
+    }
+
+    pub fn height(&self, height: f32) -> f32 {
+        self.dress.height(height)
+    }
+
+    /// The box of a row, with a line around all of them when the skin has no border for it.
+    pub fn row<E: Styled + FluentBuilder>(&self, el: E, first: bool, last: bool, p: Skin) -> E {
+        let corner = px(p.sizes.corner(9.));
+        let el = el
+            .bg(self.ground())
+            .when(!self.dress.has_border(), |d| {
+                d.border_x_1().border_t_1().border_color(fill(p.line))
+            })
+            .when(!self.dress.has_border() && first, |d| d.rounded_t(corner))
+            .when(!self.dress.has_border() && last, |d| {
+                d.rounded_b(corner).border_b_1()
+            });
+        self.dress.plain(el, p.text)
+    }
+
+    /// What the skin says about a row under the mouse.
+    pub fn hover<E: InteractiveElement + FluentBuilder>(&self, el: E) -> E {
+        el.when(self.dress.has(PartState::Hover), |d| {
+            d.hover(|d| self.dress.again(d, PartState::Hover))
+        })
+    }
+}
+
+impl Deref for Cards {
+    type Target = Tones;
+
+    fn deref(&self) -> &Tones {
+        &self.tones
     }
 }
 
@@ -102,7 +184,12 @@ pub(super) fn press(
 
 impl SettingsView {
     fn nav(&self, narrow: bool, p: Skin, tones: Tones, cx: &mut Context<Self>) -> Stateful<Div> {
-        let pages = Page::ALL.map(|page| {
+        let is_styled = !Dress::new(SkinPart::SettingsPage, cx).is_none()
+            || (self.drawn(cx)).is_some_and(|d| d.read(cx).draws(Part::SettingsPage, cx));
+        let own = is_styled && !narrow && !self.is_asking();
+        let rows = own.then(|| self.page_rows(true, p, cx));
+        let all: &[Page] = if own { &[] } else { &Page::ALL };
+        let pages = all.iter().map(|&page| {
             let on = page == self.page && self.query.is_empty();
             let item = nav_item(page.title(), page_icon(page), on, narrow, p, tones);
             let item = item.when(page == Page::Code, |d| d.mt(px(14.)));
@@ -110,6 +197,7 @@ impl SettingsView {
                 this.go_to(page, window, cx);
             })
         });
+        let pages: Vec<_> = pages.collect();
         let back = nav_item("Back to notes", BACK, false, narrow, p, tones);
         let back = press(back, cx, |_, _, cx| cx.emit(SettingsEvent::Close));
         let find = narrow.then(|| {
@@ -132,42 +220,39 @@ impl SettingsView {
                     .window_control_area(WindowControlArea::Drag),
             )
             .when(!narrow, |d| {
-                d.child(self.search_field(p, tones).w_full().mb(px(10.)))
+                d.child(self.search_field(None, p, tones).w_full().mb(px(10.)))
             })
             .children(find)
+            .children(rows)
             .children(pages)
             .child(div().flex_1())
             .child(back)
     }
 
-    fn search_field(&self, p: Skin, tones: Tones) -> Div {
+    /// `size` is the one that a skin gives its words.
+    fn search_field(&self, size: Option<f32>, p: Skin, tones: Tones) -> Div {
+        let size = size.unwrap_or(p.sizes.ui(13.));
         h_flex()
             .debug_selector(|| "settings-search".into())
             .flex_none()
-            .h(px(28.))
+            .h(px(28_f32.max(line_of(size) + 6.)))
             .px(px(10.))
             .rounded(px(p.sizes.corner(6.)))
-            .bg(fill(tones.on))
-            .child(bare(&self.search, p.sizes.ui(13.)).text_color(fill(p.text)))
+            .map(|d| tones.field(d, p))
+            .child(bare(&self.search, size).text_color(fill(p.text)))
     }
 
-    fn bar(
-        &self,
-        narrow: bool,
-        p: Skin,
-        tones: Tones,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let searching = !self.query.is_empty();
-        let title = if searching {
-            "Results"
-        } else {
-            self.page.title()
-        };
-        let finds = narrow && (searching || self.search.focus_handle(cx).is_focused(window));
+    fn heading(&self) -> &'static str {
+        match self.query.is_empty() {
+            true => self.page.title(),
+            false => "Results",
+        }
+    }
+
+    /// This vault or all vaults, on the pages that have both.
+    fn scopes(&self, p: Skin, tones: Tones, cx: &mut Context<Self>) -> Option<Div> {
         // The rows of the other pages are the same in both.
-        let scoped = searching
+        let has_both = !self.query.is_empty()
             || matches!(
                 self.page,
                 Page::Appearance | Page::Notes | Page::Secret | Page::Agents | Page::Code
@@ -183,7 +268,156 @@ impl SettingsView {
                 this.set_scope(scope, window, cx)
             })
         });
-        let scopes = segments(p, tones).children(scopes);
+        has_both.then(|| segments(p, tones).children(scopes))
+    }
+
+    /// Something here asks for a password or an answer, so no skin draws around it.
+    fn is_asking(&self) -> bool {
+        self.password.is_some()
+            || self.facts.waits
+            || self.look.has_offer()
+            || self.shows_code() && self.asks_code()
+    }
+
+    fn drawn(&self, cx: &App) -> Option<Entity<Drawn>> {
+        let open = self.open.as_ref()?;
+        Some(open.workspace.read(cx).drawn.clone())
+    }
+
+    /// The settings as a skin draws them.
+    fn tree(&self, narrow: bool, cx: &mut Context<Self>) -> Option<Rc<SkinNode>> {
+        let drawn = self.drawn(cx).filter(|_| !self.is_asking())?;
+        let data = serde_json::json!({ "title": self.heading(), "isNarrow": narrow });
+        drawn.update(cx, |d, cx| d.tree(Part::Settings, "", data, cx))
+    }
+
+    /// The list of the pages in the look of the skin. `in_nav` is the place where rnote
+    /// has its own.
+    fn page_rows(&self, in_nav: bool, p: Skin, cx: &mut Context<Self>) -> Div {
+        let dress = Dress::new(SkinPart::SettingsPage, cx);
+        let rows: Vec<_> = Page::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(index, page)| {
+                let (name, on) = (page.title(), page == self.page && self.query.is_empty());
+                let tree = self.drawn(cx).and_then(|drawn| {
+                    let data = serde_json::json!({ "title": name, "index": index, "isOpen": on });
+                    let tree =
+                        drawn.update(cx, |d, cx| d.tree(Part::SettingsPage, name, data, cx))?;
+                    let mut own = Some(name);
+                    let mut painter = Painter {
+                        skin: p,
+                        drawn: drawn.downgrade(),
+                        fills: &[],
+                        in_col: false,
+                        piece: &mut |_, _, _, _| own.take().map(IntoElement::into_any_element),
+                    };
+                    Some(painter.paint(&tree, cx).size_full())
+                });
+                let row = h_flex()
+                    .id(name)
+                    .debug_selector(move || format!("nav-{name}"))
+                    .group(GROUP)
+                    .tab_stop(true)
+                    .focusable()
+                    .flex_none()
+                    .w_full()
+                    .h(px(dress.height(30.)));
+                let row = dress
+                    .plain(row, p.text)
+                    .when(on, |d| match tree.is_some() {
+                        true => dress.again(d, PartState::Selected),
+                        false => dress.state(d, PartState::Selected, 0.09, None),
+                    })
+                    .hover(|d| {
+                        let d = dress.again(d, PartState::Hover);
+                        dress.keep(d, [on.then_some(PartState::Selected)])
+                    })
+                    .when(dress.has(PartState::Pressed), |d| {
+                        d.active(|d| dress.again(d, PartState::Pressed))
+                    })
+                    .focus_visible(|d| d.underline())
+                    .child(match tree {
+                        Some(tree) => tree,
+                        None => h_flex()
+                            .gap(px(9.))
+                            .when(in_nav, |d| {
+                                let icon = page_icon(page).as_bytes();
+                                d.px(px(9.)).child(Icon::default().data(icon).size(px(15.)))
+                            })
+                            .child(name),
+                    });
+                press(row, cx, move |this, window, cx| {
+                    this.go_to(page, window, cx)
+                })
+            })
+            .collect();
+        v_flex().w_full().children(rows)
+    }
+
+    /// The tree of the skin with the native parts in it. `body` is the page, or all that
+    /// rnote draws for a tree with `before`.
+    fn skinned(
+        &self,
+        tree: &SkinNode,
+        body: AnyElement,
+        p: Skin,
+        tones: Tones,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let has_all = tree.has_piece("before");
+        let mut pages = Some(self.page_rows(false, p, cx));
+        let mut has_search = true;
+        let mut scopes = self.scopes(p, tones, cx);
+        let back = div()
+            .id("skin-back")
+            .debug_selector(|| "nav-Back to notes".into());
+        let back = press(back.tab_stop(true).focusable(), cx, |_, _, cx| {
+            cx.emit(SettingsEvent::Close)
+        });
+        let (mut back, mut body) = (Some(back), Some(body));
+        let mut piece = |name: &str, style: &NodeStyle, own: Vec<AnyElement>, _: &mut App| {
+            let el = match name {
+                "pages" => pages.take()?.into_any_element(),
+                "search" if std::mem::take(&mut has_search) => self
+                    .search_field(style.look.size, p, tones)
+                    .w_full()
+                    .into_any_element(),
+                "scopes" => scopes.take()?.into_any_element(),
+                "back" => {
+                    let has_own = !own.is_empty();
+                    let back = back.take()?.hover(|d| d.opacity(0.7)).children(own);
+                    let back = back.when(!has_own, |d| d.child("Back to notes"));
+                    back.into_any_element()
+                }
+                "page" if !has_all => body.take()?,
+                "before" => body.take()?,
+                _ => return None,
+            };
+            Some(el)
+        };
+        let mut painter = Painter {
+            skin: p,
+            drawn: self.drawn(cx)?.downgrade(),
+            fills: &["page", "before"],
+            in_col: false,
+            piece: &mut piece,
+        };
+        Some(painter.paint(tree, cx).size_full())
+    }
+
+    fn bar(
+        &self,
+        narrow: bool,
+        p: Skin,
+        tones: Tones,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let searching = !self.query.is_empty();
+        let title = self.heading();
+        let finds = narrow && (searching || self.search.focus_handle(cx).is_focused(window));
+        let scopes = self.scopes(p, tones, cx);
         h_flex()
             .flex_none()
             .h(px(BAR_H))
@@ -200,14 +434,14 @@ impl SettingsView {
             .border_color(fill(p.line))
             .window_control_area(WindowControlArea::Drag)
             .child(if finds {
-                let field = self.search_field(p, tones).flex_1().max_w(px(260.));
+                let field = self.search_field(None, p, tones).flex_1().max_w(px(260.));
                 field.into_any_element()
             } else {
                 let title = div().font_weight(FontWeight::SEMIBOLD).child(title);
                 title.into_any_element()
             })
             .child(div().flex_1())
-            .when(scoped, |d| d.child(scopes))
+            .children(scopes)
     }
 
     fn row(
@@ -215,14 +449,13 @@ impl SettingsView {
         i: usize,
         row: &Row,
         p: Skin,
-        tones: Tones,
+        tones: &Cards,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let handle = self.handle(i, cx);
         let focused = handle.as_ref().is_some_and(|h| h.is_focused(window));
         let plain = row.help.is_empty();
-        let corner = px(p.sizes.corner(9.));
         let reset = row.reset.map(|setting| {
             let reset = div()
                 .id("reset")
@@ -243,8 +476,11 @@ impl SettingsView {
         });
         let name = h_flex()
             .gap(px(7.))
-            .font_weight(MEDIUM)
-            .line_height(px(p.sizes.ui(19.)))
+            .when(!tones.dress.has_weight(), |d| d.font_weight(MEDIUM))
+            .map(|d| match tones.dress.has_size() {
+                true => d.line_height(relative(1.25)),
+                false => d.line_height(px(p.sizes.ui(19.))),
+            })
             .when(row.changed, |d| {
                 d.child(div().size(px(6.)).rounded_full().bg(fill(p.accent)))
             })
@@ -264,16 +500,12 @@ impl SettingsView {
             .flex_none()
             .w_full()
             .max_w(px(COLUMN_W))
-            .min_h(px(if plain { 46. } else { 58. }))
+            .min_h(px(tones.height(if plain { 46. } else { 58. })))
             .px(px(14.))
             .py(px(if plain { 8. } else { 12. }))
             .gap(px(20.))
-            .bg(fill(tones.card))
-            .border_x_1()
-            .border_t_1()
-            .border_color(fill(p.line))
-            .when(row.first, |d| d.rounded_t(corner))
-            .when(row.last, |d| d.rounded_b(corner).border_b_1())
+            .map(|d| tones.row(d, row.first, row.last, p))
+            .map(|d| tones.hover(d))
             .when(!row.has_control(), |d| match &handle {
                 Some(handle) => d
                     .track_focus(handle)
@@ -293,7 +525,7 @@ impl SettingsView {
         handle: Option<FocusHandle>,
         focused: bool,
         p: Skin,
-        tones: Tones,
+        tones: &Cards,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let id = row.id;
@@ -429,7 +661,7 @@ impl SettingsView {
     }
 
     /// The open list of the choice in row `i`, over the control.
-    fn menu(&self, i: usize, p: Skin, tones: Tones, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn menu(&self, i: usize, p: Skin, tones: &Cards, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.menu.as_ref().filter(|menu| menu.item == i)?;
         let Item::Row(row) = &self.items[i] else {
             return None;
@@ -496,7 +728,7 @@ impl SettingsView {
         &self,
         i: usize,
         p: Skin,
-        tones: Tones,
+        tones: &Cards,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -528,6 +760,7 @@ impl SettingsView {
                 .text_size(px(p.sizes.ui(15.)))
                 .line_height(px(p.sizes.ui(22.)))
                 .font_weight(FontWeight::SEMIBOLD)
+                .map(|d| tones.title.plain(d, p.text))
                 .child(title.clone())
                 .into_any_element(),
             Item::Waits => {
@@ -620,7 +853,7 @@ pub(crate) fn segments(p: Skin, tones: Tones) -> Div {
         .flex_none()
         .p(px(2.))
         .rounded(px(p.sizes.corner(7.)))
-        .bg(fill(tones.on))
+        .map(|d| tones.field(d, p))
 }
 
 pub(crate) fn segment(
@@ -674,19 +907,38 @@ impl Render for SettingsView {
         }
         let look = cx.global::<Look>();
         let (p, tones) = (look.skin(), Tones::new(look.skin(), look.is_dark()));
-        let narrow = window.viewport_size().width.as_f32() < NARROW;
-        let nav = self.nav(narrow, p, tones, cx);
-        let bar = self.bar(narrow, p, tones, window, cx);
+        let width = window.viewport_size().width.as_f32();
+        let narrow = width < NARROW;
+        let tree = self.tree(width < NARROW_SKIN, cx);
+        // `before` is the settings of rnote, with their own ground.
+        let has_all = tree.as_ref().is_some_and(|tree| tree.has_piece("before"));
+        let is_drawn = tree.is_some() && !has_all;
+        let tones = if is_drawn { tones.on_skin() } else { tones };
+        let is_asking = self.is_asking();
+        let dress = |part| match is_asking {
+            true => Dress::none(part, cx),
+            false => Dress::new(part, cx),
+        };
+        let cards = Cards {
+            tones,
+            dress: dress(SkinPart::Setting),
+            title: dress(SkinPart::SettingTitle),
+            is_drawn,
+        };
         let offer = self.offer_card(p, cx);
-        let sample = self.sample(self.width());
+        let sample = self.sample(self.width(), is_drawn);
         let top = if sample.is_some() { 16. } else { 24. };
         let mut items = Vec::with_capacity(self.items.len());
         for i in 0..self.items.len() {
-            items.push(self.item(i, p, tones, window, cx));
+            items.push(self.item(i, p, &cards, window, cx));
         }
+        let has_paper = self.toast.is_some() && !is_asking;
+        let paper = has_paper.then(|| self.drawn(cx)).flatten();
+        let paper = paper.and_then(|drawn| Paper::new("message", &drawn, cx));
         let toast = self.toast.as_ref().map(|toast| {
             let (ground, text) = match toast.refused {
                 true => (p.popup, p.error),
+                false if paper.is_some() => (p.popup, p.text),
                 false => (p.text, p.page),
             };
             let undo = toast.undo.then(|| {
@@ -698,24 +950,31 @@ impl Render for SettingsView {
                     .child("Undo");
                 press(undo, cx, |this, window, cx| this.undo(window, cx))
             });
-            h_flex()
+            let own = h_flex()
                 .gap(px(12.))
+                .px(px(12.))
+                .py(px(7.))
+                .child(div().min_w_0().child(toast.text.clone()))
+                .children(undo);
+            div()
                 .occlude()
                 .debug_selector(|| "settings-toast".into())
                 .absolute()
                 .right(px(18.))
                 .bottom(px(16.))
                 .max_w(px(460.))
-                .px(px(12.))
-                .py(px(7.))
-                .rounded(px(p.sizes.corner(7.)))
-                .when(toast.refused, |d| d.border_1().border_color(fill(p.line)))
-                .bg(fill(ground))
+                .when(paper.is_none(), |d| {
+                    d.rounded(px(p.sizes.corner(7.)))
+                        .when(toast.refused, |d| d.border_1().border_color(fill(p.line)))
+                        .bg(fill(ground))
+                })
                 .text_color(fill(text))
                 .text_size(px(p.sizes.ui(12.)))
                 .line_height(px(p.sizes.ui(17.)))
-                .child(div().min_w_0().child(toast.text.clone()))
-                .children(undo)
+                .child(match &paper {
+                    Some(paper) => paper.around(own, p, cx).shadow_md(),
+                    None => own,
+                })
         });
         // Under the open list, so a click beside it only closes it.
         let has_list = self.menu.is_some() || self.look.has_popup();
@@ -730,6 +989,52 @@ impl Render for SettingsView {
             );
             deferred(cover)
         });
+        let page = v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .children(offer)
+            .children(sample)
+            .child(if self.shows_code() {
+                self.code_page(items, p, &cards, cx).into_any_element()
+            } else {
+                v_flex()
+                    .id(self.page.title())
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .when(!is_drawn, |d| d.items_center().px(px(20.)))
+                    .pt(px(if is_drawn { 0. } else { top }))
+                    .pb(px(44.))
+                    .children(items)
+                    .into_any_element()
+            });
+        let page = match is_drawn {
+            true => page,
+            false => {
+                let nav = self.nav(narrow, p, tones, cx);
+                let bar = self.bar(narrow, p, tones, window, cx);
+                let page = v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .when(has_all, |d| d.bg(fill(p.page)))
+                    .child(bar)
+                    .child(page.min_h_0());
+                div().size_full().flex().child(nav).child(page)
+            }
+        };
+        let is_skinned = tree.is_some();
+        let drawn = match tree {
+            Some(tree) => self.skinned(&tree, page.into_any_element(), p, tones, cx),
+            None => Some(page),
+        };
+        let strip = is_skinned.then(|| {
+            let strip = div().absolute().top_0().left_0().w_full().h(px(BAR_H));
+            strip.window_control_area(WindowControlArea::Drag)
+        });
+        let rooms = div().size_full().relative().children(strip).children(drawn);
         div()
             .key_context("Settings")
             .track_focus(&self.focus)
@@ -749,32 +1054,7 @@ impl Render for SettingsView {
             .flex()
             .bg(fill(p.page))
             .text_color(fill(p.text))
-            .child(nav)
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(bar)
-                    .children(offer)
-                    .children(sample)
-                    .child(if self.shows_code() {
-                        self.code_page(items, p, tones, cx).into_any_element()
-                    } else {
-                        v_flex()
-                            .id(self.page.title())
-                            .flex_1()
-                            .min_h_0()
-                            .items_center()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll)
-                            .px(px(20.))
-                            .pt(px(top))
-                            .pb(px(44.))
-                            .children(items)
-                            .into_any_element()
-                    }),
-            )
+            .child(rooms)
             .children(toast)
             .children(cover)
     }

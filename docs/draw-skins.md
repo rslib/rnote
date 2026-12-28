@@ -4,7 +4,7 @@ page-type: howto
 
 # Draw parts of the window
 
-A [skin](skins.md) can draw a file row, a tab, the page around a note or the whole window with a function.
+A [skin](skins.md) can draw a file row, a tab, the settings or the whole window with a function.
 You say how things look and where they go.
 rnote keeps the clicks, the keys, the scrolling and the text editor.
 
@@ -88,10 +88,17 @@ A box takes each name of a [style](skins.md#style), and these.
 | `ui.note` | `title`, `path`, `index`, `count`, `isSecret` | `body`, `scroll` |
 | `ui.file` | `title`, `path`, `index`, `depth`, `isOpen`, `isFocused` | None |
 | `ui.tab` | `title`, `path`, `index`, `isOpen`, `isPreview`, `isSecret` | `close` |
+| `ui.settings` | `title`, `isNarrow` | `pages`, `page`, `search`, `scopes`, `back` |
+| `ui.settingsPage` | `title`, `index`, `isOpen` | None |
+| `ui.popup` | `kind` | `body` |
 
-`ui.file` also gets `isFolder`, `isUnfolded`, `count` and `isSecret`.
+- `ui.file` also gets `isFolder`, `isUnfolded`, `count` and `isSecret`.
+- `ui.settingsPage` draws each line in `pages`, the list of the settings.
+- `scopes` is the choice between this vault and all vaults.
+- `ui.popup` is the box of the search and of a message, and its `kind` is `search` or `message`.
+
 Give a part of rnote a style to size it, such as `w.files({ grow: true })`.
-`search`, `newNote` and `openSettings` can hold your own things, such as `w.newNote("New")`.
+`w.search`, `w.newNote`, `w.openSettings` and `settings.back` can hold your own things, such as `w.newNote("New")`.
 
 ## Other ways to do it
 
@@ -106,6 +113,7 @@ yield* ui.tab((tab, before) => row({ pad: [0, 12], border: "#line" }, before()))
 | Case | What happens |
 |---|---|
 | `ui.window` does not place `note`, or `ui.note` does not place `body` | The part stays as it was, and a notice says why |
+| `ui.settings` does not place `page`, or `ui.popup` does not place `body` | The same |
 | `ui.window` does not place `files` | rnote shows its own sidebar at the left |
 | A function fails or takes too long | The last good drawing stays, and a notice says why |
 | A row is not drawn yet | It shows the name of the file |
@@ -116,6 +124,7 @@ yield* ui.tab((tab, before) => row({ pad: [0, 12], border: "#line" }, before()))
 
 A question for an approval is above the skin, so no skin can hide it.
 While you make a new password, rnote draws the window and the note itself.
+It also draws the settings itself while they ask for a password or an answer.
 The page that opens a secret note is in `note`, and it looks like rnote.
 
 ## What's next

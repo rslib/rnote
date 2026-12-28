@@ -202,6 +202,7 @@ fn the_words_of_a_note_have_looks() {
         "title": { "size": 76 }, "heading": { "space": 12 },
         "quote": { "italic": true, "indent": 28, "border": "#accent" },
         "task": { "mark": "brush", "size": 18, "indent": 39 },
+        "code": { "fill": "#e8e2d3", "size": 15 },
     });
     let (values, problems) = styled("noteText", text);
     assert_eq!(problems, [""; 0]);
@@ -211,6 +212,7 @@ fn the_words_of_a_note_have_looks() {
     assert_eq!(note.of(Words::Title).size, Some(76.0));
     assert_eq!(note.of(Words::Quote).indent, Some(28.0));
     assert_eq!(note.of(Words::Task).size, Some(18.0));
+    assert_eq!(note.of(Words::Code).size, Some(15.0));
 
     for (text, why) in [
         (json!({ "titel": {} }), "\"titel\""),
@@ -230,8 +232,44 @@ fn the_words_of_a_note_have_looks() {
 }
 
 #[test]
+fn plots_have_colors() {
+    let text = json!({
+        "colors": ["#26404a", "#accent"],
+        "ramp": ["#d9d2bd", "#7d9a96", "#26404a"],
+        "flames": ["#c0cfc8", "#e6c8ae", "#dfac9a"],
+    });
+    let (values, problems) = styled("plot", text);
+    assert_eq!(problems, [""; 0]);
+    let plot = &values.styles().plot;
+    let dark = Ink::Own(Color(0x26404a));
+    assert_eq!(plot.colors, [dark, Ink::Theme(ColorName::Accent)]);
+    assert_eq!(plot.ramp.map(|ramp| ramp[2]), Some(dark));
+    assert_eq!(plot.flames.len(), 3);
+    for (text, why) in [
+        (json!({ "colour": [] }), "ui.plot has no \"colour\""),
+        (json!({ "colors": ["#26404a"] }), "a list of 2 to 8 colors"),
+        (
+            json!({ "flames": ["red", "blue"] }),
+            "a list of 2 to 8 colors",
+        ),
+        (
+            json!({ "colors": vec!["#26404a"; 9] }),
+            "a list of 2 to 8 colors",
+        ),
+        (
+            json!({ "ramp": ["#26404a", "#26404a"] }),
+            "a list of 3 colors",
+        ),
+    ] {
+        let (values, problems) = styled("plot", text);
+        assert!(problems[0].contains(why), "{problems:?}");
+        assert_eq!(values.styles().plot, PlotStyle::default());
+    }
+}
+
+#[test]
 fn a_part_that_only_a_function_draws_takes_no_style() {
-    for part in ["window", "note"] {
+    for part in ["window", "note", "settings", "popup"] {
         let (_, problems) = styled(part, json!({ "fill": "#112233" }));
         assert!(problems[0].contains("needs a function"), "{problems:?}");
         assert_eq!(styled(part, json!({})).1, [""; 0]);

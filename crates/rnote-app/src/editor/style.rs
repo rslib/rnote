@@ -6,6 +6,9 @@ use rnote_client::script::theme::{Ink, StyleLook, Words};
 use crate::style::{HEADING_BODY, HEADING_LINE, HEADING_SPACE, HEADINGS, TITLE_LINE};
 use crate::theme::{Look, Skin, family, fill, tint};
 
+/// The room beside the words in the box of a code block, in px.
+const CODE_ROOM: f32 = 16.0;
+
 /// How the editor sets the text. It comes from the `Look`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EditorStyle {
@@ -76,6 +79,25 @@ pub struct EditorStyle {
     /// The words of a done task.
     pub done: Hsla,
     pub task: TaskLook,
+    pub code: CodeLook,
+}
+
+/// A code block.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CodeLook {
+    /// Of the words, when it is not the body size.
+    pub size: Option<Pixels>,
+    pub fill: Option<Hsla>,
+    pub border: Option<Hsla>,
+    pub round: Pixels,
+    /// From the side of the box to the words.
+    pub indent: Pixels,
+}
+
+impl CodeLook {
+    pub fn has_box(&self) -> bool {
+        self.fill.is_some() || self.border.is_some()
+    }
 }
 
 /// The letters of some words of a note.
@@ -154,6 +176,9 @@ impl EditorStyle {
         };
         let space_of = |i: usize| own[i].space.or(all.space.filter(|_| i > 0));
         let (quote, task) = (words.of(Words::Quote), words.of(Words::Task));
+        let code = words.of(Words::Code);
+        let has_box = code.fill.is_some() || code.border.is_some();
+        let code_room = if has_box { CODE_ROOM } else { 0.0 };
         EditorStyle {
             text_family: fonts.text.clone(),
             ui_family: fonts.window.clone(),
@@ -210,6 +235,13 @@ impl EditorStyle {
                 has_brush: words.has_brush,
                 round: task.round,
             },
+            code: CodeLook {
+                size: code.size.map(px),
+                fill: ink(code.fill),
+                border: ink(code.border),
+                round: px(code.round.unwrap_or(sizes.radius)),
+                indent: px(code.indent.unwrap_or(code_room)),
+            },
         }
     }
 
@@ -236,6 +268,11 @@ impl EditorStyle {
             CalloutKind::Warning => self.callout_warning,
             CalloutKind::Caution => self.callout_caution,
         }
+    }
+
+    /// The size of the words of a code block.
+    pub fn code_size(&self) -> Pixels {
+        self.code.size.unwrap_or(self.body_size)
     }
 
     /// The body row height.

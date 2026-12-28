@@ -2505,6 +2505,50 @@ impl EditorView {
         out
     }
 
+    /// The box behind each code block.
+    fn paint_code_boxes(&self, bounds: Bounds<Pixels>, window: &mut Window) {
+        let look = self.style.code;
+        // More than a round corner takes.
+        let line_h = self.style.code_size() * self.style.line_height + look.round;
+        let count = self.editor.buffer().line_count();
+        // The lines of one code block, or `None` for the others.
+        let block = |line: &FrameLine| {
+            let lines = line.laid.is_code.then(|| self.verbatim_range(line.ix));
+            lines.flatten()
+        };
+        for lines in self.frame.lines.chunk_by(|a, b| block(a) == block(b)) {
+            let (first, last) = (&lines[0], &lines[lines.len() - 1]);
+            let Some(all) = block(first) else { continue };
+            // The edge of a block that goes on out of view is out of view too.
+            let above = if all.start < first.ix {
+                line_h
+            } else {
+                px(0.0)
+            };
+            let below = if last.ix + 1 < all.end.min(count) {
+                line_h
+            } else {
+                px(0.0)
+            };
+            let top = bounds.origin.y + first.y - above;
+            let height = last.y + last.laid.height() - first.y + above + below;
+            let at = Bounds::new(point(bounds.origin.x, top), size(self.laid_width, height));
+            let edge = if look.border.is_some() {
+                px(1.0)
+            } else {
+                px(0.0)
+            };
+            window.paint_quad(quad(
+                at,
+                look.round,
+                look.fill.unwrap_or_default(),
+                edge,
+                look.border.unwrap_or_default(),
+                BorderStyle::default(),
+            ));
+        }
+    }
+
     fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self.focus.is_focused(window);
         let o = bounds.origin;
@@ -2513,6 +2557,9 @@ impl EditorView {
         let (under, over) = self.match_rects(cx);
         let paper = theme::fill(Self::skin(cx).page);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            if style.code.has_box() {
+                self.paint_code_boxes(bounds, window);
+            }
             // Under the selection, so a selected highlight still shows as selected.
             for l in &self.frame.lines {
                 let _ = l.laid.wrapped.paint_background(

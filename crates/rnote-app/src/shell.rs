@@ -1797,6 +1797,10 @@ impl Shell {
 
     fn show_finder(&mut self, finder: Entity<Finder>, window: &mut Window, cx: &mut Context<Self>) {
         self.close_flame(window, cx);
+        if let Some(ws) = self.workspace() {
+            let drawn = ws.read(cx).drawn.clone();
+            finder.update(cx, |f, cx| f.set_drawn(drawn, cx));
+        }
         let sub = cx.subscribe_in(&finder, window, Self::on_finder_event);
         let before = window.focused(cx);
         window.focus(&finder.focus_handle(cx), cx);

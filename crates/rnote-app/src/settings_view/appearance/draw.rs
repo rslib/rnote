@@ -9,7 +9,7 @@ use gpui_kit::{
 use rnote_client::script::theme::{BASES, Base, COLOR_COUNT, ColorName, FontName, Mode, Part};
 
 use super::super::SettingsView;
-use super::super::draw::{OPEN, Tones, boxed, press, segment, segments};
+use super::super::draw::{Cards, OPEN, boxed, press, segment, segments};
 use super::super::rows::{Act, Item, Link};
 use super::Popup;
 use super::rows::{PartRow, PartValue, Side};
@@ -30,16 +30,17 @@ const OTHER_COLORS: usize = COLOR_COUNT - 4;
 
 impl SettingsView {
     /// The sample over the rows. It stays while they scroll.
-    pub(in super::super) fn sample(&self, width: f32) -> Option<Div> {
+    pub(in super::super) fn sample(&self, width: f32, is_drawn: bool) -> Option<Div> {
         let controls = self.look.controls.as_ref()?;
         let shows = self.items.iter().any(Item::is_theme);
         shows.then(|| {
             h_flex()
                 .flex_none()
                 .w_full()
-                .justify_center()
-                .px(px(20.))
-                .pt(px(16.))
+                .map(|d| match is_drawn {
+                    true => d.pb(px(24.)),
+                    false => d.justify_center().px(px(20.)).pt(px(16.)),
+                })
                 .child(
                     div()
                         .w_full()
@@ -53,7 +54,7 @@ impl SettingsView {
         &self,
         i: usize,
         p: Skin,
-        tones: Tones,
+        tones: &Cards,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -73,7 +74,7 @@ impl SettingsView {
         title: &SharedString,
         side: &Side,
         p: Skin,
-        tones: Tones,
+        tones: &Cards,
         cx: &mut Context<Self>,
     ) -> Div {
         let control = match side {
@@ -93,7 +94,7 @@ impl SettingsView {
                         this.pick_mode(value, window, cx);
                     })
                 });
-                Some(segments(p, tones).children(modes).into_any_element())
+                Some(segments(p, tones.tones).children(modes).into_any_element())
             }
             Side::Colors => {
                 let sets = [("Light", "light", false), ("Dark", "dark", true)];
@@ -104,7 +105,7 @@ impl SettingsView {
                         this.show_mode(dark, window, cx);
                     })
                 });
-                Some(segments(p, tones).children(sets).into_any_element())
+                Some(segments(p, tones.tones).children(sets).into_any_element())
             }
             Side::Code => {
                 let text = match self.look.code {
@@ -128,6 +129,7 @@ impl SettingsView {
                 div()
                     .flex_1()
                     .font_weight(FontWeight::SEMIBOLD)
+                    .map(|d| tones.title.plain(d, p.text))
                     .child(title.clone()),
             )
             .children(control)
@@ -235,22 +237,17 @@ impl SettingsView {
         first: bool,
         last: bool,
         p: Skin,
-        tones: Tones,
+        tones: &Cards,
     ) -> Div {
-        let corner = px(p.sizes.corner(9.));
         h_flex()
             .debug_selector(id)
             .w_full()
-            .min_h(px(ROW_H))
+            .min_h(px(tones.height(ROW_H)))
             .px(px(12.))
             .py(px(4.))
             .gap(px(12.))
-            .bg(fill(tones.card))
-            .border_x_1()
-            .border_t_1()
-            .border_color(fill(p.line))
-            .when(first, |d| d.rounded_t(corner))
-            .when(last, |d| d.rounded_b(corner).border_b_1())
+            .map(|d| tones.row(d, first, last, p))
+            .map(|d| tones.hover(d))
     }
 
     fn words(&self, row: &PartRow, p: Skin) -> Div {
@@ -278,7 +275,7 @@ impl SettingsView {
             })
     }
 
-    fn part(&self, i: usize, row: &PartRow, p: Skin, tones: Tones, cx: &mut Context<Self>) -> Div {
+    fn part(&self, i: usize, row: &PartRow, p: Skin, tones: &Cards, cx: &mut Context<Self>) -> Div {
         let id = row.part.setting().name;
         let is_marked =
             matches!(row.part, Part::Color { name, .. } if self.look.marked == Some(name));
@@ -434,7 +431,7 @@ impl SettingsView {
         .children(popup)
     }
 
-    fn more(&self, i: usize, p: Skin, tones: Tones, cx: &mut Context<Self>) -> Div {
+    fn more(&self, i: usize, p: Skin, tones: &Cards, cx: &mut Context<Self>) -> Div {
         let is_open = self.look.all_colors;
         let help = if is_open {
             ""
@@ -470,7 +467,7 @@ impl SettingsView {
             .child(toggle)
     }
 
-    fn share(&self, i: usize, p: Skin, tones: Tones, cx: &mut Context<Self>) -> Div {
+    fn share(&self, i: usize, p: Skin, tones: &Cards, cx: &mut Context<Self>) -> Div {
         let button = |id: &'static str| {
             div()
                 .id(id)
@@ -499,7 +496,7 @@ impl SettingsView {
                 .rounded(px(p.sizes.corner(9.)))
                 .border_1()
                 .border_color(fill(p.line))
-                .bg(fill(tones.card))
+                .bg(tones.ground())
                 .font_family(fonts::MONO)
                 .text_size(px(p.sizes.ui(12.)))
                 .line_height(px(p.sizes.ui(19.)))

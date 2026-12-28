@@ -20,6 +20,7 @@ export const scroll = skin("Scroll", {
       textSize: 21,
       lineHeight: 1.667,
       lineWidth: 534,
+      radius: 1,
     });
     yield* ui.noteText({
       align: "left",
@@ -31,6 +32,13 @@ export const scroll = skin("Scroll", {
       quote: { italic: true, color: "#5f5547", border: "#accent", indent: 28 },
       done: { color: "#muted" },
       task: { color: "#accent", mark: "brush", round: 0, size: 18, indent: 39, space: 13 },
+      code: { fill: "#e8e2d3", border: "#c9bda3", size: 15 },
+    });
+
+    yield* ui.plot({
+      colors: ["#26404a", "#a03f2b", "#8a6a2f", "#5b7a6d", "#7d5a6b", "#4a6b8a", "#b57a4a", "#6b6041"],
+      ramp: ["#d9d2bd", "#7d9a96", "#26404a"],
+      flames: ["#c0cfc8", "#e6c8ae", "#dfac9a", "#cdbfcb", "#d8d0a8", "#b9c7d3", "#e0ddcc", "#c9d3b0"],
     });
 
     yield* ui.window((w) =>
@@ -68,6 +76,44 @@ export const scroll = skin("Scroll", {
         ),
       ),
     );
+
+    yield* ui.settings((s) =>
+      box(
+        { fill: paper },
+        options.coast && box({ fill: coast, at: { left: 0, bottom: 0 }, width: 460, height: 152 }),
+        row(
+          { align: "stretch" },
+          col(
+            { width: s.isNarrow ? 200 : 323, pad: [58, s.isNarrow ? 16 : 50, 0, s.isNarrow ? 20 : 55] },
+            box({ at: { top: 0, right: 0, bottom: 0 }, width: 1, fill: "#6b6041", opacity: 0.2 }),
+            label("Settings", { size: 33 }),
+            s.search({ size: 19, height: 58, pad: [18, 0, 0, 0] }),
+            s.pages({ pad: [12, 0, 0, 0] }),
+            s.back({ italic: true, size: 19, color: "#muted", pad: [20, 0, 0, 0] }, "\u2039  Back to notes"),
+          ),
+          col(
+            { grow: true, pad: [84, s.isNarrow ? 24 : 160, 0, s.isNarrow ? 24 : 114] },
+            row({ spread: "between" }, label(s.title, { size: 48 }), s.scopes),
+            s.page({ grow: true, pad: [26, 0, 0, 0] }),
+          ),
+        ),
+      ),
+    );
+    yield* ui.settingsPage(
+      { height: 45, size: 23, selected: { color: "#accent" }, hover: { color: "#accent" } },
+      (page) => row(label(page.title, { grow: true }), page.isOpen && box({ width: 6, height: 6, round: 3, fill: "#accent" })),
+    );
+    yield* ui.setting({ height: 56, size: 19, bold: false, border: "#line", sides: [0, 0, 1, 0] });
+
+    yield* ui.settingTitle({ size: 21, bold: false, color: "#accent" });
+
+    yield* ui.popup((popup) => box({ fill: paper, border: "#9d8f73", round: 1 }, popup.body));
+    yield* ui.result({
+      size: 20,
+      round: 0,
+      selected: { fill: "#e8dcc8", color: "#accent" },
+      hover: { color: "#accent" },
+    });
 
     yield* ui.note((note) =>
       box(

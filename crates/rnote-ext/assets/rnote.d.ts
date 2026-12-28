@@ -891,6 +891,25 @@ declare module "rnote/skin" {
     /** The height of a row in px, from 20 to 80. It is never lower than the words. */
     height?: number;
   }
+  export interface LineStyle extends TabStyle {
+    /** The height of a line in px, from 20 to 80. It is never lower than the words. */
+    height?: number;
+  }
+  export interface SettingStyle extends Look {
+    /** The mouse is over it. */
+    hover?: Look;
+    /** The least height of a row in px, from 20 to 80. */
+    height?: number;
+  }
+
+  export interface PlotStyle {
+    /** 2 to 8 colors, one for each name in the order of the plot. */
+    colors?: readonly Color[];
+    /** The colors for numbers, from low to high. */
+    ramp?: readonly [low: Color, middle: Color, high: Color];
+    /** 2 to 8 colors for the boxes of a flamegraph. The default is `colors`. */
+    flames?: readonly Color[];
+  }
 
   /** The looks of the words of a note. */
   export interface NoteText {
@@ -919,6 +938,11 @@ declare module "rnote/skin" {
       indent?: number;
       /** The room above a task in px. */
       space?: number;
+    };
+    /** The box behind a code block, and the size of its words. */
+    code?: Pick<Look, "fill" | "border" | "round" | "size"> & {
+      /** From the side of the box to the words, in px. */
+      indent?: number;
     };
   }
   /** `size` goes up to 96, and `space` is the room above in px. */
@@ -1049,6 +1073,33 @@ declare module "rnote/skin" {
     note: Piece;
   }
 
+  export interface AppSettings {
+    /** The page that shows, such as `Appearance`. */
+    title: string;
+    /** `true` when there is little room beside the list of the pages. */
+    isNarrow: boolean;
+    /** The list of the pages. `ui.settingsPage` draws each line. */
+    pages: Piece;
+    /** The rows of the page. The settings must have it. */
+    page: Piece;
+    search: Piece;
+    /** This vault or all vaults, on the pages that have both. */
+    scopes: Piece;
+    /** Goes back to the notes, as Escape does. */
+    back: ButtonPiece;
+  }
+  export interface SettingsPage {
+    title: string;
+    /** Its place in the list, from 0. */
+    index: number;
+    isOpen: boolean;
+  }
+  export interface Popup {
+    kind: "search" | "message";
+    /** What is in it. The popup must have it. */
+    body: Piece;
+  }
+
   /** What `setup` changes. A later line wins, name by name. */
   export interface SkinUi {
     /** The same values as `theme()`. */
@@ -1067,6 +1118,21 @@ declare module "rnote/skin" {
     note(draw: Draw<NotePage>): Part;
     /** Where everything goes in the window, and what is behind it. */
     window(draw: Draw<AppWindow>): Part;
+    /** Where everything goes in the settings. rnote draws them itself while they ask something. */
+    settings(draw: Draw<AppSettings>): Part;
+    /** The lines in the list of the settings. */
+    settingsPage(style: LineStyle, draw?: Draw<SettingsPage>): Part;
+    settingsPage(draw: Draw<SettingsPage>): Part;
+    /** The rows on a page of the settings. */
+    setting(style: SettingStyle): Part;
+    /** The titles over the groups of rows in the settings. */
+    settingTitle(style: Look): Part;
+    /** What is behind the search and the messages. A question has its own look. */
+    popup(draw: Draw<Popup>): Part;
+    /** The lines in the search. */
+    result(style: TabStyle): Part;
+    /** The colors of the plots and flamegraphs on the screen. A PDF keeps those of rnote. */
+    plot(style: PlotStyle): Part;
   }
 
   /** The values that an option can have, the first one as the default, or on and off. */

@@ -8,6 +8,14 @@ pub enum SkinPart {
     File,
     Tab,
     Button,
+    /// A line in the list of the settings.
+    SettingsPage,
+    /// A row on a page of the settings.
+    Setting,
+    /// The title over a group of rows in the settings.
+    SettingTitle,
+    /// A line in the search.
+    Result,
 }
 
 /// A state with a look of its own over the plain one.
@@ -21,7 +29,7 @@ pub enum PartState {
     Pressed,
 }
 
-const STYLED_COUNT: usize = SkinPart::Button as usize + 1;
+const STYLED_COUNT: usize = SkinPart::Result as usize + 1;
 const STATE_COUNT: usize = PartState::Pressed as usize + 1;
 
 const STATES: [(&str, PartState); STATE_COUNT] = [
@@ -36,18 +44,27 @@ impl SkinPart {
         ("file", SkinPart::File),
         ("tab", SkinPart::Tab),
         ("button", SkinPart::Button),
+        ("settingsPage", SkinPart::SettingsPage),
+        ("setting", SkinPart::Setting),
+        ("settingTitle", SkinPart::SettingTitle),
+        ("result", SkinPart::Result),
     ];
 
     fn has(self, state: PartState) -> bool {
         match self {
             SkinPart::File => true,
-            SkinPart::Tab => state != PartState::Focus,
+            SkinPart::Tab | SkinPart::SettingsPage | SkinPart::Result => state != PartState::Focus,
+            SkinPart::Setting => state == PartState::Hover,
+            SkinPart::SettingTitle => false,
             SkinPart::Button => matches!(state, PartState::Hover | PartState::Pressed),
         }
     }
 
     fn has_height(self) -> bool {
-        self == SkinPart::File
+        matches!(
+            self,
+            SkinPart::File | SkinPart::SettingsPage | SkinPart::Setting
+        )
     }
 }
 
@@ -163,9 +180,11 @@ pub enum Words {
     Done,
     /// The box of a task.
     Task,
+    /// The panel of a code block and the size of its words.
+    Code,
 }
 
-const WORDS: [(&str, Words, &[&str]); 7] = [
+const WORDS: [(&str, Words, &[&str]); 8] = [
     ("title", Words::Title, TITLE_NAMES),
     ("heading", Words::Heading, HEADING_NAMES),
     ("heading2", Words::Heading2, HEADING_NAMES),
@@ -182,6 +201,11 @@ const WORDS: [(&str, Words, &[&str]); 7] = [
         &[
             "color", "fill", "border", "round", "size", "indent", "space",
         ],
+    ),
+    (
+        "code",
+        Words::Code,
+        &["fill", "border", "round", "size", "indent"],
     ),
 ];
 const TITLE_NAMES: &[&str] = &["color", "font", "size", "bold", "italic"];
@@ -268,10 +292,68 @@ impl NoteText {
 pub struct Styles {
     parts: [Style; STYLED_COUNT],
     pub note: NoteText,
+    pub plot: PlotStyle,
+}
+
+/// The most colors that a skin gives to the names in a plot.
+pub const MOST_PLOT_COLORS: usize = 8;
+const PLOT: &str = "plot";
+
+/// The colors of the plots.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PlotStyle {
+    /// One for each name, in this order. Empty for those of rnote.
+    pub colors: Vec<Ink>,
+    /// The colors that numbers run through, from low to high.
+    pub ramp: Option<[Ink; 3]>,
+    /// As `colors`, for the boxes of a flamegraph.
+    pub flames: Vec<Ink>,
+}
+
+impl PlotStyle {
+    fn take(&mut self, values: &Map<String, Value>, problem: &mut impl FnMut(String)) {
+        let inks = |value: &Value| {
+            let inks = value
+                .as_array()?
+                .iter()
+                .map(|ink| Ink::parse(ink.as_str()?));
+            inks.collect::<Option<Vec<_>>>()
+        };
+        for (name, value) in values {
+            let what = match name.as_str() {
+                "colors" | "flames" => {
+                    let colors = inks(value);
+                    let good = colors.filter(|c| (2..=MOST_PLOT_COLORS).contains(&c.len()));
+                    if let Some(colors) = good {
+                        let to = match name.as_str() {
+                            "colors" => &mut self.colors,
+                            _ => &mut self.flames,
+                        };
+                        *to = colors;
+                        continue;
+                    }
+                    "a list of 2 to 8 colors"
+                }
+                "ramp" => {
+                    if let Some(Ok(ramp)) = inks(value).map(<[Ink; 3]>::try_from) {
+                        self.ramp = Some(ramp);
+                        continue;
+                    }
+                    "a list of 3 colors, from low to high"
+                }
+                _ => {
+                    let near = nearest(name, ["colors", "ramp", "flames"].into_iter());
+                    problem(format!("ui.{PLOT} has no {name:?}.{near}"));
+                    continue;
+                }
+            };
+            problem(wrong("ui.plot", name, what, value));
+        }
+    }
 }
 
 /// The parts that only a function draws.
-const DRAWN: [&str; 2] = ["window", "note"];
+const DRAWN: [&str; 4] = ["window", "note", "settings", "popup"];
 
 impl Styles {
     pub fn of(&self, part: SkinPart) -> &Style {
@@ -283,6 +365,12 @@ impl Styles {
         if part == NOTE_TEXT {
             return match values.as_object() {
                 Some(values) => self.note.take(values, problem),
+                None => problem(format!("ui.{part} needs an object, not {}", show(values))),
+            };
+        }
+        if part == PLOT {
+            return match values.as_object() {
+                Some(values) => self.plot.take(values, problem),
                 None => problem(format!("ui.{part} needs an object, not {}", show(values))),
             };
         }

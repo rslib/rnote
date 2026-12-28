@@ -26,7 +26,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 pub(super) use self::draw::element;
 use self::full::Full;
-use super::canvas::{CanvasAsk, plot_look};
+use super::canvas::{CanvasAsk, flame_look};
 use crate::theme::Skin;
 
 /// How much one press of a button or a key zooms.
@@ -123,7 +123,7 @@ fn tree_of(plot: &Plot) -> Result<FlameTree, String> {
     let flame = plot.flame.clone().ok_or("no boxes to draw")?;
     let tree = FlameTree::new(flame)?;
     // A wrong color shows in place of the plot, not in each frame.
-    tree.colors(&plot.settings, &plot_look(Default::default()))?;
+    tree.colors(&plot.settings, &flame_look(Default::default()))?;
     Ok(tree)
 }
 
@@ -220,7 +220,7 @@ impl FlamePlot {
     }
 
     fn colors(&mut self, p: Skin) -> Option<Rc<FlameColors>> {
-        let look = plot_look(p);
+        let look = flame_look(p);
         if self.colors.as_ref().is_none_or(|(old, _)| *old != look) {
             let colors = self.tree.colors(&self.plot.settings, &look).ok()?;
             self.colors = Some((look, Rc::new(colors)));

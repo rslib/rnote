@@ -18,7 +18,7 @@ use rnote_core::plot::flame::{
 use super::compare::{change_el, change_ink, head_el, tag_el};
 use super::draw::{CLOSE, Place, Tip, boxes, fact_el, tip_el};
 use super::{FlameEvent, FlamePlot};
-use crate::editor::canvas::{outline, paint_scene, plot_look};
+use crate::editor::canvas::{flame_look, outline, paint_scene};
 use crate::settings_view::{Tones, segment, segments};
 use crate::style::{HEADER_H, LIGHTS_END, MEDIUM};
 use crate::theme::{Color, Look, Skin, fill, tint, window_font};
@@ -765,7 +765,7 @@ impl FlamePlot {
     fn around(&mut self, width: f32, p: Skin) -> Option<Rc<Around>> {
         let colors = self.colors(p)?;
         let full = self.full.as_mut()?;
-        let key = (full.chosen?, width, plot_look(p));
+        let key = (full.chosen?, width, flame_look(p));
         if let Some((old, around)) = &full.around
             && *old == key
         {

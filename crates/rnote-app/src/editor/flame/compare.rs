@@ -121,13 +121,8 @@ pub(super) fn change_ink(change: &Change, p: Skin) -> Color {
     if change.is_same() {
         return p.muted;
     }
-    let series = plot_look(p).series;
-    let end = if change.delta() < 0.0 {
-        series.first()
-    } else {
-        series.last()
-    };
-    end.map_or(p.text, |c| Color(*c).over(p.text, 78))
+    let end = plot_look(p).change[usize::from(change.delta() >= 0.0)];
+    Color(end).over(p.text, 78)
 }
 
 /// A bar for each run, and how much it changed.
