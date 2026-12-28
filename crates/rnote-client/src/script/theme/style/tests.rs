@@ -275,3 +275,66 @@ fn a_part_that_only_a_function_draws_takes_no_style() {
         assert_eq!(styled(part, json!({})).1, [""; 0]);
     }
 }
+
+#[test]
+fn the_controls_of_the_settings_have_looks() {
+    let text = json!({
+        "button": { "round": 3, "height": 25, "selected": { "bold": true } },
+        "field": { "height": 24, "focus": { "border": "#accent" } },
+        "switch": { "mark": "check", "selected": { "fill": "#accent" } },
+        "slider": { "fill": "#112233", "knob": { "width": 11, "height": 21 } },
+    });
+    let (values, problems) = styled("controls", text);
+    assert_eq!(problems, [""; 0]);
+    let of = |part| values.styles().of(part);
+    assert_eq!(of(SkinPart::ControlButton).height, Some(25.0));
+    let on = of(SkinPart::ControlButton).state(PartState::Selected);
+    assert_eq!(on.bold, Some(true));
+    assert!(of(SkinPart::ControlSwitch).is_check);
+    let line = Some(Ink::Own(Color(0x112233)));
+    assert_eq!(of(SkinPart::ControlSlider).plain.fill, line);
+    let knob = of(SkinPart::ControlKnob);
+    assert_eq!((knob.width, knob.height), (Some(11.0), Some(21.0)));
+
+    for (text, why) in [
+        (
+            json!({ "buton": {} }),
+            "ui.controls has no \"buton\". Did you mean \"button\"?",
+        ),
+        (json!({ "field": 3 }), "ui.controls field needs an object"),
+        (
+            json!({ "field": { "hover": {} } }),
+            "ui.controls field has no \"hover\"",
+        ),
+        (
+            json!({ "switch": { "mark": "x" } }),
+            "\"knob\" or \"check\"",
+        ),
+        (json!({ "button": { "mark": "check" } }), "no \"mark\""),
+        (
+            json!({ "slider": { "knob": { "width": 2 } } }),
+            "from 4 to 40",
+        ),
+    ] {
+        let (_, problems) = styled("controls", text);
+        assert!(problems[0].contains(why), "{problems:?}");
+    }
+}
+
+#[test]
+fn a_group_of_the_settings_has_its_title_above_or_on_the_border() {
+    let is_in = |title: &str| {
+        let (values, problems) = styled("settingGroup", json!({ "title": title }));
+        (
+            values.styles().of(SkinPart::SettingGroup).has_title_in,
+            problems.len(),
+        )
+    };
+    assert_eq!(is_in("border"), (true, 0));
+    assert_eq!(is_in("above"), (false, 0));
+    assert_eq!(is_in("left"), (false, 1));
+    let fade = json!({ "fill": { "fade": ["#ffffff", "#000000"], "to": "bottom" } });
+    let (values, problems) = styled("settingGroup", fade);
+    assert_eq!(values.styles(), &Styles::default());
+    assert!(problems[0].contains("one color"), "{problems:?}");
+}

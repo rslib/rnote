@@ -169,7 +169,9 @@ fn the_samples_are_the_facts_of_the_types() {
             .unwrap();
         let (text, _) = text.split_once("\n  }").unwrap();
         let fields = text.lines().filter_map(|line| line.trim().split_once(": "));
-        let facts = fields.filter(|(name, kind)| !name.contains('*') && !kind.ends_with("Piece;"));
+        // A function places a part of rnote.
+        let is_fact = |kind: &str| !kind.ends_with("Piece;") && !kind.contains("=>");
+        let facts = fields.filter(|(name, kind)| !name.contains('*') && is_fact(kind));
         let mut facts: Vec<&str> = facts.map(|(name, _)| name).collect();
         facts.sort_unstable();
         for sample in samples(part) {

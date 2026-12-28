@@ -21,6 +21,9 @@ pub struct Dress {
     skin: Skin,
 }
 
+/// The roundest corner of a box in slices, so the ends of a group with one low row do not meet.
+pub const MOST_SLICE_ROUND: f32 = 14.;
+
 impl Dress {
     pub fn new(part: SkinPart, cx: &App) -> Dress {
         let look = cx.global::<Look>();
@@ -43,6 +46,10 @@ impl Dress {
         *self.styles.of(self.part) == Style::default()
     }
 
+    pub fn style(&self) -> &Style {
+        self.styles.of(self.part)
+    }
+
     pub fn has_size(&self) -> bool {
         self.styles.of(self.part).biggest_text().is_some()
     }
@@ -55,6 +62,50 @@ impl Dress {
             el = sides(el.border_color(transparent_black()), room);
         }
         self.wear(el, &style.plain)
+    }
+
+    /// The part in no state, over what `el` has.
+    pub fn again_plain<E: Styled>(&self, el: E) -> E {
+        self.wear(el, &self.style().plain)
+    }
+
+    /// A slice of a box that is `first` or `last` in it, so only the ends have a line and corners.
+    pub fn slice<E: Styled>(&self, el: E, first: bool, last: bool) -> E {
+        let mut look = self.style().plain.clone();
+        let ends = |[top, right, bottom, left]: [f32; 4], [a, b, c, d]: [bool; 4]| {
+            let keep = |size, is_kept| if is_kept { size } else { 0. };
+            [keep(top, a), keep(right, b), keep(bottom, c), keep(left, d)]
+        };
+        let thin = look.border.map(|_| [1.; 4]);
+        look.sides = look
+            .sides
+            .or(thin)
+            .map(|s| ends(s, [first, true, last, true]));
+        let round = look.round.map(|r| r.map(|r| r.min(MOST_SLICE_ROUND)));
+        look.round = round.map(|r| ends(r, [first, first, last, last]));
+        self.wear(el, &look)
+    }
+
+    /// Only the corners of the part, for a thing that fills it.
+    pub fn corners<E: Styled>(&self, el: E) -> E {
+        let round = self.style().plain.round;
+        self.wear(
+            el,
+            &StyleLook {
+                round,
+                ..StyleLook::default()
+            },
+        )
+    }
+
+    /// Shows that the keyboard is here, also when the skin gives the part no border.
+    pub fn ring<E: Styled>(&self, el: E) -> E {
+        let el = el.border_color(fill(self.skin.text));
+        let sides = self.style().plain.sides;
+        match sides == Some([0.; 4]) {
+            true => el.border_1(),
+            false => el,
+        }
     }
 
     /// The part in `state`. `fades` is the strength of the fill when the skin has none, over

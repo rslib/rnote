@@ -2183,6 +2183,7 @@ impl Shell {
                 h_flex()
                     .id(id.clone())
                     .cursor_pointer()
+                    .flex_grow(1.)
                     .gap(px(if style.gap > 0.0 { style.gap } else { 8.0 }))
                     .hover(|d| d.opacity(0.7))
                     .children(own)

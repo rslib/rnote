@@ -1,13 +1,17 @@
 //! A slider with its number.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Subscription, Window, div,
     px, relative,
 };
-use rnote_client::script::theme::{Kind, Part, SizeName};
+use rnote_client::script::theme::{Kind, Part, SizeName, SkinPart};
 
 use super::drag::{Drag, Pick, drag_area};
+use crate::dress::Dress;
 use crate::theme::{Color, Look, fill};
 
 const TRACK_W: f32 = 150.0;
@@ -28,6 +32,8 @@ pub struct Slider {
     /// The value from before the move that goes on now.
     before: Option<f32>,
     dragging: bool,
+    /// No skin changes how it looks.
+    is_plain: Rc<Cell<bool>>,
     focus: FocusHandle,
     _blur: Subscription,
 }
@@ -41,7 +47,12 @@ impl Focusable for Slider {
 }
 
 impl Slider {
-    pub fn new(name: SizeName, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        name: SizeName,
+        is_plain: Rc<Cell<bool>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let setting = Part::Size(name).setting();
         let Kind::Size {
             min,
@@ -64,6 +75,7 @@ impl Slider {
             value: default,
             before: None,
             dragging: false,
+            is_plain,
             _blur: cx.on_blur(&focus, window, |this, _, cx| this.release(cx)),
             focus,
         }
@@ -158,29 +170,47 @@ impl Render for Slider {
         let p = cx.global::<Look>().skin();
         let part = ((self.value - self.min) / (self.max - self.min)).clamp(0., 1.);
         let id = self.id;
+        let dress = |part| match self.is_plain.get() {
+            true => Dress::none(part, cx),
+            false => Dress::new(part, cx),
+        };
+        let line = dress(SkinPart::ControlSlider);
+        let grip = dress(SkinPart::ControlKnob);
+        let (knob_w, knob_h) = (grip.style().width, grip.style().height);
+        let (knob_w, knob_h) = (knob_w.unwrap_or(KNOB), knob_h.unwrap_or(KNOB));
+        let done = line.style().plain.color.map_or(p.accent, |ink| p.ink(ink));
+        let own = &line.style().plain;
+        let has_line = own.border.is_some() && own.sides.is_none();
+        let hit_h = HIT_H.max(knob_h);
         let shows_focus = self.focus.is_focused(window) && window.last_input_was_keyboard();
         let track = div()
             .relative()
             .w_full()
             .h(px(TRACK_H))
+            .when(has_line, |d| d.border_1())
             .rounded_full()
             .bg(fill(p.line))
+            .map(|d| line.again_plain(d))
             .child(
                 div()
                     .h_full()
                     .w(relative(part))
                     .rounded_full()
-                    .bg(fill(p.accent)),
+                    .map(|d| line.corners(d))
+                    .bg(fill(done)),
             );
         let knob = div()
             .absolute()
-            .top(px((HIT_H - KNOB) / 2.))
-            .left(px((TRACK_W - KNOB) * part))
-            .size(px(KNOB))
+            .top(px((hit_h - knob_h) / 2.))
+            .left(px((TRACK_W - knob_w) * part))
+            .w(px(knob_w))
+            .h(px(knob_h))
             .rounded_full()
             .border_1()
             .border_color(fill(if shows_focus { p.text } else { p.line }))
             .bg(fill(Color(0xFF_FFFF)))
+            .map(|d| grip.again_plain(d))
+            .when(shows_focus, |d| grip.ring(d))
             .shadow_sm();
         let number = match self.unit {
             "" => self.value.to_string(),
@@ -208,12 +238,12 @@ impl Render for Slider {
                     .flex_none()
                     .items_center()
                     .w(px(TRACK_W))
-                    .h(px(HIT_H))
+                    .h(px(hit_h))
                     .cursor_pointer()
                     .child(track)
                     .child(knob)
                     .child(drag_area(
-                        px(KNOB / 2.),
+                        px(knob_w / 2.),
                         |s: &Self| s.dragging,
                         cx,
                         Self::on_drag,

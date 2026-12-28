@@ -15,7 +15,9 @@ const PARTS = {
   settingsPage: { draws: true },
   setting: {},
   settingTitle: {},
-  popup: { draws: true, pieces: ["body"] },
+  settingGroup: {},
+  controls: {},
+  popup: { draws: true, pieces: ["body", "close"] },
   result: {},
   plot: {},
 };
@@ -96,7 +98,7 @@ export function image(path, { fit = "cover" } = {}) {
 }
 
 /** The native parts that take what the skin puts in them in place of their own words. */
-const HOLD = { window: ["search", "newNote", "openSettings"], settings: ["back"] };
+const HOLD = { window: ["search", "newNote", "openSettings"], settings: ["back"], popup: ["close"] };
 /** The parts whose boxes take clicks. */
 const CLICKS = ["window", "note", "settings"];
 /** Gives `toggle` for one drawing. `states` has the switches that somebody pressed. */
