@@ -4,7 +4,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui_kit::prelude::*;
-use gpui_kit::{App, HeadlessAppContext, MouseMoveEvent, PlatformInput, Window, point, px, size};
+use gpui_kit::{
+    App, Entity, HeadlessAppContext, MouseMoveEvent, PlatformInput, Window, WindowHandle, point,
+    px, size,
+};
 use serde_json::{Value, json};
 
 use super::skin;
@@ -12,6 +15,7 @@ use crate::engine::Engine;
 use crate::shell::Shell;
 use crate::state::Saved;
 use crate::vault::{self, EngineHandle, NoteBody, Vault};
+use crate::workspace::Workspace;
 
 const NOTE: &str = "# On quiet tools\n\nA good tool waits.\n\n> Less, but better.\n\n- [ ] Read\n";
 
@@ -128,4 +132,409 @@ fn pictures() {
         take("quiet", mode, &quiet());
         take("boxes", mode, &boxes());
     }
+}
+
+const VOYAGE: &str = "# Voyage plan
+
+We leave at first light, when the wind turns to the east. Two stops for water, then nine days of open sea.
+
+## Before we sail
+
+- [x] Check the ropes and the sails
+- [x] Load water for twelve days
+- [ ] Ask the pilot about the reef
+- [ ] Send the last letters
+
+> \u{201c}The sea does not wait for a finished plan.\u{201d}
+";
+const FILES: [&str; 6] = [
+    "Voyage plan.md",
+    "Crew.md",
+    "Supplies.md",
+    "Old maps.md",
+    "Weather log.md",
+    "Harbour fees.md",
+];
+
+struct Drawn {
+    cx: HeadlessAppContext,
+    w: WindowHandle<Shell>,
+    ws: Entity<Workspace>,
+    vault: Entity<Vault>,
+}
+
+impl Drawn {
+    /// A window with the skin that `config` adds, from the real script program. `files` go in the
+    /// folder `skin` beside the config.
+    fn new(files: &[(PathBuf, Vec<u8>)], call: &str, (width, height): (f32, f32)) -> Self {
+        let root = crate::test_dir().canonicalize().unwrap().join("Sea scroll");
+        let to = root.join(".rnote/skin");
+        std::fs::create_dir_all(&to).unwrap();
+        for (name, bytes) in files {
+            std::fs::write(to.join(name), bytes).unwrap();
+        }
+        let config = format!(
+            "import {{ config }} from \"rnote\";\nimport {{ own }} from \"./skin/own\";\n\
+             export default config(function* () {{ yield* own({call}); }});\n"
+        );
+        std::fs::write(root.join(".rnote/config.ts"), config).unwrap();
+        let path = root.to_str().unwrap().to_string();
+        let mut cx = HeadlessAppContext::with_platform(
+            Arc::new(gpui_apple::AppleTextSystem::new()),
+            Arc::new(gpui_kit::assets::Assets),
+            gpui_kit::platform::current_headless_renderer,
+        );
+        let vault = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::fonts::register(cx);
+            crate::actions::bind_keys(cx);
+            cx.set_global(crate::theme::Look::default());
+            cx.set_global(Saved::load_from(crate::test_dir()));
+            cx.set_global(EngineHandle(Arc::new(Engine::new().unwrap())));
+            cx.set_global(crate::settings_view::OwnDir(crate::test_dir()));
+            let vault = cx.new(|cx| Vault::bare(path.clone(), cx));
+            vault::share(&vault, cx);
+            vault
+        });
+        let open = |window: &mut Window, cx: &mut App| {
+            cx.new(|cx| Shell::new(Some(path), None, window, cx))
+        };
+        let w = cx.open_window(size(px(width), px(height)), open).unwrap();
+        cx.run_until_parked();
+        vault.update(&mut cx, |v, _| {
+            v.error = None;
+            v.files = Arc::new(FILES.iter().collect());
+            v.tree_rev += 1;
+            for file in FILES {
+                let body = NoteBody::Text(VOYAGE.into(), vault::text_hash(VOYAGE).into());
+                v.notes.insert(file.into(), body);
+            }
+        });
+        let ws = w.update(&mut cx, |shell, _, cx| {
+            let ws = shell.workspace().unwrap().clone();
+            ws.update(cx, |w, cx| {
+                for note in ["Voyage plan.md", "Crew.md", "Voyage plan.md"] {
+                    w.open_note(note, cx);
+                }
+            });
+            ws
+        });
+        let ws = ws.unwrap();
+        Self { cx, w, ws, vault }
+    }
+
+    fn draw(&mut self) {
+        for _ in 0..3 {
+            self.cx.run_until_parked();
+            self.cx
+                .update_window(self.w.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        }
+    }
+
+    /// Draws until `is_done` holds for a while.
+    fn until(&mut self, what: &str, is_done: impl Fn(&Workspace, &App) -> bool) {
+        let mut still = 0;
+        for _ in 0..1000 {
+            self.vault.update(&mut self.cx, |_, cx| cx.notify());
+            self.cx.advance_clock(std::time::Duration::from_millis(50));
+            self.draw();
+            let is_done = self.ws.read_with(&self.cx, |w, cx| is_done(w, cx));
+            still = if is_done { still + 1 } else { 0 };
+            if still == 20 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let notice = self.ws.read_with(&self.cx, |w, cx| w.notice(cx));
+        panic!("{what}: {notice:?}");
+    }
+
+    fn until_drawn(&mut self) {
+        self.until("the skin did not draw the window", |w, cx| {
+            w.drawn.read(cx).is_settled(cx)
+        });
+        let notice = self.ws.read_with(&self.cx, |w, cx| w.notice(cx));
+        assert_eq!(notice, None);
+    }
+
+    fn click(&mut self, x: f32, y: f32) {
+        let position = point(px(x), px(y));
+        self.cx
+            .update_window(self.w.into(), |_, window, cx| {
+                let moved = MouseMoveEvent {
+                    position,
+                    ..Default::default()
+                };
+                window.dispatch_event(PlatformInput::MouseMove(moved), cx);
+                window.draw(cx).clear(cx);
+                let down = gpui_kit::MouseDownEvent {
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                };
+                window.dispatch_event(PlatformInput::MouseDown(down), cx);
+                let up = gpui_kit::MouseUpEvent {
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                };
+                window.dispatch_event(PlatformInput::MouseUp(up), cx);
+            })
+            .unwrap();
+        self.draw();
+    }
+
+    fn current(&self) -> Option<String> {
+        let current = |w: &Workspace, _: &App| w.current().map(str::to_string);
+        self.ws.read_with(&self.cx, current)
+    }
+
+    fn shot(&mut self, name: &str) {
+        let image = self.cx.capture_screenshot(self.w.into()).unwrap();
+        if let Some(out) = std::env::var_os("RNOTE_SKIN_SHOTS").map(PathBuf::from) {
+            let name = format!("{name}-{}.png", image.width() / 2);
+            image.save(out.join(name)).unwrap();
+        }
+    }
+}
+
+/// The skin of `examples/skins/{name}`.
+fn take_example(name: &str, call: &str, room: (f32, f32)) {
+    let from = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/skins");
+    let files = std::fs::read_dir(from.join(name)).unwrap().map(|file| {
+        let path = file.unwrap().path();
+        let name = PathBuf::from(path.file_name().unwrap());
+        (name, std::fs::read(path).unwrap())
+    });
+    let mut files: Vec<_> = files.collect();
+    let own = format!("export {{ {name} as own }} from \"./{name}\";\n");
+    files.push(("own.ts".into(), own.into()));
+    let mut it = Drawn::new(&files, call, room);
+    it.until_drawn();
+    // The caret and the mouse are out of the way.
+    let ws = it.ws.clone();
+    it.cx
+        .update_window(it.w.into(), |_, window, cx| {
+            let editor = ws.read(cx).focused_editor().unwrap();
+            editor.update(cx, |ed, cx| {
+                ed.go_to_byte(VOYAGE.len(), cx);
+                ed.scroll_to_line(0, cx);
+            });
+            window.blur(cx);
+        })
+        .unwrap();
+    it.click(12., 12.);
+    it.shot(name);
+}
+
+#[test]
+fn examples() {
+    take_example("scroll", "", (1440., 900.));
+    take_example("scroll", "{ coast: false }", (700., 620.));
+}
+
+fn own(parts: &str) -> Vec<(PathBuf, Vec<u8>)> {
+    let text = format!(
+        "import {{ box, col, label, row, skin }} from \"rnote/skin\";\n\
+         export const own = skin(\"Own\", {{ *setup(ui) {{\n{parts}\n}} }});\n"
+    );
+    vec![("own.ts".into(), text.into())]
+}
+
+#[test]
+fn the_parts_of_a_drawn_window_work() {
+    let parts = "yield* ui.window((w) => row({ align: 'stretch' }, \
+         col({ width: 200 }, w.newNote({ height: 40 }, 'New'), w.files({ grow: true })), \
+         col({ grow: true }, w.tabs({ height: 40, gap: 10 }), w.note({ grow: true })))); \
+         yield* ui.file({ height: 40 }, (file) => label(file.title)); \
+         yield* ui.tab((tab) => row({ width: 100 }, label(tab.title, { grow: true }), tab.close()));";
+    let mut it = Drawn::new(&own(parts), "", (1000., 620.));
+    it.until_drawn();
+    assert_eq!(it.current().as_deref(), Some("Voyage plan.md"));
+    // The rows are 40 px high and start under the button.
+    it.click(60., 40. + 40. * 2.5);
+    assert_eq!(it.current().as_deref(), Some("Old maps.md"));
+    // The preview is the third tab. Its cross is at the right end.
+    it.until_drawn();
+    it.click(200. + 110. * 2. + 90., 20.);
+    let tabs = |w: &Workspace, _: &App| w.current().map(str::to_string);
+    let left = it.ws.read_with(&it.cx, tabs);
+    assert_ne!(left.as_deref(), Some("Old maps.md"));
+    it.shot("parts");
+}
+
+#[test]
+fn a_skin_can_put_a_frame_around_what_rnote_draws() {
+    let parts = "yield* ui.window((w, before) => box({ fill: '#4a6fa5', pad: 20 }, before())); \
+         yield* ui.note((note, before) => box({ border: '#accent' }, before())); \
+         yield* ui.file((file, before) => row({ border: '#line' }, before())); \
+         yield* ui.tab((tab, before) => row({ border: '#line' }, before()));";
+    let mut it = Drawn::new(&own(parts), "", (1000., 620.));
+    it.until_drawn();
+    it.shot("frame");
+}
+
+/// Red all over the window and out of it, with the note under it.
+const COVER: &str = "yield* ui.window((w) => box(w.note(), w.files(), w.files(), \
+     box({ fill: '#ff0000', at: { top: -300, left: -300, right: 0, bottom: 0 } })));";
+
+fn is_red(it: &mut Drawn, x: u32, y: u32) -> bool {
+    let image = it.cx.capture_screenshot(it.w.into()).unwrap();
+    let px = image.get_pixel(x * 2, y * 2).0;
+    px[0] > 200 && px[1] < 60 && px[2] < 60
+}
+
+#[test]
+fn a_skin_cannot_hide_a_question() {
+    let mut it = Drawn::new(&own(COVER), "", (1000., 620.));
+    it.until_drawn();
+    assert!(is_red(&mut it, 500, 50) && is_red(&mut it, 500, 600));
+    let ask = rnote_client::script::CommandAsk {
+        program: "/bin/echo".into(),
+        args: vec!["hi".into()],
+        folder: "/tmp".into(),
+        by_user: false,
+    };
+    let ws = it.ws.clone();
+    ws.update(&mut it.cx, |w, cx| w.take_command(Some(ask), cx));
+    it.draw();
+    assert!(!is_red(&mut it, 500, 50), "the question shows");
+    assert!(is_red(&mut it, 500, 600));
+    ws.update(&mut it.cx, |w, cx| w.take_command(None, cx));
+    it.draw();
+    assert!(is_red(&mut it, 500, 50));
+    let vault = it.vault.clone();
+    vault.update(&mut it.cx, |v, _| v.config.lock_after_ms = Some(60_000));
+    ws.update(&mut it.cx, |w, cx| w.note_password(cx));
+    it.draw();
+    assert!(!is_red(&mut it, 500, 600), "the form that locks a note");
+    ws.update(&mut it.cx, |w, cx| w.note_password(cx));
+    it.draw();
+    assert!(is_red(&mut it, 500, 600));
+    ws.update(&mut it.cx, |w, cx| w.new_secret(cx));
+    it.draw();
+    assert!(!is_red(&mut it, 500, 600), "the page of a new password");
+}
+
+#[test]
+fn the_box_of_a_note_can_reach_into_the_window() {
+    let parts = "yield* ui.window((w) => col({ pad: [100, 0, 0, 0] }, w.tabs({ at: { top: 0 } }), \
+         w.note({ grow: true }))); \
+         yield* ui.note((note) => box(note.body(), \
+         box({ at: { top: -60, left: 0 }, width: 900, height: 40, fill: '#ff0000' })));";
+    let mut it = Drawn::new(&own(parts), "", (1000., 620.));
+    it.until_drawn();
+    assert!(is_red(&mut it, 500, 60));
+}
+
+#[test]
+fn the_note_fills_a_plain_row_and_a_column() {
+    for own_window in [
+        "row(w.files({ width: 200 }), w.note)",
+        "col(w.note({ width: 990 }))",
+        "col({ align: 'start' }, w.note())",
+        "row(b({ height: 610 }))",
+    ] {
+        let parts = format!(
+            "yield* ui.window((w, b) => {own_window}); \
+             yield* ui.note((note) => row({{ fill: '#ff0000' }}, note.body({{ width: 20 }})));"
+        );
+        let mut it = Drawn::new(&own(&parts), "", (1000., 620.));
+        it.until_drawn();
+        for (x, y) in [(900, 100), (900, 590)] {
+            assert!(is_red(&mut it, x, y), "{own_window} at {x}, {y}");
+        }
+    }
+}
+
+#[test]
+fn the_skin_and_the_size_are_right_with_no_other_frame() {
+    let parts = "yield* ui.window((w) => row(w.hasSidebar && w.files({ width: 200 }), w.note));";
+    let mut it = Drawn::new(&own(parts), "", (1000., 620.));
+    it.until_drawn();
+    let (ws, vault) = (it.ws.clone(), it.vault.clone());
+    let width = |it: &Drawn| ws.read_with(&it.cx, |w, _| w.skin_width());
+    assert_eq!(width(&it), Some(800.));
+    let toggle = |it: &mut Drawn| {
+        it.w.update(&mut it.cx, |shell, window, cx| {
+            shell.toggle_sidebar(window, cx);
+            cx.notify();
+        })
+        .unwrap();
+        // The script program answers outside of the test clock.
+        for _ in 0..40 {
+            it.cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    toggle(&mut it);
+    assert_eq!(width(&it), Some(1000.));
+    toggle(&mut it);
+    assert_eq!(width(&it), Some(800.));
+    vault.update(&mut it.cx, |v, _| v.config.lock_after_ms = Some(60_000));
+    ws.update(&mut it.cx, |w, cx| w.note_password(cx));
+    it.cx.run_until_parked();
+    assert_eq!(width(&it), None, "rnote draws the form");
+    ws.update(&mut it.cx, |w, cx| w.open_note("Crew.md", cx));
+    it.cx.run_until_parked();
+    assert_eq!(width(&it), Some(800.), "the skin is back");
+}
+
+#[test]
+fn a_new_connection_draws_the_skin_again() {
+    let mut it = Drawn::new(&own(COVER), "", (1000., 620.));
+    it.until_drawn();
+    let script = it.ws.read_with(&it.cx, |w, _| w.script().unwrap());
+    let drawn = it.ws.read_with(&it.cx, |w, _| w.drawn.clone());
+    drawn.update(&mut it.cx, |d, cx| d.set_script(None, cx));
+    it.draw();
+    assert!(is_red(&mut it, 500, 600), "what it drew stays");
+    let is_settled = |it: &Drawn| drawn.read_with(&it.cx, |d, cx| d.is_settled(cx));
+    assert!(!is_settled(&it));
+    drawn.update(&mut it.cx, |d, cx| d.set_script(Some(script), cx));
+    it.until_drawn();
+}
+
+#[test]
+fn a_skin_that_never_ends_stops_with_a_notice() {
+    let mut it = Drawn::new(
+        &own("yield* ui.window((w) => { for (;;); });"),
+        "",
+        (1000., 620.),
+    );
+    it.until("no notice", |w, cx| {
+        let notice = w.notice(cx).map(|(text, _)| text);
+        notice.is_some_and(|text| text.contains("took too long"))
+    });
+}
+
+#[test]
+fn a_narrow_window_shows_the_files_over_the_skin() {
+    let parts = "yield* ui.window((w) => box({ fill: '#ff0000' }, w.hasSidebar && w.files(), \
+         w.note({ pad: 300 })));";
+    let mut it = Drawn::new(&own(parts), "", (500., 620.));
+    it.until_drawn();
+    assert!(is_red(&mut it, 100, 400));
+    it.w.update(&mut it.cx, |shell, window, cx| {
+        shell.toggle_sidebar(window, cx);
+        cx.notify();
+    })
+    .unwrap();
+    it.draw();
+    assert!(!is_red(&mut it, 100, 400), "the files are over it");
+}
+
+#[test]
+fn a_skin_that_cannot_draw_leaves_the_window_of_rnote() {
+    let mut it = Drawn::new(
+        &own("yield* ui.window((w) => label(w.vault));"),
+        "",
+        (1000., 620.),
+    );
+    it.until("no notice", |w, cx| {
+        let notice = w.notice(cx).map(|(text, _)| text);
+        notice.is_some_and(|text| text.contains("ui.window must hold w.note"))
+    });
+    it.shot("broken");
 }

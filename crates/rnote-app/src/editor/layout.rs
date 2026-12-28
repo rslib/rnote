@@ -5,14 +5,14 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::{
-    Bounds, Font, FontStyle, Pixels, Point, SharedString, StrikethroughStyle, TextRun,
+    Bounds, Font, FontStyle, Hsla, Pixels, Point, SharedString, StrikethroughStyle, TextRun,
     UnderlineStyle, Window, WrappedLine, font, point, px, size,
 };
 use rnote_core::{Citation, Link};
 use rnote_editor::Buffer;
 
 use super::blocks::{self, CalloutKind, TokenKind};
-use super::style::EditorStyle;
+use super::style::{EditorStyle, Face};
 
 /// How a line looks as a whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,6 +351,10 @@ pub fn space_above(text: &str, first: bool, m: &LineMarks, style: &EditorStyle) 
         LineKind::Heading(l @ 1..=3) if !is_title(text, first, m, style) => {
             style.heading_space[usize::from(l - 1)]
         }
+        LineKind::Body if style.task_space > px(0.0) => match lead(text) {
+            Some((_, Lead::Task)) => style.task_space,
+            _ => px(0.0),
+        },
         _ => px(0.0),
     }
 }
@@ -709,32 +713,34 @@ pub fn runs(
 ) -> Styled {
     let reveal = !show.previews();
     let parsed = show.parses();
-    let (size, row_h, mut base) = match m.kind {
+    let (size, row_h, base, ink) = match m.kind {
         LineKind::Heading(1) if is_title(text, first, m, style) => {
-            let mut f = font(style.display_family.clone());
-            f.weight = style.heading_weight;
+            let (f, ink) = head_font(&style.heads[0]);
             let size = style.title_size;
-            (size, size * style.title_line_height, f)
+            (size, size * style.title_line_height, f, ink)
         }
         LineKind::Heading(l @ 1..=3) => {
             let i = usize::from(l - 1);
-            let mut f = font(style.display_family.clone());
-            f.weight = style.heading_weight;
+            let (f, ink) = head_font(&style.heads[i + 1]);
             let size = style.heading_sizes[i];
-            (size, size * style.heading_line_heights[i], f)
+            (size, size * style.heading_line_heights[i], f, ink)
         }
         LineKind::Heading(_) => {
-            let mut f = font(style.display_family.clone());
-            f.weight = style.heading_weight;
-            (style.body_size, style.body_line_height(), f)
+            let (f, ink) = head_font(&style.heads[3]);
+            (style.body_size, style.body_line_height(), f, ink)
         }
         LineKind::Blank | LineKind::Body => {
-            let mut f = font(style.text_family.clone());
-            f.weight = style.body_weight;
-            (style.body_size, style.body_line_height(), f)
+            let is_quote = parsed && matches!(lead(text), Some((_, Lead::Quote)));
+            let (f, ink) = if is_quote {
+                head_font(&style.quote)
+            } else {
+                let mut f = font(style.text_family.clone());
+                f.weight = style.body_weight;
+                (f, style.text)
+            };
+            (style.body_size, style.body_line_height(), f, ink)
         }
     };
-    base.style = FontStyle::Normal;
 
     let mut attr = vec![Attr::default(); text.len()];
     let set = |attr: &mut [Attr], r: Range<usize>, f: &dyn Fn(&mut Attr)| {
@@ -902,7 +908,11 @@ pub fn runs(
         let sign = sign.as_ref().map(|(r, s, a)| (r.clone(), s.as_str(), *a));
         shown(text, &attr, sign)
     });
-    let runs = runs_of(shown.as_ref().map_or(&attr, |s| &s.attr), &base, style);
+    let runs = runs_of(
+        shown.as_ref().map_or(&attr, |s| &s.attr),
+        (&base, ink),
+        style,
+    );
     Styled {
         size,
         row_h,
@@ -947,7 +957,16 @@ pub fn display_math(text: &str) -> Option<Range<usize>> {
     Some(start..start + inner.len())
 }
 
-fn runs_of(attr: &[Attr], base: &Font, style: &EditorStyle) -> Vec<TextRun> {
+fn head_font(face: &Face) -> (Font, Hsla) {
+    let mut f = font(face.family.clone());
+    f.weight = face.weight;
+    if face.is_italic {
+        f.style = FontStyle::Italic;
+    }
+    (f, face.color)
+}
+
+fn runs_of(attr: &[Attr], base: (&Font, Hsla), style: &EditorStyle) -> Vec<TextRun> {
     let look = |a: Attr| Attr { hide: false, ..a };
     let mut out: Vec<TextRun> = Vec::new();
     let mut i = 0;
@@ -963,7 +982,7 @@ fn runs_of(attr: &[Attr], base: &Font, style: &EditorStyle) -> Vec<TextRun> {
     out
 }
 
-fn run(len: usize, a: Attr, base: &Font, style: &EditorStyle) -> TextRun {
+fn run(len: usize, a: Attr, (base, ink): (&Font, Hsla), style: &EditorStyle) -> TextRun {
     let mut f = base.clone();
     if a.strong && !a.muted && style.strong_weight.0 > base.weight.0 {
         f.weight = style.strong_weight;
@@ -992,8 +1011,10 @@ fn run(len: usize, a: Attr, base: &Font, style: &EditorStyle) -> TextRun {
     TextRun {
         len,
         font: f,
-        color: if a.muted || a.done {
+        color: if a.muted {
             style.muted
+        } else if a.done {
+            style.done
         } else {
             match a.tok {
                 Some(TokenKind::Keyword) => style.code_keyword,
@@ -1001,7 +1022,7 @@ fn run(len: usize, a: Attr, base: &Font, style: &EditorStyle) -> TextRun {
                 Some(TokenKind::Comment) => style.code_comment,
                 Some(TokenKind::Number) => style.code_number,
                 Some(TokenKind::Type) => style.code_type,
-                None => a.accent.map_or(style.text, |k| style.callout_color(k)),
+                None => a.accent.map_or(ink, |k| style.callout_color(k)),
             }
         },
         background_color: a.highlight.then_some(style.highlight),
@@ -1121,6 +1142,7 @@ pub struct LaidLine {
     pub caret_h: Pixels,
     /// A quote line that hides its `> `: a bar at the left, the text indented.
     pub quote: bool,
+    indent: Pixels,
     /// A task mark drawn as a box.
     pub task: Option<TaskBox>,
     /// The line heads a callout: its bar takes the callout's color.
@@ -1141,10 +1163,11 @@ impl LaidLine {
         LaidLine {
             wrapped: WrappedLine::default(),
             starts: vec![0],
-            row_h: style.body_line_height(),
+            row_h: style.blank_height.unwrap_or(style.body_line_height()),
             pad_top: px(0.0),
             caret_h: style.caret_height(style.body_size),
             quote: false,
+            indent: px(0.0),
             task: None,
             callout: None,
             extra: px(0.0),
@@ -1179,8 +1202,18 @@ impl LaidLine {
             return LaidLine::blank(style);
         }
         let st = runs(text, first, &m, marked, show, style);
-        let pad_top = space_above(text, first, &m, style);
-        let indent = if st.quote { QUOTE_INDENT } else { px(0.0) };
+        let pad_top = if show.parses() {
+            space_above(text, first, &m, style)
+        } else {
+            px(0.0)
+        };
+        let indent = match (st.quote, &st.task) {
+            (true, _) => style.quote_indent,
+            (_, Some(_)) => style
+                .task_indent
+                .map_or(px(0.0), |all| (all - st.size).max(px(0.0))),
+            _ => px(0.0),
+        };
         let (shown, to_disp, to_src) = match st.shown {
             Some(s) => (s.text, s.to_disp, s.to_src),
             None => (text.to_string(), Vec::new(), Vec::new()),
@@ -1216,6 +1249,7 @@ impl LaidLine {
             pad_top,
             caret_h: style.caret_height(st.size),
             quote: st.quote,
+            indent,
             task: None,
             callout: st.callout,
             extra: show.extra(),
@@ -1227,11 +1261,15 @@ impl LaidLine {
         l.starts = l.shown_starts.iter().map(|&d| l.source(d)).collect();
         l.task = st.task.map(|(r, checked)| {
             let ul = &l.wrapped.unwrapped_layout;
-            let side = (st.size * TASK_BOX).round();
+            let cap = (st.size * TASK_BOX).round();
+            let side = style.task_side.unwrap_or(cap);
             let baseline = pad_top + (st.row_h - ul.ascent - ul.descent) / 2.0 + ul.ascent;
             TaskBox {
                 bounds: Bounds::new(
-                    point(l.x_in_row(r.start, 0), baseline - side),
+                    point(
+                        l.x_in_row(r.start, 0) - indent,
+                        baseline - cap - (side - cap) / 2.0,
+                    ),
                     size(side, side),
                 ),
                 checked,
@@ -1254,9 +1292,9 @@ impl LaidLine {
         self.to_disp.get(i.min(self.len)).map_or(i, |&d| d as usize)
     }
 
-    /// Where the text starts, right of a quote bar.
+    /// Where the text starts, right of a quote bar or a wide task box.
     pub fn indent(&self) -> Pixels {
-        if self.quote { QUOTE_INDENT } else { px(0.0) }
+        self.indent
     }
 
     /// The number of screen rows.
@@ -1473,7 +1511,10 @@ mod tests {
     #[test]
     fn each_heading_has_the_heading_font() {
         let s = EditorStyle {
-            display_family: "Georgia".into(),
+            heads: EditorStyle::sample().heads.map(|head| Face {
+                family: "Georgia".into(),
+                ..head
+            }),
             ..EditorStyle::sample()
         };
         for level in 1..=6 {

@@ -83,6 +83,10 @@ pub struct StyleLook {
     pub size: Option<f32>,
     pub bold: Option<bool>,
     pub italic: Option<bool>,
+    /// The room above a line of a note, in px. Only for the words of a note.
+    pub space: Option<f32>,
+    /// The room before the words of a quote, in px.
+    pub indent: Option<f32>,
 }
 
 /// The names of a look.
@@ -145,17 +149,149 @@ impl Style {
     }
 }
 
+/// Words of a note with a look of their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Words {
+    /// The first heading, when it is the name of the note.
+    Title,
+    /// All headings. The others here are over it.
+    Heading,
+    Heading2,
+    Heading3,
+    Quote,
+    /// The words of a task that is done.
+    Done,
+    /// The box of a task.
+    Task,
+}
+
+const WORDS: [(&str, Words, &[&str]); 7] = [
+    ("title", Words::Title, TITLE_NAMES),
+    ("heading", Words::Heading, HEADING_NAMES),
+    ("heading2", Words::Heading2, HEADING_NAMES),
+    ("heading3", Words::Heading3, HEADING_NAMES),
+    (
+        "quote",
+        Words::Quote,
+        &["color", "font", "bold", "italic", "border", "indent"],
+    ),
+    ("done", Words::Done, &["color"]),
+    (
+        "task",
+        Words::Task,
+        &[
+            "color", "fill", "border", "round", "size", "indent", "space",
+        ],
+    ),
+];
+const TITLE_NAMES: &[&str] = &["color", "font", "size", "bold", "italic"];
+const HEADING_NAMES: &[&str] = &["color", "font", "size", "bold", "italic", "space"];
+const NOTE_TEXT: &str = "noteText";
+
+/// The looks of the words of a note.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NoteText {
+    looks: [StyleLook; WORDS.len()],
+    /// The text starts at the left edge, not in the middle.
+    pub is_left: bool,
+    /// The height of a line with no words, in px.
+    pub gap: Option<f32>,
+    /// The fold buttons show only while the pointer is in the note.
+    pub hides_folds: bool,
+    /// The mark of a done task is a stroke of a brush.
+    pub has_brush: bool,
+}
+
+impl NoteText {
+    pub fn of(&self, words: Words) -> &StyleLook {
+        &self.looks[words as usize]
+    }
+
+    fn take(&mut self, values: &Map<String, Value>, problem: &mut impl FnMut(String)) {
+        const WHAT: &str = "ui.noteText";
+        const MARK: &str = "mark";
+        const GAPS: (f32, f32) = (8.0, 100.0);
+        for (name, value) in values {
+            if name == "align" {
+                match value.as_str() {
+                    Some("left") => self.is_left = true,
+                    Some("center") => self.is_left = false,
+                    _ => problem(wrong(WHAT, name, "\"left\" or \"center\"", value)),
+                }
+                continue;
+            }
+            if name == "folds" {
+                match value.as_str() {
+                    Some("always") => self.hides_folds = false,
+                    Some("hover") => self.hides_folds = true,
+                    _ => problem(wrong(WHAT, name, "\"always\" or \"hover\"", value)),
+                }
+                continue;
+            }
+            if name == "gap" {
+                set(&mut self.gap, number(value, GAPS), || {
+                    problem(wrong(WHAT, name, &between(GAPS), value));
+                });
+                continue;
+            }
+            let Some((_, words, known)) = WORDS.iter().find(|(words, ..)| words == name) else {
+                let names = WORDS.iter().map(|w| w.0).chain(["align", "gap", "folds"]);
+                problem(format!("{WHAT} has no {name:?}.{}", nearest(name, names)));
+                continue;
+            };
+            let what = format!("{WHAT} {name}");
+            let Some(look) = value.as_object() else {
+                problem(format!("{what} needs an object, not {}", show(value)));
+                continue;
+            };
+            for (name, value) in look {
+                if name == MARK && *words == Words::Task {
+                    match value.as_str() {
+                        Some("check") => self.has_brush = false,
+                        Some("brush") => self.has_brush = true,
+                        _ => problem(wrong(&what, name, "\"check\" or \"brush\"", value)),
+                    }
+                } else if known.contains(&name.as_str()) {
+                    let names = known.iter().copied();
+                    self.looks[*words as usize].take(&what, name, value, names, problem);
+                } else {
+                    let near = nearest(name, known.iter().copied());
+                    problem(format!("{what} has no {name:?}.{near}"));
+                }
+            }
+        }
+    }
+}
+
 /// The styles of all parts.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct Styles([Style; STYLED_COUNT]);
+pub struct Styles {
+    parts: [Style; STYLED_COUNT],
+    pub note: NoteText,
+}
+
+/// The parts that only a function draws.
+const DRAWN: [&str; 2] = ["window", "note"];
 
 impl Styles {
     pub fn of(&self, part: SkinPart) -> &Style {
-        &self.0[part as usize]
+        &self.parts[part as usize]
     }
 
     /// Puts a style over the ones before it, name by name.
     pub(super) fn take(&mut self, part: &str, values: &Value, problem: &mut impl FnMut(String)) {
+        if part == NOTE_TEXT {
+            return match values.as_object() {
+                Some(values) => self.note.take(values, problem),
+                None => problem(format!("ui.{part} needs an object, not {}", show(values))),
+            };
+        }
+        if DRAWN.contains(&part) {
+            if values.as_object().is_none_or(|values| !values.is_empty()) {
+                problem(format!("ui.{part} needs a function"));
+            }
+            return;
+        }
         let Some((_, styled)) = SkinPart::ALL.iter().find(|(name, _)| *name == part) else {
             return problem(format!("a skin has no part {part:?}"));
         };
@@ -163,7 +299,7 @@ impl Styles {
         let Some(values) = values.as_object() else {
             return problem(format!("{what} needs an object, not {}", show(values)));
         };
-        let style = &mut self.0[*styled as usize];
+        let style = &mut self.parts[*styled as usize];
         let states = STATES.iter().filter(|(_, state)| styled.has(*state));
         for (name, value) in values {
             if let Some((_, state)) = states.clone().find(|(state, _)| state == name) {
@@ -194,31 +330,31 @@ impl Styles {
     }
 
     pub(super) fn fonts(&mut self) -> impl Iterator<Item = &mut Option<String>> {
-        self.0.iter_mut().flat_map(|style| {
+        let parts = self.parts.iter_mut().flat_map(|style| {
             let looks = [&mut style.plain].into_iter().chain(&mut style.states);
             looks.map(|look| &mut look.font)
-        })
+        });
+        parts.chain(self.note.looks.iter_mut().map(|look| &mut look.font))
     }
 
     pub(super) fn has_fonts(&self) -> bool {
-        self.0
-            .iter()
-            .flat_map(Style::looks)
-            .any(|l| l.font.is_some())
+        let parts = self.parts.iter().flat_map(Style::looks);
+        parts.chain(&self.note.looks).any(|l| l.font.is_some())
     }
 }
 
 impl StyleLook {
-    fn take(
+    pub(super) fn take(
         &mut self,
         what: &str,
         name: &str,
         value: &Value,
-        names: impl Iterator<Item = &'static str>,
+        names: impl Iterator<Item = &'static str> + Clone,
         problem: &mut impl FnMut(String),
     ) {
         const ROUND: (f32, f32) = (0.0, 40.0);
-        const SIZES: (f32, f32) = (9.0, 48.0);
+        const SIZES: (f32, f32) = (9.0, 96.0);
+        const SPACES: (f32, f32) = (0.0, 200.0);
         const OPACITY: (f32, f32) = (0.0, 1.0);
         const COLOR: &str = "a color such as \"#1b6ca8\" or \"#accent\"";
         let ink = || value.as_str().and_then(Ink::parse);
@@ -244,6 +380,16 @@ impl StyleLook {
                     no("the name of a font")
                 });
             }
+            "space" if names.clone().any(|known| known == name) => {
+                set(&mut self.space, number(value, SPACES), || {
+                    no(&between(SPACES));
+                });
+            }
+            "indent" if names.clone().any(|known| known == name) => {
+                set(&mut self.indent, number(value, SPACES), || {
+                    no(&between(SPACES));
+                });
+            }
             "bold" => set(&mut self.bold, value.as_bool(), || no("true or false")),
             "italic" => set(&mut self.italic, value.as_bool(), || no("true or false")),
             _ => problem(format!("{what} has no {name:?}.{}", nearest(name, names))),
@@ -258,15 +404,15 @@ fn set<T>(into: &mut Option<T>, value: Option<T>, no: impl FnOnce()) {
     }
 }
 
-fn wrong(what: &str, name: &str, need: &str, value: &Value) -> String {
+pub(super) fn wrong(what: &str, name: &str, need: &str, value: &Value) -> String {
     format!("{what}: {name} needs {need}, not {}", show(value))
 }
 
-fn between((min, max): (f32, f32)) -> String {
+pub(super) fn between((min, max): (f32, f32)) -> String {
     format!("a number from {min} to {max}")
 }
 
-fn number(value: &Value, (min, max): (f32, f32)) -> Option<f32> {
+pub(super) fn number(value: &Value, (min, max): (f32, f32)) -> Option<f32> {
     let n = value.as_f64()? as f32;
     (min..=max).contains(&n).then_some(n)
 }

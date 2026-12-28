@@ -10,6 +10,7 @@ fn call(global: bool, skin: Option<&str>, part: Option<&str>, values: Value) -> 
         problem: None,
         skin: skin.map(String::from),
         part: part.map(String::from),
+        draw: None,
     }
 }
 
@@ -192,4 +193,47 @@ fn a_skin_of_the_vault_that_never_worked_still_hides_the_own_one() {
     assert_eq!(mended, [own, failed]);
     let (values, _) = ThemeValues::read(&mended);
     assert_eq!(values.styles(), &Styles::default());
+}
+
+#[test]
+fn the_words_of_a_note_have_looks() {
+    let text = json!({
+        "align": "left", "gap": 30, "folds": "hover",
+        "title": { "size": 76 }, "heading": { "space": 12 },
+        "quote": { "italic": true, "indent": 28, "border": "#accent" },
+        "task": { "mark": "brush", "size": 18, "indent": 39 },
+    });
+    let (values, problems) = styled("noteText", text);
+    assert_eq!(problems, [""; 0]);
+    let note = &values.styles().note;
+    assert!(note.is_left && note.hides_folds && note.has_brush);
+    assert_eq!(note.gap, Some(30.0));
+    assert_eq!(note.of(Words::Title).size, Some(76.0));
+    assert_eq!(note.of(Words::Quote).indent, Some(28.0));
+    assert_eq!(note.of(Words::Task).size, Some(18.0));
+
+    for (text, why) in [
+        (json!({ "titel": {} }), "\"titel\""),
+        (json!({ "align": "right" }), "\"left\" or \"center\""),
+        (json!({ "gap": 2 }), "from 8 to 100"),
+        (json!({ "folds": true }), "\"always\" or \"hover\""),
+        (
+            json!({ "done": { "size": 9 } }),
+            "ui.noteText done has no \"size\"",
+        ),
+        (json!({ "task": { "mark": "x" } }), "\"check\" or \"brush\""),
+    ] {
+        let (values, problems) = styled("noteText", text);
+        assert!(problems[0].contains(why), "{problems:?}");
+        assert_eq!(values.styles().note, NoteText::default());
+    }
+}
+
+#[test]
+fn a_part_that_only_a_function_draws_takes_no_style() {
+    for part in ["window", "note"] {
+        let (_, problems) = styled(part, json!({ "fill": "#112233" }));
+        assert!(problems[0].contains("needs a function"), "{problems:?}");
+        assert_eq!(styled(part, json!({})).1, [""; 0]);
+    }
 }

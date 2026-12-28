@@ -1,16 +1,16 @@
 use super::blocks::CalloutKind;
+use super::layout::QUOTE_INDENT;
 use gpui_kit::{FontWeight, Hsla, Pixels, SharedString, px};
+use rnote_client::script::theme::{Ink, StyleLook, Words};
 
 use crate::style::{HEADING_BODY, HEADING_LINE, HEADING_SPACE, HEADINGS, TITLE_LINE};
-use crate::theme::{Look, fill, tint};
+use crate::theme::{Look, Skin, family, fill, tint};
 
 /// How the editor sets the text. It comes from the `Look`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EditorStyle {
     /// The body text and H3.
     pub text_family: SharedString,
-    /// H1 and H2.
-    pub display_family: SharedString,
     pub ui_family: SharedString,
     /// Chrome text in the blocks of a note.
     pub ui_size: Pixels,
@@ -32,7 +32,6 @@ pub struct EditorStyle {
     pub title_size: Pixels,
     pub title_line_height: f32,
     pub body_weight: FontWeight,
-    pub heading_weight: FontWeight,
     /// The weight inside `**`.
     pub strong_weight: FontWeight,
     pub text: Hsla,
@@ -58,6 +57,66 @@ pub struct EditorStyle {
     pub callout_warning: Hsla,
     pub callout_caution: Hsla,
     pub caret_width: Pixels,
+    /// The title, then H1, H2 and H3.
+    pub heads: [Face; 4],
+    pub quote: Face,
+    pub quote_bar: Hsla,
+    /// The room between the bar of a quote and its words.
+    pub quote_indent: Pixels,
+    /// The room above a task.
+    pub task_space: Pixels,
+    /// The side of the box of a task and the room from its left edge to the words, when the
+    /// skin sets them.
+    pub task_side: Option<Pixels>,
+    pub task_indent: Option<Pixels>,
+    /// The fold buttons show only while the pointer is in the note.
+    pub hides_folds: bool,
+    /// The height of a line with no words, when the skin sets it.
+    pub blank_height: Option<Pixels>,
+    /// The words of a done task.
+    pub done: Hsla,
+    pub task: TaskLook,
+}
+
+/// The letters of some words of a note.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Face {
+    pub family: SharedString,
+    pub weight: FontWeight,
+    pub is_italic: bool,
+    pub color: Hsla,
+}
+
+/// The box of a task.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TaskLook {
+    pub border: Hsla,
+    /// The box of a done task. With none, only its border and its mark show.
+    pub fill: Option<Hsla>,
+    /// The mark of a done task, or `None` for the color of the page.
+    pub mark: Option<Hsla>,
+    /// The mark is a stroke of a brush that leaves the box.
+    pub has_brush: bool,
+    pub round: Option<f32>,
+}
+
+/// `face` with what the skin says about it.
+fn worn(mut face: Face, looks: &[&StyleLook], skin: Skin) -> Face {
+    for look in looks {
+        if let Some(font) = &look.font {
+            face.family = family(font);
+        }
+        if let Some(bold) = look.bold {
+            face.weight = if bold {
+                FontWeight::BOLD
+            } else {
+                FontWeight::NORMAL
+            };
+        }
+        face.is_italic = look.italic.unwrap_or(face.is_italic);
+        face.color = look.color.map_or(face.color, |ink| fill(skin.ink(ink)));
+    }
+    face
 }
 
 impl EditorStyle {
@@ -67,23 +126,52 @@ impl EditorStyle {
         let scale = sizes.text_size / HEADING_BODY;
         // `==text==` is lighter than found text, which can be on top of it.
         let highlight = tint(p.highlight, if look.is_dark() { 0.73 } else { 0.49 });
+        let (skin, words) = (look.skin(), &look.styles.note);
+        let ink = |ink: Option<Ink>| ink.map(|ink| fill(skin.ink(ink)));
+        let face = |family: &SharedString, weight| Face {
+            family: family.clone(),
+            weight,
+            is_italic: false,
+            color: fill(p.text),
+        };
+        let all = words.of(Words::Heading);
+        let own = [
+            words.of(Words::Title),
+            &StyleLook::default(),
+            words.of(Words::Heading2),
+            words.of(Words::Heading3),
+        ];
+        let heads = own.map(|own| {
+            let face = face(&fonts.heading, FontWeight::SEMIBOLD);
+            worn(face, &[all, own], skin)
+        });
+        let size_of = |i: usize, size: f32| {
+            let of_all = all
+                .size
+                .filter(|_| i > 0)
+                .map(|all| all * size / HEADINGS[0]);
+            own[i].size.or(of_all)
+        };
+        let space_of = |i: usize| own[i].space.or(all.space.filter(|_| i > 0));
+        let (quote, task) = (words.of(Words::Quote), words.of(Words::Task));
         EditorStyle {
             text_family: fonts.text.clone(),
-            display_family: fonts.heading.clone(),
             ui_family: fonts.window.clone(),
             ui_size: px(sizes.ui_size),
             block_size: px(sizes.small()),
             mono_family: fonts.code.clone(),
             body_size: px(sizes.text_size),
             line_height: sizes.line_height,
-            heading_sizes: HEADINGS.map(|h| px((h * scale).round())),
+            heading_sizes: std::array::from_fn(|i| {
+                let size = HEADINGS[i];
+                px(size_of(i + 1, size).unwrap_or((size * scale).round()))
+            }),
             heading_line_heights: [HEADING_LINE; 3],
-            heading_space: HEADING_SPACE.map(px),
+            heading_space: std::array::from_fn(|i| px(space_of(i + 1).unwrap_or(HEADING_SPACE[i]))),
             title: None,
-            title_size: px(sizes.title_size),
+            title_size: px(size_of(0, 0.0).unwrap_or(sizes.title_size)),
             title_line_height: TITLE_LINE,
             body_weight: FontWeight::NORMAL,
-            heading_weight: FontWeight::SEMIBOLD,
             strong_weight: FontWeight::BOLD,
             text: fill(p.text),
             muted: fill(p.muted),
@@ -102,6 +190,26 @@ impl EditorStyle {
             callout_warning: fill(p.warning),
             callout_caution: fill(p.caution),
             caret_width: px(2.0),
+            heads,
+            quote: worn(face(&fonts.text, FontWeight::NORMAL), &[quote], skin),
+            quote_bar: ink(quote.border).unwrap_or(fill(p.muted)),
+            quote_indent: quote.indent.map_or(QUOTE_INDENT, px),
+            task_space: px(task.space.unwrap_or(0.0)),
+            task_side: task.size.map(px),
+            task_indent: task.indent.map(px),
+            hides_folds: words.hides_folds,
+            blank_height: words.gap.map(px),
+            done: ink(words.of(Words::Done).color).unwrap_or(fill(p.muted)),
+            task: TaskLook {
+                border: ink(task.border).unwrap_or(fill(p.muted)),
+                fill: match (task.fill, task.color) {
+                    (None, Some(_)) => None,
+                    (own, _) => Some(ink(own).unwrap_or(fill(p.muted))),
+                },
+                mark: ink(task.color),
+                has_brush: words.has_brush,
+                round: task.round,
+            },
         }
     }
 

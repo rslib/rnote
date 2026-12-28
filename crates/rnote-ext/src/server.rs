@@ -354,6 +354,19 @@ impl Shared {
             self.load(found, waiting, notice, answers).await;
         } else if !matches!(ask, Ask::Files) {
             self.state.send_modify(|_| {});
+        } else {
+            // A picture is no script, so only the skins draw again.
+            let runtime = lock(&self.loaded).runtime.clone();
+            let read = tokio::task::spawn_blocking(move || {
+                runtime.is_some_and(|(runtime, _)| runtime.has_new_picture())
+            });
+            if read.await.unwrap_or(false) {
+                self.state.send_if_modified(|state| {
+                    let is_there = state.is_some();
+                    state.iter_mut().for_each(|state| state.pictures += 1);
+                    is_there
+                });
+            }
         }
     }
 
@@ -835,6 +848,7 @@ async fn run(rt: &ExtRuntime, call: Call) -> Result<Value, ExtError> {
         serde_json::to_value(value).map_err(|e| ExtError::Output(e.to_string()))
     }
     match call {
+        Call::Skin(ask) => rt.draw_skin(ask).await,
         Call::Block { name, source, note } => {
             json(rt.eval_block(&name, &source, &note, EVENT_TIMEOUT).await?)
         }

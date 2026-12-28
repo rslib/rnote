@@ -26,6 +26,7 @@ mod parts;
 mod pdf_embed;
 pub(crate) mod previews;
 mod save;
+mod scroll_bar;
 mod style;
 pub(crate) mod svg;
 mod table;
@@ -75,7 +76,9 @@ use parts::Parts;
 use pdf_embed::Figures;
 pub use pdf_embed::{HighlightEmbed, PeekHighlight};
 use previews::Previews;
+pub use scroll_bar::scroll_bar;
 pub use style::EditorStyle;
+use style::TaskLook;
 pub(crate) use table::new_note_path;
 
 /// Edits this long apart end a save pause.
@@ -287,6 +290,8 @@ struct Frame {
 /// The source editor of one note.
 pub struct EditorView {
     editor: Editor,
+    /// The mouse went down on the scroll bar of a skin.
+    holds_bar: bool,
     style: EditorStyle,
     wrap_width: Pixels,
     laid_width: Pixels,
@@ -546,6 +551,7 @@ impl EditorView {
             can_make_part: false,
             new_part: None,
             make_line: None,
+            holds_bar: false,
             part_lines: HashMap::new(),
             parts: RefCell::default(),
             last_head: 0,
@@ -1064,6 +1070,40 @@ impl EditorView {
     fn on_find_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
         self.close_find(window, cx);
         cx.stop_propagation();
+    }
+
+    /// The part of the note above the view and the part in view, from 0 to 1. A fold and the
+    /// height of a line that is not in view do not count.
+    pub fn shown_part(&self) -> (f32, f32) {
+        let first = self.first_visible_line();
+        let count = self.editor.buffer().line_count().saturating_sub(first);
+        let lines = &self.frame.lines;
+        // The lines at the top and at the bottom count only for what shows of them.
+        let part_of = |line: &FrameLine, hidden: Pixels| {
+            let all = line.laid.height().as_f32().max(1.0);
+            (hidden.as_f32() / all).clamp(0.0, 1.0)
+        };
+        let view_h = self.frame.bounds.size.height;
+        let top = lines.first().map_or(0.0, |line| part_of(line, -line.y));
+        let bottom = lines.last().map_or(0.0, |line| {
+            part_of(line, line.y + line.laid.height() - view_h)
+        });
+        let above = self.top_line.saturating_sub(first);
+        let last = above + lines.len();
+        let all = match self.frame.foot_y {
+            Some(_) => last,
+            None => count.max(last),
+        };
+        let all = all.max(1) as f32;
+        let shown = lines.len() as f32 - top - bottom;
+        ((above as f32 + top) / all, shown / all)
+    }
+
+    /// Scrolls so the line at `part` of the note, from 0 to 1, is at the top.
+    pub fn scroll_to_part(&mut self, part: f32, cx: &mut Context<Self>) {
+        let first = self.first_visible_line();
+        let count = self.editor.buffer().line_count().saturating_sub(first);
+        self.scroll_to_line(first + (count as f32 * part.clamp(0.0, 1.0)) as usize, cx);
     }
 
     /// The first line in view.
@@ -2498,11 +2538,11 @@ impl EditorView {
                 if l.laid.quote {
                     let h = l.laid.row_h * l.laid.rows() as f32;
                     let bar = Bounds::new(point(o.x, top), size(layout::QUOTE_BAR, h));
-                    let color = l.bar.map_or(style.muted, |k| style.callout_color(k));
+                    let color = l.bar.map_or(style.quote_bar, |k| style.callout_color(k));
                     window.paint_quad(fill(bar, color));
                 }
                 if let Some(t) = &l.laid.task {
-                    paint_task(t, point(o.x, o.y + l.y), style.muted, paper, window);
+                    paint_task(t, point(o.x, o.y + l.y), style.task, paper, window);
                 }
                 // A glyph that fails to raster leaves a gap; the rest still paints.
                 let _ = l.laid.wrapped.paint(
@@ -2671,30 +2711,54 @@ fn note_title(path: &str) -> &str {
     rnote_core::name_key(rnote_core::strip_md(path))
 }
 
-fn paint_task(t: &TaskBox, line: Point<Pixels>, muted: Hsla, paper: Hsla, window: &mut Window) {
+fn paint_task(t: &TaskBox, line: Point<Pixels>, look: TaskLook, paper: Hsla, window: &mut Window) {
     let b = Bounds::new(line + t.bounds.origin, t.bounds.size);
     let s = b.size.width;
-    let corner = s * TASK_CORNER;
-    if !t.checked {
+    let corner = look.round.map_or(s * TASK_CORNER, px);
+    if !t.checked || look.fill.is_none() {
         window.paint_quad(quad(
             b,
             corner,
             transparent_black(),
-            TASK_BORDER,
-            muted,
+            if look.fill.is_none() {
+                px(1.0)
+            } else {
+                TASK_BORDER
+            },
+            if t.checked {
+                look.mark.unwrap_or(look.border)
+            } else {
+                look.border
+            },
             BorderStyle::Solid,
         ));
+    }
+    if !t.checked {
         return;
     }
-    window.paint_quad(fill(b, muted).corner_radii(corner));
+    if let Some(ground) = look.fill {
+        window.paint_quad(fill(b, ground).corner_radii(corner));
+    }
     let at = |x: f32, y: f32| point(b.origin.x + s * x, b.origin.y + s * y);
+    if look.has_brush {
+        let mut brush = PathBuilder::fill();
+        brush.move_to(at(0.06, 0.39));
+        brush.line_to(at(0.39, 0.61));
+        brush.curve_to(at(1.28, -0.22), at(0.89, -0.06));
+        brush.curve_to(at(0.39, 0.94), at(0.83, 0.33));
+        brush.close();
+        if let Ok(path) = brush.build() {
+            window.paint_path(path, look.mark.unwrap_or(look.border));
+        }
+        return;
+    }
     let mut check = PathBuilder::stroke(TASK_BORDER);
     check.move_to(at(0.24, 0.52));
     check.line_to(at(0.42, 0.70));
     check.line_to(at(0.76, 0.32));
     // A path fails to build only for bad geometry; the filled box still shows the state.
     if let Ok(path) = check.build() {
-        window.paint_path(path, paper);
+        window.paint_path(path, look.mark.unwrap_or(paper));
     }
 }
 
@@ -2836,6 +2900,9 @@ impl Render for EditorView {
             .hover_listener_mode(gpui_kit::HoverListenerMode::InputModalityIndependent)
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 this.pointer_in = *hovered;
+                if this.style.hides_folds {
+                    cx.notify();
+                }
                 if !hovered {
                     this.hover_at(None, false, cx);
                 }

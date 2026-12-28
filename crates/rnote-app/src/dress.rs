@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use gpui_kit::{App, FontWeight, Hsla, Styled, px, transparent_black};
-use rnote_client::script::theme::{Ink, PartState, SkinPart, StyleLook, Styles};
+use rnote_client::script::theme::{PartState, SkinPart, StyleLook, Styles};
 
 use crate::theme::{Color, Look, Skin, fill, tint};
 
@@ -68,7 +68,7 @@ impl Dress {
         match on.or(style.plain.fill) {
             Some(under) => {
                 let pct = (a * 100.0).round() as u8;
-                fill(self.skin.text.over(self.color(under), pct))
+                fill(self.skin.text.over(self.skin.ink(under), pct))
             }
             None => tint(self.skin.text, a),
         }
@@ -110,50 +110,48 @@ impl Dress {
         style.height.unwrap_or(height).max(words)
     }
 
-    fn wear<E: Styled>(&self, mut el: E, look: &StyleLook) -> E {
-        if let Some(ink) = look.fill {
-            el = el.bg(fill(self.color(ink)));
-        }
-        if let Some(ink) = look.color {
-            el = el.text_color(fill(self.color(ink)));
-        }
-        if let Some(ink) = look.border {
-            el = el.border_color(fill(self.color(ink)));
-        }
-        if let Some(widths) = look.sides {
-            el = sides(el, widths);
-        }
-        if let Some(round) = look.round {
-            el = el.rounded(px(round));
-        }
-        if let Some(opacity) = look.opacity {
-            el = el.opacity(opacity);
-        }
-        if let Some(font) = &look.font {
-            el = el.font_family(crate::theme::family(font));
-        }
-        if let Some(size) = look.size {
-            el = el.text_size(px(size));
-        }
-        if let Some(bold) = look.bold {
-            el = el.font_weight(if bold {
-                FontWeight::BOLD
-            } else {
-                FontWeight::NORMAL
-            });
-        }
-        match look.italic {
-            Some(true) => el.italic(),
-            Some(false) => el.not_italic(),
-            None => el,
-        }
+    fn wear<E: Styled>(&self, el: E, look: &StyleLook) -> E {
+        wear(el, look, self.skin)
     }
+}
 
-    fn color(&self, ink: Ink) -> Color {
-        match ink {
-            Ink::Own(color) => color,
-            Ink::Theme(name) => self.skin.palette.of(name),
-        }
+/// Puts a look on `el`.
+pub fn wear<E: Styled>(mut el: E, look: &StyleLook, skin: Skin) -> E {
+    if let Some(ink) = look.fill {
+        el = el.bg(fill(skin.ink(ink)));
+    }
+    if let Some(ink) = look.color {
+        el = el.text_color(fill(skin.ink(ink)));
+    }
+    if let Some(ink) = look.border {
+        el = el.border_color(fill(skin.ink(ink)));
+    }
+    if let Some(widths) = look.sides {
+        el = sides(el, widths);
+    }
+    if let Some(round) = look.round {
+        el = el.rounded(px(round));
+    }
+    if let Some(opacity) = look.opacity {
+        el = el.opacity(opacity);
+    }
+    if let Some(font) = &look.font {
+        el = el.font_family(crate::theme::family(font));
+    }
+    if let Some(size) = look.size {
+        el = el.text_size(px(size));
+    }
+    if let Some(bold) = look.bold {
+        el = el.font_weight(if bold {
+            FontWeight::BOLD
+        } else {
+            FontWeight::NORMAL
+        });
+    }
+    match look.italic {
+        Some(true) => el.italic(),
+        Some(false) => el.not_italic(),
+        None => el,
     }
 }
 

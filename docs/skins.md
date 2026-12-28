@@ -4,7 +4,8 @@ page-type: reference
 
 # Skins
 
-A skin gives the file rows, the tabs and the buttons of a window a look of their own, on top of a [theme](theme.md).
+A skin gives the files, the tabs, the buttons and the words of a note a look of their own, on top of a [theme](theme.md).
+It can also [draw parts of the window itself](draw-skins.md), with pictures.
 It is a script in a file of its own, and each vault can have another one.
 
 ```ts
@@ -58,6 +59,7 @@ It stays off until you select **Turn On Skin** or start rnote again.
 | `ui.theme(values)` | The colors, fonts and sizes, with the [names of `theme()`](theme.md#names) | None |
 | `ui.file(style)` | The rows of the files and folders | `hover`, `selected`, `focus`, `pressed` |
 | `ui.tab(style)` | The tabs above a note | `hover`, `selected`, `pressed` |
+| `ui.noteText(style)` | The [words of a note](#words-of-a-note) | None |
 | `ui.button(style)` | The icon buttons for the sidebar, the search and the settings | `hover`, `pressed` |
 
 `selected` is the open note or the tab in front, and `focus` is the row that the arrow keys move.
@@ -75,7 +77,7 @@ When a part is in more than one state, the later one in the table wins.
 | `round` | How round the corners are, in px | 0 to 40 |
 | `opacity` | How solid the part is | 0 to 1 |
 | `font` | The font of the words | A font on this device, or `System` |
-| `size` | The size of the words, in px | 9 to 48 |
+| `size` | The size of the words, in px | 9 to 96 |
 | `bold` and `italic` | The shape of the letters | `true` or `false` |
 | `height` | The height of a row, only for `ui.file` | 20 to 80 |
 
@@ -84,6 +86,33 @@ A theme color follows light and dark.
 A state takes the same names except `height`, and it changes only the ones that it has.
 A row is never lower than its words.
 Give the part itself the `sides` of its widest state when the words must not move.
+
+## Words of a note
+
+```ts
+yield* ui.noteText({
+  align: "left",
+  title: { size: 76 },
+  quote: { italic: true, border: "#accent", indent: 28 },
+  task: { color: "#accent", mark: "brush", size: 18, indent: 39 },
+});
+```
+
+| Name | What it is | Values |
+|---|---|---|
+| `align` | Where the text starts in a wide note | `center` or `left` |
+| `gap` | The height of an empty line, in px | 8 to 100 |
+| `folds` | When the arrows that fold a heading show | `always` or `hover` |
+| `title` | The first heading, when it is the name of the note | `color`, `font`, `size`, `bold`, `italic` |
+| `heading` | All headings | Those of `title`, and `space` |
+| `heading2` | The headings of level 2, over `heading` | The same as `heading` |
+| `heading3` | The headings of level 3 and lower, over `heading` | The same as `heading` |
+| `quote` | A quote and the bar at its left | `color`, `font`, `bold`, `italic`, `border`, `indent` |
+| `done` | The words of a task that is done | `color` |
+| `task` | The box of a task | `color`, `fill`, `border`, `round`, `size`, `mark`, `indent`, `space` |
+
+`space` is the room above, and `indent` is the room from the left edge to the words, both in px.
+The `mark` of a task is `check` or `brush`, in the `color` of the task.
 
 ## Options
 

@@ -10,6 +10,7 @@ fn call(global: bool, line: u32, values: Value) -> ThemeCall {
         problem: None,
         skin: None,
         part: None,
+        draw: None,
     }
 }
 

@@ -118,6 +118,7 @@ pub(super) fn build_overlays(
             .text_color(theme::fill(p.muted))
     };
     view.update(cx, |this, _| this.previews.next_frame());
+    let is_quiet = style.hides_folds && !view.read(cx).pointer_in;
     let mut out = Vec::new();
     for (n, ov) in overlays.into_iter().enumerate() {
         let figure = match &ov {
@@ -240,6 +241,9 @@ pub(super) fn build_overlays(
                     .id(("rnote-fold", heading))
                     .w(px(FOLD_W))
                     .justify_center()
+                    .when(is_quiet && !folded, |d| {
+                        d.opacity(0.0).hover(|d| d.opacity(1.0))
+                    })
                     .child(glyph);
                 let button = toggle(button);
                 let at = point(o.x - px(FOLD_W + FOLD_GAP), o.y + y);

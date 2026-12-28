@@ -21,7 +21,7 @@ use super::types::{
 };
 use super::wire::{
     Call, CanvasAct, CanvasEvent, ConfigAnswer, ConfigChange, DrawAsk, FromScript, ScriptState,
-    ToScript,
+    SkinAsk, ToScript,
 };
 
 /// Buffer capacity kept between lines, so one large plot does not pin its memory.
@@ -347,6 +347,13 @@ impl Script {
         ms: f64,
     ) -> impl Future<Output = Result<(), ExtError>> + Send + use<> {
         self.call(Call::Tick { id: id.into(), ms })
+    }
+
+    pub fn skin(
+        &self,
+        ask: SkinAsk,
+    ) -> impl Future<Output = Result<Vec<Value>, ExtError>> + Send + use<> {
+        self.call(Call::Skin(ask))
     }
 
     pub fn judge(

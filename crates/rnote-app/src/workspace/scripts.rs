@@ -138,6 +138,8 @@ impl Workspace {
         }
         match told {
             ScriptFeed::Connected(script) => {
+                self.drawn
+                    .update(cx, |d, cx| d.set_script(Some(script.clone()), cx));
                 self.ext.script = Some(script);
                 self.tell_shown();
                 if let Some(revoked) = self.take_untold(cx) {
@@ -162,6 +164,7 @@ impl Workspace {
                 }
             },
             ScriptFeed::Dropped => {
+                self.drawn.update(cx, |d, cx| d.set_script(None, cx));
                 self.take_command(None, cx);
                 self.ext.script = None;
                 self.ext.load = None;
@@ -172,6 +175,7 @@ impl Workspace {
                 self.ext.ready.send_replace(false);
             }
             ScriptFeed::Failed(why) => {
+                self.drawn.update(cx, |d, cx| d.set_script(None, cx));
                 self.take_command(None, cx);
                 self.ext.script = None;
                 self.ext.load = None;
@@ -207,6 +211,10 @@ impl Workspace {
                 self.ext.reviewed_code = None;
             }
             cx.notify();
+        }
+        if self.ext.pictures != state.pictures {
+            self.ext.pictures = state.pictures;
+            self.drawn.update(cx, |d, cx| d.draw_again(cx));
         }
         self.take_command(state.command, cx);
         self.take_code(state.code, cx);

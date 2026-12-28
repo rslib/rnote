@@ -7,6 +7,8 @@ mod tests;
 pub mod tree;
 
 use std::collections::HashSet;
+use std::ops::Range;
+use std::rc::Rc;
 
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, Undo};
 use gpui_kit::component::menu::ContextMenuExt;
@@ -16,9 +18,9 @@ use crate::peek::{LIST_PEEK, peeker};
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, MouseButton,
-    PromptLevel, ScrollStrategy, Subscription, UniformListScrollHandle, Window, WindowControlArea,
-    div, px, uniform_list,
+    AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
+    MouseButton, PromptLevel, ScrollStrategy, Subscription, UniformListScrollHandle, Window,
+    WindowControlArea, div, px, uniform_list,
 };
 
 use crate::actions::{
@@ -26,6 +28,7 @@ use crate::actions::{
     TreeUndo, TreeUp,
 };
 use crate::commands::TREE;
+use crate::drawn::{GROUP, Painter, Part, Words};
 use crate::dress::Dress;
 use crate::smoke;
 use crate::style::{
@@ -39,7 +42,7 @@ use crate::vault::{Vault, VaultEvent, followed};
 use crate::workspace::Workspace;
 use recent::Item;
 use rnote_client::script::PanelSide;
-use rnote_client::script::theme::{PartState, SkinPart};
+use rnote_client::script::theme::{PartState, SkinNode, SkinPart};
 use tree::{Row, RowKind};
 
 const EXT_SECTION_H: f32 = 240.0;
@@ -61,7 +64,15 @@ struct Renaming {
     _subs: Vec<Subscription>,
 }
 
+/// The list alone, where a skin places it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bare {
+    /// The words that switch the list are in the window too.
+    pub has_lists: bool,
+}
+
 pub struct Sidebar {
+    bare: Option<Bare>,
     vault: Entity<Vault>,
     /// The panes of the same window: notes open there, and the tree's open row.
     workspace: Entity<Workspace>,
@@ -104,6 +115,7 @@ impl Sidebar {
         let vault_sub = cx.observe(&vault, |_, _, cx| cx.notify());
         let panes = cx.observe(&workspace, |_, _, cx| cx.notify());
         Sidebar {
+            bare: None,
             vault,
             workspace,
             focus: cx.focus_handle(),
@@ -117,6 +129,57 @@ impl Sidebar {
             folded: HashSet::new(),
             search: None,
             _subs: vec![events, vault_sub, panes],
+        }
+    }
+
+    pub fn set_bare(&mut self, bare: Option<Bare>) {
+        self.bare = bare;
+    }
+
+    /// The tree that the skin drew for the row `ix`.
+    fn drawn_row(
+        &self,
+        ix: usize,
+        open: Option<&str>,
+        focused: bool,
+        cx: &mut App,
+    ) -> Option<Rc<SkinNode>> {
+        let row = &self.rows[ix];
+        let (count, is_unfolded) = match row.kind {
+            RowKind::Folder { count, open } => (count, open),
+            RowKind::Note => (0, false),
+        };
+        let data = serde_json::json!({
+            "index": ix,
+            "title": row.name,
+            "path": row.path,
+            "depth": row.depth,
+            "isOpen": open == Some(row.path.as_str()),
+            "isFocused": focused && self.selected.as_ref() == Some(&row.path),
+            "isFolder": matches!(row.kind, RowKind::Folder { .. }),
+            "isUnfolded": is_unfolded,
+            "count": count,
+            "isSecret": rnote_core::is_sealed_path(&row.path),
+        });
+        let drawn = self.workspace.read(cx).drawn.clone();
+        drawn.update(cx, |d, cx| d.tree(Part::File, &row.path, data, cx))
+    }
+
+    fn is_file_drawn(&self, cx: &App) -> bool {
+        let drawn = self.workspace.read(cx).drawn.read(cx);
+        drawn.draws(Part::File, cx)
+    }
+
+    /// Asks for the rows near `range` that a scroll shows next.
+    fn draw_ahead(&self, range: &Range<usize>, open: Option<&str>, focused: bool, cx: &mut App) {
+        const AHEAD: usize = 40;
+        // The list measures its first row alone.
+        if range.len() < 2 || !self.is_file_drawn(cx) {
+            return;
+        }
+        let end = (range.end + AHEAD).min(self.rows.len());
+        for ix in (range.start.saturating_sub(AHEAD)..range.start).chain(range.end..end) {
+            self.drawn_row(ix, open, focused, cx);
         }
     }
 
@@ -479,39 +542,13 @@ impl Sidebar {
         let menu_open = matches!(row.kind, RowKind::Folder { open: true, .. });
         let focus = self.focus.clone();
         let selector = format!("row-{}", row.path);
-        let row_el = h_flex()
-            .id(("row", ix))
-            .relative()
-            .w_full()
-            .h(px(row_h))
-            .rounded(px(p.sizes.radius))
-            .pl(px(if folder {
-                tree_slot_x(row.depth) - ROW_INSET
-            } else {
-                text_x
-            }))
-            .pr(px(ROW_PAD_RIGHT - ROW_INSET))
-            .gap(px(4.0))
-            .items_center()
-            .when(is_open, |d| d.font_weight(MEDIUM));
-        let open = is_open.then_some(PartState::Selected);
-        let row_el = dress
-            .plain(row_el, p.text)
-            .when(is_open, |d| dress.state(d, PartState::Selected, 0.06, None))
-            .when(selected, |d| dress.state(d, PartState::Focus, 0.10, open))
-            .hover(|d| {
-                let d = dress.state(d, PartState::Hover, 0.04, None);
-                let d = dress.keep(d, [open, selected.then_some(PartState::Focus)]);
-                match open {
-                    Some(on) if selected && dress.has(on) => {
-                        dress.state(d, PartState::Focus, 0.10, open)
-                    }
-                    _ => d,
-                }
-            })
-            .when(dress.has(PartState::Pressed), |d| {
-                d.active(|d| dress.again(d, PartState::Pressed))
-            })
+        let is_drawn = self.is_file_drawn(cx);
+        let tree = match is_drawn {
+            true => self.drawn_row(ix, open_path, focused, cx),
+            false => None,
+        };
+        let inset = if self.bare.is_some() { 0.0 } else { ROW_INSET };
+        let own = Words::default()
             .children(guides)
             .when(folder, |d| {
                 d.child(
@@ -566,7 +603,70 @@ impl Sidebar {
                             .child(count.to_string()),
                     )
                 },
-            )
+            );
+        let x = match folder {
+            true => tree_slot_x(row.depth) - ROW_INSET,
+            false => text_x,
+        };
+        let row_el = h_flex()
+            .id(("row", ix))
+            .relative()
+            .w_full()
+            .h(px(row_h))
+            .rounded(px(p.sizes.radius))
+            .group(GROUP)
+            .when(!is_drawn, |d| {
+                placed(d, x).when(is_open, |d| d.font_weight(MEDIUM))
+            })
+            .items_center();
+        let open = is_open.then_some(PartState::Selected);
+        let row_el = dress
+            .plain(row_el, p.text)
+            .when(is_open, |d| match is_drawn {
+                true => dress.again(d, PartState::Selected),
+                false => dress.state(d, PartState::Selected, 0.06, None),
+            })
+            .when(selected, |d| dress.state(d, PartState::Focus, 0.10, open))
+            .hover(|d| {
+                if is_drawn {
+                    let d = dress.again(d, PartState::Hover);
+                    return dress.keep(d, [open, selected.then_some(PartState::Focus)]);
+                }
+                let d = dress.state(d, PartState::Hover, 0.04, None);
+                let d = dress.keep(d, [open, selected.then_some(PartState::Focus)]);
+                match open {
+                    Some(on) if selected && dress.has(on) => {
+                        dress.state(d, PartState::Focus, 0.10, open)
+                    }
+                    _ => d,
+                }
+            })
+            .when(dress.has(PartState::Pressed), |d| {
+                d.active(|d| dress.again(d, PartState::Pressed))
+            })
+            .map(|d| match &tree {
+                Some(tree) => {
+                    let mut own = Some(own);
+                    let mut painter = Painter {
+                        skin: p,
+                        drawn: self.workspace.read(cx).drawn.downgrade(),
+                        fills: &[],
+                        in_col: false,
+                        piece: &mut |name, _, _, _| {
+                            let own = own.take_if(|_| name == "before")?;
+                            Some(
+                                placed(h_flex().size_full(), x)
+                                    .children(own.0)
+                                    .into_any_element(),
+                            )
+                        },
+                    };
+                    d.child(painter.paint(tree, cx).size_full())
+                }
+                // The real name shows until the skin drew the row.
+                None if is_drawn => d.child(div().truncate().child(row.name.clone())),
+                None => d.children(own.0),
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, _, window, cx| {
@@ -601,10 +701,15 @@ impl Sidebar {
             });
         div()
             .w_full()
-            .px(px(ROW_INSET))
+            .px(px(inset))
             .child(row_el)
             .into_any_element()
     }
+}
+
+/// `el` with the room of a row whose things start at `x`.
+fn placed<E: Styled>(el: E, x: f32) -> E {
+    el.pl(px(x)).pr(px(ROW_PAD_RIGHT - ROW_INSET)).gap(px(4.0))
 }
 
 /// A small round dot in an agent's ink.
@@ -938,7 +1043,7 @@ fn tab(
     on: bool,
     p: Skin,
     cx: &mut Context<Sidebar>,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     div()
         .id(label)
         .pb(px(SIDEBAR_TAB_UNDER))
@@ -960,6 +1065,19 @@ fn tab(
 }
 
 impl Sidebar {
+    /// The words that switch the list.
+    pub fn view_tabs(&self, p: Skin, cx: &mut Context<Self>) -> Div {
+        let views = [
+            ("Files", View::Files),
+            ("Recent", View::Recent),
+            ("Tasks", View::Tasks),
+            ("Search", View::Search),
+        ];
+        h_flex().flex_none().gap(px(SIDEBAR_TAB_GAP)).children(
+            views.map(|(name, view)| tab(name, view, self.view == view, p, cx).into_any_element()),
+        )
+    }
+
     /// The left `panel`s, each a section that folds.
     fn ext_sections(&self, p: Skin, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let panels = self.workspace.read(cx).ext_panels(PanelSide::Left);
@@ -1044,6 +1162,7 @@ impl Render for Sidebar {
             View::Files => uniform_list("files", count, move |range, _, cx| {
                 this.update(cx, |s, cx| {
                     let open = open_path.clone();
+                    s.draw_ahead(&range, open.as_deref(), focused, cx);
                     range
                         .map(|ix| s.render_row(ix, &dress, p, open.as_deref(), focused, cx))
                         .collect::<Vec<_>>()
@@ -1066,7 +1185,6 @@ impl Render for Sidebar {
             path
         };
         v_flex()
-            .bg(fill(p.sidebar))
             .when(self.view != View::Search, |d| d.key_context(TREE))
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::on_up))
@@ -1087,90 +1205,86 @@ impl Render for Sidebar {
                     )
                 },
             )
-            .w(px(SIDEBAR_W))
-            .flex_none()
             .h_full()
-            .text_color(fill(p.text))
             .line_height(gpui_kit::relative(crate::style::UI_LINE))
-            .child(
-                h_flex()
-                    .h(px(HEADER_H))
-                    .w_full()
+            .map(|d| {
+                if let Some(bare) = self.bare {
+                    // A search that opened by a key needs a way back to the files.
+                    let is_lost = !bare.has_lists && self.view != View::Files;
+                    return d
+                        .w_full()
+                        .when(is_lost, |d| d.child(self.view_tabs(p, cx).pb(px(8.0))))
+                        .child(list)
+                        .children(self.ext_sections(p, cx));
+                }
+                d.w(px(SIDEBAR_W))
                     .flex_none()
-                    .items_center()
-                    .gap(px(6.0))
-                    .pl(px(toggle_x()))
-                    .pr(px(10.0))
-                    .window_control_area(WindowControlArea::Drag)
-                    .child(crate::workspace::sidebar_button(p))
+                    .bg(fill(p.sidebar))
+                    .text_color(fill(p.text))
                     .child(
                         h_flex()
-                            .id("vault")
-                            .flex_1()
-                            .min_w_0()
+                            .h(px(HEADER_H))
+                            .w_full()
+                            .flex_none()
                             .items_center()
-                            .gap(px(4.0))
-                            .cursor_pointer()
-                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(OpenVault), cx);
-                            })
+                            .gap(px(6.0))
+                            .pl(px(toggle_x()))
+                            .pr(px(10.0))
+                            .window_control_area(WindowControlArea::Drag)
+                            .child(crate::workspace::sidebar_button(p))
+                            .child(
+                                h_flex()
+                                    .id("vault")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .cursor_pointer()
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(tip.clone()).build(window, cx)
+                                    })
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(Box::new(OpenVault), cx);
+                                    })
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(title),
+                                    )
+                                    .child(
+                                        Icon::new(IconName::ChevronDown)
+                                            .flex_none()
+                                            .size(px(TRIANGLE_PX))
+                                            .text_color(fill(p.muted)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .pt(px(2.0))
                             .child(
                                 div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(title),
+                                    .flex_none()
+                                    .px(px(SIDEBAR_PAD_X))
+                                    .pt(px(4.0))
+                                    .pb(px(8.0))
+                                    .child(crate::workspace::search_field(p)),
                             )
                             .child(
-                                Icon::new(IconName::ChevronDown)
-                                    .flex_none()
-                                    .size(px(TRIANGLE_PX))
-                                    .text_color(fill(p.muted)),
-                            ),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .pt(px(2.0))
-                    .child(
-                        div()
-                            .flex_none()
-                            .px(px(SIDEBAR_PAD_X))
-                            .pt(px(4.0))
-                            .pb(px(8.0))
-                            .child(crate::workspace::search_field(p)),
+                                self.view_tabs(p, cx)
+                                    .px(px(SIDEBAR_PAD_X))
+                                    .pt(px(8.0))
+                                    .pb(px(8.0)),
+                            )
+                            .child(list),
                     )
-                    .child(
-                        h_flex()
-                            .flex_none()
-                            .gap(px(SIDEBAR_TAB_GAP))
-                            .px(px(SIDEBAR_PAD_X))
-                            .pt(px(8.0))
-                            .pb(px(8.0))
-                            .child(tab("Files", View::Files, self.view == View::Files, p, cx))
-                            .child(tab(
-                                "Recent",
-                                View::Recent,
-                                self.view == View::Recent,
-                                p,
-                                cx,
-                            ))
-                            .child(tab("Tasks", View::Tasks, self.view == View::Tasks, p, cx))
-                            .child(tab(
-                                "Search",
-                                View::Search,
-                                self.view == View::Search,
-                                p,
-                                cx,
-                            )),
-                    )
-                    .child(list),
-            )
-            .children(self.ext_sections(p, cx))
-            .child(foot(status, &agents, p))
+                    .children(self.ext_sections(p, cx))
+                    .child(foot(status, &agents, p))
+            })
     }
 }
 

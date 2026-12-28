@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use gpui_kit::{App, AsyncApp, Global, Hsla, SharedString, WindowAppearance, rgb};
 use rnote_client::script::theme::{
-    self, COLOR_COUNT, ColorName, FontName, SizeName, Styles, ThemeCall, ThemeValues,
-    default_palette,
+    self, COLOR_COUNT, ColorName, FontName, Ink, SizeName, SkinDraws, Styles, ThemeCall,
+    ThemeValues, default_palette,
 };
 pub use rnote_client::script::theme::{Color, Mode};
 use serde_json::Value;
@@ -158,6 +158,16 @@ pub struct Skin {
     pub sizes: Sizes,
 }
 
+impl Skin {
+    /// The color that a skin names.
+    pub fn ink(&self, ink: Ink) -> Color {
+        match ink {
+            Ink::Own(color) => color,
+            Ink::Theme(name) => self.palette.of(name),
+        }
+    }
+}
+
 impl std::ops::Deref for Skin {
     type Target = Palette;
 
@@ -241,6 +251,10 @@ enum Front {
     Vault(PathBuf),
 }
 
+thread_local! {
+    static NO_DRAWS: Arc<SkinDraws> = Arc::default();
+}
+
 /// What the scripts of each open vault set.
 #[derive(Default)]
 struct Themes {
@@ -253,6 +267,8 @@ struct Themes {
     enlarged: f32,
     /// What the skins of each vault said when they last worked, and the run that said it.
     skins: HashMap<PathBuf, (u64, Vec<ThemeCall>)>,
+    /// The parts that functions of the skins of each vault draw.
+    draws: HashMap<PathBuf, Arc<SkinDraws>>,
     /// The user turned the skin off in this run.
     skin_off: bool,
 }
@@ -300,8 +316,24 @@ pub fn set_theme(cx: &mut App, owner: PathBuf, run: u64, values: ThemeValues) {
     if themes.front == Front::Unknown {
         themes.front = Front::Vault(owner.clone());
     }
+    let old = themes.draws.get(&owner).map(Arc::as_ref);
+    let has_new = old.unwrap_or(&SkinDraws::default()) != values.draws();
+    if has_new {
+        let draws = Arc::new(values.draws().clone());
+        themes.draws.insert(owner.clone(), draws);
+    }
     themes.values.insert(owner, values);
     show(cx);
+    if has_new {
+        cx.refresh_windows();
+    }
+}
+
+/// What functions of the skins of the vault `owner` draw, also while another one is in front.
+pub fn draws_of(owner: &Path, cx: &App) -> Arc<SkinDraws> {
+    let themes = cx.try_global::<Themes>().filter(|themes| !themes.skin_off);
+    let draws = themes.and_then(|themes| themes.draws.get(owner));
+    draws.map_or_else(|| NO_DRAWS.with(Arc::clone), Arc::clone)
 }
 
 /// Gives each skin that fails in `calls` the look that it had, and keeps this for the next run.
@@ -332,8 +364,12 @@ pub fn clear_theme(cx: &mut App, owner: &Path) {
     let themes = cx.default_global::<Themes>();
     themes.shown.insert(owner.into(), run);
     themes.skins.remove(owner);
+    let had_draws = themes.draws.remove(owner).is_some();
     if themes.values.remove(owner).is_some() {
         show(cx);
+    }
+    if had_draws {
+        cx.refresh_windows();
     }
 }
 
@@ -516,6 +552,7 @@ mod tests {
             problem: None,
             skin: None,
             part: None,
+            draw: None,
         };
         let (values, problems) = ThemeValues::read(&[call]);
         assert!(problems.is_empty(), "{problems:?}");
@@ -616,6 +653,31 @@ mod tests {
             clear_theme(cx, Path::new("/a"));
             set_theme(cx, "/a".into(), slow, old());
             assert_eq!(page(cx), 0xFFFFFF, "a slow run does not undo a clear");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn each_vault_keeps_the_functions_of_its_own_skins(cx: &mut TestAppContext) {
+        let call: ThemeCall = serde_json::from_value(json!({
+            "at": "skin.ts:1", "global": false, "values": {}, "skin": "Own", "part": "window",
+            "draw": { "module": "0/skin.ts", "name": "Own", "options": {} },
+        }))
+        .unwrap();
+        let (drawn, _) = ThemeValues::read(&[call]);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            install(cx);
+            let has = |owner: &str, cx: &App| draws_of(Path::new(owner), cx).has("window");
+            let run = next_run(cx);
+            set_theme(cx, "/a".into(), run, drawn);
+            assert!(has("/a", cx) && !has("/b", cx));
+            bring_to_front(cx, Some("/b".into()));
+            assert!(has("/a", cx) && !has("/b", cx));
+            turn_skin(true, cx);
+            assert!(!has("/a", cx));
+            turn_skin(false, cx);
+            clear_theme(cx, Path::new("/a"));
+            assert!(!has("/a", cx));
         });
     }
 

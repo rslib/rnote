@@ -66,6 +66,11 @@ impl Session {
 }
 
 impl Keys {
+    /// True while a form for a new password is over or in a note.
+    pub(super) fn is_making(&self) -> bool {
+        self.make.is_some() || self.panel.is_some()
+    }
+
     fn offered(&self) -> Option<(&EdKey, &Open)> {
         let id = self.offer?;
         self.part
@@ -250,6 +255,8 @@ impl Workspace {
             .is_some_and(|k| !open(k) || self.layout.current() != Some(&k.1))
         {
             self.secrets.panel = None;
+            // The skin can draw the window again.
+            Self::draw_next(cx);
         }
         if self.secrets.panel.is_none()
             && !self
