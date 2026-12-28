@@ -287,6 +287,16 @@ fn an_edit_in_a_body_keeps_the_comments_and_the_other_values() {
 }
 
 #[test]
+fn a_clear_division_is_no_reason_to_refuse() {
+    for body in ["  const a = b! / 2 / c;\n", "  const a = b.of / 2 / c;\n"] {
+        let after = set(&with(body), "theme.base", &json!("x"));
+        let after = after.unwrap_or_else(|why| panic!("{}", why.0));
+        assert!(after.contains(body), "{after}");
+        assert_eq!(plain(&after, "theme.base"), Some(json!("x")));
+    }
+}
+
+#[test]
 fn a_refusal_names_the_line() {
     let theme = "theme.base";
     let cases: &[(&str, &str, &str)] = &[
@@ -427,7 +437,12 @@ fn a_refusal_names_the_line() {
             "rnote does not understand line 4",
         ),
         (
-            "  const a = b! / 2 / c;\n",
+            "  const a = f(b)! / 2 / c;\n",
+            theme,
+            "rnote does not understand line 4",
+        ),
+        (
+            "  if (x)! /a/.test(y);\n",
             theme,
             "rnote does not understand line 4",
         ),

@@ -641,6 +641,11 @@ pub fn strip_typescript_module(src: &str) -> String {
     let mut var_stmt_depth: Option<usize> = None;
     let mut in_var_binding = false;
     let mut last_kept: Option<Token> = None;
+    // `a.type` is a value, and `type` is not.
+    let mut last_is_member = false;
+    // One for each open `(`, true for the test of an `if` or a loop.
+    let mut tests: Vec<bool> = Vec::new();
+    let mut last_is_test = false;
     let mut specifier_brace_end: Option<usize> = None;
     // The line ends of a type inside an expression wait for the next line end of the source,
     // because a new line before `=>` is an error.
@@ -803,7 +808,7 @@ pub fn strip_typescript_module(src: &str) -> String {
             && matches!(txt, "as" | "satisfies")
         {
             let next = next_sig(&tokens, i + 1);
-            if can_end_expr(last_kept, src)
+            if (last_is_member || can_end_expr(last_kept, src))
                 && next < tokens.len()
                 && !matches!(
                     tokens[next].text(src),
@@ -866,7 +871,7 @@ pub fn strip_typescript_module(src: &str) -> String {
                         continue;
                     }
                 }
-            } else if can_end_expr_for_type_args(last_kept, src)
+            } else if (last_is_member || can_end_expr_for_type_args(last_kept, src))
                 && let Some(end) = skip_balanced_angles(&tables, i)
             {
                 let next = next_sig(&tokens, end);
@@ -881,24 +886,35 @@ pub fn strip_typescript_module(src: &str) -> String {
             }
         }
 
-        // `x!` says that x is there. In `if (x) !y` a space or a word is beside the mark.
+        // `x!` says that x is there. In `if (x)!y` and `{}!y` it is a "not".
         if t.kind == TokKind::Punct
             && txt == "!"
             && last_kept.is_some_and(|p| p.end == t.start)
-            && can_end_expr(last_kept, src)
+            && last_kept.is_some_and(|p| p.text(src) != "}")
+            && (last_is_member || can_end_expr(last_kept, src))
+            && !last_is_test
             && !is_adjacent_op(&tokens, src, i)
-            && !(tokens.get(i + 1)).is_some_and(|next| {
-                let is_test = last_kept.is_some_and(|p| p.text(src) == ")");
-                match next.text(src) {
-                    "(" => is_test,
-                    "!" => true,
-                    _ => !next.is_trivia() && next.kind != TokKind::Punct,
-                }
-            })
         {
             i += 1;
+            if tokens
+                .get(i)
+                .is_some_and(|next| next.kind == TokKind::Ident)
+            {
+                out.push(' ');
+            }
             continue;
         }
+
+        let is_test = t.kind == TokKind::Punct
+            && match txt {
+                "(" => {
+                    let word = last_kept.filter(|_| !last_is_member).map(|p| p.text(src));
+                    tests.push(matches!(word, Some("if" | "while" | "for" | "with")));
+                    false
+                }
+                ")" => tests.pop().unwrap_or(false),
+                _ => false,
+            };
 
         if in_var_binding && excess_depth == 0 && var_stmt_depth == Some(scopes.len()) {
             if t.kind == TokKind::Punct && (txt == "!" || txt == "?") {
@@ -999,6 +1015,8 @@ pub fn strip_typescript_module(src: &str) -> String {
                     };
                     out.push_str(txt);
                     last_kept = Some(t);
+                    last_is_member = false;
+                    last_is_test = is_test;
                     i += 1;
                     at_stmt_start = false;
                     if let Some(ScopeKind::Params { has_arrow, .. }) = popped {
@@ -1087,6 +1105,8 @@ pub fn strip_typescript_module(src: &str) -> String {
 
         out.push_str(txt);
         last_kept = Some(t);
+        last_is_member = prev_was_dot && t.kind == TokKind::Ident;
+        last_is_test = false;
         i += 1;
     }
 
@@ -1145,12 +1165,32 @@ mod tests {
             ("const a = b! - 2;", "const a = b - 2;"),
             ("f(b!.c, d![0], e()!, g!);", "f(b.c, d[0], e(), g);"),
             ("let a!: string;", "let a;"),
+            ("`${a!} ${b!.c}px ${d()!}`;", "`${a} ${b.c}px ${d()}`;"),
+            (
+                "a.from!; a?.type!.of![0]; a()!();",
+                "a.from; a?.type.of[0]; a()();",
+            ),
+            (
+                "f(a! / 2, (b: number) => b / 2);",
+                "f(a / 2, (b) => b / 2);",
+            ),
+            ("`${a! / 2}px ${b()! / 2}`;", "`${a / 2}px ${b() / 2}`;"),
+            (
+                "Array.from<string>(a.type as string[]);",
+                "Array.from(a.type );",
+            ),
+            (
+                "a!in b; a!`b`; a!instanceof c;",
+                "a in b; a`b`; a instanceof c;",
+            ),
         ] {
             assert_eq!(strip_typescript_module(src), js);
         }
         for src in [
             "a != b; a!=b; a !== b; a!==b;",
             "if (a) !b; if(a)!b; if(a)!(b); return!b; a && !b; !a; !!a; [!a, !b]; b\n!c;",
+            "if(a)![b].c(d); while(a.b(c))!(d); if (a) { b() }!(c) && d();",
+            "if(a)!/b\"/.test(c); return!/b\"/.test(c); a.of / 2 / b;",
         ] {
             assert_eq!(strip_typescript_module(src), src);
         }
