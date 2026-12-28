@@ -21,7 +21,6 @@ impl EditorView {
     /// The change is one undo step.
     pub fn set_text(&mut self, new: &str, cx: &mut Context<Self>) {
         if let Some(edit) = self.replace_text(new, cx) {
-            self.grids.leave();
             self.after_edit(&[edit], cx);
         }
     }
