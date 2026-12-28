@@ -3,6 +3,7 @@
 
 mod canvas;
 mod change;
+mod check;
 mod command;
 mod discover;
 mod host;

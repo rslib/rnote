@@ -578,7 +578,7 @@ fn name_files(err: ExtError, modules: &[ModuleSource]) -> ExtError {
             let mark = if module.global { "global:" } else { "" };
             text = text.replace(&format!("{MOD_PREFIX}{idx}/"), mark);
         }
-        text
+        text.replace(&format!("{MOD_PREFIX}{LIB_ROOT}/"), "lib/")
     };
     match err {
         ExtError::Js(text) => ExtError::Js(name(text)),
@@ -589,7 +589,7 @@ fn name_files(err: ExtError, modules: &[ModuleSource]) -> ExtError {
 }
 
 /// The files and lines in the stack of an error, such as `global:config.ts:3`.
-fn places(text: &str) -> Vec<&str> {
+pub(crate) fn places(text: &str) -> Vec<&str> {
     fn place(line: &str) -> Option<&str> {
         let at = line.trim_start().strip_prefix("at ")?;
         // The name of an own file can have a bracket too.

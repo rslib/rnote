@@ -10,6 +10,85 @@ const MAX_DEPTH: usize = 32;
 /// The letters of a label, and those with room between them in one tree.
 const MAX_LETTERS: usize = 2000;
 
+/// A part that the function of a skin draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DrawnPart {
+    Window,
+    Note,
+    File,
+    Tab,
+    Settings,
+    SettingsPage,
+    Popup,
+}
+
+impl DrawnPart {
+    pub const ALL: [DrawnPart; 7] = [
+        DrawnPart::Window,
+        DrawnPart::Note,
+        DrawnPart::File,
+        DrawnPart::Tab,
+        DrawnPart::Settings,
+        DrawnPart::SettingsPage,
+        DrawnPart::Popup,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            DrawnPart::Window => "window",
+            DrawnPart::Note => "note",
+            DrawnPart::File => "file",
+            DrawnPart::Tab => "tab",
+            DrawnPart::Settings => "settings",
+            DrawnPart::SettingsPage => "settingsPage",
+            DrawnPart::Popup => "popup",
+        }
+    }
+
+    /// The native parts that its tree can hold.
+    fn pieces(self) -> &'static [&'static str] {
+        match self {
+            DrawnPart::Window => &[
+                "search",
+                "lists",
+                "files",
+                "newNote",
+                "openSettings",
+                "tabs",
+                "note",
+            ],
+            DrawnPart::Note => &["body", "scroll"],
+            DrawnPart::File | DrawnPart::SettingsPage => &[],
+            DrawnPart::Settings => &["pages", "page", "search", "scopes", "back"],
+            DrawnPart::Popup => &["body"],
+            DrawnPart::Tab => &["close"],
+        }
+    }
+
+    /// The native part that its tree must hold, and how a skin writes it.
+    fn must_hold(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            DrawnPart::Window => Some(("note", "w.note")),
+            DrawnPart::Note => Some(("body", "note.body")),
+            DrawnPart::Settings => Some(("page", "settings.page")),
+            DrawnPart::Popup => Some(("body", "popup.body")),
+            DrawnPart::File | DrawnPart::Tab | DrawnPart::SettingsPage => None,
+        }
+    }
+
+    /// The tree that a function gave for this part, or what is wrong in it.
+    pub fn read(self, tree: &Value) -> Result<SkinNode, String> {
+        let tree = SkinNode::read(tree, self.pieces())?;
+        let holds = |name| tree.has_piece(name) || tree.has_piece("before");
+        match self.must_hold() {
+            Some((name, said)) if !holds(name) => {
+                Err(format!("ui.{} must hold {said}", self.name()))
+            }
+            _ => Ok(tree),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum SkinNodeKind {
     /// Side by side.

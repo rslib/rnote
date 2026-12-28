@@ -5,6 +5,7 @@
 
 mod args;
 mod boards;
+mod guide;
 mod pdfs;
 mod props;
 
@@ -29,11 +30,12 @@ use tokio::sync::Mutex;
 
 use args::{
     BoardAddEdgesArgs, BoardAddNodesArgs, BoardLayoutArgs, BoardReadArgs, BoardRemoveArgs,
-    CreateArgs, DeleteArgs, EditArgs, HistoryArgs, ListArgs, NearbyArgs, NoteSetPropertyArgs,
-    PAPERS_MAX, PaperCitedByArgs, PapersSearchArgs, PathArgs, PdfAddHighlightArgs, PdfPathArgs,
-    PdfReadPagesArgs, PdfSearchArgs, RenameArgs, ReviewAnswerArgs, ReviewsArgs, RollbackArgs,
-    SearchArgs, SettingsReadArgs, SettingsSuggestArgs, TaskSetStatusArgs, TaskToggleItemArgs,
-    TasksListArgs, VaultArgs, WorkspaceControlArgs, WriteArgs,
+    CheckScriptsArgs, CreateArgs, DeleteArgs, EditArgs, GuideArgs, HistoryArgs, ListArgs,
+    NearbyArgs, NoteSetPropertyArgs, PAPERS_MAX, PaperCitedByArgs, PapersSearchArgs, PathArgs,
+    PdfAddHighlightArgs, PdfPathArgs, PdfReadPagesArgs, PdfSearchArgs, RenameArgs,
+    ReviewAnswerArgs, ReviewsArgs, RollbackArgs, SearchArgs, SettingsReadArgs, SettingsSuggestArgs,
+    TaskSetStatusArgs, TaskToggleItemArgs, TasksListArgs, VaultArgs, WorkspaceControlArgs,
+    WriteArgs,
 };
 use boards::{
     add_edges, add_nodes, board_bounds_json, check_board_path, parse_layout_mode, remove_ids,
@@ -1321,6 +1323,34 @@ impl Server {
     }
 
     #[tool(
+        description = "Read how to program rnote with TypeScript: rules for agents, commands, keys, timers, plots, fences, themes and skins. Leave topic out for the list of the topics. The text fits the version of rnote that runs."
+    )]
+    fn guide(&self, Parameters(a): Parameters<GuideArgs>) -> CallToolResult {
+        match guide::guide(a.topic.as_deref()) {
+            Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+            Err(e) => tool_error(bad(e)),
+        }
+    }
+
+    #[tool(
+        description = "Try a draft of scripts before you save it. It loads the config, runs the theme, draws each part of a skin and each canvas block with sample facts, and changes nothing. The draft sees an empty vault, has no network and cannot run cmd. Returns {ok, problems, unchecked, loaded, drawn, canvas, log}, with the file and line of a problem. unchecked says what it could not try, which is no error of yours."
+    )]
+    async fn check_scripts(&self, Parameters(a): Parameters<CheckScriptsArgs>) -> CallToolResult {
+        let draft = serde_json::json!({ "files": a.files, "canvas": a.canvas }).to_string();
+        // Each one is a process, so an agent that asks for many waits, also when it cancels.
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let check = move || {
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            rnote_client::script::check_draft(&draft)
+        };
+        match tokio::task::spawn_blocking(check).await {
+            Ok(Ok(checked)) => CallToolResult::success(vec![ContentBlock::text(checked)]),
+            Ok(Err(e)) => tool_error(bad(e)),
+            Err(e) => tool_error(format!("engine: {e}")),
+        }
+    }
+
+    #[tool(
         description = "Send a live UI command to subscribed app windows on the vault. action is open_tab, close_tab, split, focus_pane, toggle_sidebar, toggle_right_panel, toggle_bottom_panel, open_pane, reload_extensions or notice. Returns {ok, delivered}."
     )]
     async fn workspace_control(
@@ -1341,7 +1371,7 @@ impl Server {
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Notes in Markdown vaults. Read a note first: edit, write and delete need the hash that read returns. The owner sets rules in the vault. A change that needs approval returns status pending_suggestion and is not on disk yet. A denied error says why, so change the text or stop.",
+            "Notes in Markdown vaults. Read a note first: edit, write and delete need the hash that read returns. The owner sets rules in the vault. A change that needs approval returns status pending_suggestion and is not on disk yet. A denied error says why, so change the text or stop. To change how rnote works or looks, or to draw a plot, call guide first and check_scripts before you save.",
         )
     }
 

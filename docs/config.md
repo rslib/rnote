@@ -37,8 +37,8 @@ A part made in the `function*` without `yield*` is an error that names its line.
 | `encryption({ lockAfter, password })` | Turns on [secret notes](secret-notes.md#turn-on-secret-notes) and says where the [main password](remember.md#get-the-main-password-from-a-command) comes from |
 | `hide`, `allow`, `check` and `guard` | Set the [rules for agents](rules.md) |
 | `variable(name, fn)` | Gives the value of `{{name}}` in a template |
-| `command(name, fn)` | Cmd+K lists `name` and runs it; it can [run a program](commands.md) |
-| `key(stroke, command)` | Binds a key to `ext:<name>` or a built-in such as `open-finder`, `new-note` or `reload-extensions` |
+| `command(name, fn)` | Cmd+K lists `name`, such as `"random note"`, and runs it; it can [run a program](commands.md) |
+| `key(stroke, command)` | Binds a [key](#keys) to `ext:<name>` or a built-in such as `open-finder`, `new-note` or `reload-extensions` |
 | `slash(name, fn)` | Adds a command to the `/` menu that types what `fn` returns |
 | `block(name, fn)` | Draws the [fences of that name](extensions.md#a-fence-of-your-own) |
 | `panel(id, spec)`, `pane(id, spec)`, `status(id, spec)` | Add a panel, a tab and an item of the status bar, with [keys and clicks](extensions.md#keys-and-clicks-in-a-pane) of their own |
@@ -50,6 +50,18 @@ A part made in the `function*` without `yield*` is an error that names its line.
 When two places set the same color, key or `daily` field, the last one wins.
 The same goes for a folder and a function, so `attachments("media")` turns off an `attachments(fn)` before it.
 Two commands, blocks or other parts with one name are an error that shows both lines.
+
+## Keys
+
+A key has its modifiers first and one key last, with `-` between them.
+
+| Text | Key |
+|---|---|
+| `cmd-shift-y` | A letter, after any of `cmd`, `ctrl`, `alt` and `shift` |
+| `ctrl-up` | A key with a name, such as `enter`, `escape`, `up` or `f5` |
+| `cmd-j r` | Two keys, one after the other |
+
+Yours wins over [a key of rnote](keys.md), and a key that rnote cannot read does nothing.
 
 ## Properties set on save
 
