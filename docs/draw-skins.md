@@ -35,7 +35,7 @@ export const paper = skin("Paper sheet", {
 });
 ```
 
-The folder `examples/skins/scroll` of rnote has a full skin with two pictures.
+The folders `examples/skins/scroll` and `examples/skins/xp` of rnote have full skins with pictures.
 
 ## Before you begin
 
@@ -60,6 +60,7 @@ A function runs again when its facts change, so write it as if each run is the f
 | `col(style, ...things)` | Puts things one below the other |
 | `box(style, ...things)` | Puts things on top of each other |
 | `label(text, style)` | Shows words on one line |
+| `clock(style)` | Shows the time |
 | `image(path, { fit })` | Gives a picture for `fill` |
 
 You can leave the style out.
@@ -79,19 +80,23 @@ A box takes each name of a [style](skins.md#style), and these.
 | `at` | The distance from the edges of the outer box, such as `{ right: 0, top: 0 }` |
 | `hover` | The look while the mouse is over the whole row or tab |
 | `spacing` | The room between the letters of a label |
+| `shadow` | `true` puts a soft shadow under the box |
+
+A box can also be a [button](skin-buttons.md).
 
 ## Parts
 
 | Call | Facts that the function gets | Parts of rnote that it can place |
 |---|---|---|
-| `ui.window` | `vault`, `hasSidebar` | `search`, `newNote`, `openSettings`, `lists`, `files`, `tabs`, `note` |
+| `ui.window` | `vault`, `title`, `path`, `hasSidebar` | `search`, `lists`, `files`, `tabs`, `note` |
 | `ui.note` | `title`, `path`, `index`, `count`, `isSecret` | `body`, `scroll` |
 | `ui.file` | `title`, `path`, `index`, `depth`, `isOpen`, `isFocused` | None |
 | `ui.tab` | `title`, `path`, `index`, `isOpen`, `isPreview`, `isSecret` | `close` |
-| `ui.settings` | `title`, `isNarrow` | `pages`, `page`, `search`, `scopes`, `back` |
+| `ui.settings` | `vault`, `title`, `isNarrow` | `pages`, `page`, `search`, `scopes`, `back` |
 | `ui.settingsPage` | `title`, `index`, `isOpen` | None |
 | `ui.popup` | `kind` | `body` |
 
+- `ui.window` also gets `hasPanel` and `isNarrow`, and it can place `newNote`, `openSettings`, `panel` and `status`.
 - `ui.file` also gets `isFolder`, `isUnfolded`, `count` and `isSecret`.
 - `ui.settingsPage` draws each line in `pages`, the list of the settings.
 - `scopes` is the choice between this vault and all vaults.
@@ -114,7 +119,7 @@ yield* ui.tab((tab, before) => row({ pad: [0, 12], border: "#line" }, before()))
 |---|---|
 | `ui.window` does not place `note`, or `ui.note` does not place `body` | The part stays as it was, and a notice says why |
 | `ui.settings` does not place `page`, or `ui.popup` does not place `body` | The same |
-| `ui.window` does not place `files` | rnote shows its own sidebar at the left |
+| `ui.window` does not place `files`, `panel` or `status` | rnote shows its own beside the skin |
 | A function fails or takes too long | The last good drawing stays, and a notice says why |
 | A row is not drawn yet | It shows the name of the file |
 | The note is in a split | Each half shows with no `ui.note` around it |
@@ -129,5 +134,6 @@ The page that opens a secret note is in `note`, and it looks like rnote.
 
 ## What's next
 
+- [Put your own buttons in a skin](skin-buttons.md) adds clicks, switches and a title bar.
 - [Skins](skins.md) lists the names of a style and the words of a note.
 - [Theme](theme.md) lists the colors.

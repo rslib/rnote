@@ -87,6 +87,27 @@ impl Shell {
         }
     }
 
+    /// What the commands can need that this window has.
+    fn all_can(&self, cx: &App) -> Vec<When> {
+        When::ALL.into_iter().filter(|w| self.can(*w, cx)).collect()
+    }
+
+    /// Tells the drawings of a skin which commands run.
+    pub(super) fn sync_skin(&self, window: &Window, cx: &mut App) {
+        let Some(o) = &self.open else { return };
+        let drawn = o.workspace.read(cx).drawn.clone();
+        if !drawn.read(cx).has_any(cx) {
+            return;
+        }
+        let mut can = self.all_can(cx);
+        // The commands of the editor go to what has the keyboard.
+        let editor = o.workspace.read(cx).focused_editor();
+        if editor.is_some_and(|editor| editor.focus_handle(cx).is_focused(window)) {
+            can.push(When::Focus);
+        }
+        drawn.update(cx, |d, _| d.can = can);
+    }
+
     /// Shows this window in the menu bar when it is the one in front.
     pub(super) fn sync_menus(&self, window: &Window, cx: &mut Context<Self>) {
         if !window.is_window_active() && cx.active_window().is_some() {
@@ -117,7 +138,7 @@ impl Shell {
 
     /// Handles every command of the window that can run now.
     pub(super) fn with_commands(&self, root: Div, cx: &mut Context<Self>) -> Div {
-        let can = Can(When::ALL.into_iter().filter(|w| self.can(*w, cx)).collect());
+        let can = Can(self.all_can(cx));
         root.on_command(&can, cx.listener(Self::on_open_vault))
             .on_command(&can, cx.listener(Self::on_open_recent))
             .on_command(

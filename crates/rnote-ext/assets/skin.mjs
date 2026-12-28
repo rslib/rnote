@@ -9,7 +9,7 @@ const PARTS = {
   file: { draws: true },
   tab: { draws: true },
   button: {},
-  window: { draws: true, pieces: ["search", "lists", "files", "newNote", "openSettings", "tabs", "note"] },
+  window: { draws: true, pieces: ["search", "lists", "files", "newNote", "openSettings", "tabs", "note", "status", "panel"] },
   note: { draws: true, pieces: ["body", "scroll"] },
   settings: { draws: true, pieces: ["pages", "page", "search", "scopes", "back"] },
   settingsPage: { draws: true },
@@ -77,6 +77,15 @@ export const col = boxOf("col");
 export const box = boxOf("box");
 export const label = (text, style = {}) => node("label", style, { text: String(text ?? "") });
 
+/** The time of now, in the form of this computer. */
+export const clock = (style = {}) => node("clock", style);
+
+/** Colors that run into each other, for `fill`. */
+export function fade(colors, { to = "bottom" } = {}) {
+  if (!Array.isArray(colors)) throw new TypeError('fade needs a list of colors, such as fade(["#ffffff", "#accent"])');
+  return { fade: colors, to };
+}
+
 const FITS = ["cover", "contain", "stretch", "tile"];
 /** A picture for `fill`. `path` starts at the folder of the file that calls. */
 export function image(path, { fit = "cover" } = {}) {
@@ -88,6 +97,13 @@ export function image(path, { fit = "cover" } = {}) {
 
 /** The native parts that take what the skin puts in them in place of their own words. */
 const HOLD = { window: ["search", "newNote", "openSettings"], settings: ["back"] };
+/** The parts whose boxes take clicks. */
+const CLICKS = ["window", "note", "settings"];
+/** Gives `toggle` for one drawing. `states` has the switches that somebody pressed. */
+const togglesOf = (states) => (name, { on = true } = {}) => {
+  if (typeof name !== "string" || name === "") throw new TypeError("toggle needs a name");
+  return Object.freeze({ toggle: name, isOn: Object.hasOwn(states, name) ? states[name] : Boolean(on) });
+};
 const pieceOf = (part, name) =>
   Object.assign(
     (...all) => {
@@ -101,8 +117,9 @@ const pieceOf = (part, name) =>
 /** Draws `part` for each of `items` with the functions `draws`, the first one below the others. */
 function drawAll(part, draws, items) {
   const pieces = Object.fromEntries((PARTS[part].pieces ?? []).map((name) => [name, pieceOf(part, name)]));
-  const one = (item) => {
-    const data = Object.freeze({ ...item, ...pieces });
+  const one = ({ toggles = {}, ...item }) => {
+    const toggle = CLICKS.includes(part) ? { toggle: togglesOf(toggles) } : {};
+    const data = Object.freeze({ ...item, ...pieces, ...toggle });
     const start = () => node("piece", {}, { text: "before" });
     const draw = draws.reduce((before, draw) => () => {
       const [drawn, ...rest] = child(draw(data, before));

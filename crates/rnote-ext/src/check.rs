@@ -346,8 +346,14 @@ async fn try_look(rt: &ExtRuntime, out: &mut Checked) -> Result<(), ExtError> {
 fn samples(part: DrawnPart) -> Vec<Value> {
     match part {
         DrawnPart::Window => vec![
-            json!({ "vault": "Notes", "hasSidebar": true }),
-            json!({ "vault": "Notes", "hasSidebar": false }),
+            json!({
+                "vault": "Notes", "title": "Harbor", "path": "Sea/Harbor.md",
+                "hasSidebar": true, "hasPanel": false, "isNarrow": false,
+            }),
+            json!({
+                "vault": "Notes", "title": "", "path": "", "hasSidebar": false,
+                "hasPanel": true, "isNarrow": true,
+            }),
         ],
         DrawnPart::Note => vec![
             json!({ "title": "Harbor", "path": "Sea/Harbor.md", "index": 0, "count": 3, "isSecret": false }),
@@ -381,8 +387,8 @@ fn samples(part: DrawnPart) -> Vec<Value> {
             }),
         ],
         DrawnPart::Settings => vec![
-            json!({ "title": "Appearance", "isNarrow": false }),
-            json!({ "title": "Appearance", "isNarrow": true }),
+            json!({ "vault": "Notes", "title": "Appearance", "isNarrow": false }),
+            json!({ "vault": "Notes", "title": "Appearance", "isNarrow": true }),
         ],
         DrawnPart::SettingsPage => vec![
             json!({ "title": "General", "index": 0, "isOpen": false }),

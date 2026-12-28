@@ -202,11 +202,15 @@ fn ext_binding(spec: &KeyBindingSpec, cx: &App) -> Option<KeyBinding> {
         Some(w) => Some(KeyBindingContextPredicate::parse(w).ok()?.into()),
         None => None,
     };
-    let action = commands::by_script_name(command).unwrap_or_else(|| {
+    KeyBinding::load(key, named(command), when, false, None, cx).ok()
+}
+
+/// The action of a command by its name in the scripts: one of rnote, else one of theirs.
+pub fn named(command: &str) -> Box<dyn Action> {
+    commands::by_script_name(command).unwrap_or_else(|| {
         let name = command.strip_prefix("ext:").unwrap_or(command);
         Box::new(RunExtCommand(name.to_string()))
-    });
-    KeyBinding::load(key, action, when, false, None, cx).ok()
+    })
 }
 
 /// One command and the keys that run it now.

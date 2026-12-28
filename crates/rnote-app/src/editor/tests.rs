@@ -4055,6 +4055,25 @@ fn each_callout_kind_has_its_own_color_in_both_themes() {
 }
 
 #[gpui_kit::test]
+fn the_box_of_a_quote_stays_off_a_callout(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "> plain\n> [!tip] T\n> body\n\nx");
+    let spans = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            let y = |ix: usize| view.frame.lines.iter().find(|l| l.ix == ix).unwrap().y;
+            (view.quote_spans(), y(1), y(2))
+        })
+    };
+    for caret in ["", "> plain\n> [!t"] {
+        view.update(cx, |view, cx| view.go_to_byte(caret.len(), cx));
+        let (spans, head, body) = spans(cx);
+        assert_eq!(spans.len(), 1, "a callout has a bar and no box");
+        assert!(spans[0].1 < head + (body - head) / 2.0);
+    }
+}
+
+#[gpui_kit::test]
 fn a_callout_body_bar_takes_the_color_of_its_header(cx: &mut TestAppContext) {
     let (view, cx) = open(
         cx,

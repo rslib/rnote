@@ -55,6 +55,24 @@ fn each_script_name_is_of_one_command() {
 }
 
 #[test]
+fn a_skin_and_its_types_know_each_script_name() {
+    let sorted = |mut names: Vec<&'static str>| {
+        names.sort_unstable();
+        names
+    };
+    let names = sorted(COMMANDS.iter().filter_map(|row| row.script).collect());
+    assert_eq!(
+        sorted(rnote_client::script::theme::COMMANDS.to_vec()),
+        names
+    );
+    let types = include_str!("../../../rnote-ext/assets/rnote.d.ts");
+    let (_, types) = types.split_once("export type Command =").unwrap();
+    let (types, _) = types.split_once("| `ext:").unwrap();
+    let quoted = types.split('"').skip(1).step_by(2).collect();
+    assert_eq!(sorted(quoted), names);
+}
+
+#[test]
 fn a_key_has_words() {
     assert_eq!(spell("cmd-alt-\\"), "Cmd+Option+\\");
     assert_eq!(spell("cmd-enter"), "Cmd+Return");

@@ -46,8 +46,8 @@ use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, AvailableSpace, BorderStyle, Bounds, ClipboardItem, ContentMask, Context,
-    CursorStyle, ElementInputHandler, Entity, EventEmitter, FocusHandle, Focusable, Hitbox,
-    HitboxBehavior, Hsla, KeyBinding, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    Corners, CursorStyle, Edges, ElementInputHandler, Entity, EventEmitter, FocusHandle, Focusable,
+    Hitbox, HitboxBehavior, Hsla, KeyBinding, ModifiersChangedEvent, MouseButton, MouseDownEvent,
     PathBuilder, Pixels, Point, SharedString, Subscription, Task, TextAlign, Window, canvas, div,
     fill, point, px, quad, size, transparent_black,
 };
@@ -78,7 +78,7 @@ pub use pdf_embed::{HighlightEmbed, PeekHighlight};
 use previews::Previews;
 pub use scroll_bar::scroll_bar;
 pub use style::EditorStyle;
-use style::TaskLook;
+use style::{QuoteBox, TaskLook};
 pub(crate) use table::new_note_path;
 
 /// Edits this long apart end a save pause.
@@ -1246,12 +1246,12 @@ impl EditorView {
     }
 
     /// The callout kind of quote line `ix`: its own, else that of the header that opens
-    /// the unbroken run of `>` lines above it.
+    /// the unbroken run of `>` lines down to it. The header can show its source.
     fn callout_bar(&self, ix: usize, own: Option<CalloutKind>) -> Option<CalloutKind> {
         if own.is_some() {
             return own;
         }
-        for up in (ix.saturating_sub(CALLOUT_SCAN)..ix).rev() {
+        for up in (ix.saturating_sub(CALLOUT_SCAN)..=ix).rev() {
             let text = self.line_text(up);
             if !text.trim_start().starts_with('>') {
                 return None;
@@ -1827,7 +1827,7 @@ impl EditorView {
             }
             let laid = self.laid(ix, window);
             let h = laid.height();
-            let bar = if laid.quote {
+            let bar = if laid.is_quoted {
                 self.callout_bar(ix, laid.callout)
             } else {
                 None
@@ -2549,6 +2549,59 @@ impl EditorView {
         }
     }
 
+    /// The top and the bottom of the box of each plain quote in the frame.
+    fn quote_spans(&self) -> Vec<(Pixels, Pixels)> {
+        // The box goes this far over its words, or out of view with a quote that goes on.
+        const OVER: Pixels = px(6.0);
+        let far = self.style.body_line_height();
+        let is_in = |line: &FrameLine| line.laid.is_quoted && line.bar.is_none();
+        let goes_on = |ix: Option<usize>| {
+            let text = ix.map(|ix| self.line_text(ix));
+            text.is_some_and(|text| text.trim_start().starts_with('>'))
+        };
+        let count = self.editor.buffer().line_count();
+        let ends = self.frame.lines.first().zip(self.frame.lines.last());
+        let ends = ends.map(|(top, end)| (top.ix, end.ix));
+        let runs = self.frame.lines.chunk_by(|a, b| is_in(a) == is_in(b));
+        let quotes = runs.filter(|lines| is_in(&lines[0])).map(|lines| {
+            let (first, last) = (&lines[0], &lines[lines.len() - 1]);
+            // Only a quote at an end of the frame can go on out of view.
+            let is_top = ends.is_some_and(|(top, _)| top == first.ix);
+            let is_end = ends.is_some_and(|(_, end)| end == last.ix);
+            let over = |goes_on: bool| if goes_on { far } else { OVER };
+            let above = over(is_top && goes_on(first.ix.checked_sub(1)));
+            let below = over(is_end && goes_on(Some(last.ix + 1).filter(|ix| *ix < count)));
+            (first.y - above, last.y + last.laid.height() + below)
+        });
+        quotes.collect()
+    }
+
+    fn paint_quote_boxes(&self, look: QuoteBox, bounds: Bounds<Pixels>, window: &mut Window) {
+        for (top, end) in self.quote_spans() {
+            let start = point(bounds.origin.x, bounds.origin.y + top);
+            let at = Bounds::new(start, size(self.laid_width, end - top));
+            let ([top, right, bottom, left], round) = (look.sides.map(px), look.round.map(px));
+            window.paint_quad(quad(
+                at,
+                Corners {
+                    top_left: round[0],
+                    top_right: round[1],
+                    bottom_right: round[2],
+                    bottom_left: round[3],
+                },
+                look.fill.unwrap_or_default(),
+                Edges {
+                    top,
+                    right,
+                    bottom,
+                    left,
+                },
+                self.style.quote_bar,
+                BorderStyle::default(),
+            ));
+        }
+    }
+
     fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self.focus.is_focused(window);
         let o = bounds.origin;
@@ -2559,6 +2612,9 @@ impl EditorView {
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             if style.code.has_box() {
                 self.paint_code_boxes(bounds, window);
+            }
+            if let Some(look) = style.quote_box {
+                self.paint_quote_boxes(look, bounds, window);
             }
             // Under the selection, so a selected highlight still shows as selected.
             for l in &self.frame.lines {
@@ -2582,7 +2638,12 @@ impl EditorView {
             }
             for l in &self.frame.lines {
                 let top = o.y + l.y + l.laid.pad_top;
-                if l.laid.quote {
+                if let Some(color) = l.laid.line {
+                    let at = point(o.x, o.y + l.y + l.laid.line_y());
+                    let line = Bounds::new(at, size(self.laid_width, px(1.0)));
+                    window.paint_quad(fill(line, color));
+                }
+                if l.laid.quote && (l.bar.is_some() || style.quote_box.is_none()) {
                     let h = l.laid.row_h * l.laid.rows() as f32;
                     let bar = Bounds::new(point(o.x, top), size(layout::QUOTE_BAR, h));
                     let color = l.bar.map_or(style.quote_bar, |k| style.callout_color(k));
@@ -2784,7 +2845,13 @@ fn paint_task(t: &TaskBox, line: Point<Pixels>, look: TaskLook, paper: Hsla, win
         return;
     }
     if let Some(ground) = look.fill {
-        window.paint_quad(fill(b, ground).corner_radii(corner));
+        let edge = if look.keeps_border {
+            TASK_BORDER
+        } else {
+            px(0.0)
+        };
+        let solid = BorderStyle::Solid;
+        window.paint_quad(quad(b, corner, ground, edge, look.border, solid));
     }
     let at = |x: f32, y: f32| point(b.origin.x + s * x, b.origin.y + s * y);
     if look.has_brush {

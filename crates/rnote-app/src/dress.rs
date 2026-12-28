@@ -2,8 +2,11 @@
 
 use std::sync::Arc;
 
-use gpui_kit::{App, FontWeight, Hsla, Styled, px, transparent_black};
-use rnote_client::script::theme::{PartState, SkinPart, Style, StyleLook, Styles};
+use gpui_kit::{
+    App, Background, FontWeight, Hsla, Styled, linear_color_stop, linear_gradient, px,
+    transparent_black,
+};
+use rnote_client::script::theme::{Fade, PartState, SkinPart, Style, StyleLook, Styles};
 
 use crate::theme::{Color, Look, Skin, fill, tint};
 
@@ -138,8 +141,10 @@ impl Dress {
 
 /// Puts a look on `el`.
 pub fn wear<E: Styled>(mut el: E, look: &StyleLook, skin: Skin) -> E {
-    if let Some(ink) = look.fill {
-        el = el.bg(fill(skin.ink(ink)));
+    match (&look.fade, look.fill) {
+        (Some(fade), _) => el = el.bg(gradient(fade, skin)),
+        (None, Some(ink)) => el = el.bg(fill(skin.ink(ink))),
+        (None, None) => {}
     }
     if let Some(ink) = look.color {
         el = el.text_color(fill(skin.ink(ink)));
@@ -151,7 +156,12 @@ pub fn wear<E: Styled>(mut el: E, look: &StyleLook, skin: Skin) -> E {
         el = sides(el, widths);
     }
     if let Some(round) = look.round {
-        el = el.rounded(px(round));
+        let [top_left, top_right, bottom_right, bottom_left] = round.map(px);
+        el = el
+            .rounded_tl(top_left)
+            .rounded_tr(top_right)
+            .rounded_br(bottom_right)
+            .rounded_bl(bottom_left);
     }
     if let Some(opacity) = look.opacity {
         el = el.opacity(opacity);
@@ -174,6 +184,16 @@ pub fn wear<E: Styled>(mut el: E, look: &StyleLook, skin: Skin) -> E {
         Some(false) => el.not_italic(),
         None => el,
     }
+}
+
+/// The first two colors of `fade`, which are all that the GPU takes.
+fn gradient(fade: &Fade, skin: Skin) -> Background {
+    let angle = if fade.is_across { 90.0 } else { 180.0 };
+    let stop = |i: usize| {
+        let (ink, at) = fade.stops[i];
+        linear_color_stop(fill(skin.ink(ink)), at)
+    };
+    linear_gradient(angle, stop(0), stop(1))
 }
 
 fn sides<E: Styled>(el: E, [top, right, bottom, left]: [f32; 4]) -> E {

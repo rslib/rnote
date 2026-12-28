@@ -87,14 +87,53 @@ impl Ink {
     }
 }
 
+/// Colors that run into each other.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fade {
+    /// Each color and its place, from 0 to 1, in order.
+    pub stops: Vec<(Ink, f32)>,
+    /// From the left to the right, not from the top to the bottom.
+    pub is_across: bool,
+}
+
+const FADE_STOPS: std::ops::RangeInclusive<usize> = 2..=8;
+
+impl Fade {
+    fn read(value: &Value) -> Option<Fade> {
+        let given = value["fade"].as_array()?;
+        if !FADE_STOPS.contains(&given.len()) {
+            return None;
+        }
+        let last = (given.len() - 1) as f32;
+        let stops = given.iter().enumerate().map(|(i, stop)| {
+            let (color, at) = match stop.as_array().map(Vec::as_slice) {
+                Some([color, at]) => (color, number(at, (0.0, 1.0))?),
+                Some(_) => return None,
+                None => (stop, i as f32 / last),
+            };
+            Some((Ink::parse(color.as_str()?)?, at))
+        });
+        let stops = stops.collect::<Option<Vec<_>>>()?;
+        let is_across = match value["to"].as_str()? {
+            "right" => true,
+            "bottom" => false,
+            _ => return None,
+        };
+        (stops.is_sorted_by(|a, b| a.1 <= b.1)).then_some(Fade { stops, is_across })
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StyleLook {
+    /// With a `fade` its first color.
     pub fill: Option<Ink>,
+    pub fade: Option<Fade>,
     pub color: Option<Ink>,
     pub border: Option<Ink>,
     /// The width of the border at the top, right, bottom and left, in px.
     pub sides: Option<[f32; 4]>,
-    pub round: Option<f32>,
+    /// The corners at the top left, top right, bottom right and bottom left, in px.
+    pub round: Option<[f32; 4]>,
     pub opacity: Option<f32>,
     pub font: Option<String>,
     pub size: Option<f32>,
@@ -156,6 +195,11 @@ impl Style {
         self.looks().any(|look| look.fill.is_some())
     }
 
+    /// A state with more colors in its fade than a style can paint.
+    fn has_long_fade(&self) -> bool {
+        self.looks().any(StyleLook::has_long_fade)
+    }
+
     /// The biggest text size in any state, in px.
     pub fn biggest_text(&self) -> Option<f32> {
         self.looks().filter_map(|look| look.size).reduce(f32::max)
@@ -192,7 +236,9 @@ const WORDS: [(&str, Words, &[&str]); 8] = [
     (
         "quote",
         Words::Quote,
-        &["color", "font", "bold", "italic", "border", "indent"],
+        &[
+            "color", "font", "bold", "italic", "fill", "border", "sides", "round", "indent",
+        ],
     ),
     ("done", Words::Done, &["color"]),
     (
@@ -208,8 +254,8 @@ const WORDS: [(&str, Words, &[&str]); 8] = [
         &["fill", "border", "round", "size", "indent"],
     ),
 ];
-const TITLE_NAMES: &[&str] = &["color", "font", "size", "bold", "italic"];
-const HEADING_NAMES: &[&str] = &["color", "font", "size", "bold", "italic", "space"];
+const TITLE_NAMES: &[&str] = &["color", "font", "size", "bold", "italic", "border"];
+const HEADING_NAMES: &[&str] = &["color", "font", "size", "bold", "italic", "border", "space"];
 const NOTE_TEXT: &str = "noteText";
 
 /// The looks of the words of a note.
@@ -277,6 +323,14 @@ impl NoteText {
                     }
                 } else if known.contains(&name.as_str()) {
                     let names = known.iter().copied();
+                    if value.is_object() {
+                        problem(format!("{what}: {name} takes one color, not a fade"));
+                        continue;
+                    }
+                    if name == "round" && value.is_array() && *words != Words::Quote {
+                        problem(format!("{what}: {name} takes one number"));
+                        continue;
+                    }
                     self.looks[*words as usize].take(&what, name, value, names, problem);
                 } else {
                     let near = nearest(name, known.iter().copied());
@@ -415,6 +469,11 @@ impl Styles {
                 style.plain.take(&what, name, value, names, problem);
             }
         }
+        if style.has_long_fade() {
+            problem(format!(
+                "{what}: a fade has 2 colors in a style. Draw a box for one with more"
+            ));
+        }
     }
 
     pub(super) fn fonts(&mut self) -> impl Iterator<Item = &mut Option<String>> {
@@ -432,6 +491,16 @@ impl Styles {
 }
 
 impl StyleLook {
+    /// True for a fade that takes a picture of its own.
+    pub fn has_long_fade(&self) -> bool {
+        self.fade.as_ref().is_some_and(|fade| fade.stops.len() > 2)
+    }
+
+    /// The size of the corners of a part whose corners are all the same.
+    pub fn corner(&self) -> Option<f32> {
+        self.round.map(|[first, ..]| first)
+    }
+
     pub(super) fn take(
         &mut self,
         what: &str,
@@ -441,21 +510,34 @@ impl StyleLook {
         problem: &mut impl FnMut(String),
     ) {
         const ROUND: (f32, f32) = (0.0, 40.0);
+        const WIDTHS: (f32, f32) = (0.0, 8.0);
         const SIZES: (f32, f32) = (9.0, 96.0);
         const SPACES: (f32, f32) = (0.0, 200.0);
         const OPACITY: (f32, f32) = (0.0, 1.0);
         const COLOR: &str = "a color such as \"#1b6ca8\" or \"#accent\"";
+        const FADE: &str =
+            "2 to 8 colors in fade([...]), each one a color or [color, 0 to 1] in order";
         let ink = || value.as_str().and_then(Ink::parse);
         let mut no = |need: &str| problem(wrong(what, name, need, value));
         match name {
-            "fill" => set(&mut self.fill, ink(), || no(COLOR)),
+            "fill" if value.is_object() => match Fade::read(value) {
+                Some(fade) => (self.fill, self.fade) = (Some(fade.stops[0].0), Some(fade)),
+                None => no(FADE),
+            },
+            "fill" => match ink() {
+                Some(ink) => (self.fill, self.fade) = (Some(ink), None),
+                None => no(COLOR),
+            },
             "color" => set(&mut self.color, ink(), || no(COLOR)),
             "border" => set(&mut self.border, ink(), || no(COLOR)),
-            "sides" => set(&mut self.sides, sides(value), || {
+            "sides" => set(&mut self.sides, four(value, WIDTHS), || {
                 no("a width from 0 to 8, or four as [top, right, bottom, left]");
             }),
-            "round" => set(&mut self.round, number(value, ROUND), || {
-                no(&between(ROUND))
+            "round" => set(&mut self.round, four(value, ROUND), || {
+                no(&format!(
+                    "{}, or four from the top left around",
+                    between(ROUND)
+                ));
             }),
             "size" => set(&mut self.size, number(value, SIZES), || no(&between(SIZES))),
             "opacity" => set(&mut self.opacity, number(value, OPACITY), || {
@@ -505,16 +587,11 @@ pub(super) fn number(value: &Value, (min, max): (f32, f32)) -> Option<f32> {
     (min..=max).contains(&n).then_some(n)
 }
 
-fn sides(value: &Value) -> Option<[f32; 4]> {
-    const WIDTHS: (f32, f32) = (0.0, 8.0);
-    if let Some(all) = number(value, WIDTHS) {
+fn four(value: &Value, room: (f32, f32)) -> Option<[f32; 4]> {
+    if let Some(all) = number(value, room) {
         return Some([all; 4]);
     }
-    let four: Option<Vec<f32>> = value
-        .as_array()?
-        .iter()
-        .map(|v| number(v, WIDTHS))
-        .collect();
+    let four: Option<Vec<f32>> = value.as_array()?.iter().map(|v| number(v, room)).collect();
     four?.try_into().ok()
 }
 

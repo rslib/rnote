@@ -12,6 +12,7 @@ use rnote_client::script::settings::Page;
 use serde_json::{Value, json};
 
 use super::skin;
+use crate::drawn::Part;
 use crate::engine::Engine;
 use crate::shell::Shell;
 use crate::state::Saved;
@@ -191,12 +192,12 @@ canvas.plot(flamegraph(hours, { path: "stack", value: "h" }));
 ```
 "##;
 const FILES: [&str; 6] = [
-    "Voyage plan.md",
     "Crew.md",
-    "Supplies.md",
-    "Old maps.md",
-    "Weather log.md",
     "Harbour fees.md",
+    "Old maps.md",
+    "Supplies.md",
+    "Voyage plan.md",
+    "Weather log.md",
 ];
 
 struct Drawn {
@@ -294,7 +295,9 @@ impl Drawn {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let notice = self.ws.read_with(&self.cx, |w, cx| w.notice(cx));
-        panic!("{what}: {notice:?}");
+        let state = |w: &Workspace, cx: &App| w.drawn.read(cx).state(cx);
+        let state = self.ws.read_with(&self.cx, state);
+        panic!("{what}: {notice:?}, {state}");
     }
 
     fn until_drawn(&mut self) {
@@ -306,6 +309,12 @@ impl Drawn {
     }
 
     fn click(&mut self, x: f32, y: f32) {
+        self.click_only(x, y);
+        self.draw();
+    }
+
+    /// A click with no frame after it but those that the window asks for.
+    fn click_only(&mut self, x: f32, y: f32) {
         let position = point(px(x), px(y));
         self.cx
             .update_window(self.w.into(), |_, window, cx| {
@@ -329,7 +338,6 @@ impl Drawn {
                 window.dispatch_event(PlatformInput::MouseUp(up), cx);
             })
             .unwrap();
-        self.draw();
     }
 
     fn current(&self) -> Option<String> {
@@ -432,17 +440,136 @@ fn take_rooms(it: &mut Drawn, name: &str) {
 }
 
 #[test]
-fn examples() {
+fn the_scroll() {
     take_example("scroll", "", (1440., 900.));
     take_example("scroll", "{ coast: false }", (700., 620.));
 }
 
+#[test]
+fn windows_of_2001() {
+    take_example("xp", "{ desktop: true }", (1440., 900.));
+    take_example("xp", "", (700., 620.));
+}
+
 fn own(parts: &str) -> Vec<(PathBuf, Vec<u8>)> {
     let text = format!(
-        "import {{ box, col, label, row, skin }} from \"rnote/skin\";\n\
+        "import {{ box, clock, col, fade, label, row, skin }} from \"rnote/skin\";\n\
          export const own = skin(\"Own\", {{ *setup(ui) {{\n{parts}\n}} }});\n"
     );
     vec![("own.ts".into(), text.into())]
+}
+
+#[test]
+fn a_box_with_press_works() {
+    let parts = "yield* ui.window((w) => { const list = w.toggle('list'); \
+         const button = { width: 100, height: 40, disabled: { opacity: 0.5 } }; \
+         return col({ align: 'stretch' }, \
+         row({ height: 40, fill: fade(['#ffffff', '#cccccc', '#888888']) }, \
+         box({ ...button, press: list }), \
+         box({ ...button, press: 'go-back' }), \
+         box({ ...button, press: 'bold', pressed: { fill: '#ff0000' } }), \
+         box({ ...button, press: 'go-forward' }), clock()), \
+         row({ grow: true, align: 'stretch' }, \
+         list.isOn && w.files({ width: 200 }), w.note({ grow: true }))); });";
+    let mut it = Drawn::new(&own(parts), "", (1000., 620.));
+    it.until_drawn();
+    let has_files = |it: &Drawn| {
+        it.ws.read_with(&it.cx, |w, cx| {
+            let drawn = w.drawn.read(cx);
+            drawn
+                .last(Part::Window, cx)
+                .is_some_and(|t| t.has_piece("files"))
+        })
+    };
+    assert!(has_files(&it));
+    it.click(50., 20.);
+    it.until_drawn();
+    assert!(!has_files(&it));
+    it.click(50., 20.);
+    it.until_drawn();
+    assert!(has_files(&it));
+
+    let ws = it.ws.clone();
+    let text = |it: &Drawn| {
+        let text = |w: &Workspace, cx: &App| w.focused_editor().unwrap().read(cx).text();
+        it.ws.read_with(&it.cx, text)
+    };
+    it.cx
+        .update_window(it.w.into(), |_, window, cx| {
+            let editor = ws.read(cx).focused_editor().unwrap();
+            window.focus(&gpui_kit::Focusable::focus_handle(&editor, cx), cx);
+            editor.update(cx, |ed, cx| ed.go_to_byte(VOYAGE.len(), cx));
+        })
+        .unwrap();
+    it.draw();
+    let before = text(&it);
+    it.click(250., 20.);
+    assert_eq!(
+        text(&it).len(),
+        before.len() + 4,
+        "the note has the keyboard"
+    );
+
+    // The list has the keyboard, and then it goes away.
+    let focus_files = |it: &mut Drawn| {
+        it.cx
+            .update_window(it.w.into(), |_, window, cx| {
+                window.dispatch_action(Box::new(crate::actions::FocusSidebar), cx)
+            })
+            .unwrap();
+        it.draw();
+    };
+    focus_files(&mut it);
+    let with_bold = text(&it);
+    it.click(250., 20.);
+    assert_eq!(text(&it), with_bold, "the note does not have the keyboard");
+    it.click_only(50., 20.);
+    // From here nothing but the window itself asks for a frame.
+    for _ in 0..200 {
+        it.cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!has_files(&it));
+    let ready = it.cx.update_window(it.w.into(), |_, window, cx| {
+        window.is_action_available(&crate::editor::Format::Bold, cx)
+    });
+    assert!(ready.unwrap(), "the note takes keys again");
+    it.click(250., 20.);
+    assert_ne!(text(&it), with_bold, "the note has the keyboard again");
+
+    // Forward has nowhere to go before a step back.
+    ws.update(&mut it.cx, |w, cx| w.open_note("Crew.md", cx));
+    it.until_drawn();
+    let (plan, crew) = (Some("Voyage plan.md"), Some("Crew.md"));
+    for (x, there) in [(350., crew), (150., plan), (350., crew)] {
+        it.click(x, 20.);
+        it.until_drawn();
+        assert_eq!(it.current().as_deref(), there);
+    }
+}
+
+#[test]
+fn a_question_brings_the_buttons_of_the_window_back() {
+    let parts = "yield* ui.window((w) => col({ align: 'stretch' }, \
+         row({ height: 40 }, box({ width: 40, height: 40, press: 'close-window' })), \
+         w.files({ height: 100 }), w.note({ grow: true })));";
+    let mut it = Drawn::new(&own(parts), "", (1000., 620.));
+    it.until_drawn();
+    let hides = |it: &Drawn| it.w.read_with(&it.cx, |s, _| s.hides_lights()).unwrap();
+    assert!(hides(&it));
+    let ask = rnote_client::script::CommandAsk {
+        program: "/bin/date".into(),
+        args: Vec::new(),
+        folder: "/".into(),
+        by_user: false,
+    };
+    for ask in [Some(ask), None] {
+        let hides_now = ask.is_none();
+        it.ws
+            .update(&mut it.cx, |w, cx| w.take_command(ask.clone(), cx));
+        it.cx.run_until_parked();
+        assert_eq!(hides(&it), hides_now);
+    }
 }
 
 #[test]

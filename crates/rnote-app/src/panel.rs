@@ -168,6 +168,8 @@ pub struct RightPanel {
     color: Option<HighlightColor>,
     note: Option<CommentEdit>,
     focus: FocusHandle,
+    /// A box of the skin holds it and gives it its size.
+    pub is_placed: bool,
     tags: Vec<String>,
     tags_stale: bool,
     tags_gen: u64,
@@ -244,6 +246,7 @@ impl RightPanel {
             color: None,
             note: None,
             focus: cx.focus_handle(),
+            is_placed: false,
             tags: Vec::new(),
             tags_stale: true,
             tags_gen: 0,
@@ -1218,11 +1221,12 @@ impl Render for RightPanel {
         v_flex()
             .id("right-panel")
             .track_focus(&self.focus)
-            .w(px(PANEL_W))
-            .flex_none()
             .h_full()
             .bg(fill(p.page))
-            .border_l_1()
+            .map(|d| match self.is_placed {
+                true => d.w_full(),
+                false => d.w(px(PANEL_W)).flex_none().border_l_1(),
+            })
             .border_color(fill(p.line))
             .font_family(window_font(cx))
             .text_size(px(p.sizes.ui_size))
@@ -1240,7 +1244,9 @@ impl Render for RightPanel {
                     .items_stretch()
                     .border_b_1()
                     .border_color(fill(p.line))
-                    .window_control_area(WindowControlArea::Drag)
+                    .when(!self.is_placed, |d| {
+                        d.window_control_area(WindowControlArea::Drag)
+                    })
                     .child(self.tab_button("Outline", PanelTab::Outline, mark, p, cx))
                     .children(
                         pdf.then(|| {

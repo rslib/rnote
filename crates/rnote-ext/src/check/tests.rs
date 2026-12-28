@@ -165,7 +165,7 @@ fn the_samples_are_the_facts_of_the_types() {
         "Popup",
     ]) {
         let (_, text) = crate::RNOTE_DTS
-            .split_once(&format!("export interface {name} {{"))
+            .split_once(&format!("export interface {name} "))
             .unwrap();
         let (text, _) = text.split_once("\n  }").unwrap();
         let fields = text.lines().filter_map(|line| line.trim().split_once(": "));
@@ -293,4 +293,35 @@ async fn an_error_in_lib_has_its_own_place() {
     );
     let checked = check(&[("config.ts", &config), lib], &[]).await;
     assert_eq!(checked.problems, ["lib/words.ts:2: nope is not defined"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_example_skins_have_no_problem() {
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/skins");
+    let mut count = 0;
+    for example in fs::read_dir(examples).unwrap() {
+        let from = example.unwrap().path();
+        let name = from.file_name().unwrap().to_str().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().canonicalize().unwrap();
+        let to = folder.join(".rnote").join(name);
+        fs::create_dir_all(&to).unwrap();
+        for file in fs::read_dir(&from).unwrap() {
+            let file = file.unwrap();
+            fs::copy(file.path(), to.join(file.file_name())).unwrap();
+        }
+        let config = format!(
+            "import {{ config }} from \"rnote\";\nimport {{ {name} }} from \"./{name}/{name}\";\n\
+             export default config(function* () {{ yield* {name}(); }});\n"
+        );
+        let draft = Draft {
+            files: [("config.ts".to_string(), config)].into(),
+            canvas: Vec::new(),
+        };
+        let checked = check_draft(draft, &folder).await;
+        assert!(checked.ok, "{name}: {:?}", checked.problems);
+        assert!(checked.drawn.contains(&"window"), "{name}");
+        count += 1;
+    }
+    assert!(count >= 2);
 }

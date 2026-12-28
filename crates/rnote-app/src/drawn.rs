@@ -3,6 +3,8 @@
 //! A function runs in the script program, so a part that is new or that changed shows what it had
 //! until the answer is here.
 
+mod fade;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -12,18 +14,23 @@ use std::time::Duration;
 use gpui_kit::component::h_flex;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Div, Entity, EventEmitter, Global, ObjectFit, RenderImage,
-    SharedString, WeakEntity, canvas, div, img, point, px, size,
+    AnyElement, App, BoxShadow, Context, Div, Entity, EventEmitter, Global, MouseButton,
+    MouseDownEvent, ObjectFit, RenderImage, SharedString, Stateful, WeakEntity, Window,
+    WindowControlArea, canvas, div, img, point, px, size,
 };
 pub use rnote_client::script::theme::DrawnPart as Part;
 use rnote_client::script::theme::{
-    Fit, NodeStyle, Picture, Place, SkinDraws, SkinNode, SkinNodeKind,
+    Fit, NodeStyle, Picture, Place, Press, SkinDraws, SkinNode, SkinNodeKind, StyleLook,
 };
 use rnote_client::script::{ExtError, Script, SkinAsk};
 use serde_json::Value;
 
+use crate::actions;
+use crate::commands::{self, When};
 use crate::dress::wear;
-use crate::theme::{self, Skin};
+use crate::sidebar::recent;
+use crate::style::HEADER_H;
+use crate::theme::{self, Color, Skin, tint};
 
 /// The most trees of one part that one question asks for.
 const ASK_MOST: usize = 100;
@@ -43,6 +50,7 @@ const MAX_LOAD: u64 = 256 * 1024 * 1024;
 /// The memory of all pictures. Over the first, those that no window shows go.
 const KEEP_PICTURES: usize = 64 * 1024 * 1024;
 const MAX_PICTURES: usize = 256 * 1024 * 1024;
+const MINUTE_MS: i64 = 60_000;
 /// The most times that a picture repeats in one box.
 const MAX_TILES: usize = 4096;
 
@@ -77,6 +85,12 @@ pub struct Drawn {
     tries: u32,
     /// Goes up with each tree that the window reads.
     clock: u64,
+    /// The switches of the skin that somebody pressed.
+    toggles: HashMap<String, bool>,
+    /// What a command can need that the window has now.
+    pub can: Vec<When>,
+    /// A clock shows, so the window draws again with the next minute.
+    is_ticking: bool,
     /// The last problem, which is told once.
     failed: Option<String>,
 }
@@ -115,6 +129,7 @@ impl Drawn {
         }
         if self.draws != draws {
             self.waiting.clear();
+            self.toggles.clear();
             self.failed = None;
             self.trees
                 .values_mut()
@@ -129,17 +144,64 @@ impl Drawn {
         theme::draws_of(&self.root, cx).has(part.name())
     }
 
+    /// True when a function of the skin draws something.
+    pub fn has_any(&self, cx: &App) -> bool {
+        !theme::draws_of(&self.root, cx).sources.is_empty()
+    }
+
+    /// The last tree of a part that is once in the window.
+    #[cfg(target_os = "macos")]
+    pub fn last(&self, part: Part, cx: &App) -> Option<&SkinNode> {
+        let entry = self.trees.get(&(part, String::new()))?;
+        entry.tree.as_deref().filter(|_| self.draws(part, cx))
+    }
+
+    fn can_press(&self, press: &Press) -> bool {
+        match press {
+            Press::Command(name) => {
+                commands::needs_of(name).is_none_or(|when| self.can.contains(&when))
+            }
+            Press::Toggle { .. } => true,
+        }
+    }
+
+    fn turn(&mut self, name: String, on: bool, cx: &mut Context<Self>) {
+        self.toggles.insert(name, on);
+        cx.notify();
+    }
+
+    /// Draws the window again when the minute is over.
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.is_ticking, true) {
+            return;
+        }
+        let left = MINUTE_MS - recent::now_ms().rem_euclid(MINUTE_MS);
+        let wait = Duration::from_millis(left as u64);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |this, cx| {
+                this.is_ticking = false;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// The tree of the thing `id` with this data, or the last one while a new one is on its way.
     pub fn tree(
         &mut self,
         part: Part,
         id: &str,
-        data: Value,
+        mut data: Value,
         cx: &mut Context<Self>,
     ) -> Option<Rc<SkinNode>> {
         self.sync(cx);
         if !self.draws.has(part.name()) {
             return None;
+        }
+        if part.takes_clicks() && !self.toggles.is_empty() {
+            data["toggles"] = serde_json::json!(self.toggles);
         }
         self.clock += 1;
         let key = (part, id.to_string());
@@ -159,6 +221,22 @@ impl Drawn {
         self.waiting.push((part, id, data));
         self.ask(cx);
         tree
+    }
+
+    /// What it has and what it waits for.
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn state(&self, cx: &App) -> String {
+        let window = self.trees.get(&(Part::Window, String::new()));
+        let has_tree = window.map(|entry| (entry.tree.is_some(), entry.is_old));
+        let is_loading = cx
+            .try_global::<Pictures>()
+            .is_some_and(Pictures::is_loading);
+        let waits: Vec<_> = self.waiting.iter().map(|w| (w.0.name(), &w.1)).collect();
+        let draws = theme::draws_of(&self.root, cx).sources.len();
+        format!(
+            "skins {draws}, window {has_tree:?}, loading {is_loading}, asking {}, waiting {waits:?}, {:?}",
+            self.is_asking, self.failed
+        )
     }
 
     /// True when a skin drew the window and nothing waits.
@@ -329,13 +407,10 @@ impl Paper {
     /// `body` on the paper, which draws nothing out of its own box.
     pub fn around(&self, body: Div, p: Skin, cx: &mut App) -> Div {
         let mut body = Some(body.w_full());
-        let mut painter = Painter {
-            skin: p,
-            drawn: self.drawn.clone(),
-            fills: &["body", "before"],
-            in_col: false,
-            piece: &mut |_, _, _, _| body.take().map(IntoElement::into_any_element),
-        };
+        let mut piece =
+            |_: &str, _: &NodeStyle, _, _: &mut App| body.take().map(IntoElement::into_any_element);
+        let fills = &["body", "before"];
+        let mut painter = Painter::new(p, self.drawn.clone(), fills, &mut piece);
         let paper = painter.paint(&self.tree, cx).w_full();
         div().w_full().relative().overflow_hidden().child(paper)
     }
@@ -364,27 +439,133 @@ pub type PieceOf<'a> =
 
 /// Puts a tree on the screen. `piece` gives the native parts by name.
 pub struct Painter<'a> {
-    pub skin: Skin,
-    pub drawn: WeakEntity<Drawn>,
+    skin: Skin,
+    drawn: WeakEntity<Drawn>,
     /// The native parts that take all the room there is in a direction with no size.
-    pub fills: &'static [&'static str],
+    fills: &'static [&'static str],
     /// The things that it paints now go one below the other.
-    pub in_col: bool,
-    pub piece: &'a mut PieceOf<'a>,
+    in_col: bool,
+    /// The box around them moves the window.
+    in_mover: bool,
+    /// The box whose `hover` they follow.
+    group: SharedString,
+    /// The commands of the boxes that take clicks, as far as it painted.
+    presses: Vec<SharedString>,
+    piece: &'a mut PieceOf<'a>,
 }
 
-impl Painter<'_> {
+impl<'a> Painter<'a> {
+    pub fn new(
+        skin: Skin,
+        drawn: WeakEntity<Drawn>,
+        fills: &'static [&'static str],
+        piece: &'a mut PieceOf<'a>,
+    ) -> Self {
+        Painter {
+            skin,
+            drawn,
+            fills,
+            in_col: false,
+            in_mover: false,
+            group: GROUP.into(),
+            presses: Vec::new(),
+            piece,
+        }
+    }
+
     pub fn paint(&mut self, node: &SkinNode, cx: &mut App) -> Div {
         let in_col = std::mem::replace(&mut self.in_col, matches!(node.kind, SkinNodeKind::Col));
+        let in_mover = self.in_mover;
+        self.in_mover |= node.style.moves_window;
+        let press = node.style.press.as_ref().map(|press| {
+            let id = self.press_id(press);
+            let own = format!("{}-{}", id.0, id.1).into();
+            (press, id, std::mem::replace(&mut self.group, own))
+        });
         let el = self.paint_in(node, in_col, cx);
-        self.in_col = in_col;
-        el
+        let el = if node.style.moves_window {
+            mover(el)
+        } else {
+            el
+        };
+        let el = match press {
+            Some((press, id, around)) => {
+                // The box of a click has an id, so what is around it gives the place.
+                let el = el.flex_1().min_w_0().min_h_0();
+                let el = self.clicked(el, press, id, &node.style, cx);
+                self.group = around;
+                sized(div().flex(), &node.style).child(el)
+            }
+            None => el,
+        };
+        (self.in_col, self.in_mover) = (in_col, in_mover);
+        place(el, &node.style)
+    }
+
+    /// The name of a press and its place among those with the same name.
+    fn press_id(&mut self, press: &Press) -> (SharedString, usize) {
+        let name = match press {
+            Press::Command(name) => format!("press-{name}"),
+            Press::Toggle { name, .. } => format!("toggle-{name}"),
+        };
+        let name = SharedString::from(name);
+        let count = self.presses.iter().filter(|other| **other == name).count();
+        self.presses.push(name.clone());
+        (name, count)
+    }
+
+    /// `el` with its click and the looks of its states.
+    fn clicked(
+        &self,
+        el: Div,
+        press: &Press,
+        id: (SharedString, usize),
+        style: &NodeStyle,
+        cx: &App,
+    ) -> Stateful<Div> {
+        let skin = self.skin;
+        let can = self.drawn.read_with(cx, |d, _| d.can_press(press));
+        let name = id.0.clone();
+        let el = el
+            .id(id)
+            .debug_selector(move || name.to_string())
+            // What is under it gets no click, and the note keeps the keyboard.
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default());
+        if !can.unwrap_or(false) {
+            return match &style.disabled {
+                Some(look) => wear(el, look, skin),
+                None => el,
+            };
+        }
+        let el = el.group(self.group.clone());
+        let el = match style.hover.clone() {
+            Some(hover) => el.hover(move |el| wear(el, &hover, skin)),
+            None => el,
+        };
+        let el = match style.pressed.clone() {
+            Some(pressed) => el.active(move |el| wear(el, &pressed, skin)),
+            None => el,
+        };
+        let el = el.cursor_pointer();
+        match press.clone() {
+            Press::Command(name) => el.on_click(move |_, window, cx| {
+                window.dispatch_action(actions::named(&name), cx);
+            }),
+            Press::Toggle { name, on } => {
+                let drawn = self.drawn.clone();
+                el.on_click(move |_, _, cx| {
+                    // The window can be gone.
+                    drawn.update(cx, |d, cx| d.turn(name.clone(), on, cx)).ok();
+                })
+            }
+        }
     }
 
     fn paint_in(&mut self, node: &SkinNode, in_col: bool, cx: &mut App) -> Div {
         let style = &node.style;
         let el = self.boxed(node, cx);
-        let el = match &node.kind {
+        match &node.kind {
             SkinNodeKind::Row => {
                 let el = el.flex().flex_row();
                 along(
@@ -418,19 +599,25 @@ impl Painter<'_> {
                 el.flex().children(children)
             }
             SkinNodeKind::Label(text) => label(el, text, style.spacing),
+            SkinNodeKind::Clock => {
+                self.drawn.update(cx, |d, cx| d.tick(cx)).ok();
+                let now = recent::now_ms();
+                let time = recent::clock(now, recent::local_offset(now));
+                label(el, &time, style.spacing)
+            }
             SkinNodeKind::Piece(name) => {
                 let children = self.children(node, cx);
                 let fills = self.fills.contains(&name.as_str());
                 let along = if in_col { style.height } else { style.width };
                 el.flex()
+                    .when(self.in_mover, |el| el.occlude())
                     .when(fills, |el| el.self_stretch())
                     .when(fills && along.is_none(), |el| {
                         el.flex_1().min_w_0().min_h_0()
                     })
                     .children((self.piece)(name, style, children, cx))
             }
-        };
-        place(el, style)
+        }
     }
 
     fn children(&mut self, node: &SkinNode, cx: &mut App) -> Vec<AnyElement> {
@@ -438,28 +625,59 @@ impl Painter<'_> {
         node.children.iter().map(paint).collect()
     }
 
-    /// The box of a node with its fill, border and size.
+    /// The box of a node with its fill and border, and its size when nothing is around it.
     fn boxed(&mut self, node: &SkinNode, cx: &mut App) -> Div {
         let (style, skin) = (&node.style, self.skin);
         let mut el = wear(div().relative(), &style.look, skin);
         if style.look.border.is_some() && style.look.sides.is_none() {
             el = el.border_1();
         }
-        if let Some(hover) = style.hover.clone() {
-            el = el.group_hover(GROUP, move |el| wear(el, &hover, skin));
+        if style.has_shadow {
+            el = el.shadow(vec![shadow()]);
+        }
+        if let Some(hover) = style.hover.clone().filter(|_| style.press.is_none()) {
+            el = el.group_hover(self.group.clone(), move |el| wear(el, &hover, skin));
         }
         let [top, right, bottom, left] = style.pad;
         el = el.pt(px(top)).pr(px(right)).pb(px(bottom)).pl(px(left));
-        if let Some(width) = style.width {
-            el = el.w(px(width)).flex_none();
+        if style.press.is_none() {
+            el = sized(el, style);
         }
-        if let Some(height) = style.height {
-            el = el.h(px(height)).flex_none();
-        }
+        el = el.children(self.long_fade(style, cx));
         match &style.picture {
             Some(picture) => el.children(self.picture(picture, cx)),
             None => el,
         }
+    }
+
+    /// The fade that a style alone cannot paint. It goes away under the fill of a state.
+    fn long_fade(&self, style: &NodeStyle, cx: &mut App) -> Option<AnyElement> {
+        let look = &style.look;
+        let fade = look.fade.as_ref().filter(|_| look.has_long_fade())?;
+        let has_fill =
+            |state: &Option<StyleLook>| state.as_ref().is_some_and(|look| look.fill.is_some());
+        let can = |press| self.drawn.read_with(cx, |d, _| d.can_press(press));
+        let is_off = (style.press.as_ref()).is_some_and(|press| !can(press).unwrap_or(false));
+        if is_off && has_fill(&style.disabled) {
+            return None;
+        }
+        let border = match (look.sides, look.border) {
+            (Some(sides), _) => sides.into_iter().fold(0.0, f32::max),
+            (None, border) => f32::from(u8::from(border.is_some())),
+        };
+        let round = look.round.unwrap_or_default();
+        let round = round.map(|round| (round - border).max(0.0));
+        let layer = fade::layer(fade, round, self.skin, cx);
+        let layer = div().absolute().inset_0().child(layer);
+        let group = self.group.clone();
+        let layer = match has_fill(&style.hover) && !is_off {
+            true => layer.group_hover(group.clone(), |el| el.opacity(0.0)),
+            false => layer,
+        };
+        Some(match has_fill(&style.pressed) && !is_off {
+            true => (layer.id("fade").group_active(group, |el| el.opacity(0.0))).into_any_element(),
+            false => layer.into_any_element(),
+        })
     }
 
     fn picture(&self, picture: &Picture, cx: &mut App) -> Option<Div> {
@@ -473,6 +691,43 @@ impl Painter<'_> {
         };
         Some(under.child(img(image).size_full().object_fit(fit)))
     }
+}
+
+/// The mouse moves the window by `el`.
+fn mover(el: Div) -> Div {
+    let press = |event: &MouseDownEvent, window: &mut Window, _: &mut App| {
+        // AppKit does this itself at the top of the window.
+        let is_native = cfg!(target_os = "macos") && event.position.y < px(HEADER_H);
+        if window.default_prevented() || is_native {
+            return;
+        }
+        match event.click_count {
+            2 => window.titlebar_double_click(),
+            _ => window.start_window_move(),
+        }
+    };
+    el.window_control_area(WindowControlArea::Drag)
+        .on_mouse_down(MouseButton::Left, press)
+}
+
+fn shadow() -> BoxShadow {
+    BoxShadow {
+        color: tint(Color(0x000000), 0.32),
+        offset: point(px(0.0), px(3.0)),
+        blur_radius: px(12.0),
+        spread_radius: px(0.0),
+        inset: false,
+    }
+}
+
+fn sized(mut el: Div, style: &NodeStyle) -> Div {
+    if let Some(width) = style.width {
+        el = el.w(px(width)).flex_none();
+    }
+    if let Some(height) = style.height {
+        el = el.h(px(height)).flex_none();
+    }
+    el
 }
 
 fn along(el: Div, style: &NodeStyle) -> Div {
