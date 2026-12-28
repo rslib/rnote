@@ -152,6 +152,7 @@ fn skip_type(
         let t = tokens[i];
         let mut end = match t.kind {
             TokKind::Ident | TokKind::String | TokKind::Number | TokKind::Template => i + 1,
+            TokKind::TemplateHead => skip_template(tokens, i),
             TokKind::Punct if matches!(t.text(src), "(" | "[" | "{") => {
                 skip_balanced_pair(tables, i)
             }
@@ -238,6 +239,22 @@ enum ScopeKind {
     Brace { ternary: usize },
     Destructure,
     Params { in_default: bool, has_arrow: bool },
+}
+
+/// The place after the template whose first part is at `start`.
+fn skip_template(tokens: &[Token], start: usize) -> usize {
+    let mut depth = 0usize;
+    for (i, t) in tokens.iter().enumerate().skip(start) {
+        match t.kind {
+            TokKind::TemplateHead => depth += 1,
+            TokKind::TemplateTail => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return i + 1;
+        }
+    }
+    tokens.len()
 }
 
 fn is_control_keyword(s: &str) -> bool {
@@ -864,6 +881,25 @@ pub fn strip_typescript_module(src: &str) -> String {
             }
         }
 
+        // `x!` says that x is there. In `if (x) !y` a space or a word is beside the mark.
+        if t.kind == TokKind::Punct
+            && txt == "!"
+            && last_kept.is_some_and(|p| p.end == t.start)
+            && can_end_expr(last_kept, src)
+            && !is_adjacent_op(&tokens, src, i)
+            && !(tokens.get(i + 1)).is_some_and(|next| {
+                let is_test = last_kept.is_some_and(|p| p.text(src) == ")");
+                match next.text(src) {
+                    "(" => is_test,
+                    "!" => true,
+                    _ => !next.is_trivia() && next.kind != TokKind::Punct,
+                }
+            })
+        {
+            i += 1;
+            continue;
+        }
+
         if in_var_binding && excess_depth == 0 && var_stmt_depth == Some(scopes.len()) {
             if t.kind == TokKind::Punct && (txt == "!" || txt == "?") {
                 let next = next_sig(&tokens, i + 1);
@@ -1083,6 +1119,40 @@ mod tests {
             let line = js.lines().count();
             let last = js.lines().last().unwrap();
             assert_eq!(last.trim(), format!("at{line}();"), "{src}\n->\n{js}");
+        }
+    }
+
+    #[test]
+    fn a_type_can_be_a_template() {
+        for (src, js) in [
+            (
+                "const a = (b: `#${string}`, c: `x${`y${string}`}z${number}` | 1) => b;",
+                "const a = (b, c) => b;",
+            ),
+            ("let a: `#${string}`[] = [];", "let a = [];"),
+            ("const a = b as `#${string}`;", "const a = b;"),
+        ] {
+            let js_of = strip_typescript_module(src)
+                .replace(" ;", ";")
+                .replace("  ", " ");
+            assert_eq!(js_of, js);
+        }
+    }
+
+    #[test]
+    fn the_mark_of_a_value_that_is_there_goes() {
+        for (src, js) in [
+            ("const a = b! - 2;", "const a = b - 2;"),
+            ("f(b!.c, d![0], e()!, g!);", "f(b.c, d[0], e(), g);"),
+            ("let a!: string;", "let a;"),
+        ] {
+            assert_eq!(strip_typescript_module(src), js);
+        }
+        for src in [
+            "a != b; a!=b; a !== b; a!==b;",
+            "if (a) !b; if(a)!b; if(a)!(b); return!b; a && !b; !a; !!a; [!a, !b]; b\n!c;",
+        ] {
+            assert_eq!(strip_typescript_module(src), src);
         }
     }
 
