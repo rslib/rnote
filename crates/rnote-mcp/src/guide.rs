@@ -9,9 +9,10 @@ const SCROLL: &str = include_str!("../../../examples/skins/scroll/scroll.ts");
 const XP: &str = include_str!("../../../examples/skins/xp/xp.ts");
 const GAME: &str = include_str!("../../../examples/skins/game/game.ts");
 const PIGGY: &str = include_str!("../../../examples/skins/piggy/piggy.ts");
+const PIGGY_LAB: &str = include_str!("../../../examples/skins/piggy/lab.ts");
 
 /// What is not a page, with what it holds.
-const MORE: [(&str, &str); 6] = [
+const MORE: [(&str, &str); 7] = [
     ("types", "The TypeScript types of the module \"rnote\""),
     (
         "skin-types",
@@ -31,7 +32,11 @@ const MORE: [(&str, &str); 6] = [
     ),
     (
         "example-skin-piggy",
-        "A full skin with two looks to choose from",
+        "A full skin with looks to choose from, `piggy.ts`",
+    ),
+    (
+        "example-skin-piggy-lab",
+        "The look of it that follows light and dark, `lab.ts` beside `piggy.ts`",
     ),
 ];
 
@@ -47,7 +52,8 @@ To change rnote with scripts, read `config` and `types` first. `types` has each 
 - a fence of your own or shared code: `extensions`
 - colors, fonts and sizes: `theme`
 - the look of the app: `skins`, `draw-skins`, `skin-buttons`, `skin-agents`, `skin-types`, \
-`example-skin`, `example-skin-xp`, `example-skin-game`, `example-skin-piggy`
+`example-skin`, `example-skin-xp`, `example-skin-game`, `example-skin-piggy`, \
+`example-skin-piggy-lab`
 
 Check the draft with check_scripts. It does not check types. `tsc -p .rnote` does, \
 after the owner allows the scripts, because rnote then writes the types in `.rnote`. The scripts go in the `.rnote` folder of the vault, and no tool \
@@ -77,6 +83,7 @@ pub fn guide(topic: Option<&str>) -> Result<String, String> {
         "example-skin-xp" => Ok(XP.into()),
         "example-skin-game" => Ok(GAME.into()),
         "example-skin-piggy" => Ok(PIGGY.into()),
+        "example-skin-piggy-lab" => Ok(PIGGY_LAB.into()),
         _ => Err(format!("there is no topic {topic:?}\n\n{}", list())),
     }
 }

@@ -215,6 +215,8 @@ impl Workspace {
         if self.ext.pictures != state.pictures {
             self.ext.pictures = state.pictures;
             self.drawn.update(cx, |d, cx| d.draw_again(cx));
+            // A style can have a picture too.
+            self.run_theme(cx);
         }
         self.take_command(state.command, cx);
         self.take_code(state.code, cx);

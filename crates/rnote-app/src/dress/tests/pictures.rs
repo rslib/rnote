@@ -310,6 +310,13 @@ impl Drawn {
         assert_eq!(notice, None);
     }
 
+    fn go_dark(&mut self) {
+        let dark = gpui_kit::WindowAppearance::Dark;
+        self.cx
+            .update(|cx| crate::theme::window_appearance_changed(dark, cx));
+        self.until_drawn();
+    }
+
     fn click(&mut self, x: f32, y: f32) {
         self.click_only(x, y);
         self.draw();
@@ -407,6 +414,10 @@ impl Drawn {
 
 /// The skin of `examples/skins/{name}`.
 fn take_example(name: &str, call: &str, room: (f32, f32)) {
+    take_all(&mut example(name, call, room), name, room);
+}
+
+fn example(name: &str, call: &str, room: (f32, f32)) -> Drawn {
     let from = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/skins");
     let files = std::fs::read_dir(from.join(name)).unwrap().map(|file| {
         let path = file.unwrap().path();
@@ -446,9 +457,13 @@ fn take_example(name: &str, call: &str, room: (f32, f32)) {
         })
         .unwrap();
     it.click(12., 12.);
+    it
+}
+
+fn take_all(it: &mut Drawn, name: &str, room: (f32, f32)) {
     it.shot(name);
-    take_menu(&mut it, name, room);
-    take_rooms(&mut it, name);
+    take_menu(it, name, room);
+    take_rooms(it, name);
 }
 
 /// The menu of a tab, which is at another place in each skin.
@@ -563,11 +578,84 @@ fn a_piggy_that_naps() {
 }
 
 #[test]
+fn a_small_piggy() {
+    take_example("piggy", "{ look: \"lab\" }", (1440., 900.));
+    take_example("piggy", "{ look: \"lab\" }", (1200., 760.));
+    take_example("piggy", "{ look: \"lab\" }", (1000., 700.));
+    take_example("piggy", "{ look: \"lab\" }", (700., 620.));
+}
+
+#[test]
+fn a_small_piggy_in_the_dark() {
+    let mut it = example("piggy", "{ look: \"lab\" }", (1440., 900.));
+    it.go_dark();
+    take_all(&mut it, "piggy-dark", (1440., 900.));
+    it.key("escape");
+    for _ in 0..2 {
+        it.cx
+            .update_window(it.w.into(), |_, window, cx| {
+                window.dispatch_action(Box::new(crate::actions::CloseTab), cx);
+            })
+            .unwrap();
+        it.draw();
+    }
+    it.until_drawn();
+    it.shot("piggy-dark-empty");
+}
+
+#[test]
 fn a_game() {
     take_example("game", "", (1440., 900.));
     take_example("game", "", (1280., 720.));
     take_example("game", "", (1000., 700.));
     take_example("game", "{ party: false }", (700., 620.));
+}
+
+/// A picture of one color.
+fn png(color: [u8; 3]) -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    let image = image::RgbImage::from_pixel(20, 20, image::Rgb(color));
+    image.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+#[test]
+fn a_task_shows_the_pictures_of_a_skin() {
+    const RED: [u8; 3] = [255, 0, 0];
+    const GREEN: [u8; 3] = [0, 255, 0];
+    const BLUE: [u8; 3] = [0, 0, 255];
+    let text = "import { image, skin } from \"rnote/skin\";\n\
+         export const own = skin(\"Own\", { *setup(ui) {\n\
+         yield* ui.noteText({ task: { size: 20, done: image('done.png'), \
+         open: image({ light: 'open.png', dark: 'open-dark.png' }) } });\n\
+         yield* ui.window((w) => w.note());\n} });\n";
+    let files = [
+        ("own.ts", text.into()),
+        ("done.png", png(RED)),
+        ("open.png", png(GREEN)),
+        ("open-dark.png", png(BLUE)),
+    ];
+    let files = files.map(|(name, bytes)| (PathBuf::from(name), bytes));
+    let mut it = Drawn::new(&files, "", (1000., 620.));
+    it.until_drawn();
+    assert!(spot(&mut it, RED).is_some() && spot(&mut it, GREEN).is_some());
+    assert_eq!(spot(&mut it, BLUE), None);
+    it.go_dark();
+    assert!(spot(&mut it, BLUE).is_some() && spot(&mut it, GREEN).is_none());
+
+    let root = it.ws.read_with(&it.cx, |w, cx| w.vault_root(cx));
+    let done = root.join(".rnote/skin/done.png");
+    std::fs::write(done, png(GREEN)).unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while spot(&mut it, RED).is_some() || spot(&mut it, GREEN).is_none() {
+        assert!(
+            std::time::Instant::now() < end,
+            "the new picture did not come"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        it.cx.advance_clock(std::time::Duration::from_millis(50));
+        it.draw();
+    }
 }
 
 fn own(parts: &str) -> Vec<(PathBuf, Vec<u8>)> {

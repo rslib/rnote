@@ -1,4 +1,5 @@
 import { type Agent, box, type BoxStyle, type Child, col, type Color, type Command, type Drawing, fade, image, label, type LabelStyle, row, skin } from "rnote/skin";
+import { labLook } from "./lab";
 
 const picture = (name: string) => image(`${name}.png`, { fit: "contain" });
 const tile = (name: string) => image(`${name}.png`, { fit: "tile" });
@@ -85,11 +86,12 @@ const petsOf = (agents: readonly Agent[]) => {
 
 type Tasks = { readonly done: number; readonly total: number };
 
-/** A soft bag with a pig, hearts on strings, or the clouds at night. */
+/** A soft bag with a pig, the clouds at night, or small pigs in a lab. */
 export const piggy = skin("Piggy", {
-  options: { look: ["pals", "moon"] },
+  options: { look: ["pals", "moon", "lab"] },
 
   *setup(ui, options) {
+    if (options.look === "lab") return yield* labLook(ui);
     const isMoon = options.look === "moon";
     const star = stars[options.look];
     const corner = isMoon ? 30 : 38;

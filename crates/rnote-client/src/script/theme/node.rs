@@ -145,10 +145,44 @@ pub enum Fit {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Picture {
+    file: PictureFile,
+    /// The one for dark mode, when it is another.
+    dark: Option<PictureFile>,
+    pub fit: Fit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PictureFile {
     pub path: PathBuf,
     /// Another one when the file changes.
     pub stamp: String,
-    pub fit: Fit,
+}
+
+impl Picture {
+    pub fn of(&self, is_dark: bool) -> &PictureFile {
+        self.dark.as_ref().filter(|_| is_dark).unwrap_or(&self.file)
+    }
+
+    pub(super) fn read(value: &Value) -> Option<Picture> {
+        let fit = match value["fit"].as_str()? {
+            "cover" => Fit::Cover,
+            "contain" => Fit::Contain,
+            "stretch" => Fit::Stretch,
+            "tile" => Fit::Tile,
+            _ => return None,
+        };
+        let file = |value: &Value| {
+            Some(PictureFile {
+                path: value["image"].as_str()?.into(),
+                stamp: value["stamp"].as_str().unwrap_or_default().into(),
+            })
+        };
+        Some(Picture {
+            file: file(value)?,
+            dark: file(&value["dark"]),
+            fit,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -390,12 +424,10 @@ impl SkinNode {
 
     /// The paths of the pictures in the tree.
     pub fn pictures(&self, out: &mut Vec<PathBuf>) {
-        out.extend(
-            self.style
-                .picture
-                .iter()
-                .map(|picture| picture.path.clone()),
-        );
+        if let Some(picture) = &self.style.picture {
+            let files = [Some(&picture.file), picture.dark.as_ref()];
+            out.extend(files.into_iter().flatten().map(|file| file.path.clone()));
+        }
         self.children.iter().for_each(|child| child.pictures(out));
     }
 }
@@ -419,8 +451,12 @@ impl NodeStyle {
                 name if CLICK_NAMES.contains(&name) && !takes_clicks && *value != false => no(
                     format!("{what} cannot have {name} here. rnote takes the clicks of this part"),
                 ),
-                "fill" if value.is_object() && value.get("fade").is_none() => {
-                    match read_picture(value) {
+                "fill"
+                    if value.is_object()
+                        && value.get("fade").is_none()
+                        && Ink::read(value).is_none() =>
+                {
+                    match Picture::read(value) {
                         Some(picture) => out.picture = Some(picture),
                         None => no(need("a color, fade(...) or image(...)")),
                     }
@@ -510,19 +546,6 @@ impl NodeStyle {
     }
 }
 
-fn read_picture(value: &Value) -> Option<Picture> {
-    let fit = match value["fit"].as_str()? {
-        "cover" => Fit::Cover,
-        "contain" => Fit::Contain,
-        "stretch" => Fit::Stretch,
-        "tile" => Fit::Tile,
-        _ => return None,
-    };
-    let path = value["image"].as_str()?.into();
-    let stamp = value["stamp"].as_str().unwrap_or_default().into();
-    Some(Picture { path, stamp, fit })
-}
-
 fn pad(value: &Value) -> Option<[f32; 4]> {
     if let Some(all) = number(value, SPACE) {
         return Some([all; 4]);
@@ -579,7 +602,8 @@ mod tests {
                 { "kind": "label", "style": { "spacing": 1.5 }, "text": "Sea" },
                 { "kind": "piece", "style": { "grow": true }, "text": "files" },
                 { "kind": "box", "children": [], "style": {
-                    "fill": { "image": "/a/b.png", "stamp": "1", "fit": "tile" },
+                    "fill": { "image": "/a/b.png", "stamp": "1", "fit": "tile",
+                        "dark": { "image": "/a/dark.png", "stamp": "2" } },
                 } },
             ],
         }));
@@ -592,7 +616,12 @@ mod tests {
         assert_eq!(tree.children[0].style.spacing, 1.5);
         assert!(tree.children[1].style.grow && tree.has_piece("files"));
         let picture = tree.children[2].style.picture.as_ref().unwrap();
-        assert_eq!((picture.fit, picture.stamp.as_str()), (Fit::Tile, "1"));
+        let (light, dark) = (picture.of(false), picture.of(true));
+        assert_eq!((picture.fit, light.stamp.as_str()), (Fit::Tile, "1"));
+        assert_eq!(dark.path, PathBuf::from("/a/dark.png"));
+        let mut all = Vec::new();
+        tree.pictures(&mut all);
+        assert_eq!(all, [&light.path, &dark.path].map(PathBuf::clone));
     }
 
     #[test]

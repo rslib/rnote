@@ -28,7 +28,7 @@ use rnote_client::script::{
 
 use crate::command::Commands;
 use crate::host::ExtHost;
-use crate::skin::SkinRuntime;
+use crate::skin::{SkinRuntime, has_picture};
 use crate::ts::strip_typescript_module;
 use commands::Caller;
 pub(crate) use commands::LoadTime;
@@ -1722,7 +1722,13 @@ impl ExtRuntime {
             palette: palette_json,
         })
         .map_err(|e| ExtError::Output(e.to_string()))?;
-        let json = call_host_json_arg(&generation, "runTheme", input, DEFAULT_HOOK_TIMEOUT).await?;
+        let mut json =
+            call_host_json_arg(&generation, "runTheme", input, DEFAULT_HOOK_TIMEOUT).await?;
+        let mut given = json.as_array_mut().into_iter().flatten();
+        let has_pictures = given.any(has_picture);
+        if has_pictures {
+            self.keep_skins(&generation)?.place_styles(&mut json);
+        }
         let mut calls: Vec<ThemeCall> =
             serde_json::from_value(json).map_err(|e| ExtError::Output(e.to_string()))?;
         let mut draws = calls.iter_mut().filter_map(|call| call.draw.as_mut());
@@ -1730,7 +1736,7 @@ impl ExtRuntime {
             first.load = generation.id;
             draws.for_each(|draw| draw.load = generation.id);
             self.keep_skins(&generation)?;
-        } else if calls.iter().all(|call| call.problem.is_none()) {
+        } else if !has_pictures && calls.iter().all(|call| call.problem.is_none()) {
             // A skin that fails still shows what it drew before.
             self.skins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
@@ -1739,14 +1745,16 @@ impl ExtRuntime {
 
     /// Makes the skins of `generation` ready to draw. The ones before them stay, because a
     /// window shows those until the new ones drew.
-    fn keep_skins(&self, generation: &Generation) -> Result<(), ExtError> {
+    fn keep_skins(&self, generation: &Generation) -> Result<SkinRuntime, ExtError> {
         let mut skins = self.skins.lock().unwrap_or_else(|e| e.into_inner());
-        if skins.iter().all(|(load, _)| *load != generation.id) {
-            skins.push((generation.id, SkinRuntime::start(generation.roots.clone())?));
-            let old = skins.len().saturating_sub(2);
-            skins.drain(..old);
+        if let Some((_, skin)) = skins.iter().find(|(load, _)| *load == generation.id) {
+            return Ok(skin.clone());
         }
-        Ok(())
+        let skin = SkinRuntime::start(generation.roots.clone())?;
+        skins.push((generation.id, skin.clone()));
+        let old = skins.len().saturating_sub(2);
+        skins.drain(..old);
+        Ok(skin)
     }
 
     /// True when a picture that a skin shows changed on the disk. It reads the disk.

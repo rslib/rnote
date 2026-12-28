@@ -154,6 +154,7 @@ pub fn family(name: &str) -> SharedString {
 /// The colors and the sizes of a `Look`, to hand down while a view renders.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Skin {
+    pub is_dark: bool,
     pub palette: Palette,
     pub sizes: Sizes,
     pub plots: PlotInks,
@@ -197,6 +198,13 @@ impl Skin {
         match ink {
             Ink::Own(color) => color,
             Ink::Theme(name) => self.palette.of(name),
+            Ink::Pair(light, dark) => {
+                if self.is_dark {
+                    dark
+                } else {
+                    light
+                }
+            }
         }
     }
 }
@@ -259,6 +267,7 @@ impl Look {
 
     pub fn skin(&self) -> Skin {
         let mut skin = Skin {
+            is_dark: self.dark,
             palette: self.palette,
             sizes: self.sizes,
             plots: NO_PLOTS,

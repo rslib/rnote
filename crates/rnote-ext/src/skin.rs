@@ -8,11 +8,11 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use rnote_client::script::skins::{self, MAX_PICTURE_BYTES};
-use rnote_client::script::theme::SkinSource;
+use rnote_client::script::theme::{NOTE_TEXT, SkinSource, TASK_PICTURES};
 use rnote_client::script::{ExtError, SkinAsk};
 use rquickjs::loader::Loader;
 use rquickjs::{CatchResultExt, Context, Ctx, Function, Runtime};
-use serde_json::Value as JsonValue;
+use serde_json::{Value as JsonValue, json};
 use tokio::sync::oneshot;
 
 use crate::runtime::{
@@ -94,6 +94,20 @@ impl SkinRuntime {
         let has_new = !new.is_empty();
         all().extend(new);
         has_new
+    }
+
+    /// Puts the files of the pictures in the styles of `calls`. One that is not there becomes
+    /// its error.
+    pub(crate) fn place_styles(&self, calls: &mut JsonValue) {
+        for call in calls.as_array_mut().into_iter().flatten() {
+            let module = call["module"].as_str().unwrap_or_default().to_string();
+            let mut finder = Finder::new(&self.roots, &self.seen, [module.as_str()].into_iter());
+            for picture in style_pictures(call) {
+                if let Err(why) = finder.place(picture) {
+                    *picture = json!({ "error": why });
+                }
+            }
+        }
     }
 
     /// A tree for each item of `ask`.
@@ -285,63 +299,113 @@ fn run(ctx: &Ctx<'_>, modules: &mut ModLoader, module: &str) -> Result<(), ExtEr
     run().catch(ctx).map_err(|e| js(ctx, e))
 }
 
-/// Puts the file of each picture in `trees`. A tree with a picture that is not there becomes
-/// its error. The functions give only names, so none can show a file from outside its folder.
-fn place_pictures(
-    trees: &mut JsonValue,
-    ask: &SkinAsk,
-    roots: &HashMap<String, ModuleRoot>,
-    seen: &Seen,
-) {
-    let mut found = HashMap::new();
-    let mut find = |module: &str, path: &str| -> Result<Found, String> {
-        let root_of = |module: &str| module.split_once('/').map(|(id, _)| id.to_string());
-        let root = root_of(module);
-        let is_asked = |source: &SkinSource| root_of(&source.module) == root;
+/// Finds the pictures that skins ask for. The skins give only names, so none can show a file
+/// from outside its folder.
+struct Finder<'a> {
+    roots: &'a HashMap<String, ModuleRoot>,
+    seen: &'a Seen,
+    /// The folders of the skins that ask.
+    asked: Vec<&'a str>,
+    found: HashMap<(String, String), Result<Found, String>>,
+}
+
+impl<'a> Finder<'a> {
+    fn new(
+        roots: &'a HashMap<String, ModuleRoot>,
+        seen: &'a Seen,
+        modules: impl Iterator<Item = &'a str>,
+    ) -> Self {
+        Self {
+            roots,
+            seen,
+            asked: modules.filter_map(root_of).collect(),
+            found: HashMap::new(),
+        }
+    }
+
+    fn find(&mut self, module: &str, path: &str) -> Result<Found, String> {
         // A skin can take another one from the `lib` of the vault or from rnote.
-        let is_shared = matches!(root.as_deref(), Some(LIB_ROOT | SKINS_ROOT));
-        if !is_shared && !ask.sources.iter().any(is_asked) {
+        let is_open = |root| [LIB_ROOT, SKINS_ROOT].contains(&root) || self.asked.contains(&root);
+        if !root_of(module).is_some_and(is_open) {
             return Err(NO_FOLDER.into());
         }
         let key = (module.to_string(), path.to_string());
-        let found = found.entry(key.clone()).or_insert_with(|| {
-            let found = find_picture(roots, module, path);
-            let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+        let found = self.found.entry(key.clone()).or_insert_with(|| {
+            let found = find_picture(self.roots, module, path);
+            let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
             if seen.len() < MAX_SEEN || seen.contains_key(&key) {
                 seen.insert(key, found.as_ref().ok().cloned());
             }
             found
         });
         found.clone()
-    };
+    }
+
+    /// Puts the files in what `image()` gave.
+    fn place(&mut self, picture: &mut JsonValue) -> Result<(), String> {
+        let text = |name: &str| picture[name].as_str().unwrap_or_default();
+        let mut find = |name: &str| {
+            let found = self.find(text("module"), text(name));
+            let found = found.map_err(|why| match text("at") {
+                "" => why,
+                at => format!("{at}: {why}"),
+            })?;
+            Ok::<_, String>(json!({ "image": found.path, "stamp": found.stamp }))
+        };
+        let mut placed = find("image")?;
+        if picture.get("dark").is_some() {
+            placed["dark"] = find("dark")?;
+        }
+        placed["fit"] = picture["fit"].take();
+        *picture = placed;
+        Ok(())
+    }
+
+    fn place_in(&mut self, node: &mut JsonValue) -> Result<(), String> {
+        if let Some(fill) = node.pointer_mut("/style/fill")
+            && fill.get("image").is_some()
+        {
+            self.place(fill)?;
+        }
+        let children = node.get_mut("children").and_then(JsonValue::as_array_mut);
+        (children.into_iter().flatten()).try_for_each(|child| self.place_in(child))
+    }
+}
+
+/// The number of the folder that `module` is in.
+fn root_of(module: &str) -> Option<&str> {
+    module.split_once('/').map(|(root, _)| root)
+}
+
+/// Puts the file of each picture in `trees`. A tree with a picture that is not there becomes
+/// its error.
+fn place_pictures(
+    trees: &mut JsonValue,
+    ask: &SkinAsk,
+    roots: &HashMap<String, ModuleRoot>,
+    seen: &Seen,
+) {
+    let mut finder = Finder::new(roots, seen, ask.sources.iter().map(|s| s.module.as_str()));
     for tree in trees.as_array_mut().into_iter().flatten() {
-        if let Err(why) = place_in(tree, &mut find) {
-            *tree = serde_json::json!({ "error": why });
+        if let Err(why) = finder.place_in(tree) {
+            *tree = json!({ "error": why });
         }
     }
 }
 
-fn place_in(
-    node: &mut JsonValue,
-    find: &mut impl FnMut(&str, &str) -> Result<Found, String>,
-) -> Result<(), String> {
-    if let Some(fill) = node.pointer_mut("/style/fill")
-        && fill.get("image").is_some()
-    {
-        let text = |name: &str| fill[name].as_str().unwrap_or_default();
-        let found = find(text("module"), text("image")).map_err(|why| match text("at") {
-            "" => why,
-            at => format!("{at}: {why}"),
-        })?;
-        *fill = serde_json::json!({
-            "image": found.path, "stamp": found.stamp, "fit": fill["fit"],
-        });
-    }
-    let children = node.get_mut("children").and_then(JsonValue::as_array_mut);
-    children
-        .into_iter()
-        .flatten()
-        .try_for_each(|child| place_in(child, find))
+/// The pictures in the styles that the scripts gave.
+fn style_pictures(call: &mut JsonValue) -> impl Iterator<Item = &mut JsonValue> {
+    let is_note = call["part"] == NOTE_TEXT;
+    let task = call.pointer_mut("/values/task").filter(|_| is_note);
+    let task = task.and_then(JsonValue::as_object_mut);
+    let all = task.into_iter().flatten();
+    all.filter(|(name, value)| TASK_PICTURES.contains(&name.as_str()) && value.is_object())
+        .map(|(_, value)| value)
+}
+
+/// True when the style in `call` has a picture.
+pub(crate) fn has_picture(call: &mut JsonValue) -> bool {
+    style_pictures(call).next().is_some()
 }
 
 const NO_FOLDER: &str = "a picture needs a skin in a file";

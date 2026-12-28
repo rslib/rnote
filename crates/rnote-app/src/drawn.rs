@@ -25,7 +25,8 @@ use rnote_client::safe_fs::read_limited;
 use rnote_client::script::skins::MAX_PICTURE_BYTES;
 pub use rnote_client::script::theme::DrawnPart as Part;
 use rnote_client::script::theme::{
-    Fit, NodeStyle, Picture, Place, Press, SkinDraws, SkinNode, SkinNodeKind, StyleLook,
+    Fit, NodeStyle, Picture, PictureFile, Place, Press, SkinDraws, SkinNode, SkinNodeKind,
+    StyleLook,
 };
 use rnote_client::script::{ExtError, Script, SkinAsk};
 use serde_json::Value;
@@ -830,13 +831,8 @@ impl<'a> Painter<'a> {
     }
 
     fn picture(&self, picture: &Picture, style: &NodeStyle, cx: &mut App) -> Option<Div> {
-        let image = Pictures::get(picture, &self.drawn, cx)?;
-        let fit = match picture.fit {
-            Fit::Cover => Some(ObjectFit::Cover),
-            Fit::Contain => Some(ObjectFit::Contain),
-            Fit::Stretch => Some(ObjectFit::Fill),
-            Fit::Tile => None,
-        };
+        let image = Pictures::get(picture.of(self.skin.is_dark), &self.drawn, cx)?;
+        let fit = object_fit(picture.fit);
         // Only a stretched picture ends where its box ends.
         let round = match picture.fit {
             Fit::Stretch => inner_round(&style.look),
@@ -1034,36 +1030,61 @@ fn label(el: Div, text: &str, spacing: f32) -> Div {
         .child(div().truncate().child(SharedString::from(text.to_string())))
 }
 
+/// `None` for a picture that repeats at its own size.
+pub(crate) fn object_fit(fit: Fit) -> Option<ObjectFit> {
+    match fit {
+        Fit::Cover => Some(ObjectFit::Cover),
+        Fit::Contain => Some(ObjectFit::Contain),
+        Fit::Stretch => Some(ObjectFit::Fill),
+        Fit::Tile => None,
+    }
+}
+
+/// The picture of `file` to paint in a note, once it is loaded.
+pub(crate) fn picture_of(file: &PictureFile, cx: &mut App) -> Option<Arc<RenderImage>> {
+    Pictures::get(file, &WeakEntity::new_invalid(), cx)
+}
+
 /// `image` in the box, over and over at its own size when it has no `fit`.
 fn shown(image: Arc<RenderImage>, fit: Option<ObjectFit>, round: [f32; 4]) -> impl IntoElement {
     let paint = move |bounds: Bounds<Pixels>, (), window: &mut Window, _: &mut App| {
-        let own = own_size(&image);
-        let (w, h) = (own.width.0 as f32, own.height.0 as f32);
-        let mut show = |at: Bounds<Pixels>, round: [f32; 4]| {
-            let (x, y) = (at.size.width / w, at.size.height / h);
-            let framed = Bounds::new(at.origin - point(x, y), at.size + size(x * 2.0, y * 2.0));
-            let [top_left, top_right, bottom_right, bottom_left] = round.map(px);
-            let round = Corners {
-                top_left,
-                top_right,
-                bottom_right,
-                bottom_left,
-            };
-            // A picture that the GPU refuses leaves a gap.
-            let _ = window.paint_image(at, framed, round, image.clone(), 0, false);
-        };
-        if let Some(fit) = fit {
-            return show(fit.get_bounds(bounds, own), round);
-        }
-        let columns = (bounds.size.width.as_f32() / w).ceil() as usize;
-        let rows = (bounds.size.height.as_f32() / h).ceil() as usize;
-        for at in 0..(columns * rows).min(MAX_TILES) {
-            let (x, y) = ((at % columns) as f32 * w, (at / columns) as f32 * h);
-            let origin = bounds.origin + point(px(x), px(y));
-            show(Bounds::new(origin, size(px(w), px(h))), [0.0; 4]);
-        }
+        paint_picture(&image, bounds, fit, round, window);
     };
     canvas(|_, _, _| {}, paint).size_full()
+}
+
+pub(crate) fn paint_picture(
+    image: &Arc<RenderImage>,
+    bounds: Bounds<Pixels>,
+    fit: Option<ObjectFit>,
+    round: [f32; 4],
+    window: &mut Window,
+) {
+    let own = own_size(image);
+    let (w, h) = (own.width.0 as f32, own.height.0 as f32);
+    let mut show = |at: Bounds<Pixels>, round: [f32; 4]| {
+        let (x, y) = (at.size.width / w, at.size.height / h);
+        let framed = Bounds::new(at.origin - point(x, y), at.size + size(x * 2.0, y * 2.0));
+        let [top_left, top_right, bottom_right, bottom_left] = round.map(px);
+        let round = Corners {
+            top_left,
+            top_right,
+            bottom_right,
+            bottom_left,
+        };
+        // A picture that the GPU refuses leaves a gap.
+        let _ = window.paint_image(at, framed, round, image.clone(), 0, false);
+    };
+    if let Some(fit) = fit {
+        return show(fit.get_bounds(bounds, own), round);
+    }
+    let columns = (bounds.size.width.as_f32() / w).ceil() as usize;
+    let rows = (bounds.size.height.as_f32() / h).ceil() as usize;
+    for at in 0..(columns * rows).min(MAX_TILES) {
+        let (x, y) = ((at % columns) as f32 * w, (at / columns) as f32 * h);
+        let origin = bounds.origin + point(px(x), px(y));
+        show(Bounds::new(origin, size(px(w), px(h))), [0.0; 4]);
+    }
 }
 
 /// The size of a picture with no frame around it.
@@ -1111,7 +1132,11 @@ impl Pictures {
     }
 
     /// The picture, or an older one of the same file while it loads.
-    fn get(picture: &Picture, drawn: &WeakEntity<Drawn>, cx: &mut App) -> Option<Arc<RenderImage>> {
+    fn get(
+        picture: &PictureFile,
+        drawn: &WeakEntity<Drawn>,
+        cx: &mut App,
+    ) -> Option<Arc<RenderImage>> {
         let pictures = cx.default_global::<Pictures>();
         pictures.clock += 1;
         let clock = pictures.clock;
@@ -1143,7 +1168,7 @@ impl Pictures {
 
     /// Keeps what `picture` loaded as. Gives the clock from before the windows draw it.
     fn put(
-        picture: &Picture,
+        picture: &PictureFile,
         image: Result<Arc<RenderImage>, String>,
         drawn: &WeakEntity<Drawn>,
         cx: &mut App,

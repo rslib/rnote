@@ -57,6 +57,7 @@ use rnote_editor::{Buffer, Conflict, Editor, Replace, Selection, Selections, cha
 use rnote_pdf::PdfService;
 
 use crate::context_menu::{Items, open_menu};
+use crate::drawn::{object_fit, paint_picture, picture_of};
 use crate::style::{
     FIND_CURRENT, FIND_GAP, FIND_INSET, FIND_MATCH, FIND_PAD_X, FIND_PAD_Y, FIND_W,
 };
@@ -2650,7 +2651,19 @@ impl EditorView {
                     let color = l.bar.map_or(style.quote_bar, |k| style.callout_color(k));
                     window.paint_quad(fill(bar, color));
                 }
-                if let Some(t) = &l.laid.task {
+                let picture = l.laid.task.as_ref().and_then(|t| {
+                    let picture = if t.checked {
+                        &style.task_done
+                    } else {
+                        &style.task_open
+                    };
+                    let picture = picture.as_ref()?;
+                    Some((picture_of(&picture.file, cx)?, picture.fit))
+                });
+                if let (Some(t), Some((image, fit))) = (&l.laid.task, &picture) {
+                    let at = Bounds::new(point(o.x, o.y + l.y) + t.bounds.origin, t.bounds.size);
+                    paint_picture(image, at, object_fit(*fit), [0.0; 4], window);
+                } else if let Some(t) = &l.laid.task {
                     paint_task(t, point(o.x, o.y + l.y), style.task, paper, window);
                 }
                 // A glyph that fails to raster leaves a gap; the rest still paints.
