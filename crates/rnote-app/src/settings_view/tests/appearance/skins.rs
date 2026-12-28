@@ -265,6 +265,14 @@ fn two_fast_options_both_stay(cx: &mut TestAppContext) {
             for name in ["nightSky", "airy"] {
                 v.set_skin_option(name, true.into(), window, cx);
             }
+            // The card that is on takes no option away.
+            let on = v
+                .look
+                .skins
+                .names()
+                .iter()
+                .position(|name| name.ends_with('*'));
+            v.pick_skin(on.expect("the card"), window, cx);
         });
     })
     .unwrap();
@@ -324,4 +332,26 @@ fn a_changed_picture_takes_the_place_of_the_old_one(cx: &mut TestAppContext) {
         // A loaded picture has a frame of 1 px.
         wait(d, cx, "the picture", |cx| width(cx) == [side + 2]);
     }
+}
+
+#[gpui_kit::test]
+fn a_skin_in_the_code_of_a_vault_wins_over_the_one_of_all_vaults(cx: &mut TestAppContext) {
+    let all = open_look("", "", cx);
+    let (d, view) = &all;
+    let dir = cx.read(|cx| cx.global::<OwnDir>().0.clone());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.ts"), with_piggy("  yield* piggy();\n")).unwrap();
+    let vault = d.root.join(".rnote");
+    let look =
+        "import { xp } from \"rnote/skins\";\n\nexport function* look() {\n  yield* xp();\n}\n";
+    std::fs::write(vault.join("look.ts"), look).unwrap();
+    let text = "import { config } from \"rnote\";\nimport { look } from \"./look\";\n\nexport default config(function* () {\n  yield* look();\n});\n";
+    std::fs::write(vault.join("config.ts"), text).unwrap();
+    read(&all, cx);
+    cx.update(crate::shell::reload_scripts);
+    wait(d, cx, "the link", |cx| link(view, cx).is_some());
+    assert_eq!(link(view, cx).as_deref(), Some("Set by code"));
+    assert_eq!(on(view, cx), "");
+    click(d.w, "settings-All vaults", cx);
+    assert_eq!((link(view, cx), on(view, cx)), (None, "Piggy*".into()));
 }

@@ -138,6 +138,8 @@ pub(super) struct File<'a> {
     pub(super) sites: Vec<Site<'a>>,
     /// By the own name of the file for each skin.
     pub(super) skins: HashMap<&'a str, SkinName<'a>>,
+    /// Each `theme` in a `theme as sea` that is not from rnote. The file has no such name.
+    renamed: HashSet<usize>,
     line_starts: Vec<usize>,
     call_names: HashSet<usize>,
     imported: HashMap<&'a str, usize>,
@@ -241,6 +243,7 @@ impl<'a> File<'a> {
             line_starts,
             words,
             skins: HashMap::new(),
+            renamed: HashSet::new(),
             imported: HashMap::new(),
             call_names: HashSet::new(),
             src,
@@ -443,6 +446,11 @@ impl<'a> File<'a> {
                         }
                     }
                 }
+                if !import.of_rnote {
+                    let specs = import.specs.iter().filter(|spec| !spec.is_type);
+                    let renamed = specs.filter(|spec| spec.first < spec.last);
+                    self.renamed.extend(renamed.map(|spec| spec.first));
+                }
                 self.add_skins(&import);
                 self.imports.push(import);
                 continue;
@@ -559,15 +567,8 @@ impl<'a> File<'a> {
         let skin = self.skins.get(name).map(|skin| skin.at);
         let imported = self.imported(name).or(skin);
         let mut uses = Uses::default();
-        let others = self.imports.iter().filter(|import| !import.of_rnote);
-        let others = others.flat_map(|import| &import.specs);
-        // In `theme as sea` the file does not have the name `theme`.
-        let renamed: Vec<usize> = others
-            .filter(|spec| spec.first < spec.last && !spec.is_type)
-            .map(|spec| spec.first)
-            .collect();
         for &i in self.words.get(name).into_iter().flatten() {
-            if imported == Some(i) || renamed.contains(&i) {
+            if imported == Some(i) || self.renamed.contains(&i) {
                 continue;
             }
             let before = i.checked_sub(1).map_or("", |i| self.text(i));

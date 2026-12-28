@@ -125,6 +125,13 @@ fn a_comment_does_not_go_with_a_skin() {
 }
 
 #[test]
+fn code_beside_the_import_of_a_skin_stays() {
+    let import = "const a = 1; import { piggy } from \"rnote/skins\";\n";
+    let out = put(&with(import, "  yield* piggy();\n"), None).unwrap();
+    assert_eq!(out, with("const a = 1; \n", ""));
+}
+
+#[test]
 fn a_skin_does_not_take_the_name_of_a_setting() {
     let theme = skin("theme", "./skins/theme", json!({}));
     let src = "import { config } from \"rnote\";\n\nexport default config(function* () {\n});\n";

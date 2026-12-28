@@ -30,6 +30,8 @@ const CARD_W: f32 = 151.0;
 const MOST_GAPS: usize = 4;
 /// Width by height, as the pictures that come with rnote have it.
 const SHAPE: f32 = 1.6;
+/// The bytes of the loaded pictures. The cards after that have the plain sign.
+const MOST_PICTURES: usize = 64 * 1024 * 1024;
 const NO_SKIN: &str = "No skin";
 
 const NO_PICTURE: &str = concat!(
@@ -184,6 +186,14 @@ impl Skins {
         self.handles.get(to).cloned()
     }
 
+    fn picture_bytes(&self) -> usize {
+        let images = self.pictures.values().flatten();
+        images
+            .filter_map(|image| image.as_bytes(0))
+            .map(<[u8]>::len)
+            .sum()
+    }
+
     pub fn drop_pictures(&mut self, cx: &mut App) {
         for image in self.pictures.drain().filter_map(|(_, image)| image) {
             cx.drop_image(image, None);
@@ -244,7 +254,11 @@ impl SettingsView {
             true => self.skin_in(ConfigScope::Global),
             false => Ok(None),
         };
-        let (found, home) = match (self.skin_in(scope), &below) {
+        let own = self.skin_in(scope);
+        let hidden = self.look.skins.hidden.filter(|of| in_vault || *of == scope);
+        let hidden = hidden.filter(|of| own == Ok(None) && (*of == scope || below == Ok(None)));
+        let (found, home) = match (own, &below) {
+            _ if hidden.is_some() => (Err(None), hidden.unwrap_or(scope)),
             (Ok(None), Ok(Some(_)) | Err(_)) => (below.clone(), ConfigScope::Global),
             (own, _) => (own, scope),
         };
@@ -271,22 +285,15 @@ impl SettingsView {
             Some(now) if !is_plain(now) => cards.iter().position(|card| is_it(card, now)),
             _ => Some(0),
         };
-        let hidden = self.look.skins.hidden.filter(|of| in_vault || *of == scope);
-        let hidden = hidden.filter(|_| now.is_none());
         let line = line.flatten();
         let link = match on {
-            _ if hidden.is_some() => hidden.and_then(|of| link(of, None)),
             None => link(home, line),
             _ => None,
         };
-        let place = match hidden {
-            Some(of) => Some((of, None)),
-            None => now.is_some().then_some((home, line)),
-        };
         InUse {
             cards,
-            place,
-            on: on.filter(|_| hidden.is_none()),
+            place: now.is_some().then_some((home, line)),
+            on,
             now,
             below,
             link,
@@ -407,13 +414,15 @@ impl SettingsView {
                 let path = picture.path.clone();
                 let read = cx.background_spawn(async move { drawn::preview(&path) });
                 let image = read.await.ok();
-                let is_open = this.update(cx, |this, cx| {
-                    if let Some(place) = this.look.skins.pictures.get_mut(&picture) {
+                let goes_on = this.update(cx, |this, cx| {
+                    let skins = &mut this.look.skins;
+                    if let Some(place) = skins.pictures.get_mut(&picture) {
                         *place = image;
                         cx.notify();
                     }
+                    skins.picture_bytes() < MOST_PICTURES
                 });
-                if is_open.is_err() {
+                if !goes_on.unwrap_or(false) {
                     return;
                 }
             }
@@ -421,26 +430,22 @@ impl SettingsView {
         .detach();
     }
 
-    fn pick_skin(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in super::super) fn pick_skin(
+        &mut self,
+        at: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // A click on a skin says that it has to show.
         if theme::is_skin_off(cx) {
             theme::turn_skin(false, cx);
         }
         let skins = &self.look.skins;
-        if skins.all.on == Some(at) && self.next_skin().is_none() {
+        if skins.all.on == Some(at) {
             return;
         }
         let change = (SKIN.to_string(), skins.pick(at, self.scope));
         self.change_theme(vec![change], SAVED.into(), window, cx);
-    }
-
-    /// What a change that still waits gives the scope as its skin.
-    fn next_skin(&self) -> Option<Option<&Value>> {
-        let edits = self.edits.iter().rev();
-        let changes = edits.filter(|edit| edit.scope == self.scope);
-        let mut changes = changes.flat_map(|edit| &edit.changes);
-        let change = changes.find(|(path, _)| path == SKIN)?;
-        Some(change.1.as_ref())
     }
 
     pub(in super::super) fn set_skin_option(
@@ -452,15 +457,6 @@ impl SettingsView {
     ) {
         let all = &self.look.skins.all;
         let (Some(made), Some(now)) = (self.look.skins.made(), &all.now) else {
-            return;
-        };
-        let next = match self.next_skin() {
-            Some(next) => next.or(all.below.as_ref()),
-            None => Some(now),
-        };
-        // The page can still show the options of the skin before the next one.
-        let is_same = |next: &&Value| ["name", "from"].iter().all(|of| next[of] == now[of]);
-        let Some(now) = next.filter(is_same) else {
             return;
         };
         let mut skin = now.clone();

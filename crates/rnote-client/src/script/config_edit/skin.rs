@@ -250,7 +250,11 @@ impl<'a> File<'a> {
         };
         if import.specs.len() == 1 {
             let place = self.span(import.first, import.last);
-            return vec![(self.whole_line(place), String::new())];
+            let place = match self.starts_line(place.start) {
+                true => self.whole_line(place),
+                false => place,
+            };
+            return vec![(place, String::new())];
         }
         let Some(spec) = import.specs.iter().find(|spec| spec.last == at) else {
             return Vec::new();
