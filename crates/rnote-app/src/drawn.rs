@@ -150,6 +150,7 @@ impl Drawn {
     }
 
     /// The last tree of a part that is once in the window.
+    #[cfg(target_os = "macos")]
     pub fn last(&self, part: Part, cx: &App) -> Option<&SkinNode> {
         let entry = self.trees.get(&(part, String::new()))?;
         entry.tree.as_deref().filter(|_| self.draws(part, cx))

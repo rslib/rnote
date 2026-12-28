@@ -285,6 +285,7 @@ impl SettingsView {
     }
 
     /// The drawing of a skin that shows now, as far as the last frame knew it.
+    #[cfg(target_os = "macos")]
     pub fn front<'a>(&self, cx: &'a App) -> Option<&'a SkinNode> {
         let open = self.open.as_ref().filter(|_| !self.is_asking())?;
         let drawn = &open.workspace.read(cx).drawn;
