@@ -142,7 +142,7 @@ export const piggy = skin("Piggy", {
             icon("sparkles", 330, 118, { at: { bottom: 170, right: 0 } }),
             icon("nap", 300, 190, { at: { bottom: tasks.total > 0 ? 62 : 24, right: 26 } }),
             tasks.total > 0 &&
-              row({ at: { bottom: 26, right: 20 }, width: 312, spread: "center", gap: 10 }, count(tasks, 24), round(words(tasks), 17, { color: "#51406b" })),
+              row({ at: { bottom: 26, right: 20 }, width: 312, spread: "center", gap: 10 }, count(tasks, tasks.total > 6 ? 20 : 24), round(words(tasks), 17, { color: "#51406b" })),
           )
         : col(
             { width: 340, spread: tasks.total > 0 ? "center" : "end" },

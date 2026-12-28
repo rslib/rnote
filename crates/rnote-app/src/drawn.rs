@@ -858,7 +858,7 @@ fn has_ground(style: &NodeStyle) -> bool {
 
 /// The height that a skin takes around the body of a popup, as far as its sizes tell it.
 fn height_around_body(node: &SkinNode) -> Option<f32> {
-    if matches!(&node.kind, SkinNodeKind::Piece(name) if name == "body") {
+    if matches!(&node.kind, SkinNodeKind::Piece(name) if name == "body" || name == "before") {
         return Some(node.style.pad[0] + node.style.pad[2]);
     }
     let (at, inside) = (node.children.iter().enumerate())
