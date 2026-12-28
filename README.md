@@ -53,8 +53,9 @@ claude mcp add rnote -- ~/.cargo/bin/rnote-mcp --agent claude-code --vault ~/Not
 ```
 
 Then ask the agent to list, search or edit the notes in `~/Notes`.
-`rnote skills install` also [teaches your agents](docs/agent-skills.md) to write scripts and draw boards for rnote.
 Each change goes to the vault's history, so you can roll most of them back.
+
+`rnote skills install` [teaches your agents](docs/agent-skills.md) to write scripts and draw boards for rnote.
 
 ## Learn more
 

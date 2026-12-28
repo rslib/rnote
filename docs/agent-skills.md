@@ -37,6 +37,7 @@ rnote skills install
 
 3. Start the agent again, so that it reads the skills.
 4. After an update of rnote, run `rnote skills install` again.
+   For a folder that you gave with `--dir`, give it again.
 
 ## Other ways to do it
 
@@ -53,7 +54,8 @@ A folder in one project works too.
 rnote skills install --dir ~/.trae/skills
 ```
 
-`rnote skills remove` takes the skills out again, with the same words after it.
+`rnote skills remove` takes the skills out again.
+It and `list` take the same tools and `--dir`.
 
 ## Which folder each tool reads
 
@@ -67,10 +69,18 @@ rnote skills install --dir ~/.trae/skills
 | GitHub Copilot | `copilot` | `~/.agents/skills` |
 | OpenCode | `opencode` | `~/.agents/skills` |
 | Pi | `pi` | `~/.agents/skills` |
+| Oh My Pi | `omp` | `~/.agents/skills` |
+| Factory Droid | `droid` | `~/.agents/skills` |
 | Zed | `zed` | `~/.agents/skills` |
 | Windsurf | `windsurf` | `~/.agents/skills` |
 | Amp | `amp` | `~/.agents/skills` |
 | Goose | `goose` | `~/.agents/skills` |
+| Kilo Code | `kilo` | `~/.agents/skills` |
+| Roo Code | `roo` | `~/.agents/skills` |
+| Qwen Code | `qwen` | `~/.agents/skills` |
+| reagent | `reagent` | `~/.config/reagent/skills`, or in `XDG_CONFIG_HOME` |
+| Kiro | `kiro` | `~/.kiro/skills` |
+| Cline | `cline` | `~/.cline/skills` |
 
 The tools with the same folder share one copy.
 An install or a remove for one of them holds for all, and the reply names those on your machine.
@@ -80,6 +90,7 @@ An install or a remove for one of them holds for all, and the reply names those 
 | Case | What happens |
 |---|---|
 | You changed an installed skill | rnote keeps yours and says so. Delete it and install again to get the one of rnote. |
+| A tool also reads the folder of Claude Code, as OpenCode and Goose do | It can still have the skill after you remove it from the shared folder. |
 | The skill is a link | rnote keeps the link. |
 | You put a file of your own beside `SKILL.md` | `remove` leaves it. |
 | rnote finds no tool | It stops and lists the names that it knows. |

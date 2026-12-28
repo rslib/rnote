@@ -81,7 +81,7 @@ fn test_dir() -> PathBuf {
     path
 }
 
-const USAGE: &str = "usage: rnote [--no-skin] [--smoke | --smoke-edit | --smoke-restore | --bench --report <file> | --shot <one|end|tasks|menu|preview|split|split3|narrow|peek|pages|moved|start>] [<vault folder>]\n       rnote ctl <vault> <open <path> [--split right|down] | close [path] | split <right|down> | focus <left|right|up|down> | sidebar [on|off|toggle] | right-panel [on|off|toggle] | drawer [on|off|toggle] | pane <id> [--split right|down] | reload | run <command> | notice <message...>>\n       rnote rules check <vault folder>\n       rnote bots <list | add <name> | remove <name>>\n       rnote skills <list | install [<tool>... | --dir <folder>] | remove [<tool>... | --dir <folder>]>";
+const USAGE: &str = "usage: rnote [--no-skin] [--smoke | --smoke-edit | --smoke-restore | --bench --report <file> | --shot <one|end|tasks|menu|preview|split|split3|narrow|peek|pages|moved|start>] [<vault folder>]\n       rnote ctl <vault> <open <path> [--split right|down] | close [path] | split <right|down> | focus <left|right|up|down> | sidebar [on|off|toggle] | right-panel [on|off|toggle] | drawer [on|off|toggle] | pane <id> [--split right|down] | reload | run <command> | notice <message...>>\n       rnote rules check <vault folder>\n       rnote bots <list | add <name> | remove <name>>\n       rnote skills <list | install | remove> [<tool>... | --dir <folder>]";
 
 struct Args {
     smoke: bool,

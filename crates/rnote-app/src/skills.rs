@@ -14,38 +14,38 @@ const SKILLS: [(&str, &str); 2] = [
 ];
 
 const FILE: &str = "SKILL.md";
-/// Holds the hash of the `SKILL.md` that rnote wrote, so an edit by the user shows.
+/// Holds the hash of each `SKILL.md` that rnote wrote here, so an edit by the user shows.
 const MARK: &str = ".rnote-skill";
 
-/// Where tools other than Claude Code look for skills.
+/// The folder that most tools read.
 const SHARED: &str = ".agents/skills";
 
 struct Tool {
     name: &'static str,
     title: &'static str,
-    /// Paths in the home folder; one of them means that the tool is here.
+    /// Paths as [`Places::path`] reads them; one of them means that the tool is here.
     found_by: &'static [&'static str],
     skills: &'static str,
 }
 
-const fn shared(name: &'static str, title: &'static str, found_by: &'static [&str]) -> Tool {
+const fn tool(
+    name: &'static str,
+    title: &'static str,
+    found_by: &'static [&str],
+    skills: &'static str,
+) -> Tool {
     Tool {
         name,
         title,
         found_by,
-        skills: SHARED,
+        skills,
     }
 }
 
-const TOOLS: [Tool; 12] = [
-    Tool {
-        name: "claude",
-        title: "Claude Code",
-        found_by: &[".claude"],
-        skills: ".claude/skills",
-    },
-    shared("codex", "Codex", &[".codex"]),
-    shared(
+const TOOLS: [Tool; 20] = [
+    tool("claude", "Claude Code", &[".claude"], ".claude/skills"),
+    tool("codex", "Codex", &[".codex"], SHARED),
+    tool(
         "antigravity",
         "Antigravity",
         &[
@@ -53,57 +53,73 @@ const TOOLS: [Tool; 12] = [
             ".gemini/antigravity-cli",
             ".gemini/antigravity",
         ],
+        SHARED,
     ),
-    shared("gemini", "Gemini CLI", &[".gemini/settings.json"]),
-    shared("cursor", "Cursor", &[".cursor"]),
-    shared("copilot", "GitHub Copilot", &[".copilot"]),
-    shared("opencode", "OpenCode", &[".config/opencode"]),
-    shared("pi", "Pi", &[".pi"]),
-    shared("zed", "Zed", &[".config/zed"]),
-    shared("windsurf", "Windsurf", &[".codeium/windsurf"]),
-    shared("amp", "Amp", &[".config/amp"]),
-    shared("goose", "Goose", &[".config/goose"]),
+    tool("gemini", "Gemini CLI", &[".gemini/settings.json"], SHARED),
+    tool("cursor", "Cursor", &[".cursor"], SHARED),
+    tool("copilot", "GitHub Copilot", &[".copilot"], SHARED),
+    tool("opencode", "OpenCode", &[".config/opencode"], SHARED),
+    tool("pi", "Pi", &[".pi"], SHARED),
+    tool("omp", "Oh My Pi", &[".omp"], SHARED),
+    tool(
+        "reagent",
+        "reagent",
+        &[".config/reagent"],
+        ".config/reagent/skills",
+    ),
+    tool("droid", "Factory Droid", &[".factory"], SHARED),
+    tool("zed", "Zed", &[".config/zed"], SHARED),
+    tool("windsurf", "Windsurf", &[".codeium/windsurf"], SHARED),
+    tool("amp", "Amp", &[".config/amp"], SHARED),
+    tool("goose", "Goose", &[".config/goose"], SHARED),
+    tool("kilo", "Kilo Code", &[".kilo", ".config/kilo"], SHARED),
+    tool("roo", "Roo Code", &[".roo"], SHARED),
+    tool("qwen", "Qwen Code", &[".qwen"], SHARED),
+    tool("kiro", "Kiro", &[".kiro"], ".kiro/skills"),
+    tool("cline", "Cline", &[".cline"], ".cline/skills"),
 ];
 
 pub struct Places {
     pub home: PathBuf,
-    /// `CLAUDE_CONFIG_DIR`, which moves the folder of Claude Code.
+    /// `CLAUDE_CONFIG_DIR`, in place of `~/.claude`.
     pub claude: Option<PathBuf>,
+    /// `XDG_CONFIG_HOME`, in place of `~/.config`.
+    pub config: Option<PathBuf>,
 }
 
 impl Places {
     pub fn from_env() -> Result<Places, String> {
-        let folder = |name| {
-            std::env::var_os(name)
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
+        let folder = |name: &str| match std::env::var_os(name).filter(|v| !v.is_empty()) {
+            Some(path) if !Path::new(&path).is_absolute() => {
+                Err(format!("{name} is not a full path"))
+            }
+            path => Ok(path.map(PathBuf::from)),
         };
         Ok(Places {
-            home: folder("HOME").ok_or("HOME is not set")?,
-            claude: folder("CLAUDE_CONFIG_DIR"),
+            home: folder("HOME")?.ok_or("HOME is not set")?,
+            claude: folder("CLAUDE_CONFIG_DIR")?,
+            config: folder("XDG_CONFIG_HOME")?,
         })
     }
 
-    fn claude_for(&self, tool: &Tool) -> Option<&PathBuf> {
-        self.claude.as_ref().filter(|_| tool.name == "claude")
-    }
-
-    fn skills_of(&self, tool: &Tool) -> PathBuf {
-        match self.claude_for(tool) {
-            Some(claude) => claude.join("skills"),
-            None => self.home.join(tool.skills),
+    /// The full path of `path`, which starts in the home folder.
+    fn path(&self, path: &str) -> PathBuf {
+        for (start, moved) in [(".claude", &self.claude), (".config", &self.config)] {
+            if let (Ok(rest), Some(moved)) = (Path::new(path).strip_prefix(start), moved) {
+                return moved.join(rest);
+            }
         }
+        self.home.join(path)
     }
 
     fn has(&self, tool: &Tool) -> bool {
-        self.claude_for(tool).is_some_and(|claude| claude.is_dir())
-            || (tool.found_by.iter()).any(|path| self.home.join(path).exists())
+        tool.found_by.iter().any(|path| self.path(path).exists())
     }
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Command {
-    List,
+    List(To),
     Install(To),
     Remove(To),
 }
@@ -119,9 +135,11 @@ pub enum To {
 
 pub fn parse(args: &[String]) -> Result<Command, String> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    const USAGE: &str = "usage: rnote skills <list | install | remove> [<tool>...], or --dir <folder> in place of the tools";
     let to = |rest: &[&str]| match rest {
         [] => Ok(To::Found),
         ["--dir", dir] if !dir.is_empty() && !dir.starts_with('-') => Ok(To::Dir(dir.into())),
+        words if words.iter().any(|w| w.starts_with('-')) => Err(USAGE.to_string()),
         names => match names.iter().find(|n| !TOOLS.iter().any(|t| t.name == **n)) {
             None => Ok(To::Tools(names.iter().map(|n| n.to_string()).collect())),
             Some(bad) => Err(format!(
@@ -131,10 +149,10 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         },
     };
     match words.as_slice() {
-        ["list"] => Ok(Command::List),
+        ["list", rest @ ..] => to(rest).map(Command::List),
         ["install", rest @ ..] => to(rest).map(Command::Install),
         ["remove", rest @ ..] => to(rest).map(Command::Remove),
-        _ => Err("usage: rnote skills <list | install [<tool>...] | remove [<tool>...]>, or --dir <folder> in place of the tools".into()),
+        _ => Err(USAGE.to_string()),
     }
 }
 
@@ -144,33 +162,48 @@ struct Target {
     dir: PathBuf,
 }
 
+/// `path` with its links resolved, as far as it is there.
+fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => real(parent).join(name),
+        _ => path.to_owned(),
+    })
+}
+
 /// The folders for `to`, each one once.
-fn targets(to: &To, places: &Places) -> Vec<Target> {
-    let mut out: Vec<Target> = Vec::new();
-    let asked = |tool: &&Tool| match to {
-        To::Found => places.has(tool),
+fn targets(to: &To, places: &Places) -> io::Result<Vec<Target>> {
+    let installed =
+        |dir: &Path| (SKILLS.iter()).any(|(name, _)| dir.join(name).join(MARK).exists());
+    let asked = |tool: &Tool| match to {
+        To::Found => places.has(tool) || installed(&places.path(tool.skills)),
         To::Tools(names) => names.iter().any(|n| n == tool.name),
         To::Dir(_) => false,
     };
-    if let To::Dir(dir) = to {
-        out.push(Target {
-            readers: Vec::new(),
-            dir: dir.clone(),
-        });
-    }
-    for tool in TOOLS.iter().filter(asked) {
-        let dir = places.skills_of(tool);
-        if out.iter().any(|t| t.dir == dir) {
-            continue;
-        }
-        // Also the tools that were not named, because the change reaches them too.
-        let readers = (TOOLS.iter())
-            .filter(|t| places.skills_of(t) == dir && (asked(t) || places.has(t)))
-            .map(|t| t.title)
-            .collect();
-        out.push(Target { readers, dir });
-    }
-    out
+    let mut dirs: Vec<PathBuf> = match to {
+        To::Dir(dir) => vec![std::path::absolute(dir)?],
+        _ => (TOOLS.iter().filter(|t| asked(t)))
+            .map(|t| places.path(t.skills))
+            .collect(),
+    };
+    let mut seen = Vec::new();
+    dirs.retain(|dir| {
+        let dir = real(dir);
+        let new = !seen.contains(&dir);
+        seen.push(dir);
+        new
+    });
+    Ok((dirs.into_iter())
+        .map(|dir| {
+            // Also the tools that were not named, because the change reaches them too.
+            let named = |t: &Tool| matches!(to, To::Tools(_)) && asked(t);
+            let readers = (TOOLS.iter())
+                .filter(|t| named(t) || places.has(t))
+                .filter(|t| real(&places.path(t.skills)) == real(&dir))
+                .map(|t| t.title)
+                .collect();
+            Target { readers, dir }
+        })
+        .collect())
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -184,49 +217,62 @@ enum State {
     Link,
 }
 
-fn mark_of(text: &[u8]) -> String {
-    format!("{}\n", rnote_core::hash(text))
+/// If the mark in `dir` says that rnote wrote `text`.
+fn marked(dir: &Path, text: &[u8]) -> bool {
+    let hash = rnote_core::hash(text).to_string();
+    std::fs::read_to_string(dir.join(MARK)).is_ok_and(|mark| mark.lines().any(|line| line == hash))
 }
 
 fn state(dir: &Path, text: &str) -> io::Result<State> {
     for path in [dir.to_owned(), dir.join(FILE), dir.join(MARK)] {
         match std::fs::symlink_metadata(&path) {
             Ok(m) if m.is_symlink() => return Ok(State::Link),
+            // Something that is no folder has the name of the skill.
+            Err(e) if e.kind() == ErrorKind::NotADirectory => return Ok(State::Other),
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
             _ => {}
         }
     }
     let now = match std::fs::read(dir.join(FILE)) {
         Ok(now) => now,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            let empty = match std::fs::read_dir(dir) {
-                Ok(mut files) => files.next().is_none(),
-                Err(e) => e.kind() == ErrorKind::NotFound,
-            };
-            return Ok(if empty { State::Missing } else { State::Other });
-        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(State::Missing),
         Err(e) => return Err(e),
     };
     if now == text.as_bytes() {
         return Ok(State::Current);
     }
-    let ours = std::fs::read(dir.join(MARK)).is_ok_and(|mark| mark == mark_of(&now).as_bytes());
-    Ok(if ours { State::Old } else { State::Other })
+    Ok(if marked(dir, &now) {
+        State::Old
+    } else {
+        State::Other
+    })
 }
 
 fn write(dir: &Path, text: &str) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let fd = OwnedFd::from(std::fs::File::open(dir)?);
-    // The mark comes last: without it, a complete skill still counts as current.
-    for (name, bytes) in [(FILE, text), (MARK, &mark_of(text.as_bytes()))] {
-        replace_file_in_dir(&fd, name, MARK, bytes.as_bytes(), Some(0o644), || Ok(()))
-            .map_err(io::Error::other)?;
+    // The mark names the old and the new text and comes first, so a crash after it loses neither.
+    let mut mark = format!("{}\n", rnote_core::hash(text.as_bytes()));
+    if let Ok(old) = std::fs::read(dir.join(FILE)) {
+        mark += &format!("{}\n", rnote_core::hash(&old));
+    }
+    for (name, text) in [(MARK, mark.as_str()), (FILE, text)] {
+        replace_file_in_dir(
+            &fd,
+            name,
+            "rnote-skill",
+            text.as_bytes(),
+            Some(0o644),
+            || Ok(()),
+        )
+        .map_err(io::Error::other)?;
     }
     Ok(())
 }
 
 /// Takes out only the two files that rnote wrote, and the folder when nothing else is in it.
 fn take_out(dir: &Path) -> io::Result<()> {
+    // The mark goes last, so a crash leaves nothing that looks like the user's.
     for name in [FILE, MARK] {
         match std::fs::remove_file(dir.join(name)) {
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
@@ -246,16 +292,18 @@ const LINK: &str = "kept, because it is a link";
 fn act(command: &Command, dir: &Path, text: &str) -> io::Result<(&'static str, bool)> {
     let state = state(dir, text)?;
     Ok(match (command, state) {
-        (Command::List, State::Missing) => ("not installed", true),
-        (Command::List, State::Current) => ("installed", true),
-        (Command::List, State::Old) => ("from another version of rnote, so install again", true),
-        (Command::List, State::Other) => ("there, but not as rnote wrote it", true),
-        (Command::List, State::Link) => ("a link", true),
-        (Command::Remove(_), State::Missing) => ("not installed", true),
+        (Command::List(_), State::Missing) => ("not installed", true),
+        (Command::List(_), State::Current) => ("installed", true),
+        (Command::List(_), State::Old) => ("from another version of rnote, so install again", true),
+        (Command::List(_), State::Other) => ("there, but not as rnote wrote it", true),
+        (Command::List(_), State::Link) => ("a link", true),
+        (Command::Remove(_), State::Missing) if !dir.join(MARK).exists() => ("not installed", true),
         (_, State::Other) => (KEPT, false),
         (_, State::Link) => (LINK, false),
         (Command::Install(_), _) => {
-            write(dir, text)?;
+            if state != State::Current || !marked(dir, text.as_bytes()) {
+                write(dir, text)?;
+            }
             match state {
                 State::Missing => ("installed", true),
                 State::Old => ("updated", true),
@@ -271,14 +319,11 @@ fn act(command: &Command, dir: &Path, text: &str) -> io::Result<(&'static str, b
 
 /// The report, and if each skill is as the user asked.
 pub fn run(command: &Command, places: &Places) -> Result<(String, bool), String> {
-    let to = match command {
-        Command::List => &To::Found,
-        Command::Install(to) | Command::Remove(to) => to,
-    };
-    let targets = targets(to, places);
+    let (Command::List(to) | Command::Install(to) | Command::Remove(to)) = command;
+    let targets = targets(to, places).map_err(|e| e.to_string())?;
     if targets.is_empty() {
         return Err(format!(
-            "no agent tool found in {}. Name one, such as: rnote skills install claude. rnote knows {}.",
+            "no agent tool found in {}. Name the tools, such as claude. rnote knows {}.",
             places.home.display(),
             TOOLS.map(|t| t.name).join(", ")
         ));
@@ -301,7 +346,7 @@ pub fn run(command: &Command, places: &Places) -> Result<(String, bool), String>
             out += &format!("  {name:<8}{said}\n");
         }
     }
-    if !all && matches!(command, Command::Install(_)) {
+    if out.contains(KEPT) && matches!(command, Command::Install(_)) {
         out += "\nTo get the skill of rnote in place of one that it kept, delete that one and install again.\n";
     }
     if matches!(command, Command::Install(_)) {
@@ -322,6 +367,7 @@ mod tests {
         let places = Places {
             home: dir.path().to_owned(),
             claude: None,
+            config: None,
         };
         (dir, places)
     }
@@ -333,7 +379,7 @@ mod tests {
 
     #[test]
     fn takes_tools_or_one_folder() {
-        assert_eq!(command("list"), Command::List);
+        assert_eq!(command("list"), Command::List(To::Found));
         assert_eq!(command("install"), Command::Install(To::Found));
         assert_eq!(
             command("remove codex pi"),
@@ -343,9 +389,16 @@ mod tests {
             command("install --dir x/skills"),
             Command::Install(To::Dir("x/skills".into()))
         );
-        for bad in ["", "add", "list codex", "install --dir", "install --all"] {
+        for bad in [
+            "",
+            "add",
+            "list -x",
+            "install --dir",
+            "install --all",
+            "install codex --dir x",
+        ] {
             let words: Vec<String> = bad.split(' ').map(str::to_string).collect();
-            assert!(parse(&words).is_err(), "{bad}");
+            assert!(parse(&words).unwrap_err().starts_with("usage"), "{bad}");
         }
         let unknown = parse(&["install".into(), "vim".into()]).unwrap_err();
         assert!(unknown.contains("vim") && unknown.contains("codex"));
@@ -426,5 +479,67 @@ mod tests {
         let to = Command::Install(To::Dir(dir.clone()));
         assert!(run(&to, &places).unwrap().1);
         assert!(dir.join("rboard").join(FILE).is_file());
+    }
+
+    #[test]
+    fn installs_again_after_the_file_is_gone() {
+        let (_dir, places) = home(&[".claude"]);
+        let skill = places.home.join(".claude/skills/rnote");
+        for left in [MARK, "notes.md", ".rnote-skill.1.2.tmp"] {
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::write(skill.join(left), "").unwrap();
+            let (said, ok) = run(&command("install"), &places).unwrap();
+            assert!(ok, "{left}: {said}");
+            std::fs::remove_file(skill.join(FILE)).unwrap();
+            for _ in 0..2 {
+                let (said, ok) = run(&command("remove"), &places).unwrap();
+                assert!(ok && !skill.join(MARK).exists(), "{left}: {said}");
+            }
+        }
+    }
+
+    #[test]
+    fn knows_its_own_text_after_a_crash_in_an_update() {
+        let (_dir, places) = home(&[".claude"]);
+        let skill = places.home.join(".claude/skills/rnote");
+        write(&skill, "one").unwrap();
+        write(&skill, "two").unwrap();
+        for before_or_after in ["one", "two"] {
+            std::fs::write(skill.join(FILE), before_or_after).unwrap();
+            assert_eq!(state(&skill, "three").unwrap(), State::Old);
+        }
+    }
+
+    #[test]
+    fn names_each_tool_that_reads_the_folder() {
+        let (_dir, places) = home(&[".claude", ".codex", ".agents/skills"]);
+        let shared = places.home.join(".agents/skills");
+        let to = Command::Install(To::Dir(shared.clone()));
+        let (said, _) = run(&to, &places).unwrap();
+        assert!(said.starts_with("Codex ("), "{said}");
+        std::os::unix::fs::symlink(&shared, places.home.join(".claude/skills")).unwrap();
+        let (said, _) = run(&command("remove claude"), &places).unwrap();
+        assert!(said.starts_with("Claude Code, Codex ("), "{said}");
+        assert_eq!(run(&command("list"), &places).unwrap().0.lines().count(), 3);
+    }
+
+    #[test]
+    fn finds_again_what_it_installed_for_a_tool_that_is_not_here() {
+        let (_dir, places) = home(&[".claude"]);
+        run(&command("install codex"), &places).unwrap();
+        let (said, _) = run(&command("list"), &places).unwrap();
+        assert!(said.contains("\n~/.agents/skills\n"), "{said}");
+    }
+
+    #[test]
+    fn reagent_has_a_folder_of_its_own() {
+        let (_dir, mut places) = home(&[".config/reagent", ".omp"]);
+        run(&command("install"), &places).unwrap();
+        for skills in [".config/reagent/skills", ".agents/skills"] {
+            assert!(places.home.join(skills).join("rnote").join(FILE).is_file());
+        }
+        places.config = Some(places.home.join("xdg"));
+        run(&command("install reagent"), &places).unwrap();
+        assert!(places.home.join("xdg/reagent/skills/rnote").is_dir());
     }
 }
