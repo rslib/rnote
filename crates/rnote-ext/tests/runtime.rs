@@ -3191,6 +3191,10 @@ async fn the_pictures_of_a_style_and_of_dark_mode_come_from_the_folder() {
         ("image(\"../../own.png\")", "there is no picture"),
         ("image({ light: \"paper.png\" })", "image needs the path"),
         ("\"#accent\"", "open needs image(...)"),
+        (
+            "{ light: \"#112233\", dark: \"#ddeeff\" }",
+            "open needs image(...)",
+        ),
     ] {
         let (_dir, _rt, calls) = drawn_skin(&task(open)).await;
         let (_, problems) = ThemeValues::read(&calls);
