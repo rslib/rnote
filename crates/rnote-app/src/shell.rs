@@ -914,6 +914,8 @@ impl Shell {
             let drawn = this.workspace().map(|w| w.read(cx).drawn.clone());
             if drawn.is_some_and(|drawn| drawn.read(cx).has_any(cx)) {
                 this.restore_focus(window, cx);
+                // The window draws now, and a new focus asks for no frame then.
+                window.defer(cx, |window, _| window.refresh());
             }
         });
         let me = cx.entity().downgrade();
@@ -1701,12 +1703,12 @@ impl Shell {
         )
     }
 
-    /// Hides the buttons of the Mac while a skin draws its own.
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn hides_lights(&self) -> bool {
         self.hides_lights
     }
 
+    /// Hides the buttons of the Mac while a skin draws its own.
     #[cfg(target_os = "macos")]
     fn sync_lights(&mut self, skin: Option<&SkinNode>, window: &Window, cx: &App) {
         let front = match &self.settings {

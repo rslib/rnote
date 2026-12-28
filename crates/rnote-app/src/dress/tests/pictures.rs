@@ -309,6 +309,12 @@ impl Drawn {
     }
 
     fn click(&mut self, x: f32, y: f32) {
+        self.click_only(x, y);
+        self.draw();
+    }
+
+    /// A click with no frame after it but those that the window asks for.
+    fn click_only(&mut self, x: f32, y: f32) {
         let position = point(px(x), px(y));
         self.cx
             .update_window(self.w.into(), |_, window, cx| {
@@ -332,7 +338,6 @@ impl Drawn {
                 window.dispatch_event(PlatformInput::MouseUp(up), cx);
             })
             .unwrap();
-        self.draw();
     }
 
     fn current(&self) -> Option<String> {
@@ -518,9 +523,17 @@ fn a_box_with_press_works() {
     let with_bold = text(&it);
     it.click(250., 20.);
     assert_eq!(text(&it), with_bold, "the note does not have the keyboard");
-    it.click(50., 20.);
-    it.until_drawn();
+    it.click_only(50., 20.);
+    // From here nothing but the window itself asks for a frame.
+    for _ in 0..200 {
+        it.cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert!(!has_files(&it));
+    let ready = it.cx.update_window(it.w.into(), |_, window, cx| {
+        window.is_action_available(&crate::editor::Format::Bold, cx)
+    });
+    assert!(ready.unwrap(), "the note takes keys again");
     it.click(250., 20.);
     assert_ne!(text(&it), with_bold, "the note has the keyboard again");
 
