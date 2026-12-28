@@ -650,6 +650,7 @@ impl Sidebar {
                     let mut painter = Painter {
                         skin: p,
                         drawn: self.workspace.read(cx).drawn.downgrade(),
+                        fills: &[],
                         piece: &mut |name, _, _, _| {
                             let own = own.take_if(|_| name == "before")?;
                             Some(

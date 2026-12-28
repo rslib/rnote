@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui_kit::component::h_flex;
@@ -389,6 +389,8 @@ pub type PieceOf<'a> =
 pub struct Painter<'a> {
     pub skin: Skin,
     pub drawn: WeakEntity<Drawn>,
+    /// The native parts that take the room that is left when the skin gives them no size.
+    pub fills: &'static [&'static str],
     pub piece: &'a mut PieceOf<'a>,
 }
 
@@ -432,7 +434,11 @@ impl Painter<'_> {
             SkinNodeKind::Label(text) => label(el, text, style.spacing),
             SkinNodeKind::Piece(name) => {
                 let children = self.children(node, cx);
-                el.flex().children((self.piece)(name, style, children, cx))
+                let has_size = style.width.is_some() || style.height.is_some();
+                let is_free = !has_size && self.fills.contains(&name.as_str());
+                el.flex()
+                    .when(is_free, |el| el.flex_1().min_w_0().min_h_0())
+                    .children((self.piece)(name, style, children, cx))
             }
         };
         place(el, style)
@@ -683,6 +689,9 @@ impl Pictures {
 }
 
 fn read(path: &std::path::Path) -> Result<Arc<RenderImage>, String> {
+    // One at a time, because a big one takes up to `MAX_LOAD`.
+    static LOADS: Mutex<()> = Mutex::new(());
+    let _one = LOADS.lock().unwrap_or_else(|e| e.into_inner());
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let wrong = |e: String| format!("The skin cannot show {name}: {e}");
     let reader = image::ImageReader::open(path).map_err(|e| wrong(e.to_string()))?;
@@ -696,7 +705,7 @@ fn read(path: &std::path::Path) -> Result<Arc<RenderImage>, String> {
     reader.limits(limits);
     let mut image = reader.decode().map_err(|e| wrong(e.to_string()))?;
     if image.width().max(image.height()) > MAX_SIDE {
-        image = image.resize(MAX_SIDE, MAX_SIDE, image::imageops::FilterType::Triangle);
+        image = image.thumbnail(MAX_SIDE, MAX_SIDE);
     }
     let mut bytes = image.into_rgba8();
     // The GPU takes blue first.

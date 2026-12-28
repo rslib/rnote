@@ -2786,6 +2786,7 @@ impl Workspace {
                             let mut painter = Painter {
                                 skin: p,
                                 drawn: self.drawn.downgrade(),
+                                fills: &[],
                                 piece: &mut |name, _, _, _| match name {
                                     "close" => close.take(),
                                     "before" => {
@@ -2933,20 +2934,21 @@ impl Workspace {
             return body;
         };
         let editor = self.eds.open.get(&(v.id, path.clone()));
-        let editor = editor.map(|ed| ed.view.clone());
+        let mut editor = editor.map(|ed| ed.view.clone());
         let mut body = Some(body);
         let mut piece = |name: &str, style: &NodeStyle, _: Vec<AnyElement>, cx: &mut App| match name
         {
             "body" | "before" => body
                 .take()
                 .map(|body| div().size_full().child(body).into_any_element()),
-            "scroll" => Some(crate::editor::scroll_bar(editor.clone()?, style, p, cx)),
+            "scroll" => Some(crate::editor::scroll_bar(editor.take()?, style, p, cx)),
             _ => None,
         };
         let drawn = self.drawn.downgrade();
         let mut painter = Painter {
             skin: p,
             drawn,
+            fills: &["body", "before"],
             piece: &mut piece,
         };
         let el = painter.paint(&tree, cx).size_full();

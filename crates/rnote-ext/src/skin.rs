@@ -15,8 +15,8 @@ use serde_json::Value as JsonValue;
 use tokio::sync::oneshot;
 
 use crate::runtime::{
-    EFFECT_BUNDLE, JS_MEMORY_LIMIT, JS_STACK_LIMIT, LogBuffer, MOD_PREFIX, ModLoader, ModResolver,
-    ModuleRoot, SKIN_SDK, format_js_error, install_polyfills,
+    EFFECT_BUNDLE, JS_MEMORY_LIMIT, JS_STACK_LIMIT, LIB_ROOT, LogBuffer, MOD_PREFIX, ModLoader,
+    ModResolver, ModuleRoot, SKIN_SDK, format_js_error, install_polyfills,
 };
 use crate::watch::is_picture;
 
@@ -80,12 +80,19 @@ impl SkinRuntime {
         Ok(Self { send, roots, seen })
     }
 
-    /// True when a picture is not what the last drawing found.
+    /// True when a picture is not what the last look or drawing found.
     pub(crate) fn has_new_picture(&self) -> bool {
-        let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        seen.iter().any(|((module, path), found)| {
-            find_picture(&self.roots, module, path).ok().as_ref() != found.as_ref()
-        })
+        let all = || self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut new = all().clone();
+        new.retain(|(module, path), found| {
+            let now = find_picture(&self.roots, module, path).ok();
+            let is_new = now != *found;
+            *found = now;
+            is_new
+        });
+        let has_new = !new.is_empty();
+        all().extend(new);
+        has_new
     }
 
     /// A tree for each item of `ask`.
@@ -287,8 +294,11 @@ fn place_pictures(
     let mut found = HashMap::new();
     let mut find = |module: &str, path: &str| -> Result<Found, String> {
         let root_of = |module: &str| module.split_once('/').map(|(id, _)| id.to_string());
-        let is_asked = |source: &SkinSource| root_of(&source.module) == root_of(module);
-        if !ask.sources.iter().any(is_asked) {
+        let root = root_of(module);
+        let is_asked = |source: &SkinSource| root_of(&source.module) == root;
+        // A skin can take another one from the `lib` of the vault.
+        let is_lib = root.as_deref() == Some(LIB_ROOT);
+        if !is_lib && !ask.sources.iter().any(is_asked) {
             return Err(NO_FOLDER.into());
         }
         let key = (module.to_string(), path.to_string());

@@ -406,6 +406,12 @@ fn a_skin_cannot_hide_a_question() {
     assert!(is_red(&mut it, 500, 50));
     let vault = it.vault.clone();
     vault.update(&mut it.cx, |v, _| v.config.lock_after_ms = Some(60_000));
+    ws.update(&mut it.cx, |w, cx| w.note_password(cx));
+    it.draw();
+    assert!(!is_red(&mut it, 500, 600), "the form that locks a note");
+    ws.update(&mut it.cx, |w, cx| w.note_password(cx));
+    it.draw();
+    assert!(is_red(&mut it, 500, 600));
     ws.update(&mut it.cx, |w, cx| w.new_secret(cx));
     it.draw();
     assert!(!is_red(&mut it, 500, 600), "the page of a new password");

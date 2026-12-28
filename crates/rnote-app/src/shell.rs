@@ -2124,10 +2124,11 @@ impl Shell {
                     .on_click(move |_, window, cx| window.dispatch_action(action(), cx))
             };
             let el = match name {
+                // What is in the note must not change its room, which picks the panes.
                 "note" => div()
-                    .flex()
+                    .relative()
                     .size_full()
-                    .children(main.take())
+                    .child(div().absolute().inset_0().flex().children(main.take()))
                     .into_any_element(),
                 "before" => h_flex()
                     .size_full()
@@ -2161,6 +2162,7 @@ impl Shell {
         let mut painter = Painter {
             skin: p,
             drawn: o.workspace.read(cx).drawn.downgrade(),
+            fills: &["note", "before"],
             piece: &mut piece,
         };
         let tree = painter.paint(tree, cx).size_full();

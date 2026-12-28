@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use rnote_client::script::settings::SETTINGS;
 use rnote_ext::{
     CanvasShape, CustomBlockOutput, DailyNoteSpec, ExtError, ExtHost, ExtRuntime, HostFuture,
-    HttpRequest, HttpResponse, KeyBindingSpec, ModuleSource, NoopHost, PaneSpec, PanelSide,
-    PanelSpec, PointerEvent, RNOTE_DTS, SkinAsk, StatusAlign, StatusSpec, SurfaceKind, UiNode,
-    VaultConfig, WorkspaceAction, config_edit, strip_typescript_module,
+    HttpRequest, HttpResponse, KeyBindingSpec, ModuleFiles, ModuleSource, NoopHost, PaneSpec,
+    PanelSide, PanelSpec, PointerEvent, RNOTE_DTS, SkinAsk, StatusAlign, StatusSpec, SurfaceKind,
+    UiNode, VaultConfig, WorkspaceAction, config_edit, strip_typescript_module,
     theme::{
         BASES, Color, ColorName, Kind, STYLE_NAMES, Setting, SizeName, SkinNode, SkinNodeKind,
         SkinPart, TABLE, ThemeCall, ThemeValues,
@@ -3057,6 +3057,7 @@ async fn the_functions_of_a_skin_draw() {
     assert!(!rt.has_new_picture());
     std::fs::write(paper, [1, 2, 3, 4]).unwrap();
     assert!(rt.has_new_picture());
+    assert!(!rt.has_new_picture(), "it tells of a change once");
     let trees = rt.draw_skin(ask(&calls, "window", vec![json!({ "vault": "Sea" })]));
     let trees = trees.await.unwrap();
     let window = SkinNode::read(&trees[0], &["files", "note"]).unwrap();
@@ -3066,6 +3067,44 @@ async fn the_functions_of_a_skin_draw() {
         SkinNode::read(&trees[0], &["files"]).is_err(),
         "it knows no note"
     );
+}
+
+#[tokio::test]
+async fn a_skin_from_lib_shows_the_pictures_beside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("lib");
+    std::fs::create_dir(&lib).unwrap();
+    std::fs::write(lib.join("paper.png"), [1]).unwrap();
+    let base = r#"import { box, image, skin } from "rnote/skin";
+export const base = skin("Base", { *setup(ui) {
+  yield* ui.file(() => box({ fill: image("paper.png") }));
+} });"#;
+    let own = r#"import { skin } from "rnote/skin";
+import { base } from "lib/base";
+export const own = skin("Own", { *setup() { yield* base(); } });"#;
+    let files = [
+        (lib.join("base.ts"), base.to_string()),
+        (dir.path().join("own.ts"), own.into()),
+    ];
+    let config = ModuleSource {
+        name: "config.ts".into(),
+        source: r#"import { config } from "rnote";
+import { own } from "./own";
+export default config(function* () { yield* own(); });"#
+            .into(),
+        base_dir: Some(dir.path().into()),
+        files: Some(Arc::new(ModuleFiles {
+            lib: lib.clone(),
+            files: files.into(),
+        })),
+        global: false,
+    };
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    rt.reload_modules(&[config]).await.unwrap();
+    let calls = rt.eval_theme("light", json!({})).await.unwrap();
+    let trees = rt.draw_skin(ask(&calls, "file", vec![json!({})])).await;
+    let fill = &trees.unwrap()[0]["style"]["fill"];
+    assert_eq!(fill["image"], json!(lib.join("paper.png")));
 }
 
 #[tokio::test]

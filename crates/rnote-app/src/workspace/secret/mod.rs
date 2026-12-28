@@ -66,9 +66,9 @@ impl Session {
 }
 
 impl Keys {
-    /// True while the form of a new password is in a note.
+    /// True while a form for a new password is over or in a note.
     pub(super) fn is_making(&self) -> bool {
-        self.make.is_some()
+        self.make.is_some() || self.panel.is_some()
     }
 
     fn offered(&self) -> Option<(&EdKey, &Open)> {
