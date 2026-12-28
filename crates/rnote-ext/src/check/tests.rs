@@ -203,11 +203,12 @@ fn a_stroke_has_modifiers_and_one_key() {
         "cmd--",
         "-",
         "cmd-,",
+        "Cmd-Shift-Y",
         "secondary-k",
     ] {
         assert!(is_stroke(good), "{good}");
     }
-    for bad in ["cmd+y", "y-cmd", "super-duper-y", "cmd-", ""] {
+    for bad in ["cmd+y", "y-cmd", "-a", "--", "cmd--a", "meh-y", "cmd-", ""] {
         assert!(!is_stroke(bad), "{bad}");
     }
 }
@@ -220,6 +221,7 @@ async fn what_a_draft_does_not_get_is_no_problem() {
     let config = format!("{START} yield* cmd('ls'); }});");
     let canvas = [
         "const vault = yield* Vault; yield* vault.read('Data/runs.csv');",
+        "const vault = yield* Vault; yield* vault.create('a.md', 'a');",
         "import { Http } from 'rnote';\nconst http = yield* Http; yield* http.json('https://example.com');",
     ];
     let checked = check(&[("config.ts", &config)], &canvas).await;
@@ -227,6 +229,7 @@ async fn what_a_draft_does_not_get_is_no_problem() {
     let limits = [
         "no command can",
         "note not found: Data/runs.csv",
+        "vault write",
         "network access",
     ];
     assert_eq!(checked.unchecked.len(), limits.len());
@@ -252,10 +255,12 @@ async fn the_last_plot_of_a_block_counts() {
     let canvas = [
         format!("{one}\nyield* Effect.sleep(50);\nnope();"),
         format!("{one}\nyield* Effect.sleep(50);\n{two}"),
+        format!("while (true) {{ {one} yield* Effect.sleep(50); }}"),
     ];
     let checked = check(&[], &canvas.each_ref().map(String::as_str)).await;
     assert_eq!(checked.problems, ["canvas 1: line 3: nope is not defined"]);
     assert_eq!(checked.canvas[0]["rows"], 2);
+    assert_eq!(checked.canvas[1]["rows"], 1);
 }
 
 #[tokio::test]

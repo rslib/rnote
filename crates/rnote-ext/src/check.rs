@@ -34,11 +34,15 @@ const MAX_DEPTH: usize = 10;
 const DRAW_TIME: Duration = Duration::from_secs(5);
 /// How long a block that drew must do nothing more, because its last plot counts.
 const QUIET_TIME: Duration = Duration::from_millis(300);
+/// How long a block that never stops drawing goes on.
+const MOVE_TIME: Duration = Duration::from_secs(1);
 /// The room of a note in px, for the layout of a plot.
 const PLOT_ROOM: f32 = 640.0;
 
 /// The errors of a script that needs what a draft does not get.
-const LIMITS: [&str; 3] = [
+const LIMITS: [&str; 5] = [
+    "denied: vault write disabled",
+    "key: there is no command",
     "note not found: ",
     "denied: network access disabled",
     "no command can run here",
@@ -241,20 +245,32 @@ fn try_key(key: &KeyBindingSpec, loaded: &ExtManifest, out: &mut Checked) {
         && !loaded.commands.iter().any(|command| command == name)
     {
         let why = format!("key: there is no command {name:?} here, so the owner must have it");
-        out.unchecked.push(why);
+        out.no(why);
     }
 }
 
 fn is_stroke(stroke: &str) -> bool {
     // The last key can be `-` itself.
     let (modifiers, key) = match stroke.strip_suffix("--") {
-        Some(modifiers) => (modifiers, "-"),
-        None => stroke.rsplit_once('-').unwrap_or(("", stroke)),
+        Some(modifiers) => (Some(modifiers), "-"),
+        None => stroke
+            .rsplit_once('-')
+            .map_or((None, stroke), |(m, key)| (Some(m), key)),
     };
-    let mut modifiers = modifiers.split('-').filter(|m| !m.is_empty());
-    let is_modifier = |m| matches!(m, "cmd" | "ctrl" | "alt" | "shift" | "fn" | "secondary");
+    let all = [
+        "cmd",
+        "ctrl",
+        "alt",
+        "shift",
+        "fn",
+        "secondary",
+        "super",
+        "win",
+    ];
+    let is_modifier = |m: &str| all.iter().any(|name| name.eq_ignore_ascii_case(m));
+    let modifiers_fit = modifiers.is_none_or(|m| m.split('-').all(is_modifier));
     let is_name = !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric());
-    stroke == "-" || modifiers.all(is_modifier) && (is_name || key.chars().count() == 1)
+    stroke == "-" || modifiers_fit && (is_name || key.chars().count() == 1)
 }
 
 fn line_of(entry: &rnote_client::script::LogEntry) -> String {
@@ -407,14 +423,18 @@ async fn drawn(
 ) -> Result<Plot, String> {
     let end = Instant::now() + DRAW_TIME;
     let mut last = None;
+    let mut settled = end;
     loop {
         let quiet = Instant::now() + QUIET_TIME;
-        let until = last.as_ref().map_or(end, |_| quiet.min(end));
+        let until = last.as_ref().map_or(end, |_| quiet.min(settled));
         let Ok(event) = tokio::time::timeout_at(until, events.recv()).await else {
             return last.ok_or("it took too long".into());
         };
         match event.ok_or("it stopped")? {
             CanvasEvent::Plot { seq, plot, .. } => {
+                if last.is_none() {
+                    settled = Instant::now() + MOVE_TIME;
+                }
                 let look = PlotLook::new(false, 0xFFFFFF, 0x191919, 0x666666, 0xE7E7E7);
                 let mut scene = layout_plot(&plot, PLOT_ROOM, None, &look)?;
                 if scene.slots.is_empty() {
@@ -428,7 +448,8 @@ async fn drawn(
                     frame: scene.frame,
                 };
                 // Without shapes an event tells why, or a newer plot comes.
-                if let Ok(Some(shapes)) = tokio::time::timeout_at(end, rt.draw(ask)).await {
+                let shapes = tokio::time::timeout_at(end, rt.draw(ask)).await;
+                if let Some(shapes) = shapes.map_err(|_| "it took too long")? {
                     scene.fill(shapes, &look)?;
                     last = Some(plot);
                 }
