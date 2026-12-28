@@ -339,6 +339,7 @@ fn only_the_pages_of_the_settings_have_a_flow() {
     assert_eq!(read("pages", "row"), Ok(true));
     assert_eq!(read("pages", "col"), Ok(false));
     assert!(read("pages", "left").is_err());
+    assert!(read("page", "col").is_err());
     let why = read("page", "row").unwrap_err();
     assert!(why.contains("only the pages"), "{why}");
     let why = drawn(json!({ "flow": "row" })).unwrap_err();

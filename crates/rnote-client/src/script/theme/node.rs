@@ -323,7 +323,7 @@ impl SkinNode {
             _ => return Err(format!("a skin cannot draw {}", show(value))),
         };
         let style = NodeStyle::read(name, &value["style"], within.takes_clicks)?;
-        if style.is_flow_row && value["text"] != "pages" {
+        if value["style"].get("flow").is_some() && value["text"] != "pages" {
             return Err("only the pages of the settings have a flow".into());
         }
         let has_press = style.press.is_some();

@@ -480,6 +480,12 @@ impl SettingsView {
         self.page
     }
 
+    /// A list of fonts or a color picker is open.
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn has_popup(&self) -> bool {
+        self.look.has_popup()
+    }
+
     pub fn go_to(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.code.asks = false;
         self.commit_all(window, cx);

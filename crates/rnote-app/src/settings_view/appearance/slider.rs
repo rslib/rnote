@@ -179,11 +179,15 @@ impl Render for Slider {
         let (knob_w, knob_h) = (grip.style().width, grip.style().height);
         let (knob_w, knob_h) = (knob_w.unwrap_or(KNOB), knob_h.unwrap_or(KNOB));
         let done = line.style().plain.color.map_or(p.accent, |ink| p.ink(ink));
+        let own = &line.style().plain;
+        let has_line = own.border.is_some() && own.sides.is_none();
+        let hit_h = HIT_H.max(knob_h);
         let shows_focus = self.focus.is_focused(window) && window.last_input_was_keyboard();
         let track = div()
             .relative()
             .w_full()
             .h(px(TRACK_H))
+            .when(has_line, |d| d.border_1())
             .rounded_full()
             .bg(fill(p.line))
             .map(|d| line.again_plain(d))
@@ -192,11 +196,12 @@ impl Render for Slider {
                     .h_full()
                     .w(relative(part))
                     .rounded_full()
+                    .map(|d| line.corners(d))
                     .bg(fill(done)),
             );
         let knob = div()
             .absolute()
-            .top(px((HIT_H - knob_h) / 2.))
+            .top(px((hit_h - knob_h) / 2.))
             .left(px((TRACK_W - knob_w) * part))
             .w(px(knob_w))
             .h(px(knob_h))
@@ -205,7 +210,7 @@ impl Render for Slider {
             .border_color(fill(if shows_focus { p.text } else { p.line }))
             .bg(fill(Color(0xFF_FFFF)))
             .map(|d| grip.again_plain(d))
-            .when(shows_focus, |d| d.border_color(fill(p.text)))
+            .when(shows_focus, |d| grip.ring(d))
             .shadow_sm();
         let number = match self.unit {
             "" => self.value.to_string(),
@@ -233,7 +238,7 @@ impl Render for Slider {
                     .flex_none()
                     .items_center()
                     .w(px(TRACK_W))
-                    .h(px(HIT_H))
+                    .h(px(hit_h))
                     .cursor_pointer()
                     .child(track)
                     .child(knob)

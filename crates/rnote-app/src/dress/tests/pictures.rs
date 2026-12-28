@@ -959,6 +959,37 @@ fn the_controls_of_the_settings_wear_a_skin() {
 }
 
 #[test]
+fn the_controls_stay_readable_when_a_skin_says_little() {
+    const WORDS: [u8; 3] = [0, 255, 0];
+    let parts = "yield* ui.window((w, before) => before()); \
+         yield* ui.controls({ button: { fill: '#ff0000', color: '#ffffff' }, \
+         field: { fill: '#000080', color: '#00ff00', size: 24, sides: 0 } });";
+    let mut it = Drawn::new(&own(parts), "", (1200., 900.));
+    it.until_drawn();
+    let view = open_settings(&mut it);
+    it.shot("settings-little");
+    // The words of the button that is on, at 18 % over its ground.
+    assert!(spot(&mut it, [255, 46, 46]).is_some(), "the one that is on");
+    assert!(spot(&mut it, WORDS).is_some(), "the color codes");
+
+    let words = |it: &mut Drawn| {
+        let image = it.cx.capture_screenshot(it.w.into()).unwrap();
+        image.pixels().filter(|px| px.0[..3] == WORDS).count()
+    };
+    let image = it.cx.capture_screenshot(it.w.into()).unwrap();
+    let mut points = image.enumerate_pixels();
+    // The fonts are under the colors, and each is a list to choose from.
+    let (x, y, _) = points
+        .find(|(x, y, px)| *x > 600 && *y > 1500 && px.0[..3] == [0, 0, 128])
+        .expect("the text font");
+    let before = words(&mut it);
+    it.click(x as f32 / 2. + 10., y as f32 / 2. + 10.);
+    assert!(view.read_with(&it.cx, |view, _| view.has_popup()));
+    it.shot("settings-little-open");
+    assert!(words(&mut it) <= before, "the open list has its own words");
+}
+
+#[test]
 fn a_popup_of_a_skin_has_a_button_that_closes_it() {
     const RED: [u8; 3] = [255, 0, 0];
     let parts = "yield* ui.window((w, before) => before()); \

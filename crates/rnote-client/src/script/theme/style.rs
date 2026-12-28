@@ -564,6 +564,8 @@ impl Styles {
                     }
                     None => problem(format!("{what} needs an object, not {}", show(value))),
                 }
+            } else if styled == SkinPart::SettingGroup && name == "fill" && value.is_object() {
+                problem(format!("{what}: fill takes one color, not a fade"));
             } else if own.contains(&name.as_str()) {
                 style.take_own(what, name, value, is_knob, problem);
             } else {
@@ -574,9 +576,6 @@ impl Styles {
                 let names = names.chain(own.iter().copied());
                 style.plain.take(what, name, value, names, problem);
             }
-        }
-        if styled == SkinPart::SettingGroup && style.plain.fade.is_some() {
-            problem(format!("{what}: fill takes one color, not a fade"));
         }
         if style.has_long_fade() {
             problem(format!(

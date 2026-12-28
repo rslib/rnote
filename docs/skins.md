@@ -86,7 +86,7 @@ When a part is in more than one state, the later one in the table wins.
 | `font` | The font of the words | A font on this device, or `System` |
 | `size` | The size of the words, in px | 9 to 96 |
 | `bold` and `italic` | The shape of the letters | `true` or `false` |
-| `height` | The height of a row, only for `ui.file`, `ui.settingsPage` and `ui.setting` | 20 to 80 |
+| `height` | The height of a row, for `ui.file`, `ui.settingsPage`, `ui.setting` and some [controls](#boxes-and-controls-of-the-settings) | 20 to 80 |
 
 A color is `#RRGGBB`, or `#` and the name of a [theme color](theme.md#colors) such as `#accent`.
 A theme color follows light and dark.
@@ -106,7 +106,8 @@ yield* ui.controls({
 });
 ```
 
-The `title` of a group is `above` its box or on the `border`, and its `fill` is one color.
+The `title` of a group is `above` its box or on the `border`.
+Its `fill` is one color, and its corners are 20 px round at most.
 
 | Control | Names of its own | States |
 |---|---|---|
@@ -117,6 +118,8 @@ The `title` of a group is `above` its box or on the `border`, and its `fill` is 
 
 A `knob` also takes `width` and `height`, from 4 to 40 px.
 With `mark: "check"`, the `size` is the side of the box.
+The codes of the colors stay in a code font, and an open list has the look of rnote.
+The hint in an empty field has the `muted` color of the theme.
 
 ## Words of a note
 

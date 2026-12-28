@@ -21,6 +21,9 @@ pub struct Dress {
     skin: Skin,
 }
 
+/// The roundest corner of a box in slices, as the lowest slice is twice as high.
+pub const MOST_SLICE_ROUND: f32 = 20.;
+
 impl Dress {
     pub fn new(part: SkinPart, cx: &App) -> Dress {
         let look = cx.global::<Look>();
@@ -78,8 +81,31 @@ impl Dress {
             .sides
             .or(thin)
             .map(|s| ends(s, [first, true, last, true]));
-        look.round = look.round.map(|r| ends(r, [first, first, last, last]));
+        let round = look.round.map(|r| r.map(|r| r.min(MOST_SLICE_ROUND)));
+        look.round = round.map(|r| ends(r, [first, first, last, last]));
         self.wear(el, &look)
+    }
+
+    /// Only the corners of the part, for a thing that fills it.
+    pub fn corners<E: Styled>(&self, el: E) -> E {
+        let round = self.style().plain.round;
+        self.wear(
+            el,
+            &StyleLook {
+                round,
+                ..StyleLook::default()
+            },
+        )
+    }
+
+    /// Shows that the keyboard is here, also when the skin gives the part no border.
+    pub fn ring<E: Styled>(&self, el: E) -> E {
+        let el = el.border_color(fill(self.skin.text));
+        let sides = self.style().plain.sides;
+        match sides.is_some_and(|sides| sides.contains(&0.)) {
+            true => el.border_1(),
+            false => el,
+        }
     }
 
     /// The part in `state`. `fades` is the strength of the fill when the skin has none, over

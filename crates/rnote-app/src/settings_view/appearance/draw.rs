@@ -3,8 +3,8 @@
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnchoredPositionMode, AnyElement, Bounds, Context, Div, FontWeight, Point,
-    SharedString, Stateful, Window, anchored, deferred, div, point, px, relative, size,
+    Anchor, AnchoredPositionMode, AnyElement, App, Bounds, Context, Div, Focusable, FontWeight,
+    Point, SharedString, Stateful, Window, anchored, deferred, div, point, px, relative, size,
 };
 use rnote_client::script::theme::{BASES, Base, COLOR_COUNT, ColorName, FontName, Mode, Part};
 
@@ -122,7 +122,7 @@ impl SettingsView {
             }
         };
         if tones.has_title_in() {
-            let side = control.map(|side| div().px(px(6.)).bg(fill(p.page)).child(side));
+            let side = control.map(|side| tones.title_ground(p).child(side));
             let row = h_flex().justify_between();
             return tones.title_in(row.child(tones.title_words(title, p)).children(side), p);
         }
@@ -320,7 +320,7 @@ impl SettingsView {
                 };
                 card.children(before)
                     .children(self.swatch(name, fill(*color), p, cx))
-                    .children(self.hex(name, p, tones))
+                    .children(self.hex(name, p, tones, cx))
             }
             (PartValue::Font(label), Part::Font(name)) => card
                 .when(row.is_own, |d| d.child(reset()))
@@ -367,11 +367,12 @@ impl SettingsView {
         Some(swatch.children(popup))
     }
 
-    fn hex(&self, name: ColorName, p: Skin, tones: &Cards) -> Option<Div> {
+    fn hex(&self, name: ColorName, p: Skin, tones: &Cards, cx: &App) -> Option<Div> {
         let field = self.look.color_field(name)?;
         let id = Part::Color { dark: false, name }.setting().name;
         let is_wrong = self.look.wrong.contains(&name);
-        let input = crate::workspace::bare(&field.input, p.sizes.ui(12.));
+        let focused = tones.is_typing(&field.input.focus_handle(cx));
+        let input = tones.input(&field.input, p.sizes.ui(12.), None, focused, p);
         Some(
             h_flex()
                 .debug_selector(move || format!("hex-{id}"))
@@ -382,9 +383,9 @@ impl SettingsView {
                 .border_1()
                 .border_color(fill(if is_wrong { p.error } else { p.line }))
                 .bg(fill(p.page))
-                .map(|d| tones.field(d, BUTTON_H, false, p))
+                .map(|d| tones.field(d, BUTTON_H, focused, p))
                 .when(is_wrong, |d| d.border_color(fill(p.error)))
-                .child(input.font_family(fonts::MONO).text_color(fill(p.text))),
+                .child(input.font_family(fonts::MONO)),
         )
     }
 
@@ -400,7 +401,9 @@ impl SettingsView {
         let id = Part::Font(name).setting().name;
         let popup = match &self.look.popup {
             Some((Popup::Font(open, list), _)) if *open == name => {
-                Some(beside(list.clone().into_any_element(), FONT_W, BUTTON_H))
+                let list = tones.list(div(), p, cx).child(list.clone());
+                let height = tones.field_height(BUTTON_H);
+                Some(beside(list.into_any_element(), FONT_W, height))
             }
             _ => None,
         };
@@ -420,9 +423,8 @@ impl SettingsView {
             .border_1()
             .border_color(fill(p.line))
             .bg(fill(p.page))
-            .map(|d| tones.field(d, BUTTON_H, popup.is_some(), p))
             .hover(|d| d.border_color(fill(p.muted)))
-            .focus_visible(|d| d.border_color(fill(p.text)));
+            .map(|d| tones.opener(d, BUTTON_H, popup.is_some(), p));
         press(button, cx, move |this, window, cx| {
             if !this.look.has_popup() {
                 this.open_fonts(name, window, cx);
