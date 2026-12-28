@@ -425,6 +425,10 @@ async fn drawn(
     let mut last = None;
     let mut settled = end;
     loop {
+        // A full channel hides the time from `timeout_at`.
+        if Instant::now() >= settled {
+            return last.ok_or("it took too long".into());
+        }
         let quiet = Instant::now() + QUIET_TIME;
         let until = last.as_ref().map_or(end, |_| quiet.min(settled));
         let Ok(event) = tokio::time::timeout_at(until, events.recv()).await else {
@@ -433,7 +437,7 @@ async fn drawn(
         match event.ok_or("it stopped")? {
             CanvasEvent::Plot { seq, plot, .. } => {
                 if last.is_none() {
-                    settled = Instant::now() + MOVE_TIME;
+                    settled = end.min(Instant::now() + MOVE_TIME);
                 }
                 let look = PlotLook::new(false, 0xFFFFFF, 0x191919, 0x666666, 0xE7E7E7);
                 let mut scene = layout_plot(&plot, PLOT_ROOM, None, &look)?;
