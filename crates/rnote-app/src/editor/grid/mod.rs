@@ -142,6 +142,12 @@ impl Grids {
         self.seen.get_mut().clear();
     }
 
+    /// Drops what goes by a place in the text, for a new text.
+    pub fn leave(&mut self) {
+        self.raw = None;
+        self.offsets.clear();
+    }
+
     /// Moves the bytes of the open table and of the scrolled ones through `edits`.
     pub fn map(&mut self, edits: &[Replace]) {
         let offsets = self.offsets.iter_mut().map(|(at, _)| at);

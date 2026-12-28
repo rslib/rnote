@@ -65,9 +65,11 @@ impl EntityInputHandler for EditorView {
             && self.marked.is_none()
             && text.len() == 1
             && self.part_edge().is_none()
-            && self.type_pair(text, cx)
         {
-            return;
+            self.clamp_selections();
+            if self.type_pair(text, cx) {
+                return;
+            }
         }
         self.insert_over(target, text, cx);
     }
@@ -101,7 +103,10 @@ impl EntityInputHandler for EditorView {
             .map_or(0..0, |s| s.range());
         let now = self.now(cx);
         self.marked = None;
-        let len = self.fitted_text(new_text).trim_start_matches('\n').len();
+        let fitted = self.fitted_text(new_text);
+        // The line break that keeps it off a table is not marked.
+        let added = fitted.starts_with('\n') && !new_text.starts_with('\n');
+        let len = fitted.len() - usize::from(added);
         let edits = self.type_text(new_text, now);
         // The words end at the caret, wherever a table made them go.
         let mark = match &edits {

@@ -133,9 +133,20 @@ impl EditorView {
         let (first, last) = (buf.byte_to_line(start), buf.byte_to_line(end));
         let from = self.drawn_grid(first);
         if from.as_ref().is_some_and(|g| !g.lines.contains(&last)) {
-            let table = self.lines_bytes(&from.expect("a table").lines);
-            if start < table.end {
+            let table = self.lines_bytes(&from.as_ref().expect("a table").lines);
+            if start <= table.end {
                 start = table.start;
+            }
+        } else if let Some(grid) = &from
+            && self.lines_bytes(&grid.lines) != (start..end)
+        {
+            // The separator does not show, so an end on it goes to the row beside it.
+            if last == grid.separator() {
+                end = self.cell_words(grid.lines.start, usize::MAX).end.max(start);
+            }
+            if first == grid.separator() {
+                start = self.cell_words(first + 1, 0).start;
+                end = end.max(start);
             }
         }
         if let Some(to) = self.drawn_grid(last).filter(|g| !g.lines.contains(&first)) {
@@ -627,8 +638,12 @@ impl EditorView {
         }
         let stays_under = !is_delete || !last_text[end.max(last_start) - last_start..].is_empty();
         let is_under = start == first_start && first > 0 && self.drawn_grid(first - 1).is_some();
-        if stays_under && is_under && self.line_text(first).trim().is_empty() {
-            start = self.editor.buffer().line_to_byte(first + 1).min(end);
+        if stays_under && is_under {
+            if self.line_text(first).trim().is_empty() {
+                start = self.editor.buffer().line_to_byte(first + 1).min(end);
+            } else if end == last_start {
+                end = self.lines_bytes(&(first..last)).end;
+            }
         }
         if (start, end) != (sel.start, sel.end) {
             let sel = Selection::new(start, end);

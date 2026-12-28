@@ -560,6 +560,22 @@ fn an_edit_beside_a_table_keeps_it(cx: &mut TestAppContext) {
             "backspace",
             format!("{T}\n\n{T}"),
         ),
+        (
+            format!("{T}\nabc\n{T}"),
+            end + 1,
+            end + 5,
+            "backspace",
+            format!("{T}\n\n{T}"),
+        ),
+        (
+            "| A |\n| - |\n| 1 \\|\n\nEnd".into(),
+            18,
+            20,
+            "backspace",
+            "End".into(),
+        ),
+        (T.into(), 11, 12, "backspace", T.into()),
+        (T.into(), 11, 15, "x", "| A |\n| - |\n| x |".into()),
     ] {
         let (view, cx) = open(cx, &old);
         select(&view, from, to, cx);
@@ -591,6 +607,10 @@ fn the_first_key_goes_in_a_cell(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "| A | B |\n| - | - |");
     typed("x", cx);
     assert_eq!(text(&view, cx), "| xA | B |\n| - | - |");
+    let (indented, cx) = open(cx, "  | A |\n  | - |");
+    typed("(", cx);
+    assert_eq!(text(&indented, cx), "  | (A |\n  | - |");
+    let (view, cx) = open(cx, "| xA | B |\n| - | - |");
     view.update(cx, |v, cx| v.set_source_mode(true, cx));
     select(&view, 0, 0, cx);
     view.update(cx, |v, cx| v.set_source_mode(false, cx));
@@ -725,7 +745,7 @@ fn no_key_breaks_a_table(cx: &mut TestAppContext) {
         let mut log = Vec::new();
         for _ in 0..60 {
             let old = text(&view, cx);
-            let (is_checked, was) = view.read_with(cx, |v, _| {
+            let (is_checked, is_cell, was) = view.read_with(cx, |v, _| {
                 let s = v.editor.selections().iter().next().unwrap();
                 let buf = v.editor.buffer();
                 let mut lines = buf.byte_to_line(s.start())..=buf.byte_to_line(s.end());
@@ -734,7 +754,12 @@ fn no_key_breaks_a_table(cx: &mut TestAppContext) {
                 let is_in = v.spot(s.end()).is_some() && all.is_some_and(|all| all != s.range());
                 let is_out = lines.all(|ix| v.grid_at(ix).is_none());
                 let is_typed = on_separator(v);
-                (!is_typed && (is_in || is_out || s.is_empty()), tables(v))
+                let is_cell = v.spot(s.start()).is_some();
+                (
+                    !is_typed && (is_in || is_out || s.is_empty()),
+                    is_cell,
+                    tables(v),
+                )
             });
             match rng.random_range(0..10) {
                 0..6 => {
@@ -767,8 +792,11 @@ fn no_key_breaks_a_table(cx: &mut TestAppContext) {
             }
             let new = text(&view, cx);
             let last = *log.last().unwrap();
-            // A code fence over a table makes it code.
-            let is_checked = is_checked && !last.ends_with('z') && !new.contains("```");
+            // A code fence over a table makes it code, and a pipe makes a text line a row.
+            let is_checked = is_checked
+                && (last != "|" || is_cell)
+                && !last.ends_with('z')
+                && !new.contains("```");
             if is_checked && new != old {
                 let now = view.read_with(cx, |v, _| tables(v));
                 let is_fill = last == "tab" || last.ends_with("enter");
