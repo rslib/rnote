@@ -945,3 +945,34 @@ fn the_main_password_typed_for_a_part_ends_a_lock_now(cx: &mut TestAppContext) {
     assert!(d.ws.read_with(cx, |w, _| w.secrets.offer.is_none()));
     wait(&d, cx, "the end of the second mark", |_| !marked());
 }
+
+#[gpui_kit::test]
+fn a_right_click_in_a_password_field_leaves_the_keyboard_there(cx: &mut TestAppContext) {
+    let armor = include_str!("../../../../../rnote-seal/tests/armor_scrypt.txt");
+    let (d, parent) = opened("A.md", &format!("text\n{FENCE}\n{armor}```"), cx);
+    ask(&d, &parent, 0, cx);
+    d.ws.update(cx, |w, cx| {
+        w.vault.update(cx, |v, cx| {
+            v.config.lock_after_ms = Some(300_000);
+            cx.notify();
+        });
+        cx.refresh_windows();
+    });
+    draw(d.w, cx);
+    let mut vcx = gpui_kit::VisualTestContext::from_window(d.w.into(), cx);
+    let button = vcx.debug_bounds("part-open").expect("the button");
+    let field = gpui_kit::point(button.left() - px(60.), button.center().y);
+    vcx.simulate_click(field, gpui_kit::Modifiers::none());
+    let right = gpui_kit::MouseButton::Right;
+    vcx.simulate_mouse_down(field, right, gpui_kit::Modifiers::none());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("context-menu").is_some());
+    keys(&d, "", "escape", cx);
+    keys(&d, "hush", "", cx);
+    assert!(!parent.read_with(cx, |e, _| e.text().contains("hush")));
+    let typed = d.ws.read_with(cx, |w, cx| {
+        let prompt = w.secrets.part_prompt.as_ref().expect("the form");
+        prompt.prompt.input.read(cx).value().to_string()
+    });
+    assert_eq!(typed, "hush");
+}

@@ -158,7 +158,7 @@ impl FontList {
                     .id(("font", at))
                     .debug_selector(move || format!("font-{id}"))
                     .w_full()
-                    .h(px(row_height(&dress)))
+                    .h(px(height_of(&dress, ROW_H)))
                     .px(px(9.))
                     .flex()
                     .items_center()
@@ -188,10 +188,11 @@ impl FontList {
     }
 }
 
-fn row_height(dress: &Dress) -> f32 {
+/// `own`, or more when the words of a skin need it.
+fn height_of(dress: &Dress, own: f32) -> f32 {
     match dress.is_none() {
-        true => ROW_H,
-        false => dress.height(ROW_H),
+        true => own,
+        false => dress.height(own),
     }
 }
 
@@ -201,7 +202,7 @@ impl Render for FontList {
         let p = dress.inside(false);
         let this = cx.entity();
         let count = self.found.len();
-        let height = px(row_height(&dress) * count.clamp(1, ROWS) as f32);
+        let height = px(height_of(&dress, ROW_H) * count.clamp(1, ROWS) as f32);
         let list = match count {
             0 => div()
                 .h(height)
@@ -233,7 +234,7 @@ impl Render for FontList {
                 div()
                     .flex()
                     .items_center()
-                    .h(px(SEARCH_H))
+                    .h(px(height_of(&dress, SEARCH_H)))
                     .px(px(9.))
                     .mb(px(4.))
                     .border_b_1()

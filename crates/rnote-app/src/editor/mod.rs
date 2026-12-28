@@ -3142,7 +3142,10 @@ impl Render for EditorView {
                 MouseButton::Right,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    window.focus(&this.focus, cx);
+                    // A field in the note, such as one for a password, took the keyboard first.
+                    if !window.default_prevented() {
+                        window.focus(&this.focus, cx);
+                    }
                     this.open_menu(this.hit(ev.position, false), ev.position, window, cx);
                 }),
             )

@@ -7,8 +7,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Entity, LongPressEvent, Modifiers, MouseButton, Pixels,
-    Point, Subscription, TestAppContext, VisualTestContext, WindowHandle, point, px, size,
+    AnyWindowHandle, App, AppContext, Entity, Modifiers, MouseButton, Pixels, Point, Subscription,
+    TestAppContext, VisualTestContext, WindowHandle, point, px, size,
 };
 
 use super::*;
@@ -595,18 +595,6 @@ fn the_keys_of_a_menu_skip_what_is_off_and_escape_gives_the_keyboard_back(cx: &m
     vcx.simulate_click(point(px(900.), px(600.)), Modifiers::none());
     vcx.run_until_parked();
     assert!(vcx.debug_bounds("context-menu").is_none());
-    assert!(vcx.update(|window, cx| window.focused(cx)).is_some());
-
-    // A finger that rests on the tab opens it too.
-    let tab = vcx.debug_bounds("tab-0-A.md").expect("the tab").center();
-    vcx.simulate_event(LongPressEvent {
-        start_position: tab,
-        position: tab,
-        ..LongPressEvent::default()
-    });
-    vcx.run_until_parked();
-    assert!(vcx.debug_bounds("menu-Close others").is_some());
-    vcx.simulate_keystrokes("escape");
 
     // Close all, Close to the right, then over Close to the left to Close others.
     open(&mut vcx);

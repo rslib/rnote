@@ -135,7 +135,7 @@ yield* ui.menu({
 yield* ui.tip({ fill: "#ffffe1", color: "#000000", border: "#000000", round: 0 });
 ```
 
-`ui.menu` is for the menu of a right click, the lists in the settings, the list of page styles and the list that opens while you type in a note.
+`ui.menu` is for the menu of a right click, the lists in the settings, the list of citation styles and the list that opens while you type in a note.
 Its `selected` is the row under the mouse, the one that the arrow keys mark or the value of now.
 `ui.tip` is also for the facts beside the mouse in a plot or a flamegraph.
 The menus at the top of the screen and the menu of a text field have the look of your computer.
