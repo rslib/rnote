@@ -590,13 +590,13 @@ async fn a_change_of_papers_or_a_style_reaches_a_subscriber() {
     assert_eq!(keys(&call(&mut c, vault, None, Op::Papers).await), ["one"]);
 
     // One step, so the watcher never sees a half-written file as a change of its own.
-    let next = tempfile::NamedTempFile::new_in(d.vault.path().parent().unwrap()).unwrap();
-    std::fs::write(
-        next.path(),
-        "@book{one, title = {One}}\n@book{two, title = {Two}}\n",
-    )
-    .unwrap();
-    next.persist(&bib).unwrap();
+    let put = |path: &std::path::Path, text: &str| {
+        let next = tempfile::NamedTempFile::new_in(d.vault.path().parent().unwrap()).unwrap();
+        std::fs::write(next.path(), text).unwrap();
+        next.persist(path).unwrap();
+    };
+    let both = "@book{one, title = {One}}\n@book{two, title = {Two}}\n";
+    put(&bib, both);
     let r = next_change(&mut s, 10).await;
     assert_eq!((r.kind.as_str(), r.path.as_str()), ("write", "lib.bib"));
     assert_eq!(
@@ -605,7 +605,7 @@ async fn a_change_of_papers_or_a_style_reaches_a_subscriber() {
     );
 
     let style = d.vault.path().join("own.csl");
-    std::fs::write(&style, "<style/>").unwrap();
+    put(&style, "<style/>");
     let r = next_change(&mut s, 10).await;
     assert_eq!((r.kind.as_str(), r.path.as_str()), ("create", "own.csl"));
     std::fs::remove_file(&style).unwrap();
@@ -1311,6 +1311,50 @@ async fn agent_read_and_write_record_presence_with_read_filtering() {
     assert_eq!(arr.len(), 1);
     assert_eq!(arr[0]["agent"], "reader");
     assert_eq!(arr[0]["path"], "a.md");
+}
+
+#[tokio::test]
+async fn presence_follows_a_move_and_starts_again_with_a_new_connection() {
+    let d = Dirs::new();
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let vault = Some(name.as_str());
+    let mut sub = Client::connect_to(&e.sock)
+        .await
+        .unwrap()
+        .subscribe(&name, None)
+        .await
+        .unwrap();
+    let seen = async |sub: &mut Subscription| loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), sub.next());
+        let ev = ev.await.expect("no presence event").unwrap().unwrap();
+        if let Event::Presence { presence } = ev {
+            let one = |p: &rnote_engine::proto::Presence| (p.path.clone(), p.left);
+            break presence.iter().map(one).collect::<Vec<_>>();
+        }
+    };
+    let read = |path: &str| Op::Read { path: path.into() };
+    let mut agent = Client::connect_to(&e.sock).await.unwrap();
+    call(&mut agent, vault, Some("bot"), read("a.md")).await;
+    assert_eq!(seen(&mut sub).await, [("a.md".to_string(), false)]);
+    let to_sea = Op::Rename {
+        from: "a.md".into(),
+        to: "Sea/a.md".into(),
+        reason: None,
+    };
+    call(&mut c, vault, None, to_sea).await;
+    assert_eq!(seen(&mut sub).await, [("Sea/a.md".to_string(), false)]);
+
+    drop(agent);
+    until("the agent is gone", async || {
+        let list = call(&mut c, vault, None, Op::Presence).await;
+        (list[0]["left"] == true).then_some(())
+    })
+    .await;
+    let mut agent = Client::connect_to(&e.sock).await.unwrap();
+    call(&mut agent, vault, Some("bot"), read("Sea/a.md")).await;
+    assert_eq!(seen(&mut sub).await, [("Sea/a.md".to_string(), false)]);
 }
 
 #[tokio::test]

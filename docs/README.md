@@ -39,6 +39,7 @@ Pick the thing you want to do.
 | [Skins](skins.md) | A look of your own for the files, the tabs, the buttons and the words of a note |
 | [Draw parts of the window](draw-skins.md) | A window that your own functions draw, with pictures |
 | [Put your own buttons in a skin](skin-buttons.md) | Buttons, switches, a title bar and a clock |
+| [Show your agents in a skin](skin-agents.md) | Who works in the vault and the tasks of the open note |
 | [The config.ts file](config.md) | Keys, folders, properties on save and timers |
 | [Extensions](extensions.md) | Scripts, slots, blocks of your own and which scripts ask first |
 | [Run programs with cmd](commands.md) | Limits, errors and which commands ask first |

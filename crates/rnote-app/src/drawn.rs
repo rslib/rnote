@@ -14,8 +14,8 @@ use std::time::Duration;
 use gpui_kit::component::h_flex;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, BoxShadow, Context, Div, Entity, EventEmitter, Global, MouseButton,
-    MouseDownEvent, ObjectFit, RenderImage, SharedString, Stateful, WeakEntity, Window,
+    AnyElement, App, BoxShadow, Context, Div, Entity, EntityId, EventEmitter, Global, MouseButton,
+    MouseDownEvent, ObjectFit, RenderImage, SharedString, Stateful, Task, WeakEntity, Window,
     WindowControlArea, canvas, div, img, point, px, size,
 };
 pub use rnote_client::script::theme::DrawnPart as Part;
@@ -28,9 +28,11 @@ use serde_json::Value;
 use crate::actions;
 use crate::commands::{self, When};
 use crate::dress::wear;
+use crate::paths::Paths;
 use crate::sidebar::recent;
 use crate::style::HEADER_H;
 use crate::theme::{self, Color, Skin, tint};
+use crate::workspace::Workspace;
 
 /// The most trees of one part that one question asks for.
 const ASK_MOST: usize = 100;
@@ -51,6 +53,10 @@ const MAX_LOAD: u64 = 256 * 1024 * 1024;
 const KEEP_PICTURES: usize = 64 * 1024 * 1024;
 const MAX_PICTURES: usize = 256 * 1024 * 1024;
 const MINUTE_MS: i64 = 60_000;
+/// The pause between an edit and the count of its checkboxes.
+const COUNT_WAIT: Duration = Duration::from_millis(300);
+/// The longest text, in bytes, whose checkboxes are counted at once.
+const COUNT_NOW: usize = 64 * 1024;
 /// The most times that a picture repeats in one box.
 const MAX_TILES: usize = 4096;
 
@@ -65,6 +71,9 @@ struct Entry {
 
 /// A part went wrong. The text says where.
 pub struct SkinFailed(pub String);
+
+/// A click on a box of the skin opens this file.
+pub struct SkinOpens(pub String);
 
 /// The trees of one window.
 #[derive(Default)]
@@ -89,6 +98,9 @@ pub struct Drawn {
     toggles: HashMap<String, bool>,
     /// What a command can need that the window has now.
     pub can: Vec<When>,
+    /// The files that a click can open.
+    pub files: Arc<Paths>,
+    checkboxes: Checkboxes,
     /// A clock shows, so the window draws again with the next minute.
     is_ticking: bool,
     /// The last problem, which is told once.
@@ -96,6 +108,20 @@ pub struct Drawn {
 }
 
 impl EventEmitter<SkinFailed> for Drawn {}
+impl EventEmitter<SkinOpens> for Drawn {}
+
+/// The checkboxes of the open note.
+#[derive(Default)]
+struct Checkboxes {
+    path: String,
+    /// The editor of the pane, which can have its own unsaved text.
+    editor: Option<EntityId>,
+    /// The edit that they are of.
+    stamp: Option<u64>,
+    done: usize,
+    total: usize,
+    counting: Option<Task<()>>,
+}
 
 impl Drawn {
     pub fn new(root: PathBuf) -> Self {
@@ -162,12 +188,79 @@ impl Drawn {
                 commands::needs_of(name).is_none_or(|when| self.can.contains(&when))
             }
             Press::Toggle { .. } => true,
+            Press::Open(path) => self.files.contains(path),
         }
     }
 
     fn turn(&mut self, name: String, on: bool, cx: &mut Context<Self>) {
         self.toggles.insert(name, on);
         cx.notify();
+    }
+
+    fn open(&mut self, path: String, cx: &mut Context<Self>) {
+        cx.emit(SkinOpens(path));
+    }
+
+    /// The checkboxes in the open note of `ws`: the done ones and all of them. A long note and one
+    /// with a new edit have the old numbers until a count off the main thread is done. A secret
+    /// note has none.
+    pub fn checkboxes(&mut self, ws: &Entity<Workspace>, cx: &mut Context<Self>) -> (usize, usize) {
+        let Some((path, editor, stamp)) = ws.read(cx).active_note_key(cx) else {
+            self.checkboxes = Checkboxes::default();
+            return (0, 0);
+        };
+        let now = &mut self.checkboxes;
+        let is_new = now.path != path || now.editor != editor;
+        if is_new {
+            let has_numbers = now.path == path;
+            let (done, total) = if has_numbers {
+                (now.done, now.total)
+            } else {
+                (0, 0)
+            };
+            *now = Checkboxes {
+                path,
+                editor,
+                done,
+                total,
+                ..Checkboxes::default()
+            };
+            let text = ws.read(cx).active_note_copy(cx);
+            if let Some(text) = text.filter(|text| text.len() <= COUNT_NOW) {
+                (now.done, now.total) = rnote_core::count_checkboxes(&text.text());
+                now.stamp = Some(stamp);
+            }
+        }
+        if now.stamp != Some(stamp) && now.counting.is_none() {
+            let wait = if is_new { Duration::ZERO } else { COUNT_WAIT };
+            let ws = ws.downgrade();
+            now.counting = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let note = ws.read_with(cx, |w, cx| {
+                    w.active_note_key(cx).zip(w.active_note_copy(cx))
+                });
+                let found = match note.ok().flatten() {
+                    Some((key, text)) => {
+                        let count = async move { rnote_core::count_checkboxes(&text.text()) };
+                        Some((key, cx.background_spawn(count).await))
+                    }
+                    None => None,
+                };
+                this.update(cx, |this, cx| {
+                    let now = &mut this.checkboxes;
+                    now.counting = None;
+                    if let Some(((path, editor, stamp), numbers)) = found
+                        && (path == now.path && editor == now.editor)
+                    {
+                        now.stamp = Some(stamp);
+                        (now.done, now.total) = numbers;
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }));
+        }
+        (self.checkboxes.done, self.checkboxes.total)
     }
 
     /// Draws the window again when the minute is over.
@@ -539,6 +632,7 @@ impl<'a> Painter<'a> {
         let name = match press {
             Press::Command(name) => format!("press-{name}"),
             Press::Toggle { name, .. } => format!("toggle-{name}"),
+            Press::Open(path) => format!("open-{path}"),
         };
         let name = SharedString::from(name);
         let count = self.presses.iter().filter(|other| **other == name).count();
@@ -589,6 +683,12 @@ impl<'a> Painter<'a> {
                 el.on_click(move |_, _, cx| {
                     // The window can be gone.
                     drawn.update(cx, |d, cx| d.turn(name.clone(), on, cx)).ok();
+                })
+            }
+            Press::Open(path) => {
+                let drawn = self.drawn.clone();
+                el.on_click(move |_, _, cx| {
+                    drawn.update(cx, |d, cx| d.open(path.clone(), cx)).ok();
                 })
             }
         }
@@ -721,7 +821,7 @@ impl<'a> Painter<'a> {
             Fit::Stretch => ObjectFit::Fill,
             Fit::Tile => return Some(under.child(tiles(image))),
         };
-        Some(under.child(img(image).size_full().object_fit(fit)))
+        Some(under.child(img(image).absolute().inset_0().size_full().object_fit(fit)))
     }
 }
 

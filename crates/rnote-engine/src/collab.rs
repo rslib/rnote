@@ -17,8 +17,8 @@ pub const PRESENCE_TTL_MS: i64 = 5 * 60 * 1000;
 /// Active caret entries expire after this duration without updates.
 pub const CARET_TTL: Duration = Duration::from_secs(3);
 
-fn presence_key(p: &Presence) -> (&str, &str, &str, Option<usize>) {
-    (&p.agent, &p.path, &p.kind, p.line)
+fn presence_key(p: &Presence) -> (&str, &str, &str, Option<usize>, bool) {
+    (&p.agent, &p.path, &p.kind, p.line, p.left)
 }
 /// Maximum bytes allowed for one pending suggestion's text.
 pub const MAX_SUGGESTION_BYTES: usize = 1024 * 1024;
@@ -227,6 +227,7 @@ impl CollabState {
                 kind: kind.to_string(),
                 line,
                 time_ms,
+                left: false,
             },
         );
         self.active_presence(time_ms)
@@ -557,6 +558,30 @@ impl Vault {
         if let Some(list) = c.record_presence_if_changed(agent, path, kind, line, now_ms()) {
             let _ = self.collab_events.send(Event::Presence { presence: list });
         }
+    }
+
+    /// The next file that `agent` uses is news again, also when it is the same one.
+    pub(crate) fn agent_left(&self, agent: &str) {
+        if let Some(p) = self.lock_collab().presence.get_mut(agent) {
+            p.left = true;
+        }
+    }
+
+    pub(crate) fn move_presence(&self, from: &str, to: &str) {
+        let mut c = self.lock_collab();
+        let mut is_moved = false;
+        for p in c.presence.values_mut().filter(|p| p.path == from) {
+            p.path = to.to_string();
+            is_moved = true;
+        }
+        if is_moved {
+            let presence = c.active_presence(now_ms());
+            let _ = self.collab_events.send(Event::Presence { presence });
+        }
+    }
+
+    pub(crate) fn forget_presence(&self, path: &str) {
+        self.lock_collab().presence.retain(|_, p| p.path != path);
     }
 
     /// Active agent presence entries, pruned and filtered by the caller's read rules.

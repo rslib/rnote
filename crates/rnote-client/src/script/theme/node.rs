@@ -191,6 +191,8 @@ pub enum Press {
     Command(String),
     /// Puts the switch `name` of the window on or off.
     Toggle { name: String, on: bool },
+    /// Opens the file at this path of the vault.
+    Open(String),
 }
 
 impl Press {
@@ -200,6 +202,9 @@ impl Press {
                 .strip_prefix("ext:")
                 .map_or(COMMANDS.contains(&name), |own| !own.is_empty());
             return is_known.then(|| Press::Command(name.into()));
+        }
+        if let Some(path) = value["open"].as_str() {
+            return Some(Press::Open(path.into()));
         }
         let name = value["toggle"].as_str().filter(|name| !name.is_empty())?;
         let on = !value["isOn"].as_bool()?;
@@ -469,7 +474,7 @@ impl NodeStyle {
                     Some(press) => out.press = Some(press),
                     None => {
                         let near = nearest(value.as_str().unwrap_or_default(), COMMANDS.iter());
-                        let command = "the name of a command, such as \"new-note\" or \"ext:<yours>\", or toggle(...)";
+                        let command = "the name of a command, such as \"new-note\" or \"ext:<yours>\", { open: path } or toggle(...)";
                         no(format!("{}.{near}", need(command)));
                     }
                 },

@@ -8,7 +8,9 @@ use gpui_kit::{
     App, Entity, HeadlessAppContext, MouseMoveEvent, PlatformInput, Window, WindowHandle, point,
     px, size,
 };
+use rnote_client::proto::{Event, Presence};
 use rnote_client::script::settings::Page;
+use rnote_client::script::theme::{SkinNode, SkinNodeKind};
 use serde_json::{Value, json};
 
 use super::skin;
@@ -366,6 +368,21 @@ fn take_example(name: &str, call: &str, room: (f32, f32)) {
     let own = format!("export {{ {name} as own }} from \"./{name}\";\n");
     files.push(("own.ts".into(), own.into()));
     let mut it = Drawn::new(&files, call, room);
+    let agents = ["claude", "codex", "gemini"];
+    let seen = [
+        ("Old maps.md", "read"),
+        ("Supplies.md", "edit"),
+        ("Crew.md", "read"),
+    ];
+    let seen = agents.iter().zip(seen);
+    let presence = seen
+        .map(|(name, (path, kind))| presence(name, path, kind))
+        .collect();
+    it.vault.update(&mut it.cx, |v, cx| {
+        let agents = agents.map(String::from).to_vec();
+        v.on_event(Event::Agents { agents }, cx);
+        v.on_event(Event::Presence { presence }, cx);
+    });
     it.until_drawn();
     // The caret and the mouse are out of the way.
     let ws = it.ws.clone();
@@ -449,6 +466,14 @@ fn the_scroll() {
 fn windows_of_2001() {
     take_example("xp", "{ desktop: true }", (1440., 900.));
     take_example("xp", "", (700., 620.));
+}
+
+#[test]
+fn a_game() {
+    take_example("game", "", (1440., 900.));
+    take_example("game", "", (1280., 720.));
+    take_example("game", "", (1000., 700.));
+    take_example("game", "{ party: false }", (700., 620.));
 }
 
 fn own(parts: &str) -> Vec<(PathBuf, Vec<u8>)> {
@@ -546,6 +571,129 @@ fn a_box_with_press_works() {
         it.until_drawn();
         assert_eq!(it.current().as_deref(), there);
     }
+}
+
+fn presence(agent: &str, path: &str, kind: &str) -> Presence {
+    Presence {
+        agent: agent.into(),
+        path: path.into(),
+        kind: kind.into(),
+        line: None,
+        time_ms: 0,
+        left: false,
+    }
+}
+
+#[test]
+fn a_skin_shows_the_agents_and_the_checkboxes_as_they_change() {
+    let parts = "yield* ui.window((w) => col({ align: 'stretch' }, \
+         row({ height: 40 }, ...w.agents.map((a) => \
+         label(`${a.name} ${a.last} ${a.title}`, { width: 200, press: { open: a.path } })), \
+         label('gone', { width: 50, press: { open: 'No.md' } })), \
+         label(`${w.tasks.done} of ${w.tasks.total}`, { height: 20 }), \
+         row({ grow: true, align: 'stretch' }, w.files({ width: 200 }), w.note({ grow: true })))); \
+         yield* ui.settings((s) => col({ align: 'stretch' }, \
+         label('crew', { height: 40, press: { open: 'Crew.md' } }), s.page({ grow: true })));";
+    let mut it = Drawn::new(&own(parts), "", (1000., 620.));
+    let event = |it: &mut Drawn, event| {
+        it.vault.update(&mut it.cx, |v, cx| v.on_event(event, cx));
+        it.until_drawn();
+    };
+    let words = |it: &Drawn| {
+        fn of(node: &SkinNode, out: &mut Vec<String>) {
+            if let SkinNodeKind::Label(text) = &node.kind {
+                out.push(text.clone());
+            }
+            node.children.iter().for_each(|child| of(child, out));
+        }
+        let mut out = Vec::new();
+        it.ws.read_with(&it.cx, |w, cx| {
+            of(w.drawn.read(cx).last(Part::Window, cx).unwrap(), &mut out)
+        });
+        out
+    };
+    let agents = |list: &[&str]| Event::Agents {
+        agents: list.iter().map(|name| name.to_string()).collect(),
+    };
+    it.until_drawn();
+    assert_eq!(words(&it), ["gone", "2 of 4"]);
+
+    event(&mut it, agents(&["claude", "codex", "other"]));
+    let seen = vec![
+        presence("claude", "Crew.md", "edit"),
+        presence("codex", "Old maps.md", "read"),
+        presence("left", "Crew.md", "read"),
+    ];
+    event(&mut it, Event::Presence { presence: seen });
+    let party = ["claude edit Crew", "codex read Old maps", "gone", "2 of 4"];
+    assert_eq!(words(&it), party);
+    // The engine forgets an agent that is quiet, but it is still connected.
+    let seen = vec![presence("codex", "No.md", "read")];
+    event(&mut it, Event::Presence { presence: seen });
+    assert_eq!(words(&it), ["claude edit Crew", "gone", "2 of 4"]);
+
+    it.click(20., 20.);
+    it.until_drawn();
+    assert_eq!(it.current().as_deref(), Some("Crew.md"));
+    it.click(220., 20.);
+    assert_eq!(it.current().as_deref(), Some("Crew.md"), "no such file");
+
+    it.ws.clone().update(&mut it.cx, |w, cx| {
+        let editor = w.focused_editor().unwrap();
+        editor.update(cx, |ed, cx| {
+            ed.go_to_byte(VOYAGE.len(), cx);
+            ed.insert("\n- [x] One more\n", cx);
+        });
+    });
+    it.until_drawn();
+    assert_eq!(words(&it), ["claude edit Crew", "gone", "3 of 5"]);
+
+    event(&mut it, agents(&[]));
+    assert_eq!(words(&it), ["gone", "3 of 5"]);
+    event(&mut it, agents(&["claude"]));
+    assert_eq!(words(&it), ["gone", "3 of 5"], "it is a new agent");
+
+    it.ws
+        .clone()
+        .update(&mut it.cx, |w, cx| w.open_note("Supplies.md", cx));
+    open_settings(&mut it);
+    it.click(20., 20.);
+    it.until_drawn();
+    assert_eq!(it.current().as_deref(), Some("Crew.md"));
+    let is_shut = |shell: &mut Shell, _: &mut Window, _: &mut gpui_kit::Context<Shell>| {
+        shell.settings().is_none()
+    };
+    assert!(it.w.update(&mut it.cx, is_shut).unwrap(), "the notes show");
+
+    let long = format!("{VOYAGE}\n{}", "Nine days of open sea.\n".repeat(4000));
+    for (note, body, tasks) in [
+        (
+            "Supplies.md",
+            NoteBody::Text(long.into(), "1".into()),
+            "2 of 4",
+        ),
+        (
+            "Old maps.md",
+            NoteBody::Sealed(VOYAGE.into(), "2".into()),
+            "0 of 0",
+        ),
+    ] {
+        it.vault
+            .update(&mut it.cx, |v, _| v.notes.insert(note.into(), body));
+        it.ws
+            .clone()
+            .update(&mut it.cx, |w, cx| w.open_note(note, cx));
+        it.until_drawn();
+        assert_eq!(words(&it).last().map(String::as_str), Some(tasks), "{note}");
+    }
+
+    let many: Vec<_> = (0..9).map(|i| format!("a{i}")).collect();
+    let many: Vec<_> = many.iter().map(String::as_str).collect();
+    event(&mut it, agents(&many));
+    let seen = many.iter().map(|name| presence(name, "Crew.md", "read"));
+    let presence = seen.collect();
+    event(&mut it, Event::Presence { presence });
+    assert_eq!(words(&it).len(), 8 + 2);
 }
 
 #[test]

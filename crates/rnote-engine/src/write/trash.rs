@@ -432,6 +432,7 @@ impl Vault {
         self.stamps.forget(rel);
         let done = self.finish(id, State::Done, || {
             self.clear_suggestions_for(&[rel]);
+            self.forget_presence(rel);
             if let Some(side) = sidecar {
                 self.clear_suggestions_for(&[side]);
             }

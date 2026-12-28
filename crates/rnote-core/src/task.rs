@@ -213,6 +213,16 @@ pub struct TaskItem {
     pub deadline: Option<String>,
 }
 
+/// How many checkboxes `text` has: the done ones and all of them, by the rules of
+/// `parse_task_items` but with no need of a date.
+pub fn count_checkboxes(text: &str) -> (usize, usize) {
+    let boxes = task_lines(text, usize::MAX)
+        .filter_map(|(_, _, raw)| strip_checkbox(raw.trim_start_matches([' ', '\t'])));
+    boxes.fold((0, 0), |(done, all), (is_done, _)| {
+        (done + usize::from(is_done), all + 1)
+    })
+}
+
 /// Extracts all checkbox lines with an inline `(due YYYY-MM-DD)` or `(sched YYYY-MM-DD)`
 /// marker, skipping YAML front matter and fenced code blocks.
 pub fn parse_task_items(text: &str) -> Vec<TaskItem> {
@@ -774,6 +784,14 @@ fn add_months((y, m, d): (i32, u32, u32), delta: i32) -> (i32, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkboxes_count_with_and_without_a_date() {
+        let text = "---\nstatus: open\n---\n- [x] A\n  * [X] B\r\n+ [ ] C (due 2026-01-02)\n\
+                    - [ ] D\n- [ ]\n- [y] no\n```\n- [ ] code\n```\n";
+        assert_eq!(count_checkboxes(text), (2, 4));
+        assert_eq!(count_checkboxes(""), (0, 0));
+    }
 
     #[test]
     fn repeaters_advance_calendar_dates_and_reject_bad_input() {

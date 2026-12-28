@@ -750,6 +750,9 @@ pub struct Vault {
     pub suggestions: HashMap<String, Vec<Suggestion>>,
     /// Where each agent last read or wrote.
     pub presence: Vec<Presence>,
+    /// The last file of this vault that each connected agent used, which stays when `presence`
+    /// ends.
+    party: HashMap<String, Presence>,
     /// Agent writes from the change stream, oldest first.
     agent_edits: Vec<ChangeRecord>,
     /// The change records whose margin marks are done with.
@@ -931,6 +934,7 @@ impl Vault {
             agents: Agents::default(),
             suggestions: HashMap::new(),
             presence: Vec::new(),
+            party: HashMap::new(),
             agent_edits: Vec::new(),
             seen_changes: HashSet::new(),
             collab_rev: 0,
@@ -1603,6 +1607,7 @@ impl Vault {
             Event::AgentLeft { conn } => return self.agent_left(conn, cx),
             Event::Agents { agents } => {
                 if self.agents.event(agents) {
+                    self.trim_party();
                     cx.notify();
                 }
                 return;
@@ -2338,6 +2343,12 @@ impl Vault {
             }
         }
         self.move_loaded(from, to, read, cx);
+        for p in self.presence.iter_mut().chain(self.party.values_mut()) {
+            if let Some(n) = renamed(&p.path, from, to) {
+                p.path = n;
+                self.collab_rev += 1;
+            }
+        }
         for e in &mut self.agent_edits {
             if let Some(n) = renamed(&e.path, from, to) {
                 e.path = n;
@@ -2432,6 +2443,7 @@ impl Vault {
         self.peeked.retain(|p| p != path);
         self.writers.remove(path);
         self.agent_edits.retain(|e| e.path != path);
+        self.party.retain(|_, p| p.path != path);
         self.collab_rev += 1;
         if let Some(files) = self.files.with_removed(path) {
             self.files = Arc::new(files);
@@ -2580,6 +2592,7 @@ impl Vault {
             let Ok(list) = list.await else { return };
             this.update(cx, |v, cx| {
                 if v.agents.reply(id, list) {
+                    v.trim_party();
                     cx.notify();
                 }
             })
@@ -2652,7 +2665,27 @@ impl Vault {
         cx.notify();
     }
 
+    /// Forgets the agents that are not connected.
+    fn trim_party(&mut self) {
+        let agents = &self.agents.list;
+        self.party.retain(|name, _| agents.contains(name));
+    }
+
+    /// The connected agents that used a file of this vault, sorted, with the last use of each.
+    pub fn party(&self) -> impl Iterator<Item = &Presence> {
+        let all = self.agents.list.iter();
+        all.filter_map(|name| self.party.get(name))
+            .filter(|p| self.has_note(&p.path))
+    }
+
     fn set_presence(&mut self, list: Vec<Presence>, cx: &mut Context<Self>) {
+        for p in &list {
+            if p.left {
+                self.party.remove(&p.agent);
+            } else {
+                self.party.insert(p.agent.clone(), p.clone());
+            }
+        }
         if list != self.presence {
             self.presence = list;
             self.collab_rev += 1;
