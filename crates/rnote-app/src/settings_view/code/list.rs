@@ -132,7 +132,8 @@ impl SettingsView {
         let list = self.code.list.as_ref()?;
         let editor = self.code.buffer(self.scope)?.editor.clone();
         let items = list.found.items.iter();
-        let heights = items.map(|item| 2. * ROW_PAD + line_height(p) * lines(item) as f32);
+        let own = Dress::new(SkinPart::Menu, cx).inside(false);
+        let heights = items.map(|item| 2. * ROW_PAD + line_height(own) * lines(item) as f32);
         let sizes: Vec<_> = heights.map(|h| size(px(0.), px(h))).collect();
         let height = sizes.iter().map(|s| s.height).sum::<gpui_kit::Pixels>();
         let height = (height + px(2. * PAD)).min(px(HEIGHT));

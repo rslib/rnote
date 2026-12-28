@@ -117,6 +117,9 @@ impl Dress {
         if let Some(ink) = style.plain.border {
             to.line = self.skin.ink(ink);
         }
+        if let Some(size) = style.plain.size {
+            skin.sizes.ui_size = size;
+        }
         skin
     }
 

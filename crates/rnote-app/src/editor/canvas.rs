@@ -8,10 +8,10 @@ use std::sync::Arc;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Background, BorderStyle, Bounds, CursorStyle, Entity, Font, FontStyle,
-    FontWeight, Hitbox, HitboxBehavior, Hsla, MouseButton, MouseMoveEvent, PathBuilder, Pixels,
-    Point, ShapedLine, SharedString, TextAlign, TextRun, WeakEntity, Window, canvas, div, font,
-    linear_color_stop, linear_gradient, pattern_slash, point, px, quad, rgb, size,
+    AnyElement, App, Background, BorderStyle, Bounds, Corners, CursorStyle, Edges, Entity, Font,
+    FontStyle, FontWeight, Hitbox, HitboxBehavior, Hsla, MouseButton, MouseMoveEvent, PathBuilder,
+    Pixels, Point, ShapedLine, SharedString, TextAlign, TextRun, WeakEntity, Window, canvas, div,
+    font, linear_color_stop, linear_gradient, pattern_slash, point, px, quad, rgb, size,
     transparent_black,
 };
 use rnote_client::script::theme::SkinPart;
@@ -1420,7 +1420,10 @@ fn paint_tip(hover: &Hover, bounds: Bounds<Pixels>, window: &mut Window, cx: &mu
     let p = dress.inside(false);
     let look = &dress.style().plain;
     let ground = dress.ground().unwrap_or(fill(p.page).into());
-    let line = look.sides.map_or(1., |[top, ..]| top);
+    let [top, right, bottom, left] = look.sides.unwrap_or([1.; 4]).map(px);
+    let round = look.round.unwrap_or_default().map(px);
+    let [top_left, top_right, bottom_right, bottom_left] = round;
+    let clear = look.opacity.unwrap_or(1.);
     let own_font = look.font.as_deref().map(crate::theme::family);
     let mut font = font(own_font.unwrap_or_else(|| window_font(cx)));
     if look.bold == Some(true) {
@@ -1429,13 +1432,14 @@ fn paint_tip(hover: &Hover, bounds: Bounds<Pixels>, window: &mut Window, cx: &mu
     if look.italic == Some(true) {
         font.style = FontStyle::Italic;
     }
+    let words = fill(p.text).opacity(clear);
     let size = look.size.unwrap_or(p.sizes.small());
     let line_h = look.size.map_or(LINE_H, |size| line_of(size).max(LINE_H));
     let lines: Vec<ShapedLine> = hover
         .tip
         .iter()
         .take(TIP_LINES)
-        .map(|l| shape_text(l.clone(), font.clone(), size, fill(p.text), window))
+        .map(|l| shape_text(l.clone(), font.clone(), size, words, window))
         .collect();
     let widest = lines.iter().fold(px(0.0), |w, l| w.max(l.width));
     let area = gpui_kit::size(
@@ -1458,11 +1462,23 @@ fn paint_tip(hover: &Hover, bounds: Bounds<Pixels>, window: &mut Window, cx: &mu
     );
     let tip = Bounds::new(origin, area);
     window.paint_layer(tip, |window| {
-        window.paint_quad(boxy(
+        window.paint_quad(quad(
             tip,
-            look.corner().unwrap_or(0.),
-            ground,
-            Some((fill(p.line), line)),
+            Corners {
+                top_left,
+                top_right,
+                bottom_right,
+                bottom_left,
+            },
+            ground.opacity(clear),
+            Edges {
+                top,
+                right,
+                bottom,
+                left,
+            },
+            fill(p.line).opacity(clear),
+            BorderStyle::Solid,
         ));
         for (i, line) in lines.iter().enumerate() {
             let at = origin + point(px(TIP_PAD), px(TIP_PAD + i as f32 * line_h));

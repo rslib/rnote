@@ -3,14 +3,14 @@
 use std::rc::Rc;
 
 use gpui_kit::base::actions::{Cancel, Confirm, SelectDown, SelectUp};
-use gpui_kit::base::{A11yDisabledExt as _, POPUP_PRIORITY};
+use gpui_kit::base::{A11yDisabledExt as _, POPUP_PRIORITY, TextSelection};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::{ThemeStyled as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Action, AnyElement, App, Context, DismissEvent, EventEmitter, FocusHandle, FontWeight,
-    MouseButton, Pixels, Point, Role, SharedString, WeakEntity, Window, anchored, deferred, div,
-    px, rems,
+    Action, AnyElement, App, Bounds, Context, DismissEvent, EventEmitter, FocusHandle, FontWeight,
+    LongPressEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, PlatformInput, Point, Role,
+    SharedString, TouchPhase, WeakEntity, Window, anchored, canvas, deferred, div, px, rems,
 };
 use rnote_client::script::theme::SkinPart;
 
@@ -25,6 +25,41 @@ const ROUND: f32 = 8.;
 const ROW: f32 = 1.625;
 /// How strong the mark of a row is.
 const MARK: f32 = 0.07;
+
+/// Makes a long press of a finger the right click of a mouse. A field that took the press for
+/// itself keeps it, so this comes before all that can.
+pub fn touch() -> impl IntoElement {
+    let paint = |_: Bounds<Pixels>, (), window: &mut Window, _: &mut App| {
+        window.on_mouse_event(|event: &LongPressEvent, phase, window, cx| {
+            let (position, button) = (event.start_position, MouseButton::Right);
+            let is_new = phase.bubble() && event.phase == TouchPhase::Started;
+            if !is_new
+                || window.default_prevented()
+                || TextSelection::is_selectable_at(position, window, cx)
+            {
+                return;
+            }
+            window.prevent_default();
+            window.defer(cx, move |window, cx| {
+                let down = MouseDownEvent {
+                    position,
+                    button,
+                    click_count: 1,
+                    ..MouseDownEvent::default()
+                };
+                let up = MouseUpEvent {
+                    position,
+                    button,
+                    click_count: 1,
+                    ..MouseUpEvent::default()
+                };
+                window.dispatch_event(PlatformInput::MouseDown(down), cx);
+                window.dispatch_event(PlatformInput::MouseUp(up), cx);
+            });
+        });
+    };
+    canvas(|_, _, _| {}, paint).absolute().size_0()
+}
 
 type Run = Rc<dyn Fn(&mut Window, &mut App)>;
 

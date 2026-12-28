@@ -158,7 +158,7 @@ impl FontList {
                     .id(("font", at))
                     .debug_selector(move || format!("font-{id}"))
                     .w_full()
-                    .h(px(ROW_H))
+                    .h(px(row_height(&dress)))
                     .px(px(9.))
                     .flex()
                     .items_center()
@@ -188,13 +188,20 @@ impl FontList {
     }
 }
 
+fn row_height(dress: &Dress) -> f32 {
+    match dress.is_none() {
+        true => ROW_H,
+        false => dress.height(ROW_H),
+    }
+}
+
 impl Render for FontList {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dress = Dress::new(SkinPart::Menu, cx);
         let p = dress.inside(false);
         let this = cx.entity();
         let count = self.found.len();
-        let height = px(ROW_H * count.clamp(1, ROWS) as f32);
+        let height = px(row_height(&dress) * count.clamp(1, ROWS) as f32);
         let list = match count {
             0 => div()
                 .h(height)

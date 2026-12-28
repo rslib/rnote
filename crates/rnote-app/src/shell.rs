@@ -2472,6 +2472,7 @@ impl Render for Shell {
             Some(o) if notes && panel_beside => row.child(o.right_panel.clone()),
             _ => row,
         };
+        let root = root.child(crate::context_menu::touch());
         let root = root.child(row).children(status).children(overlay);
         let root = match &self.open {
             Some(o) if notes && panel_over => root.child(

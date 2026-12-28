@@ -25,7 +25,7 @@ pub enum SkinPart {
     /// The line of a slider. Its `color` is the part up to the knob.
     ControlSlider,
     ControlKnob,
-    /// An open list, such as the menu of a right click. `selected` is the row under the mouse.
+    /// An open list, such as the menu of a right click. `selected` is the marked row.
     Menu,
     /// The hint that shows while the mouse rests on a thing.
     Tip,
