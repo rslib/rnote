@@ -78,7 +78,7 @@ It and `list` take the same tools and `--dir`.
 | Kilo Code | `kilo` | `~/.agents/skills` |
 | Roo Code | `roo` | `~/.agents/skills` |
 | Qwen Code | `qwen` | `~/.agents/skills` |
-| reagent | `reagent` | `~/.config/reagent/skills`, or in `XDG_CONFIG_HOME` |
+| reagent | `reagent` | `~/.config/reagent/skills`, or `reagent/skills` in `XDG_CONFIG_HOME` |
 | Kiro | `kiro` | `~/.kiro/skills` |
 | Cline | `cline` | `~/.cline/skills` |
 

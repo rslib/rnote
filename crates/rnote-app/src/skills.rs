@@ -98,7 +98,8 @@ impl Places {
         Ok(Places {
             home: folder("HOME")?.ok_or("HOME is not set")?,
             claude: folder("CLAUDE_CONFIG_DIR")?,
-            config: folder("XDG_CONFIG_HOME")?,
+            // Its standard says to ignore a path that is not full.
+            config: folder("XDG_CONFIG_HOME").unwrap_or_default(),
         })
     }
 
@@ -299,6 +300,11 @@ fn act(command: &Command, dir: &Path, text: &str) -> io::Result<(&'static str, b
         (Command::List(_), State::Link) => ("a link", true),
         (Command::Remove(_), State::Missing) if !dir.join(MARK).exists() => ("not installed", true),
         (_, State::Other) => (KEPT, false),
+        (Command::Install(_), State::Link)
+            if std::fs::read(dir.join(FILE)).is_ok_and(|now| now == text.as_bytes()) =>
+        {
+            ("up to date, through a link", true)
+        }
         (_, State::Link) => (LINK, false),
         (Command::Install(_), _) => {
             if state != State::Current || !marked(dir, text.as_bytes()) {
@@ -517,7 +523,15 @@ mod tests {
         let to = Command::Install(To::Dir(shared.clone()));
         let (said, _) = run(&to, &places).unwrap();
         assert!(said.starts_with("Codex ("), "{said}");
-        std::os::unix::fs::symlink(&shared, places.home.join(".claude/skills")).unwrap();
+        let skills = places.home.join(".claude/skills");
+        std::fs::create_dir(&skills).unwrap();
+        for (name, _) in SKILLS {
+            std::os::unix::fs::symlink(shared.join(name), skills.join(name)).unwrap();
+        }
+        let (said, ok) = run(&command("install claude"), &places).unwrap();
+        assert!(ok && said.matches("through a link").count() == 2, "{said}");
+        std::fs::remove_dir_all(&skills).unwrap();
+        std::os::unix::fs::symlink(&shared, &skills).unwrap();
         let (said, _) = run(&command("remove claude"), &places).unwrap();
         assert!(said.starts_with("Claude Code, Codex ("), "{said}");
         assert_eq!(run(&command("list"), &places).unwrap().0.lines().count(), 3);

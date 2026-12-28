@@ -52,6 +52,8 @@ The draft gets no notes, no network and no `cmd`.
 When a script needs one of these, the reply names it in `unchecked`, and what comes after it is not tried.
 The commands, the rules and the timers only load, and a file that no script imports does not run at all.
 The check does not say if a look is good, so look at it in the app.
+It does not check types.
+The skill tells the agent to do that with `tsc -p .rnote`, which reads the [types that rnote writes in the vault](extensions.md#types-in-your-editor).
 
 ## Edge cases
 
