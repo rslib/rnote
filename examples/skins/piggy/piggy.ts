@@ -246,10 +246,10 @@ export const piggy = skin("Piggy", {
                 { grow: true, align: "stretch" },
                 w.note({ grow: true, pad: [isMoon ? 24 : 30, 0, 0, w.isWide ? 44 : 0] }),
                 w.hasPanel
-                  ? col({ width: w.isWide ? 330 : 270, pad: [28, 28, isMoon ? 28 : 0, 0] }, box({ grow: true, round: 24, pad: 16, fill: "#faf7ff", border: LINE }, w.panel))
+                  ? col({ width: w.isWide ? 330 : 270, pad: [28, 28, 0, 0] }, box({ grow: true, round: 24, pad: 16, fill: "#faf7ff", border: LINE }, w.panel))
                   : w.isWide && friend(w.tasks),
               ),
-              (!isMoon || !w.isWide) &&
+              (!isMoon || !w.isWide || w.hasPanel) &&
                 seam(
                   ...((w.hasPanel || !w.isWide) && w.tasks.total > 0
                     ? [count(w.tasks, 22), round(words(w.tasks), 16, { color: MUTED }), !isMoon && box({ width: 26, height: 3, fill: stitch })]
@@ -270,7 +270,7 @@ export const piggy = skin("Piggy", {
 
     yield* ui.file({ height: 49, size: 18, color: WHITE }, (file) => {
       const inside = row(
-        { height: 44, gap: 14, pad: [0, 12, 0, 14 + file.depth * 16] },
+        { grow: true, gap: 14, pad: [0, 12, 0, 14 + file.depth * 16] },
         icon(file.isFolder ? "folder" : file.isSecret ? "lock" : file.isOpen ? "fileOpen" : "file", 24),
         label(file.title, { grow: true, bold: file.isOpen }),
         file.isFolder && icon(file.isUnfolded ? "unfold" : "fold", 18),
@@ -310,7 +310,7 @@ export const piggy = skin("Piggy", {
           { width: s.isNarrow ? 230 : 302, pad: [26, 20, 28, 20] },
           row({ height: 52, align: "start", pad: [0, 6], movesWindow: true }, dots()),
           round("Settings", 31, { height: 54, pad: [0, 12] }),
-          s.search({ height: 40, size: 16, color: PALE, pad: [0, 12] }),
+          s.search({ height: 40, size: 16, pad: [0, 12] }),
           s.pages({ grow: true, pad: [12, 0, 0, 0] }),
           !isMoon && s.isWide && row({ height: 88, spread: "center" }, icon("peek", 135, 97, { at: { left: 64, top: 0 } })),
           s.back(pillow(50), puff(50, icon("back", 24), round("Back to notes", 18))),
@@ -368,10 +368,10 @@ export const piggy = skin("Piggy", {
       const pad = popup.kind === "search" ? 14 : 12;
       if (popup.kind !== "search" || isMoon) return box({ fill: "#faf7ff", color: INK, border: WHITE, round: 28, pad }, popup.body);
       return box(
-        { color: INK, pad: [82, 14, 20, 14] },
-        icon("find", 150, 150, { at: { top: 0, right: 76 } }),
+        { color: INK, pad: [82, 22, 26, 22] },
+        icon("find", 150, 150, { at: { top: 0, right: 84 } }),
         box({ fill: "#faf7ff", border: WHITE, round: 28, shadow: true, pad }, popup.body),
-        icon("hooves", 104, 28, { at: { top: 72, right: 99 } }),
+        icon("hooves", 104, 28, { at: { top: 72, right: 107 } }),
       );
     });
     yield* ui.result({ size: 18, round: 16, selected: { fill: "#e7d8ff" }, hover: { fill: "#f1e8ff" } });
