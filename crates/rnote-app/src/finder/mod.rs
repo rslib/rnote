@@ -830,13 +830,13 @@ impl Render for Finder {
             .child("Cmd+L inserts a link")
             .child("Up and down move")
             .child(div().ml_auto().child("Type > for commands only"));
-        let shadow = vec![BoxShadow {
+        let shadow = BoxShadow {
             color: hsla(215.0 / 360.0, 0.2, 0.1, 0.25),
             offset: point(px(0.0), px(24.0)),
             blur_radius: px(60.0),
             spread_radius: px(0.0),
             inset: false,
-        }];
+        };
         let drawn = self.drawn.as_ref().map(|(drawn, _)| drawn.clone());
         let paper = drawn.and_then(|drawn| Paper::new("search", &drawn, cx));
         let body = v_flex()
@@ -859,8 +859,8 @@ impl Render for Finder {
                     .border_1()
                     .border_color(tint(p.text, 0.08))
                     .overflow_hidden()
+                    .shadow(vec![shadow.clone()])
             })
-            .shadow(shadow)
             .flex()
             .flex_col()
             .font_family(window_font(cx))
@@ -873,7 +873,7 @@ impl Render for Finder {
                     let close = move |_: &mut Window, cx: &mut App| {
                         me.update(cx, |_, cx| cx.emit(FinderEvent::Dismiss)).ok();
                     };
-                    paper.around(body, p, close, cx)
+                    paper.around(body, p, shadow, close, cx)
                 }
                 None => body,
             });

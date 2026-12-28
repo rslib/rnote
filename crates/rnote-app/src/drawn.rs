@@ -503,6 +503,7 @@ impl Paper {
         &self,
         body: Div,
         p: Skin,
+        shadow: BoxShadow,
         close: impl Fn(&mut Window, &mut App) + 'static,
         cx: &mut App,
     ) -> Div {
@@ -537,7 +538,19 @@ impl Paper {
         let fills = &["body", "before"];
         let mut painter = Painter::new(p, self.drawn.clone(), fills, &mut piece);
         let paper = painter.paint(&self.tree, cx).w_full();
-        div().w_full().relative().overflow_hidden().child(paper)
+        let look = &self.tree.style.look;
+        let has_fill = look.fill.is_some() || look.fade.is_some();
+        let [top_left, top_right, bottom_right, bottom_left] =
+            look.round.unwrap_or_default().map(px);
+        (div().w_full().relative().overflow_hidden())
+            // Under a box that has no fill of its own, the shadow would show.
+            .when(has_fill || self.tree.style.picture.is_some(), |d| {
+                (d.rounded_tl(top_left).rounded_tr(top_right))
+                    .rounded_br(bottom_right)
+                    .rounded_bl(bottom_left)
+                    .shadow(vec![shadow])
+            })
+            .child(paper)
     }
 }
 
@@ -777,7 +790,7 @@ impl<'a> Painter<'a> {
         }
         el = el.children(self.long_fade(style, cx));
         match &style.picture {
-            Some(picture) => el.children(self.picture(picture, cx)),
+            Some(picture) => el.children(self.picture(picture, style, cx)),
             None => el,
         }
     }
@@ -812,7 +825,7 @@ impl<'a> Painter<'a> {
         })
     }
 
-    fn picture(&self, picture: &Picture, cx: &mut App) -> Option<Div> {
+    fn picture(&self, picture: &Picture, style: &NodeStyle, cx: &mut App) -> Option<Div> {
         let image = Pictures::get(picture, &self.drawn, cx)?;
         let under = div().absolute().inset_0().overflow_hidden();
         let fit = match picture.fit {
@@ -821,7 +834,16 @@ impl<'a> Painter<'a> {
             Fit::Stretch => ObjectFit::Fill,
             Fit::Tile => return Some(under.child(tiles(image))),
         };
-        Some(under.child(img(image).absolute().inset_0().size_full().object_fit(fit)))
+        let mut image = img(image).absolute().inset_0().size_full().object_fit(fit);
+        // Only a stretched picture ends where its box ends.
+        if picture.fit == Fit::Stretch {
+            let [top_left, top_right, bottom_right, bottom_left] =
+                style.look.round.unwrap_or_default().map(px);
+            image = (image.rounded_tl(top_left).rounded_tr(top_right))
+                .rounded_br(bottom_right)
+                .rounded_bl(bottom_left);
+        }
+        Some(under.child(image))
     }
 }
 
@@ -842,7 +864,37 @@ fn mover(el: Div) -> Div {
         .on_mouse_down(MouseButton::Left, press)
 }
 
-fn shadow() -> BoxShadow {
+/// Gives each clear pixel at an edge the color beside it, because a scaled picture mixes the two.
+fn bleed(image: &mut image::RgbaImage) {
+    let (width, height) = (image.width() as usize, image.height() as usize);
+    let bytes: &mut [u8] = image;
+    for y in 0..height {
+        let rows = y.saturating_sub(1)..(y + 2).min(height);
+        for x in 0..width {
+            let at = (y * width + x) * 4;
+            if bytes[at + 3] != 0 {
+                continue;
+            }
+            let (mut sum, mut count) = ([0u32; 3], 0);
+            for row in rows.clone() {
+                let from = (row * width + x.saturating_sub(1)) * 4;
+                let to = (row * width + (x + 2).min(width)) * 4;
+                let (pixels, _) = bytes[from..to].as_chunks::<4>();
+                for px in pixels.iter().filter(|px| px[3] != 0) {
+                    sum.iter_mut()
+                        .zip(px)
+                        .for_each(|(s, c)| *s += u32::from(*c));
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                (0..3).for_each(|i| bytes[at + i] = (sum[i] / count) as u8);
+            }
+        }
+    }
+}
+
+pub fn shadow() -> BoxShadow {
     BoxShadow {
         color: tint(Color(0x000000), 0.32),
         offset: point(px(0.0), px(3.0)),
@@ -1083,8 +1135,26 @@ fn read(path: &std::path::Path) -> Result<Arc<RenderImage>, String> {
         image = image.thumbnail(MAX_SIDE, MAX_SIDE);
     }
     let mut bytes = image.into_rgba8();
+    bleed(&mut bytes);
     // The GPU takes blue first.
     bytes.pixels_mut().for_each(|px| px.0.swap(0, 2));
     let frame = image::Frame::new(bytes);
     Ok(Arc::new(RenderImage::new(vec![frame])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bleed;
+
+    #[test]
+    fn a_clear_pixel_beside_a_color_takes_it_and_stays_clear() {
+        let mut image = image::RgbaImage::new(4, 2);
+        image.put_pixel(0, 0, image::Rgba([200, 100, 50, 255]));
+        image.put_pixel(0, 1, image::Rgba([100, 0, 50, 9]));
+        bleed(&mut image);
+        assert_eq!(image.get_pixel(0, 0).0, [200, 100, 50, 255]);
+        assert_eq!(image.get_pixel(1, 0).0, [150, 50, 50, 0]);
+        assert_eq!(image.get_pixel(1, 1).0, [150, 50, 50, 0]);
+        assert_eq!(image.get_pixel(2, 0).0, [0; 4]);
+    }
 }

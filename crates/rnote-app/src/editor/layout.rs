@@ -406,6 +406,19 @@ const TASK_SLOT: &str = "\u{2003}";
 /// The task box side as a part of the text size: about the cap height.
 const TASK_BOX: f32 = 0.7;
 
+/// The width of [`TASK_SLOT`], because some fonts, such as Avenir Next, have a thin one.
+fn slot_width(st: &Styled, window: &Window) -> Pixels {
+    let Some(first) = st.runs.first() else {
+        return st.size;
+    };
+    let run = TextRun {
+        len: TASK_SLOT.len(),
+        ..first.clone()
+    };
+    let system = window.text_system();
+    system.layout_line(TASK_SLOT, st.size, &[run], None).width
+}
+
 fn lead(text: &str) -> Option<(Range<usize>, Lead)> {
     let b = text.as_bytes();
     let at = b.iter().take_while(|c| matches!(c, b' ' | b'\t')).count();
@@ -1250,9 +1263,10 @@ impl LaidLine {
         let indent = match (st.quote || has_box, &st.task) {
             _ if is_code => style.code.indent,
             (true, _) => style.quote_indent,
-            (_, Some(_)) => style
-                .task_indent
-                .map_or(px(0.0), |all| (all - st.size).max(px(0.0))),
+            (_, Some(_)) => {
+                let room = style.task_indent.unwrap_or(st.size);
+                (room - slot_width(&st, window)).max(px(0.0))
+            }
             _ => px(0.0),
         };
         let sides = if is_code || has_box {

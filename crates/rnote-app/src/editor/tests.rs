@@ -2569,6 +2569,25 @@ fn a_hidden_task_line_draws_a_box_for_its_mark() {
     assert_eq!(open_task.last().map(|x| x.0), Some(s.text));
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn the_words_of_a_task_keep_their_room_with_a_thin_em_space() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "x\n- [ ] buy");
+    for room in [None, Some(px(38.0))] {
+        let style = EditorStyle {
+            text_family: "Avenir Next".into(),
+            task_indent: room,
+            ..EditorStyle::sample()
+        };
+        let want = room.unwrap_or(style.body_size);
+        view.update(cx, |e, cx| e.set_style(style, cx));
+        let laid = laid_of(&view, 1, cx);
+        let x = laid.position(6).x;
+        assert!((x - want).abs() < px(0.5), "{x:?} {want:?}");
+    }
+}
+
 #[test]
 fn a_click_on_a_task_box_toggles_it_without_moving_the_caret() {
     let mut cx = text_cx();
