@@ -105,7 +105,8 @@ impl Shell {
         if editor.is_some_and(|editor| editor.focus_handle(cx).is_focused(window)) {
             can.push(When::Focus);
         }
-        drawn.update(cx, |d, _| d.can = can);
+        let files = o.vault.read(cx).files.clone();
+        drawn.update(cx, |d, _| (d.can, d.files) = (can, files));
     }
 
     /// Shows this window in the menu bar when it is the one in front.

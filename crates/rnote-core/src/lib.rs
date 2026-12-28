@@ -59,9 +59,9 @@ pub use resolve::{
 };
 pub use scan::split_alias;
 pub use task::{
-    RepeatKind, RepeatUnit, Repeater, TaskItem, TaskPriority, TaskStatus, date_from_unix_days,
-    format_ymd, front_matter_status, normalize_ymd, parse_task_items, parse_ymd,
-    set_front_matter_status, toggle_checkbox_line, toggle_checkbox_line_matching,
+    RepeatKind, RepeatUnit, Repeater, TaskItem, TaskPriority, TaskStatus, count_checkboxes,
+    date_from_unix_days, format_ymd, front_matter_status, normalize_ymd, parse_task_items,
+    parse_ymd, set_front_matter_status, toggle_checkbox_line, toggle_checkbox_line_matching,
 };
 pub use template::{
     RenderedTemplate, TemplateContext, TemplatePrompt, find_prompts, render_template,

@@ -1551,3 +1551,36 @@ fn an_oversized_note_keeps_the_read_error(cx: &mut gpui_kit::TestAppContext) {
         assert_eq!(v.notes[sealed], NoteBody::Gone);
     });
 }
+
+#[gpui_kit::test]
+fn the_party_follows_a_rename_and_drops_what_is_gone(cx: &mut gpui_kit::TestAppContext) {
+    let d = dir_vault(&[("A.md", "a"), ("B.md", "b")], cx);
+    let party = |cx: &mut gpui_kit::TestAppContext| {
+        d.vault.read_with(cx, |v, _| {
+            let all = v.party().map(|p| format!("{} {}", p.agent, p.path));
+            all.collect::<Vec<_>>()
+        })
+    };
+    let seen = |agent: &str, path: &str| Presence {
+        agent: agent.into(),
+        path: path.into(),
+        kind: "read".into(),
+        line: None,
+        time_ms: 0,
+    };
+    let presence = vec![seen("a", "A.md"), seen("b", "B.md"), seen("c", "A.md")];
+    d.vault.update(cx, |v, cx| {
+        v.on_event(Event::Presence { presence }, cx);
+        let agents = vec!["a".into(), "b".into()];
+        v.on_event(Event::Agents { agents }, cx);
+    });
+    assert_eq!(party(cx), ["a A.md", "b B.md"]);
+    d.vault.update(cx, |v, cx| {
+        v.moved("A.md", "Sea/A.md", false, cx);
+        v.forget("B.md", cx);
+    });
+    assert_eq!(party(cx), ["a Sea/A.md"]);
+    d.vault.read_with(cx, |v, _| {
+        assert_eq!(v.presence_for("Sea/A.md").len(), 2);
+    });
+}

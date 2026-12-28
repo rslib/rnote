@@ -50,7 +50,7 @@ The folder `examples/skins/xp` of rnote has a full skin with these parts.
 
 | Name | What it is |
 |---|---|
-| `press` | A command, `ext:` and the name of your own command, or a switch |
+| `press` | A command, `ext:` and the name of your own command, a switch, or `{ open: "Sea/Crew.md" }` for a file |
 | `hover` | The look while the mouse is over the box |
 | `pressed` | The look while the mouse button is down |
 | `disabled` | The look while the command cannot run, such as `go-back` with nothing before |
@@ -87,6 +87,7 @@ Each color can have a place, such as `["#3a93ff", 0.1]`.
 
 | Case | What happens |
 |---|---|
+| `open` has a path that is not in the vault | The box is `disabled` |
 | The drawing has a box for `close-window` | The buttons of the Mac go away |
 | The window is full screen, or it asks a question | The buttons of the Mac are back |
 | A box with `press` holds another one, a part of rnote or `movesWindow` | A notice says so |
@@ -97,5 +98,6 @@ Each color can have a place, such as `["#3a93ff", 0.1]`.
 ## What's next
 
 - [Draw parts of the window](draw-skins.md) has the boxes and the parts of rnote.
+- [Show your agents in a skin](skin-agents.md) opens the note that an agent used last.
 - [Skins](skins.md#style) lists the names of a look.
 - [Commands](commands.md) shows how a script runs a program.

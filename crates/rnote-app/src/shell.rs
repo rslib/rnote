@@ -23,7 +23,7 @@ use crate::actions::{
     ToggleSettings,
 };
 use crate::commands::{self, When};
-use crate::drawn::{Painter, Part};
+use crate::drawn::{Painter, Part, SkinOpens};
 use crate::editor::flame::{FlameEvent, FlamePlot};
 use crate::finder::{Command, Finder, FinderEvent};
 use crate::fonts::tabular;
@@ -60,6 +60,9 @@ const RAIL_PAD_B: f32 = 8.0;
 const RAIL_GAP: f32 = 6.0;
 const RAIL_BAR_W: f32 = 2.0;
 const RAIL_BAR_INSET: f32 = 5.0;
+
+/// The most agents that a skin gets.
+const MAX_PARTY: usize = 8;
 
 struct Open {
     vault: Entity<Vault>,
@@ -1187,6 +1190,11 @@ impl Shell {
         let reveal = cx.subscribe_in(&workspace, window, Self::on_workspace_event);
         let right_panel = cx.new(|cx| RightPanel::new(vault.clone(), workspace.clone(), cx));
         let panel_events = cx.subscribe_in(&right_panel, window, Self::on_panel_event);
+        let drawn = workspace.read(cx).drawn.clone();
+        let opens = cx.subscribe_in(&drawn, window, |this, _, open: &SkinOpens, window, cx| {
+            this.show_notes(window, cx);
+            this.with_workspace(cx, |w, cx| w.open_note(&open.0, cx));
+        });
         window.set_window_title(&vault.read(cx).title());
         self.templates = templates(vault.read(cx));
         crate::shot::start(vault.clone(), workspace.clone(), cx);
@@ -1196,7 +1204,7 @@ impl Shell {
             workspace,
             right_panel,
             flame: None,
-            _subs: vec![title, note, reveal, panel_events],
+            _subs: vec![title, note, reveal, panel_events, opens],
         });
         if let Some(msg) = refusal {
             self.tell(msg, cx);
@@ -2125,17 +2133,29 @@ impl Shell {
         let ws = o.workspace.read(cx);
         let is_drawn = ws.drawn.read(cx).draws(Part::Window, cx) && !ws.makes_password();
         let tree = is_drawn.then(|| {
+            let drawn = o.workspace.read(cx).drawn.clone();
+            let (done, total) = drawn.update(cx, |d, cx| d.checkboxes(&o.workspace, cx));
             let ws = o.workspace.read(cx);
             let path = ws.current().unwrap_or_default();
+            let v = o.vault.read(cx);
+            let agents = v.party().take(MAX_PARTY).map(|p| {
+                serde_json::json!({
+                    "name": rnote_client::agent_label(&p.agent),
+                    "last": p.kind,
+                    "title": ws.tab_name(&p.path),
+                    "path": p.path,
+                })
+            });
             let data = serde_json::json!({
-                "vault": o.vault.read(cx).title(),
+                "vault": v.title(),
                 "title": if path.is_empty() { String::new() } else { ws.tab_name(path) },
                 "path": path,
                 "hasSidebar": docked,
                 "hasPanel": self.right_panel_open,
                 "isNarrow": is_narrow,
+                "agents": agents.collect::<Vec<_>>(),
+                "tasks": { "done": done, "total": total },
             });
-            let drawn = o.workspace.read(cx).drawn.clone();
             drawn.update(cx, |d, cx| d.tree(Part::Window, "", data, cx))
         });
         let tree = tree.flatten();

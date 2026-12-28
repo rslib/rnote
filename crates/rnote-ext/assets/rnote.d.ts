@@ -1036,10 +1036,10 @@ declare module "rnote/skin" {
     /** What changes while the mouse is over the whole file row or tab, or over the box with `press`. */
     hover?: Look;
     /**
-     * What a click does: a command, or `toggle()`. The note keeps the keyboard.
+     * What a click does: a command, `toggle()` or `{ open: path }`. The note keeps the keyboard.
      * Only `ui.window`, `ui.note` and `ui.settings` have clicks.
      */
-    press?: Command | Toggle;
+    press?: Command | Toggle | OpenFile;
     /** With `press`: the mouse button is down on it. */
     pressed?: Look;
     /** With `press`: its command cannot run now, such as `go-back` with nothing before. */
@@ -1080,6 +1080,10 @@ declare module "rnote/skin" {
   export interface Toggle {
     readonly toggle: string;
     readonly isOn: boolean;
+  }
+  /** Opens a file of the vault, such as `Sea/Crew.md`. The box is `disabled` when there is none. */
+  export interface OpenFile {
+    readonly open: string;
   }
   /** Parts whose boxes take clicks. */
   interface TakesClicks {
@@ -1165,6 +1169,15 @@ declare module "rnote/skin" {
     /** The part of the scroll bar that moves, as wide as its box, in its `color`. */
     scroll: Piece;
   }
+  /** An agent that is connected and that used a file of this vault. */
+  export interface Agent {
+    name: string;
+    /** What it did last. rnote does not know what it does now. */
+    last: "read" | "edit";
+    /** The name of the file, and its path in the vault. */
+    title: string;
+    path: string;
+  }
   export interface AppWindow extends TakesClicks {
     /** The name of the vault. */
     vault: string;
@@ -1178,6 +1191,10 @@ declare module "rnote/skin" {
     hasPanel: boolean;
     /** The window is less than 900 px wide. */
     isNarrow: boolean;
+    /** The agents by name, at most 8. */
+    agents: readonly Agent[];
+    /** The checkboxes of the open note. A secret note has 0. */
+    tasks: { readonly done: number; readonly total: number };
     search: ButtonPiece;
     newNote: ButtonPiece;
     openSettings: ButtonPiece;
