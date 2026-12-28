@@ -17,6 +17,7 @@ const PARTS = {
   settingTitle: {},
   popup: { draws: true, pieces: ["body"] },
   result: {},
+  plot: {},
 };
 /** The native parts that a drawn tab can hold. */
 PARTS.tab.pieces = ["close"];

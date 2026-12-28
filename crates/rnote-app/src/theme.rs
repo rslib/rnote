@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use gpui_kit::{App, AsyncApp, Global, Hsla, SharedString, WindowAppearance, rgb};
 use rnote_client::script::theme::{
-    self, COLOR_COUNT, ColorName, FontName, Ink, SizeName, SkinDraws, Styles, ThemeCall,
-    ThemeValues, default_palette,
+    self, COLOR_COUNT, ColorName, FontName, Ink, MOST_PLOT_COLORS, SizeName, SkinDraws, Styles,
+    ThemeCall, ThemeValues, default_palette,
 };
 pub use rnote_client::script::theme::{Color, Mode};
 use serde_json::Value;
@@ -156,6 +156,39 @@ pub fn family(name: &str) -> SharedString {
 pub struct Skin {
     pub palette: Palette,
     pub sizes: Sizes,
+    pub plots: PlotInks,
+}
+
+/// The colors that a skin gives to plots.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlotInks {
+    pub colors: Inks,
+    pub ramp: Option<[Color; 3]>,
+    /// For the boxes of a flamegraph, in place of `colors`.
+    pub flames: Inks,
+}
+
+/// One color for each name. With none, rnote uses its own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Inks {
+    colors: [Color; MOST_PLOT_COLORS],
+    count: usize,
+}
+
+const NO_INKS: Inks = Inks {
+    colors: [Color(0); MOST_PLOT_COLORS],
+    count: 0,
+};
+const NO_PLOTS: PlotInks = PlotInks {
+    colors: NO_INKS,
+    ramp: None,
+    flames: NO_INKS,
+};
+
+impl Inks {
+    pub fn all(&self) -> Option<&[Color]> {
+        (self.count > 0).then_some(&self.colors[..self.count])
+    }
 }
 
 impl Skin {
@@ -225,10 +258,27 @@ impl Look {
     }
 
     pub fn skin(&self) -> Skin {
-        Skin {
+        let mut skin = Skin {
             palette: self.palette,
             sizes: self.sizes,
-        }
+            plots: NO_PLOTS,
+        };
+        let plot = &self.styles.plot;
+        let inks = |from: &[Ink]| {
+            let mut inks = NO_INKS;
+            for (color, ink) in inks.colors.iter_mut().zip(from) {
+                *color = skin.ink(*ink);
+                inks.count += 1;
+            }
+            inks
+        };
+        let plots = PlotInks {
+            colors: inks(&plot.colors),
+            ramp: plot.ramp.map(|ramp| ramp.map(|ink| skin.ink(ink))),
+            flames: inks(&plot.flames),
+        };
+        skin.plots = plots;
+        skin
     }
 }
 

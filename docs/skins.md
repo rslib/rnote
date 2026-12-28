@@ -4,8 +4,8 @@ page-type: reference
 
 # Skins
 
-A skin gives the files, the tabs, the buttons and the words of a note a look of their own, on top of a [theme](theme.md).
-It can also [draw parts of the window itself](draw-skins.md), with pictures.
+A skin gives the window, the settings, the plots and the words of a note a look of their own, on top of a [theme](theme.md).
+It can also [draw parts itself](draw-skins.md), with pictures.
 It is a script in a file of its own, and each vault can have another one.
 
 ```ts
@@ -61,6 +61,11 @@ It stays off until you select **Turn On Skin** or start rnote again.
 | `ui.tab(style)` | The tabs above a note | `hover`, `selected`, `pressed` |
 | `ui.noteText(style)` | The [words of a note](#words-of-a-note) | None |
 | `ui.button(style)` | The icon buttons for the sidebar, the search and the settings | `hover`, `pressed` |
+| `ui.settingsPage(style)` | The lines in the list of the settings | `hover`, `selected`, `pressed` |
+| `ui.setting(style)` | The rows on a page of the settings | `hover` |
+| `ui.settingTitle(style)` | The titles over the groups of these rows | None |
+| `ui.result(style)` | The lines in the search | `hover`, `selected`, `pressed` |
+| `ui.plot(style)` | The [colors of the plots](#colors-of-the-plots) | None |
 
 `selected` is the open note or the tab in front, and `focus` is the row that the arrow keys move.
 When a part is in more than one state, the later one in the table wins.
@@ -79,7 +84,7 @@ When a part is in more than one state, the later one in the table wins.
 | `font` | The font of the words | A font on this device, or `System` |
 | `size` | The size of the words, in px | 9 to 96 |
 | `bold` and `italic` | The shape of the letters | `true` or `false` |
-| `height` | The height of a row, only for `ui.file` | 20 to 80 |
+| `height` | The height of a row, only for `ui.file`, `ui.settingsPage` and `ui.setting` | 20 to 80 |
 
 A color is `#RRGGBB`, or `#` and the name of a [theme color](theme.md#colors) such as `#accent`.
 A theme color follows light and dark.
@@ -110,9 +115,28 @@ yield* ui.noteText({
 | `quote` | A quote and the bar at its left | `color`, `font`, `bold`, `italic`, `border`, `indent` |
 | `done` | The words of a task that is done | `color` |
 | `task` | The box of a task | `color`, `fill`, `border`, `round`, `size`, `mark`, `indent`, `space` |
+| `code` | The box behind a code block and the size of its words | `fill`, `border`, `round`, `size`, `indent` |
 
 `space` is the room above, and `indent` is the room from the left edge to the words, both in px.
 The `mark` of a task is `check` or `brush`, in the `color` of the task.
+
+## Colors of the plots
+
+```ts
+yield* ui.plot({
+  colors: ["#26404a", "#accent", "#8a6a2f"],
+  ramp: ["#d9d2bd", "#7d9a96", "#26404a"],
+});
+```
+
+| Name | What it is | Values |
+|---|---|---|
+| `colors` | One color for each name in a plot, in this order | 2 to 8 colors |
+| `ramp` | The colors for numbers, from low to high | 3 colors |
+| `flames` | The boxes of a [flamegraph](flamegraph.md), or those of `colors` without it | 2 to 8 colors |
+
+A [canvas](canvas.md) that names its own colors keeps them.
+A PDF has the colors of rnote.
 
 ## Options
 

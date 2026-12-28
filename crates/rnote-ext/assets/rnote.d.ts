@@ -902,6 +902,15 @@ declare module "rnote/skin" {
     height?: number;
   }
 
+  export interface PlotStyle {
+    /** 2 to 8 colors, one for each name in the order of the plot. */
+    colors?: readonly Color[];
+    /** The colors for numbers, from low to high. */
+    ramp?: readonly [low: Color, middle: Color, high: Color];
+    /** 2 to 8 colors for the boxes of a flamegraph. The default is `colors`. */
+    flames?: readonly Color[];
+  }
+
   /** The looks of the words of a note. */
   export interface NoteText {
     /** `left` starts the text at the left side of the note. The default is `center`. */
@@ -929,6 +938,11 @@ declare module "rnote/skin" {
       indent?: number;
       /** The room above a task in px. */
       space?: number;
+    };
+    /** The box behind a code block, and the size of its words. */
+    code?: Pick<Look, "fill" | "border" | "round" | "size"> & {
+      /** From the side of the box to the words, in px. */
+      indent?: number;
     };
   }
   /** `size` goes up to 96, and `space` is the room above in px. */
@@ -1117,6 +1131,8 @@ declare module "rnote/skin" {
     popup(draw: Draw<Popup>): Part;
     /** The lines in the search. */
     result(style: TabStyle): Part;
+    /** The colors of the plots and flamegraphs on the screen. A PDF keeps those of rnote. */
+    plot(style: PlotStyle): Part;
   }
 
   /** The values that an option can have, the first one as the default, or on and off. */

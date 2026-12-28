@@ -2505,6 +2505,37 @@ impl EditorView {
         out
     }
 
+    /// The box behind each code block.
+    fn paint_code_boxes(&self, bounds: Bounds<Pixels>, window: &mut Window) {
+        let look = self.style.code;
+        for lines in self
+            .frame
+            .lines
+            .chunk_by(|a, b| a.laid.is_code == b.laid.is_code)
+        {
+            let (first, last) = (&lines[0], &lines[lines.len() - 1]);
+            if !first.laid.is_code {
+                continue;
+            }
+            let top = bounds.origin.y + first.y;
+            let height = last.y + last.laid.height() - first.y;
+            let at = Bounds::new(point(bounds.origin.x, top), size(self.laid_width, height));
+            let edge = if look.border.is_some() {
+                px(1.0)
+            } else {
+                px(0.0)
+            };
+            window.paint_quad(quad(
+                at,
+                look.round,
+                look.fill.unwrap_or_default(),
+                edge,
+                look.border.unwrap_or_default(),
+                BorderStyle::default(),
+            ));
+        }
+    }
+
     fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self.focus.is_focused(window);
         let o = bounds.origin;
@@ -2513,6 +2544,9 @@ impl EditorView {
         let (under, over) = self.match_rects(cx);
         let paper = theme::fill(Self::skin(cx).page);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            if style.code.has_box() {
+                self.paint_code_boxes(bounds, window);
+            }
             // Under the selection, so a selected highlight still shows as selected.
             for l in &self.frame.lines {
                 let _ = l.laid.wrapped.paint_background(

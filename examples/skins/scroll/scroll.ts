@@ -32,6 +32,13 @@ export const scroll = skin("Scroll", {
       quote: { italic: true, color: "#5f5547", border: "#accent", indent: 28 },
       done: { color: "#muted" },
       task: { color: "#accent", mark: "brush", round: 0, size: 18, indent: 39, space: 13 },
+      code: { fill: "#e8e2d3", border: "#c9bda3", size: 15 },
+    });
+
+    yield* ui.plot({
+      colors: ["#26404a", "#a03f2b", "#8a6a2f", "#5b7a6d", "#7d5a6b", "#4a6b8a", "#b57a4a", "#6b6041"],
+      ramp: ["#d9d2bd", "#7d9a96", "#26404a"],
+      flames: ["#c0cfc8", "#e6c8ae", "#dfac9a", "#cdbfcb", "#d8d0a8", "#b9c7d3", "#e0ddcc", "#c9d3b0"],
     });
 
     yield* ui.window((w) =>

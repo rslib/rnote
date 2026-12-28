@@ -725,6 +725,15 @@ pub fn runs(
             let size = style.heading_sizes[i];
             (size, size * style.heading_line_heights[i], f, ink)
         }
+        _ if matches!(show, Show::Code(_)) => {
+            let size = style.code_size();
+            (
+                size,
+                size * style.line_height,
+                font(style.mono_family.clone()),
+                style.text,
+            )
+        }
         LineKind::Heading(_) => {
             let (f, ink) = head_font(&style.heads[3]);
             (style.body_size, style.body_line_height(), f, ink)
@@ -1142,6 +1151,8 @@ pub struct LaidLine {
     pub caret_h: Pixels,
     /// A quote line that hides its `> `: a bar at the left, the text indented.
     pub quote: bool,
+    /// A line of a code block.
+    pub is_code: bool,
     indent: Pixels,
     /// A task mark drawn as a box.
     pub task: Option<TaskBox>,
@@ -1167,6 +1178,7 @@ impl LaidLine {
             pad_top: px(0.0),
             caret_h: style.caret_height(style.body_size),
             quote: false,
+            is_code: false,
             indent: px(0.0),
             task: None,
             callout: None,
@@ -1198,8 +1210,15 @@ impl LaidLine {
             };
         }
         let m = line_marks(text, show);
+        let is_code = matches!(show, Show::Code(_));
         if m.kind == LineKind::Blank {
-            return LaidLine::blank(style);
+            let mut blank = LaidLine::blank(style);
+            if is_code {
+                blank.row_h = style.code_size() * style.line_height;
+                blank.caret_h = style.caret_height(style.code_size());
+                (blank.is_code, blank.indent) = (true, style.code.indent);
+            }
+            return blank;
         }
         let st = runs(text, first, &m, marked, show, style);
         let pad_top = if show.parses() {
@@ -1208,12 +1227,14 @@ impl LaidLine {
             px(0.0)
         };
         let indent = match (st.quote, &st.task) {
+            _ if is_code => style.code.indent,
             (true, _) => style.quote_indent,
             (_, Some(_)) => style
                 .task_indent
                 .map_or(px(0.0), |all| (all - st.size).max(px(0.0))),
             _ => px(0.0),
         };
+        let sides = if is_code { indent * 2.0 } else { indent };
         let (shown, to_disp, to_src) = match st.shown {
             Some(s) => (s.text, s.to_disp, s.to_src),
             None => (text.to_string(), Vec::new(), Vec::new()),
@@ -1226,7 +1247,7 @@ impl LaidLine {
                 SharedString::from(shown),
                 st.size,
                 &st.runs,
-                Some((width - indent).max(px(1.0))),
+                Some((width - sides).max(px(1.0))),
                 None,
             )
             .ok()
@@ -1249,6 +1270,7 @@ impl LaidLine {
             pad_top,
             caret_h: style.caret_height(st.size),
             quote: st.quote,
+            is_code,
             indent,
             task: None,
             callout: st.callout,

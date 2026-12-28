@@ -209,6 +209,7 @@ pub(super) fn build_overlays(
                     });
                 let row = small(row_h)
                     .gap(px(CODE_TAG_GAP))
+                    .pr(style.code.indent)
                     .children(lang)
                     .child(copy);
                 place(
