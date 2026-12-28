@@ -2443,6 +2443,7 @@ impl Vault {
         self.peeked.retain(|p| p != path);
         self.writers.remove(path);
         self.agent_edits.retain(|e| e.path != path);
+        self.party.retain(|_, p| p.path != path);
         self.collab_rev += 1;
         if let Some(files) = self.files.with_removed(path) {
             self.files = Arc::new(files);
@@ -2679,7 +2680,11 @@ impl Vault {
 
     fn set_presence(&mut self, list: Vec<Presence>, cx: &mut Context<Self>) {
         for p in &list {
-            self.party.insert(p.agent.clone(), p.clone());
+            if p.left {
+                self.party.remove(&p.agent);
+            } else {
+                self.party.insert(p.agent.clone(), p.clone());
+            }
         }
         if list != self.presence {
             self.presence = list;

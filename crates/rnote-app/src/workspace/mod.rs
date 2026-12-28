@@ -228,6 +228,29 @@ impl RenderOnce for ChromeButton {
     }
 }
 
+/// The text of a note that any thread can read.
+pub enum NoteCopy {
+    Open(rnote_editor::Buffer),
+    Read(SharedString),
+}
+
+impl NoteCopy {
+    /// The length in bytes.
+    pub fn len(&self) -> usize {
+        match self {
+            NoteCopy::Open(buffer) => buffer.len(),
+            NoteCopy::Read(text) => text.len(),
+        }
+    }
+
+    pub fn text(&self) -> String {
+        match self {
+            NoteCopy::Open(buffer) => buffer.text(),
+            NoteCopy::Read(text) => text.to_string(),
+        }
+    }
+}
+
 /// What the workspace asks of the window around it.
 pub enum WorkspaceEvent {
     /// Drop search results that can still show the old text.
@@ -1294,6 +1317,17 @@ impl Workspace {
         }
         match self.vault.read(cx).notes.get(self.layout.current()?)? {
             NoteBody::Text(t, _) | NoteBody::Lossy(t) => Some(t.to_string()),
+            _ => None,
+        }
+    }
+
+    /// The text of the open note for another thread, with no copy of its bytes here.
+    pub fn active_note_copy(&self, cx: &App) -> Option<NoteCopy> {
+        if let Some(ed) = self.focused_editor() {
+            return Some(NoteCopy::Open(ed.read(cx).editor().buffer().clone()));
+        }
+        match self.vault.read(cx).notes.get(self.layout.current()?)? {
+            NoteBody::Text(t, _) | NoteBody::Lossy(t) => Some(NoteCopy::Read(t.clone())),
             _ => None,
         }
     }

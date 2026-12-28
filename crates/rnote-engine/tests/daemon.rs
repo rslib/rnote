@@ -1314,6 +1314,50 @@ async fn agent_read_and_write_record_presence_with_read_filtering() {
 }
 
 #[tokio::test]
+async fn presence_follows_a_move_and_starts_again_with_a_new_connection() {
+    let d = Dirs::new();
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let vault = Some(name.as_str());
+    let mut sub = Client::connect_to(&e.sock)
+        .await
+        .unwrap()
+        .subscribe(&name, None)
+        .await
+        .unwrap();
+    let seen = async |sub: &mut Subscription| loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), sub.next());
+        let ev = ev.await.expect("no presence event").unwrap().unwrap();
+        if let Event::Presence { presence } = ev {
+            let one = |p: &rnote_engine::proto::Presence| (p.path.clone(), p.left);
+            break presence.iter().map(one).collect::<Vec<_>>();
+        }
+    };
+    let read = |path: &str| Op::Read { path: path.into() };
+    let mut agent = Client::connect_to(&e.sock).await.unwrap();
+    call(&mut agent, vault, Some("bot"), read("a.md")).await;
+    assert_eq!(seen(&mut sub).await, [("a.md".to_string(), false)]);
+    let to_sea = Op::Rename {
+        from: "a.md".into(),
+        to: "Sea/a.md".into(),
+        reason: None,
+    };
+    call(&mut c, vault, None, to_sea).await;
+    assert_eq!(seen(&mut sub).await, [("Sea/a.md".to_string(), false)]);
+
+    drop(agent);
+    until("the agent is gone", async || {
+        let list = call(&mut c, vault, None, Op::Presence).await;
+        (list[0]["left"] == true).then_some(())
+    })
+    .await;
+    let mut agent = Client::connect_to(&e.sock).await.unwrap();
+    call(&mut agent, vault, Some("bot"), read("Sea/a.md")).await;
+    assert_eq!(seen(&mut sub).await, [("Sea/a.md".to_string(), false)]);
+}
+
+#[tokio::test]
 async fn accept_suggestion_rebases_cleanly_and_conflicts_on_overlap() {
     let d = Dirs::new();
     let root = d.vault.path();

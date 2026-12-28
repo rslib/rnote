@@ -55,6 +55,7 @@ const VAULT_RAIL_W: f32 = 36.0;
 const TRAFFIC_TOP: f32 = HEADER_H;
 /// Under this width a skin hears that the window is narrow.
 const NARROW: f32 = 900.0;
+const WIDE: f32 = 1200.0;
 const RAIL_BTN: f32 = 26.0;
 const RAIL_PAD_B: f32 = 8.0;
 const RAIL_GAP: f32 = 6.0;
@@ -1192,8 +1193,12 @@ impl Shell {
         let panel_events = cx.subscribe_in(&right_panel, window, Self::on_panel_event);
         let drawn = workspace.read(cx).drawn.clone();
         let opens = cx.subscribe_in(&drawn, window, |this, _, open: &SkinOpens, window, cx| {
-            this.show_notes(window, cx);
-            this.with_workspace(cx, |w, cx| w.open_note(&open.0, cx));
+            // The file can be gone since the last frame.
+            let vault = this.open.as_ref().map(|o| o.vault.read(cx));
+            if vault.is_some_and(|v| v.has_note(&open.0)) {
+                this.show_notes(window, cx);
+                this.with_workspace(cx, |w, cx| w.open_note(&open.0, cx));
+            }
         });
         window.set_window_title(&vault.read(cx).title());
         self.templates = templates(vault.read(cx));
@@ -2126,7 +2131,7 @@ impl Shell {
         &self,
         docked: bool,
         notes: bool,
-        is_narrow: bool,
+        width: f32,
         cx: &mut App,
     ) -> Option<Rc<SkinNode>> {
         let o = self.open.as_ref().filter(|_| notes)?;
@@ -2152,7 +2157,8 @@ impl Shell {
                 "path": path,
                 "hasSidebar": docked,
                 "hasPanel": self.right_panel_open,
-                "isNarrow": is_narrow,
+                "isNarrow": width < NARROW,
+                "isWide": width >= WIDE,
                 "agents": agents.collect::<Vec<_>>(),
                 "tasks": { "done": done, "total": total },
             });
@@ -2319,7 +2325,7 @@ impl Render for Shell {
             self.overlay = false;
         }
         self.sync_skin(window, cx);
-        let skin = self.window_skin(docked, notes, avail_w < NARROW, cx);
+        let skin = self.window_skin(docked, notes, avail_w, cx);
         #[cfg(target_os = "macos")]
         self.sync_lights(skin.as_deref(), window, cx);
         let places = |name| skin.as_ref().is_some_and(|tree| tree.has_piece(name));

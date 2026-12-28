@@ -37,7 +37,7 @@ The folder `examples/skins/game` of rnote has a full skin that shows the agents 
 ## Before you begin
 
 - An [agent that is connected](mcp.md) to rnote.
-- A skin with a function for `ui.window`.
+- A skin with a [function for `ui.window`](draw-skins.md).
 
 ## Steps
 

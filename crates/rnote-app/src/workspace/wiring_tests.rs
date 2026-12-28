@@ -659,6 +659,7 @@ fn presence(line: usize) -> Event {
             kind: "read".into(),
             line: Some(line),
             time_ms: 0,
+            left: false,
         }],
     }
 }

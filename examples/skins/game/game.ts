@@ -96,7 +96,7 @@ const stud = (press: Command, fill: Color) =>
   box({ width: 13, height: 13, round: 7, border: "#e1ad5a", fill, press, hover: { fill: LIT }, pressed: { opacity: 0.6 } });
 const studsOfWindow = () => row({ gap: 8, height: 13 }, stud("close-window", "#9d3623"), stud("minimize-window", "#a77a2e"), stud("zoom-window", "#2f8571"));
 
-const progress = (done: number, total: number) =>
+const progress = (done: number, total: number, width: number) =>
   total <= 10
     ? row(
         { gap: 6, height: 9 },
@@ -106,7 +106,7 @@ const progress = (done: number, total: number) =>
       )
     : box(
         { height: 9, round: 1, border: "#936936", fill: "#0e1413" },
-        box({ at: { left: 0, top: 0, bottom: 0 }, width: Math.round((240 * done) / total), fill: fade(["#ffe698", "#ba7631"]) }),
+        box({ at: { left: 0, top: 0, bottom: 0 }, width: Math.round((width * done) / total), fill: fade(["#ffe698", "#ba7631"]) }),
       );
 
 /** A face for each agent by its name. Two of them share one only when there are more than four. */
@@ -120,11 +120,11 @@ const facesOf = (agents: readonly Agent[]) => {
   return taken.map((at) => faces[at]);
 };
 
-const member = (agent: Agent, face?: Picture) => {
+const member = (agent: Agent, height: number, face?: Picture) => {
   const wrote = agent.last === "edit";
   return row(
-    { height: 92, gap: 13, round: 4, press: { open: agent.path }, hover: { fill: "#0c1719" } },
-    box({ width: 76, height: 76, fill: face }),
+    { height, gap: 13, round: 4, press: { open: agent.path }, hover: { fill: "#0c1719" } },
+    box({ width: height - 16, height: height - 16, fill: face }),
     col(
       { grow: true, gap: 5 },
       label(agent.name, { size: 21, bold: true, color: LIT }),
@@ -136,17 +136,6 @@ const member = (agent: Agent, face?: Picture) => {
     ),
   );
 };
-
-const wind = (letter: string, at: BoxStyle["at"]) => label(letter, { at, font: TITLES, bold: true, size: 17, color: GOLD });
-const compass = () =>
-  box(
-    { width: 260, height: 264 },
-    icon("compass", 200, 200, { at: { left: 30, top: 32 } }),
-    wind("N", { left: 124, top: 6 }),
-    wind("S", { left: 125, bottom: 2 }),
-    wind("W", { left: 2, top: 122 }),
-    wind("E", { right: 6, top: 122 }),
-  );
 
 /** A window of an old game. The agents that work in the vault are your party. */
 export const game = skin("Game", {
@@ -185,10 +174,13 @@ export const game = skin("Game", {
 
     yield* ui.window((w) => {
       const party = facesOf(w.agents);
+      const isFull = w.agents.length > 3;
+      const more = w.agents.length - 5;
+      const side = w.isWide ? { width: 316, left: 34 } : { width: 262, left: 22 };
       return board(
         w.hasSidebar &&
           col(
-            { width: 316, pad: [18, 24, 24, 34] },
+            { width: side.width, pad: [18, 24, 24, side.left] },
             row({ height: 24, movesWindow: true }, studsOfWindow()),
             title("Quest Log", 28, { height: 44 }),
             rule({ height: 30 }),
@@ -204,7 +196,7 @@ export const game = skin("Game", {
                 rule({ height: 26 }),
                 title(w.title, 17),
                 label(`${w.tasks.done} of ${w.tasks.total} tasks complete`, { size: 16, italic: true, color: "#dfcaa2" }),
-                progress(w.tasks.done, w.tasks.total),
+                progress(w.tasks.done, w.tasks.total, side.width - side.left - 26),
               ),
             row(
               { gap: 10 },
@@ -225,7 +217,7 @@ export const game = skin("Game", {
               col(
                 { fill: vellum, color: INK },
                 box({ at: { left: 16, top: 16, right: 16, bottom: 16 }, border: "#946a34", round: 2 }),
-                w.note({ grow: true, pad: [20, 0, w.isNarrow ? 17 : 0, 0] }),
+                w.note({ grow: true, pad: [20, 0, w.isNarrow ? 17 : 0, w.isWide ? 40 : 0] }),
                 !w.isNarrow && row({ height: 88, spread: "center", pad: [0, 0, 20, 0] }, icon("ship", 340, 68)),
               ),
             ),
@@ -233,30 +225,30 @@ export const game = skin("Game", {
           ),
         ),
         w.hasPanel
-          ? col({ width: 340, pad: [26, 28, 22, 6] }, sheet({ grow: true, pad: 20 }, w.panel))
+          ? col({ width: w.isWide ? 340 : 270, pad: [26, w.isWide ? 28 : 16, 22, 6] }, sheet({ grow: true, pad: 20 }, w.panel))
           : options.party &&
-              !w.isNarrow &&
+              w.isWide &&
               col(
                 { width: 304, pad: [18, 30, 20, 12] },
                 box({ height: 24, movesWindow: true }),
                 title("Party", 28, { height: 44 }),
                 rule({ height: 30 }),
                 col(
-                  { gap: 16, pad: [6, 0, 14, 0] },
-                  ...w.agents.slice(0, 5).map((agent, i) => member(agent, party[i])),
+                  { gap: isFull ? 8 : 16, pad: [6, 0, 14, 0] },
+                  ...w.agents.slice(0, 5).map((agent, i) => member(agent, isFull ? 80 : 92, party[i])),
                   w.agents.length === 0 && label("No agent is here yet.", { size: 16, italic: true, color: "#ddceac", height: 40 }),
+                  more > 0 && label(`and ${more} more`, { size: 15, italic: true, color: "#ddceac" }),
                 ),
-                w.agents.length < 4 && rule({ height: 30 }),
-                box({ grow: true }),
-                w.agents.length < 4 && compass(),
+                !isFull && rule({ height: 30 }),
+                !isFull && box({ grow: true, pad: 20 }, box({ grow: true, fill: art.compass })),
               ),
       );
     });
 
     yield* ui.note((note) =>
       box(
-        note.body({ pad: [0, 40, 0, 76] }),
-        box({ at: { top: 14, right: 22, bottom: 14 }, width: 7 }, note.scroll({ round: 3, color: "#a87f45" })),
+        note.body({ pad: [0, 40, 0, 36] }),
+        box({ at: { top: 54, right: 22, bottom: 54 }, width: 7 }, note.scroll({ round: 3, color: "#a87f45" })),
       ),
     );
 

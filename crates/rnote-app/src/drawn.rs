@@ -14,7 +14,7 @@ use std::time::Duration;
 use gpui_kit::component::h_flex;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, BoxShadow, Context, Div, Entity, EventEmitter, Global, MouseButton,
+    AnyElement, App, BoxShadow, Context, Div, Entity, EntityId, EventEmitter, Global, MouseButton,
     MouseDownEvent, ObjectFit, RenderImage, SharedString, Stateful, Task, WeakEntity, Window,
     WindowControlArea, canvas, div, img, point, px, size,
 };
@@ -55,6 +55,8 @@ const MAX_PICTURES: usize = 256 * 1024 * 1024;
 const MINUTE_MS: i64 = 60_000;
 /// The pause between an edit and the count of its checkboxes.
 const COUNT_WAIT: Duration = Duration::from_millis(300);
+/// The longest text, in bytes, whose checkboxes are counted at once.
+const COUNT_NOW: usize = 64 * 1024;
 /// The most times that a picture repeats in one box.
 const MAX_TILES: usize = 4096;
 
@@ -112,8 +114,10 @@ impl EventEmitter<SkinOpens> for Drawn {}
 #[derive(Default)]
 struct Checkboxes {
     path: String,
+    /// The editor of the pane, which can have its own unsaved text.
+    editor: Option<EntityId>,
     /// The edit that they are of.
-    stamp: u64,
+    stamp: Option<u64>,
     done: usize,
     total: usize,
     counting: Option<Task<()>>,
@@ -194,60 +198,62 @@ impl Drawn {
     }
 
     fn open(&mut self, path: String, cx: &mut Context<Self>) {
-        // The file can be gone since the last frame.
-        if self.files.contains(&path) {
-            cx.emit(SkinOpens(path));
-        }
+        cx.emit(SkinOpens(path));
     }
 
-    /// The checkboxes in the open note of `ws`: the done ones and all of them. After an edit the
-    /// old numbers stay until a count off the main thread is done. A secret note has none.
+    /// The checkboxes in the open note of `ws`: the done ones and all of them. A long note and one
+    /// with a new edit have the old numbers until a count off the main thread is done. A secret
+    /// note has none.
     pub fn checkboxes(&mut self, ws: &Entity<Workspace>, cx: &mut Context<Self>) -> (usize, usize) {
-        let key = ws.read(cx).active_note_key(cx);
-        let Some((path, _, stamp)) = key else {
+        let Some((path, editor, stamp)) = ws.read(cx).active_note_key(cx) else {
             self.checkboxes = Checkboxes::default();
             return (0, 0);
         };
         let now = &mut self.checkboxes;
-        if now.path != path {
-            let text = ws.read(cx).active_note_text(cx).unwrap_or_default();
-            let (done, total) = rnote_core::count_checkboxes(&text);
+        let is_new = now.path != path || now.editor != editor;
+        if is_new {
+            let has_numbers = now.path == path;
+            let (done, total) = if has_numbers {
+                (now.done, now.total)
+            } else {
+                (0, 0)
+            };
             *now = Checkboxes {
                 path,
-                stamp,
+                editor,
                 done,
                 total,
-                counting: None,
+                ..Checkboxes::default()
             };
-        } else if now.stamp != stamp && now.counting.is_none() {
+            let text = ws.read(cx).active_note_copy(cx);
+            if let Some(text) = text.filter(|text| text.len() <= COUNT_NOW) {
+                (now.done, now.total) = rnote_core::count_checkboxes(&text.text());
+                now.stamp = Some(stamp);
+            }
+        }
+        if now.stamp != Some(stamp) && now.counting.is_none() {
+            let wait = if is_new { Duration::ZERO } else { COUNT_WAIT };
             let ws = ws.downgrade();
             now.counting = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(COUNT_WAIT).await;
+                cx.background_executor().timer(wait).await;
                 let note = ws.read_with(cx, |w, cx| {
-                    let (path, _, stamp) = w.active_note_key(cx)?;
-                    let editor = w.focused_editor();
-                    let buffer = editor.map(|ed| ed.read(cx).editor().buffer().clone());
-                    let text = match buffer {
-                        Some(_) => String::new(),
-                        None => w.active_note_text(cx)?,
-                    };
-                    let text = move || buffer.map_or(text, |buffer| buffer.text());
-                    Some((path, stamp, text))
+                    w.active_note_key(cx).zip(w.active_note_copy(cx))
                 });
                 let found = match note.ok().flatten() {
-                    Some((path, stamp, text)) => {
-                        let count = async move { rnote_core::count_checkboxes(&text()) };
-                        Some((path, stamp, cx.background_spawn(count).await))
+                    Some((key, text)) => {
+                        let count = async move { rnote_core::count_checkboxes(&text.text()) };
+                        Some((key, cx.background_spawn(count).await))
                     }
                     None => None,
                 };
                 this.update(cx, |this, cx| {
                     let now = &mut this.checkboxes;
                     now.counting = None;
-                    if let Some((path, stamp, (done, total))) = found
-                        && path == now.path
+                    if let Some(((path, editor, stamp), numbers)) = found
+                        && (path == now.path && editor == now.editor)
                     {
-                        (now.stamp, now.done, now.total) = (stamp, done, total);
+                        now.stamp = Some(stamp);
+                        (now.done, now.total) = numbers;
                     }
                     cx.notify();
                 })
@@ -815,7 +821,7 @@ impl<'a> Painter<'a> {
             Fit::Stretch => ObjectFit::Fill,
             Fit::Tile => return Some(under.child(tiles(image))),
         };
-        Some(under.child(img(image).size_full().object_fit(fit)))
+        Some(under.child(img(image).absolute().inset_0().size_full().object_fit(fit)))
     }
 }
 

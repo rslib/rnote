@@ -1020,6 +1020,7 @@ impl Vault {
             Ok(())
         })?;
         self.finish(id, State::Done, || {
+            self.move_presence(from, to);
             self.index.remove(&[from.to_string()])?;
             self.reindex(to)
         })?;

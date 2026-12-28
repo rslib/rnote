@@ -1191,6 +1191,8 @@ declare module "rnote/skin" {
     hasPanel: boolean;
     /** The window is less than 900 px wide. */
     isNarrow: boolean;
+    /** The window is at least 1200 px wide, so a column at each side leaves room for the note. */
+    isWide: boolean;
     /** The agents by name, at most 8. */
     agents: readonly Agent[];
     /** The checkboxes of the open note. A secret note has 0. */
