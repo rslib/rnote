@@ -1,7 +1,7 @@
 use super::blocks::CalloutKind;
 use super::layout::QUOTE_INDENT;
 use gpui_kit::{FontWeight, Hsla, Pixels, SharedString, px};
-use rnote_client::script::theme::{Ink, StyleLook, Words};
+use rnote_client::script::theme::{Fit, Ink, Picture, PictureFile, StyleLook, Words};
 
 use crate::style::{HEADING_BODY, HEADING_LINE, HEADING_SPACE, HEADINGS, TITLE_LINE};
 use crate::theme::{Look, Skin, family, fill, tint};
@@ -81,6 +81,9 @@ pub struct EditorStyle {
     /// The words of a done task.
     pub done: Hsla,
     pub task: TaskLook,
+    /// What shows in place of the box of a task that is not done, and of one that is.
+    pub task_open: Option<TaskPicture>,
+    pub task_done: Option<TaskPicture>,
     pub code: CodeLook,
 }
 
@@ -136,6 +139,12 @@ pub struct TaskLook {
     /// The mark is a stroke of a brush that leaves the box.
     pub has_brush: bool,
     pub round: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskPicture {
+    pub file: PictureFile,
+    pub fit: Fit,
 }
 
 /// `face` with what the skin says about it.
@@ -196,6 +205,12 @@ impl EditorStyle {
         let space_of = |i: usize| own[i].space.or(all.space.filter(|_| i > 0));
         let (quote, task) = (words.of(Words::Quote), words.of(Words::Task));
         let code = words.of(Words::Code);
+        let picture = |picture: &Option<Picture>| {
+            picture.as_ref().map(|picture| TaskPicture {
+                file: picture.of(skin.is_dark).clone(),
+                fit: picture.fit,
+            })
+        };
         let has_box = code.fill.is_some() || code.border.is_some();
         let code_room = if has_box { CODE_ROOM } else { 0.0 };
         EditorStyle {
@@ -263,6 +278,8 @@ impl EditorStyle {
                 has_brush: words.has_brush,
                 round: task.corner(),
             },
+            task_open: picture(&words.open_task),
+            task_done: picture(&words.done_task),
             code: CodeLook {
                 size: code.size.map(px),
                 fill: ink(code.fill),

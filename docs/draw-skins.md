@@ -66,6 +66,7 @@ A function runs again when its facts change, so write it as if each run is the f
 You can leave the style out.
 A text in a box becomes a label, and `false` draws nothing.
 The `fit` of a picture is `cover`, `contain`, `stretch` or `tile`.
+For one picture in light mode and one in dark mode, write `image({ light: "day.png", dark: "night.png" })`.
 
 A box takes each name of a [style](skins.md#style), and these.
 

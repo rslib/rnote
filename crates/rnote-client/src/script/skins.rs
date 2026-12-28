@@ -12,7 +12,7 @@ use crate::safe_fs::{RNOTE_DIR, read_limited};
 include!(concat!(env!("OUT_DIR"), "/skin_pictures.rs"));
 
 /// The files of the skins that come with rnote, in the order of the settings.
-pub const SCRIPTS: [(&str, &str); 5] = [
+pub const SCRIPTS: [(&str, &str); 6] = [
     (
         "scroll/scroll.ts",
         include_str!("../../../../examples/skins/scroll/scroll.ts"),
@@ -28,6 +28,10 @@ pub const SCRIPTS: [(&str, &str); 5] = [
     (
         "piggy/piggy.ts",
         include_str!("../../../../examples/skins/piggy/piggy.ts"),
+    ),
+    (
+        "piggy/lab.ts",
+        include_str!("../../../../examples/skins/piggy/lab.ts"),
     ),
     ("plain.ts", include_str!("skins/plain.ts")),
 ];

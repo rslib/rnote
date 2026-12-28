@@ -117,9 +117,20 @@ impl SkinPart {
 pub enum Ink {
     Own(Color),
     Theme(ColorName),
+    /// One for light mode and one for dark.
+    Pair(Color, Color),
 }
 
 impl Ink {
+    /// Reads a color as text, or `{ light, dark }` with two plain ones.
+    pub(super) fn read(value: &Value) -> Option<Ink> {
+        let Some(pair) = value.as_object() else {
+            return Ink::parse(value.as_str()?);
+        };
+        let of = |mode: &str| Color::parse(pair.get(mode)?.as_str()?);
+        (pair.len() == 2).then_some(Ink::Pair(of("light")?, of("dark")?))
+    }
+
     /// Parses `#RRGGBB` or a color of the theme, such as `#accent`.
     fn parse(text: &str) -> Option<Ink> {
         let name = text.strip_prefix('#')?;
@@ -140,6 +151,10 @@ pub struct Fade {
     pub is_across: bool,
 }
 
+fn is_fade(value: &Value) -> bool {
+    value.get("fade").is_some()
+}
+
 const FADE_STOPS: std::ops::RangeInclusive<usize> = 2..=8;
 
 impl Fade {
@@ -155,7 +170,7 @@ impl Fade {
                 Some(_) => return None,
                 None => (stop, i as f32 / last),
             };
-            Some((Ink::parse(color.as_str()?)?, at))
+            Some((Ink::read(color)?, at))
         });
         let stops = stops.collect::<Option<Vec<_>>>()?;
         let is_across = match value["to"].as_str()? {
@@ -340,7 +355,9 @@ const WORDS: [(&str, Words, &[&str]); 8] = [
 ];
 const TITLE_NAMES: &[&str] = &["color", "font", "size", "bold", "italic", "border"];
 const HEADING_NAMES: &[&str] = &["color", "font", "size", "bold", "italic", "border", "space"];
-const NOTE_TEXT: &str = "noteText";
+/// The names of `task` that take a picture.
+pub const TASK_PICTURES: [&str; 2] = ["open", "done"];
+pub const NOTE_TEXT: &str = "noteText";
 
 /// The looks of the words of a note.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -354,6 +371,9 @@ pub struct NoteText {
     pub hides_folds: bool,
     /// The mark of a done task is a stroke of a brush.
     pub has_brush: bool,
+    /// What shows in place of the box of a task that is not done, and of one that is.
+    pub open_task: Option<Picture>,
+    pub done_task: Option<Picture>,
 }
 
 impl NoteText {
@@ -404,9 +424,19 @@ impl NoteText {
                         Some("brush") => self.has_brush = true,
                         _ => problem(wrong(&what, name, "\"check\" or \"brush\"", value)),
                     }
+                } else if TASK_PICTURES.contains(&name.as_str()) && *words == Words::Task {
+                    let into = match name.as_str() {
+                        "open" => &mut self.open_task,
+                        _ => &mut self.done_task,
+                    };
+                    match (Picture::read(value), value["error"].as_str()) {
+                        (Some(picture), _) => *into = Some(picture),
+                        (None, Some(why)) => problem(format!("{what}: {name}: {why}")),
+                        (None, None) => problem(wrong(&what, name, "image(...)", value)),
+                    }
                 } else if known.contains(&name.as_str()) {
                     let names = known.iter().copied();
-                    if value.is_object() {
+                    if is_fade(value) {
                         problem(format!("{what}: {name} takes one color, not a fade"));
                         continue;
                     }
@@ -416,7 +446,9 @@ impl NoteText {
                     }
                     self.looks[*words as usize].take(&what, name, value, names, problem);
                 } else {
-                    let near = nearest(name, known.iter().copied());
+                    let own = [MARK].into_iter().chain(TASK_PICTURES);
+                    let own = own.filter(|_| *words == Words::Task);
+                    let near = nearest(name, known.iter().copied().chain(own));
                     problem(format!("{what} has no {name:?}.{near}"));
                 }
             }
@@ -451,10 +483,7 @@ pub struct PlotStyle {
 impl PlotStyle {
     fn take(&mut self, values: &Map<String, Value>, problem: &mut impl FnMut(String)) {
         let inks = |value: &Value| {
-            let inks = value
-                .as_array()?
-                .iter()
-                .map(|ink| Ink::parse(ink.as_str()?));
+            let inks = value.as_array()?.iter().map(Ink::read);
             inks.collect::<Option<Vec<_>>>()
         };
         for (name, value) in values {
@@ -576,7 +605,7 @@ impl Styles {
                     }
                     None => problem(format!("{what} needs an object, not {}", show(value))),
                 }
-            } else if styled == SkinPart::SettingGroup && name == "fill" && value.is_object() {
+            } else if styled == SkinPart::SettingGroup && name == "fill" && is_fade(value) {
                 problem(format!("{what}: fill takes one color, not a fade"));
             } else if own.contains(&name.as_str()) {
                 style.take_own(what, name, value, is_knob, problem);
@@ -634,13 +663,14 @@ impl StyleLook {
         const SIZES: (f32, f32) = (9.0, 96.0);
         const SPACES: (f32, f32) = (0.0, 200.0);
         const OPACITY: (f32, f32) = (0.0, 1.0);
-        const COLOR: &str = "a color such as \"#1b6ca8\" or \"#accent\"";
+        const COLOR: &str =
+            "a color such as \"#1b6ca8\", \"#accent\" or { light: \"#1b6ca8\", dark: \"#9cc7ec\" }";
         const FADE: &str =
             "2 to 8 colors in fade([...]), each one a color or [color, 0 to 1] in order";
-        let ink = || value.as_str().and_then(Ink::parse);
+        let ink = || Ink::read(value);
         let mut no = |need: &str| problem(wrong(what, name, need, value));
         match name {
-            "fill" if value.is_object() => match Fade::read(value) {
+            "fill" if is_fade(value) => match Fade::read(value) {
                 Some(fade) => (self.fill, self.fade) = (Some(fade.stops[0].0), Some(fade)),
                 None => no(FADE),
             },

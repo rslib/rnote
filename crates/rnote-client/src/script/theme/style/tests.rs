@@ -86,7 +86,7 @@ fn a_wrong_name_or_value_of_a_style_is_left_out_with_a_problem() {
         (
             "tab",
             json!({ "hover": { "fill": "red" } }),
-            "ui.tab hover: fill needs a color such as \"#1b6ca8\" or \"#accent\", not \"red\"",
+            "ui.tab hover: fill needs a color such as \"#1b6ca8\", \"#accent\" or { light: \"#1b6ca8\", dark: \"#9cc7ec\" }, not \"red\"",
         ),
         (
             "tab",
@@ -229,6 +229,67 @@ fn the_words_of_a_note_have_looks() {
         let (values, problems) = styled("noteText", text);
         assert!(problems[0].contains(why), "{problems:?}");
         assert_eq!(values.styles().note, NoteText::default());
+    }
+}
+
+#[test]
+fn a_color_can_be_one_for_light_and_one_for_dark() {
+    let pair = json!({ "light": "#112233", "dark": "#ddeeff" });
+    let ink = Ink::Pair(Color(0x112233), Color(0xddeeff));
+    let style =
+        json!({ "fill": pair, "hover": { "fill": { "fade": [pair, "#accent"], "to": "bottom" } } });
+    let (values, problems) = styled("file", style);
+    assert_eq!(problems, [""; 0]);
+    let file = values.styles().of(SkinPart::File);
+    assert_eq!((file.plain.fill, &file.plain.fade), (Some(ink), &None));
+    let fade = file.state(PartState::Hover).fade.as_ref().unwrap();
+    assert_eq!(fade.stops[0], (ink, 0.0));
+    let (values, problems) = styled("noteText", json!({ "done": { "color": pair } }));
+    assert_eq!(problems, [""; 0]);
+    assert_eq!(values.styles().note.of(Words::Done).color, Some(ink));
+    let (values, _) = styled("plot", json!({ "colors": [pair, pair] }));
+    assert_eq!(values.styles().plot.colors, [ink, ink]);
+
+    for wrong in [
+        json!({ "light": "#112233" }),
+        json!({ "light": "#112233", "dark": "#accent" }),
+        json!({ "light": "#112233", "dark": "#112233", "night": "#112233" }),
+        json!({}),
+    ] {
+        let (values, problems) = styled("file", json!({ "fill": wrong }));
+        assert!(problems[0].contains("{ light: "), "{problems:?}");
+        assert_eq!(values.styles(), &Styles::default());
+    }
+}
+
+#[test]
+fn a_task_takes_two_pictures() {
+    let picture = json!({ "image": "/a/pig.png", "stamp": "1", "fit": "contain" });
+    let task = |name: &str, value: &Value| {
+        let (values, problems) = styled("noteText", json!({ "task": { name: value } }));
+        (values.styles().note.clone(), problems)
+    };
+    let (note, problems) = task("done", &picture);
+    assert_eq!(problems, [""; 0]);
+    assert_eq!(note.done_task.unwrap().of(true).stamp, "1");
+    assert_eq!(note.open_task, None);
+    for (name, value, why) in [
+        ("open", json!("#112233"), "open needs image(...)"),
+        (
+            "open",
+            json!({ "light": "#112233", "dark": "#ddeeff" }),
+            "open needs image(...)",
+        ),
+        (
+            "open",
+            json!({ "error": "skins/own.ts:3: gone" }),
+            "ui.noteText task: open: skins/own.ts:3: gone",
+        ),
+        ("dne", picture, "Did you mean \"done\"?"),
+    ] {
+        let (note, problems) = task(name, &value);
+        assert!(problems[0].contains(why), "{problems:?}");
+        assert_eq!(note, NoteText::default());
     }
 }
 

@@ -403,7 +403,7 @@ impl<'a> File<'a> {
                 match before {
                     "of" | ">" => true,
                     "!" => after_value && !is_open_word(self.text(i - 2)),
-                    _ => self.is_word(i - 1) && i > 1 && matches!(self.text(i - 2), "." | "?."),
+                    _ => false,
                 }
             } else {
                 self.is(i, "/")
@@ -411,6 +411,7 @@ impl<'a> File<'a> {
                     && match before {
                         "}" => true,
                         ")" => self.is_control_head(self.pair[i - 1]),
+                        "!" => i > 1 && matches!(self.text(i - 2), ")" | "}"),
                         "++" | "--" => self.new_line_before(i),
                         _ => false,
                     }

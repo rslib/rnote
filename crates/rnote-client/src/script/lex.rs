@@ -47,10 +47,23 @@ fn is_ident_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || !b.is_ascii()
 }
 
-fn allows_regex_after(prev: Option<Token>, src: &str) -> bool {
-    let Some(tok) = prev else {
-        return true;
-    };
+/// True when a `/` after `tok` divides. `prev` is the token before it and `is_value` says the
+/// same of that one.
+fn is_value(tok: Token, prev: Option<Token>, is_value: bool, src: &str) -> bool {
+    let before = prev.map_or("", |p| p.text(src));
+    match (tok.kind, tok.text(src)) {
+        (TokKind::Ident, _) if matches!(before, "." | "?.") => true,
+        // `a! / b`, where TypeScript says that `a` is there. `if (a)!/b/.test(c)` is a "not".
+        (TokKind::Punct, "!") => {
+            is_value
+                && prev.is_some_and(|p| p.end == tok.start)
+                && (!matches!(before, ")" | "}") || src[tok.end..].starts_with(' '))
+        }
+        _ => !allows_regex_after(tok, src),
+    }
+}
+
+fn allows_regex_after(tok: Token, src: &str) -> bool {
     match tok.kind {
         TokKind::Punct => !matches!(tok.text(src), ")" | "]" | "}" | "++" | "--"),
         TokKind::Ident => matches!(
@@ -144,6 +157,7 @@ pub fn lex(src: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut i = 0;
     let mut last_sig: Option<Token> = None;
+    let mut after_value = false;
     let mut brace_depth: usize = 0;
     let mut template_depths: Vec<usize> = Vec::new();
 
@@ -198,7 +212,7 @@ pub fn lex(src: &str) -> Vec<Token> {
                 start,
                 end: i,
             }
-        } else if b == b'/' && allows_regex_after(last_sig, src) {
+        } else if b == b'/' && !after_value {
             i = scan_regex(bytes, start);
             Token {
                 kind: TokKind::Regex,
@@ -308,6 +322,7 @@ pub fn lex(src: &str) -> Vec<Token> {
         };
 
         if !tok.is_trivia() {
+            after_value = is_value(tok, last_sig, after_value, src);
             last_sig = Some(tok);
         }
         tokens.push(tok);

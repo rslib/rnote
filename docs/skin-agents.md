@@ -33,7 +33,7 @@ export const party = skin("Party", {
 ```
 
 The folder `examples/skins/game` of rnote has a full skin that shows the agents with faces.
-The folder `examples/skins/piggy` has a skin with two looks, `piggy({ look: "moon" })` and the first one, `pals`.
+The folder `examples/skins/piggy` has a skin with three looks, such as `piggy({ look: "lab" })`.
 
 ## Before you begin
 

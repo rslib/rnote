@@ -65,7 +65,7 @@ export default config(function* () {
 | `scroll` | `coast` | `true` or `false` |
 | `xp` | `desktop` | `false` or `true` |
 | `game` | `party` | `true` or `false` |
-| `piggy` | `look` | `"pals"` or `"moon"` |
+| `piggy` | `look` | `"pals"`, `"moon"` or `"lab"` |
 | `plain` | None | The look of rnote, for a vault when all vaults have a skin |
 
 The page also shows your own skins with their options.
@@ -119,6 +119,7 @@ When a part is in more than one state, the later one in the table wins.
 
 A color is `#RRGGBB`, or `#` and the name of a [theme color](theme.md#colors) such as `#accent`.
 A theme color follows light and dark.
+For a color of your own that does the same, give one for each, such as `{ light: "#5e4490", dark: "#cbb8ef" }`.
 A state takes the same names except `height`, and it changes only the ones that it has.
 A row is never lower than its words.
 Give the part itself the `sides` of its widest state when the words must not move.
@@ -189,7 +190,7 @@ yield* ui.noteText({
 | `heading3` | The headings of level 3 and lower, over `heading` | The same as `heading` |
 | `quote` | A quote and the bar at its left | `color`, `font`, `bold`, `italic`, `border`, `fill`, `sides`, `round`, `indent` |
 | `done` | The words of a task that is done | `color` |
-| `task` | The box of a task | `color`, `fill`, `border`, `round`, `size`, `mark`, `indent`, `space` |
+| `task` | The box of a task | `color`, `fill`, `border`, `round`, `size`, `mark`, `open`, `done`, `indent`, `space` |
 | `code` | The box behind a code block and the size of its words | `fill`, `border`, `round`, `size`, `indent` |
 
 - The `font` of a `heading` wins over the `headingFont` of `ui.theme`, so one of them is enough.
@@ -197,6 +198,7 @@ yield* ui.noteText({
 - The `border` of a heading is a line under it.
 - A `quote` with `fill` or `sides` is in a box, and its `border` then goes around the box.
 - The `mark` of a task is `check` or `brush`, in the `color` of the task.
+- `open` and `done` of a task take a [picture](draw-skins.md#boxes) in place of the box, such as `open: image("empty.png")`.
 
 ## Colors of the plots
 

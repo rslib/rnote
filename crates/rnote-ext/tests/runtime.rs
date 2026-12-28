@@ -3090,6 +3090,7 @@ export const own = skin("Own", { *setup(ui) { yield* piggy({ look: "moon" }); } 
         (skins, "xp()", "Windows XP"),
         (skins, "game()", "Game"),
         (skins, "piggy()", "Piggy"),
+        (skins, "piggy({ look: \"lab\" })", "Piggy"),
         (own, "own()", "Own"),
     ] {
         for global in [true, false] {
@@ -3099,6 +3100,7 @@ export const own = skin("Own", { *setup(ui) { yield* piggy({ look: "moon" }); } 
             let calls = rt.eval_theme("light", json!({})).await.unwrap();
             assert!(calls.iter().all(|c| c.problem.is_none()), "{calls:?}");
             assert_eq!(calls[0].skin.as_deref(), Some(skin));
+            assert_eq!(ThemeValues::read(&calls).1, Vec::<String>::new());
         }
     }
     let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
@@ -3132,6 +3134,72 @@ export const own = skin("Own", { *setup(ui) { yield* piggy({ look: "moon" }); } 
     assert_eq!(problems, Vec::<String>::new());
     assert!(values.has_skin() && values.draws() == &Default::default());
     assert_eq!(values.colors(false), ThemeValues::default().colors(false));
+}
+
+#[tokio::test]
+async fn the_pictures_of_a_style_and_of_dark_mode_come_from_the_folder() {
+    let skin = |parts: &str| {
+        format!(
+            "import {{ box, image, skin }} from \"rnote/skin\";\nexport const own = skin(\"Own\", {{\n  options: {{ dark: false }},\n  *setup(ui) {{\n    {parts}\n  }},\n}});"
+        )
+    };
+    let task = |open: &str| {
+        skin(&format!(
+            "yield* ui.noteText({{ task: {{ open: {open} }} }});"
+        ))
+    };
+    let both = "image({ light: \"paper.png\", dark: \"own.png\" })";
+    let (dir, rt, calls) = drawn_skin(&task(both)).await;
+    // The second picture is not there yet.
+    let (values, problems) = ThemeValues::read(&calls);
+    assert_eq!(values.styles().note.open_task, None);
+    let why = "open: skins/own.ts:5: there is no picture \"skins/own.png\"";
+    assert!(problems[0].contains(why), "{problems:?}");
+
+    let own = dir.path().join("skins/own.png");
+    let mut last = String::new();
+    for bytes in [&[1][..], &[1, 2]] {
+        std::fs::write(&own, bytes).unwrap();
+        assert!(rt.has_new_picture() && !rt.has_new_picture());
+        let calls = rt.eval_theme("light", json!({})).await.unwrap();
+        let (values, problems) = ThemeValues::read(&calls);
+        assert!(problems.is_empty(), "{problems:?}");
+        let picture = values.styles().note.open_task.clone().unwrap();
+        assert_eq!(picture.of(false).path, dir.path().join("skins/paper.png"));
+        assert_eq!(picture.of(true).path, own);
+        assert_ne!(picture.of(true).stamp, last);
+        last = picture.of(true).stamp.clone();
+    }
+
+    let draw = skin(&format!("yield* ui.file(() => box({{ fill: {both} }}));"));
+    let (dir, rt, calls) = drawn_skin(&draw).await;
+    std::fs::write(dir.path().join("skins/own.png"), [1]).unwrap();
+    let trees = rt.draw_skin(ask(&calls, "file", vec![json!({})])).await;
+    let fill = &trees.unwrap()[0]["style"]["fill"];
+    let own = dir.path().join("skins/own.png");
+    assert_eq!(fill["dark"]["image"], json!(own));
+
+    for (open, why) in [
+        (
+            "{ image: \"/a/b.png\", stamp: \"1\", fit: \"cover\" }",
+            "a picture needs a skin in a file",
+        ),
+        (
+            "{ ...image(\"paper.png\"), module: \"7/x.ts\" }",
+            "a picture needs a skin in a file",
+        ),
+        ("image(\"../../own.png\")", "there is no picture"),
+        ("image({ light: \"paper.png\" })", "image needs the path"),
+        ("\"#accent\"", "open needs image(...)"),
+        (
+            "{ light: \"#112233\", dark: \"#ddeeff\" }",
+            "open needs image(...)",
+        ),
+    ] {
+        let (_dir, _rt, calls) = drawn_skin(&task(open)).await;
+        let (_, problems) = ThemeValues::read(&calls);
+        assert!(problems[0].contains(why), "{open}: {problems:?}");
+    }
 }
 
 #[tokio::test]

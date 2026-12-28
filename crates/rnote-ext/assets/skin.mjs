@@ -91,12 +91,18 @@ export function fade(colors, { to = "bottom" } = {}) {
 }
 
 const FITS = ["cover", "contain", "stretch", "tile"];
-/** A picture for `fill`. `path` starts at the folder of the file that calls. */
+const isPath = (path) => typeof path === "string" && path.trim() !== "";
+/**
+ * A picture for `fill`. `path` starts at the folder of the file that calls, and is one text or
+ * `{ light, dark }`.
+ */
 export function image(path, { fit = "cover" } = {}) {
-  if (typeof path !== "string" || path.trim() === "") throw new TypeError("image needs the path of a picture");
+  const paths = isPlain(path) && Object.keys(path).length === 2 ? [path.light, path.dark] : [path];
+  if (!paths.every(isPath)) throw new TypeError("image needs the path of a picture, or { light, dark } with two");
   if (!FITS.includes(fit)) throw new TypeError(`fit must be ${FITS.map((f) => JSON.stringify(f)).join(" or ")}`);
   // rnote finds the file later, from the folder of this module.
-  return { image: path, module: host.module(), at: host.line(), fit };
+  const [light, dark] = paths;
+  return { image: light, ...(dark && dark !== light ? { dark } : {}), module: host.module(), at: host.line(), fit };
 }
 
 /** The native parts that take what the skin puts in them in place of their own words. */
@@ -234,7 +240,8 @@ export function skin(name, parts) {
     }
     return host.add(name, () => {
       const source = { module, name, options: JSON.parse(JSON.stringify(given)) };
-      return start(given).map((it) => (it.draw ? { ...it, draw: source } : it));
+      // The module says which folder the pictures of a style may come from.
+      return start(given).map((it) => ({ ...it, module, ...(it.draw ? { draw: source } : {}) }));
     });
   };
 }

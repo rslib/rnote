@@ -2146,7 +2146,7 @@ impl Workspace {
         crate::actions::clear_ext_keymap_for(cx, &root);
     }
 
-    fn vault_root(&self, cx: &App) -> PathBuf {
+    pub(crate) fn vault_root(&self, cx: &App) -> PathBuf {
         PathBuf::from(&self.vault.read(cx).path)
     }
 

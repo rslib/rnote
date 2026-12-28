@@ -858,7 +858,12 @@ declare module "rnote/skin" {
   import type { Part, ThemeColors, ThemePatch } from "rnote";
 
   /** `#RRGGBB`, or a color of the theme, such as `#accent`, which follows light and dark. */
-  export type Color = `#${keyof ThemeColors}` | (`#${string}` & {});
+  export type Color = `#${keyof ThemeColors}` | (`#${string}` & {}) | ColorPair;
+  /** A color for light mode and one for dark, each as `#RRGGBB`. */
+  export interface ColorPair {
+    readonly light: `#${string}`;
+    readonly dark: `#${string}`;
+  }
 
   /** Colors that run into each other. */
   export interface Fade {
@@ -985,11 +990,16 @@ declare module "rnote/skin" {
     };
     /** The words of a task that is done. */
     done?: Pick<Look, "color">;
-    /** The box of a task. `color` is its mark, and `size` its side. */
+    /**
+     * The box of a task. `color` is its mark, and `size` its side. `open` and `done` are pictures
+     * in place of the box of a task to do, and of a done one.
+     */
     task?: Pick<Look, "color" | "border" | "size"> & {
       fill?: Color;
       round?: number;
       mark?: "check" | "brush";
+      open?: Picture;
+      done?: Picture;
       /** From the left of the box to the words, in px. */
       indent?: number;
       /** The room above a task in px. */
@@ -1018,8 +1028,8 @@ declare module "rnote/skin" {
    * makes it as big as the box, with the same round corners.
    */
   export type Fit = "cover" | "contain" | "stretch" | "tile";
-  /** `path` starts at the folder of the file that calls. */
-  export function image(path: string, options?: { fit?: Fit }): Picture;
+  /** `path` starts at the folder of the file that calls. With two of them it follows light and dark. */
+  export function image(path: string | { light: string; dark: string }, options?: { fit?: Fit }): Picture;
 
   /** How a box looks and where it goes. Every size is in px. */
   export interface BoxStyle extends Omit<Look, "fill"> {
@@ -1323,8 +1333,11 @@ declare module "rnote/skins" {
   export function xp(options?: { desktop?: boolean }): Part;
   /** The quest log of a game. `party` shows the agents that are here. */
   export function game(options?: { party?: boolean }): Part;
-  /** A pink pig that watches your tasks. `moon` is the dark one, who sleeps. */
-  export function piggy(options?: { look?: "pals" | "moon" }): Part;
+  /**
+   * A pink pig that watches your tasks. `moon` is the dark one, who sleeps. `lab` has small pigs at
+   * work, and it follows light and dark.
+   */
+  export function piggy(options?: { look?: "pals" | "moon" | "lab" }): Part;
   /** The look of rnote, for a vault when all vaults have a skin. */
   export function plain(): Part;
 }
