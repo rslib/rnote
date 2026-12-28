@@ -645,7 +645,13 @@ impl SettingsView {
         let (mut back, mut body) = (Some(back), Some(body));
         let mut piece = |name: &str, style: &NodeStyle, own: Vec<AnyElement>, cx: &mut App| {
             let el = match name {
-                "pages" => pages.take()?.into_any_element(),
+                "pages" if style.is_flow_row => pages.take()?.into_any_element(),
+                "pages" => div()
+                    .id("skin-pages")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .child(pages.take()?)
+                    .into_any_element(),
                 "search" if std::mem::take(&mut has_search) => self
                     .search_field(Some(&style.look), p, tones, cx)
                     .w_full()

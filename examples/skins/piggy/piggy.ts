@@ -20,6 +20,7 @@ const art = {
   hello: picture("hello"),
   hooves: picture("hooves"),
   lock: picture("lock"),
+  lockOpen: picture("lock-open"),
   mobile: picture("mobile"),
   moon: picture("moon"),
   nap: picture("nap"),
@@ -141,7 +142,7 @@ export const piggy = skin("Piggy", {
             icon("sparkles", 330, 118, { at: { bottom: 170, right: 0 } }),
             icon("nap", 300, 190, { at: { bottom: tasks.total > 0 ? 62 : 24, right: 26 } }),
             tasks.total > 0 &&
-              row({ at: { bottom: 26, right: 26 }, width: 300, spread: "center", gap: 14 }, count(tasks, 24), round(words(tasks), 17, { color: "#51406b" })),
+              row({ at: { bottom: 26, right: 20 }, width: 312, spread: "center", gap: 10 }, count(tasks, 24), round(words(tasks), 17, { color: "#51406b" })),
           )
         : col(
             { width: 340, spread: tasks.total > 0 ? "center" : "end" },
@@ -271,7 +272,7 @@ export const piggy = skin("Piggy", {
     yield* ui.file({ height: 49, size: 18, color: WHITE }, (file) => {
       const inside = row(
         { grow: true, gap: 14, pad: [0, 12, 0, 14 + file.depth * 16] },
-        icon(file.isFolder ? "folder" : file.isSecret ? "lock" : file.isOpen ? "fileOpen" : "file", 24),
+        icon(file.isFolder ? "folder" : file.isSecret ? (file.isOpen ? "lockOpen" : "lock") : file.isOpen ? "fileOpen" : "file", 24),
         label(file.title, { grow: true, bold: file.isOpen }),
         file.isFolder && icon(file.isUnfolded ? "unfold" : "fold", 18),
         file.isOpen && (isMoon ? icon("glint", 17) : icon("sleep", 61, 44)),
@@ -332,15 +333,15 @@ export const piggy = skin("Piggy", {
                     ? friend({ done: 0, total: 0 })
                     : col({ width: 330, spread: "center" }, box({ width: 316, height: 320 }, icon("confetti", 315, 204, { at: { left: 0, top: 0 } }), icon("paint", 286, 286, { at: { left: 14, top: 22 } })))),
               ),
-              seam(),
+              !isMoon && seam(),
             ),
           ),
         ),
       ),
     );
-    yield* ui.settingsPage({ height: 50, size: 18, color: WHITE }, (page) =>
+    yield* ui.settingsPage({ height: 44, size: 18, color: WHITE }, (page) =>
       row(
-        { height: 45, pad: [0, 16, 0, 20], round: 22, color: page.isOpen ? INK : WHITE, fill: page.isOpen ? PALE : undefined, hover: page.isOpen ? {} : { fill: "#7a56bb" } },
+        { height: 42, pad: [0, 16, 0, 20], round: 21, color: page.isOpen ? INK : WHITE, fill: page.isOpen ? PALE : undefined, hover: page.isOpen ? {} : { fill: "#7a56bb" } },
         label(page.title, { grow: true, bold: true }),
         page.isOpen && icon("glint", 20),
       ),

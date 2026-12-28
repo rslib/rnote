@@ -46,7 +46,7 @@ pub const GROUP: &str = "skin-part";
 const TRIES: u32 = 2;
 const WAIT: Duration = Duration::from_millis(300);
 /// The longest side of a picture on the screen and in its file, in px.
-const MAX_SIDE: u32 = 4096;
+const MAX_SIDE: u32 = 4096 - 2 * FRAME;
 /// The frame that `framed` puts around a picture.
 const FRAME: u32 = 1;
 const MAX_FILE_SIDE: u32 = 16_384;
@@ -1206,12 +1206,17 @@ fn read(path: &std::path::Path) -> Result<Arc<RenderImage>, String> {
     limits.max_alloc = Some(MAX_LOAD);
     reader.limits(limits);
     let image = reader.decode().map_err(|e| wrong(e.to_string()))?;
-    let mut bytes = image.into_rgba8();
-    if bytes.width().max(bytes.height()) > MAX_SIDE {
-        bytes = smaller(bytes);
+    let has_alpha = image.color().has_alpha();
+    let is_big = image.width().max(image.height()) > MAX_SIDE;
+    let mut bytes = match (is_big, has_alpha) {
+        // A picture in gray is four times as big in colors, so it gets smaller first.
+        (true, false) => framed(&image.thumbnail(MAX_SIDE, MAX_SIDE).into_rgba8()),
+        (true, true) => framed(&smaller(image.into_rgba8())),
+        (false, _) => framed(&image.into_rgba8()),
+    };
+    if has_alpha {
+        bleed(&mut bytes);
     }
-    let mut bytes = framed(&bytes);
-    bleed(&mut bytes);
     // The GPU takes blue first.
     bytes.pixels_mut().for_each(|px| px.0.swap(0, 2));
     let frame = image::Frame::new(bytes);

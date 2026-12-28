@@ -49,8 +49,10 @@ const BOX_PAD_X: f32 = 32.0;
 /// The height of the list, and the least of it in a low window.
 const LIST_H: f32 = 470.0;
 const LIST_MIN_H: f32 = 120.0;
-/// The lines above and below the list, and the room under the box.
-const AROUND_LIST: f32 = 112.0;
+/// The pads of the lines above and below the list, and the room under the box.
+const AROUND_LIST: f32 = 64.0;
+/// The height of a line, as a part of the text size.
+const LINE: f32 = 1.618;
 const LIST_W: f32 = 420.0;
 const QUERY_PX: f32 = 18.0;
 const ROW_PX: f32 = 13.0;
@@ -825,8 +827,8 @@ impl Render for Finder {
             .flex()
             // One line, and a hint with no room in it goes away.
             .flex_wrap()
-            .h(small * 1.5)
-            .line_height(small * 1.5)
+            .h((small * LINE).round())
+            .line_height((small * LINE).round())
             .overflow_hidden()
             .gap_x(px(18.0))
             .text_size(small)
@@ -851,7 +853,8 @@ impl Render for Finder {
         };
         let drawn = self.drawn.as_ref().map(|(drawn, _)| drawn.clone());
         let paper = drawn.and_then(|drawn| Paper::new("search", &drawn, cx));
-        let around = AROUND_LIST + paper.as_ref().map_or(0.0, Paper::height_around);
+        let lines = p.sizes.ui(QUERY_PX + SMALL_PX) * LINE;
+        let around = AROUND_LIST + lines + paper.as_ref().map_or(0.0, Paper::height_around);
         let room = window.viewport_size().height.as_f32() - TOP - around;
         let body = v_flex()
             .child(query_row)
@@ -865,6 +868,7 @@ impl Render for Finder {
             .child(hints);
         let panel = div()
             .id("finder-box")
+            .debug_selector(|| "finder-box".into())
             .w_full()
             .max_w(px(BOX_MAX_W))
             .when(paper.is_none(), |d| {
