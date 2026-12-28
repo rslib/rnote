@@ -21,8 +21,8 @@ pub struct Dress {
     skin: Skin,
 }
 
-/// The roundest corner of a box in slices, as the lowest slice is twice as high.
-pub const MOST_SLICE_ROUND: f32 = 20.;
+/// The roundest corner of a box in slices, so the ends of a group with one low row do not meet.
+pub const MOST_SLICE_ROUND: f32 = 14.;
 
 impl Dress {
     pub fn new(part: SkinPart, cx: &App) -> Dress {

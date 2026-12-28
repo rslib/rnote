@@ -959,6 +959,34 @@ fn the_controls_of_the_settings_wear_a_skin() {
 }
 
 #[test]
+fn a_slider_with_a_wide_knob_goes_to_its_end() {
+    const LINE: [u8; 3] = [0, 255, 0];
+    const KNOB: [u8; 3] = [0, 0, 255];
+    let parts = "yield* ui.window((w, before) => before()); \
+         yield* ui.controls({ slider: { fill: '#00ff00', round: 0, sides: 0, \
+         knob: { fill: '#0000ff', width: 40, height: 40, round: 0 } } });";
+    let mut it = Drawn::new(&own(parts), "", (1200., 1400.));
+    it.until_drawn();
+    open_settings(&mut it);
+    let (_, y) = spot(&mut it, LINE).expect("the first slider");
+    // The right end of `color` at the height of the first line.
+    let end = |it: &mut Drawn, color: [u8; 3]| {
+        let image = it.cx.capture_screenshot(it.w.into()).unwrap();
+        let row = (y * 2.) as u32;
+        let has = |x: &u32| image.get_pixel(*x, row).0[..3] == color;
+        (0..image.width()).rev().find(has).unwrap() as f32 / 2.
+    };
+    let (line, knob) = (end(&mut it, LINE), end(&mut it, KNOB));
+    assert!(knob + 20. < line);
+    // Higher than the line, where only a tall knob takes the click.
+    it.click(line - 1., y - 15.);
+    assert!(
+        (end(&mut it, KNOB) - line).abs() < 2.,
+        "the knob is at the end"
+    );
+}
+
+#[test]
 fn the_controls_stay_readable_when_a_skin_says_little() {
     const WORDS: [u8; 3] = [0, 255, 0];
     let parts = "yield* ui.window((w, before) => before()); \

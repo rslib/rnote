@@ -107,7 +107,7 @@ yield* ui.controls({
 ```
 
 The `title` of a group is `above` its box or on the `border`.
-Its `fill` is one color, and its corners are 20 px round at most.
+Its `fill` is one color, and its corners are 14 px round at most.
 
 | Control | Names of its own | States |
 |---|---|---|

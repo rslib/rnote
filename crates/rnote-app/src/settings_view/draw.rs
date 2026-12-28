@@ -160,14 +160,11 @@ impl Cards {
             let d = d.bg(fill(picked)).border_1().border_color(fill(words));
             d.when(!button.has_weight(), |d| d.font_weight(FontWeight::BOLD))
         })
-        .hover(|d| {
-            let d = button.keep(button.again(d, PartState::Hover), [on]);
-            match is_silent {
-                true => d.bg(fill(picked)),
-                false => d,
-            }
+        .hover(|d| match is_silent {
+            true => d,
+            false => button.keep(button.again(d, PartState::Hover), [on]),
         })
-        .focus_visible(|d| button.ring(d))
+        .focus_visible(|d| button.ring(d).underline())
         .when(button.has(PartState::Pressed), |d| {
             d.active(|d| button.again(d, PartState::Pressed))
         })
@@ -211,10 +208,7 @@ impl Cards {
     }
 
     fn field_ring<E: Styled>(&self, el: E) -> E {
-        match self.field.has(PartState::Focus) {
-            true => self.field.again(el, PartState::Focus),
-            false => self.field.ring(el),
-        }
+        self.field.again(self.field.ring(el), PartState::Focus)
     }
 
     /// The box of a list that opens on a click, with what it does under the mouse and the keys.
@@ -349,8 +343,8 @@ impl Cards {
         let line_h = self.title.height(self.button.height(LINE_H));
         // A box has no corner that is rounder than half of its height, so it goes on under
         // the next row.
-        let round = self.group.style().plain.round.unwrap_or_default();
-        let round = round.into_iter().fold(0., f32::max).min(MOST_SLICE_ROUND);
+        let [left, right, ..] = self.group.style().plain.round.unwrap_or_default();
+        let round = left.max(right).min(MOST_SLICE_ROUND);
         let under = (2. * round - line_h / 2.).max(0.);
         let top = div().absolute().left_0().right_0().bottom(px(-under));
         let top = self.group.slice(top.top(px(line_h / 2.)), true, false);
