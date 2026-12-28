@@ -501,7 +501,13 @@ impl Sidebar {
             .when(selected, |d| dress.state(d, PartState::Focus, 0.10, open))
             .hover(|d| {
                 let d = dress.state(d, PartState::Hover, 0.04, None);
-                dress.keep(d, [open, selected.then_some(PartState::Focus)])
+                let d = dress.keep(d, [open, selected.then_some(PartState::Focus)]);
+                match open {
+                    Some(on) if selected && dress.has(on) => {
+                        dress.state(d, PartState::Focus, 0.10, open)
+                    }
+                    _ => d,
+                }
             })
             .when(dress.has(PartState::Pressed), |d| {
                 d.active(|d| dress.again(d, PartState::Pressed))

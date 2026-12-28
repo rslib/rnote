@@ -1,6 +1,8 @@
 //! What `theme()` in a config can set: the names with their limits and defaults, the
 //! built-in themes and the check of the raw values.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -347,19 +349,21 @@ pub struct ThemeCall {
 /// Gives a skin that fails in `calls` what it said in `last`, when it last worked. A skin that
 /// also has a call that works needs nothing.
 pub fn mend_skins(calls: &[ThemeCall], last: &[ThemeCall]) -> Vec<ThemeCall> {
-    fn is_same(a: &ThemeCall, b: &ThemeCall) -> bool {
-        a.skin.is_some() && a.skin == b.skin && a.global == b.global
+    fn key(call: &ThemeCall) -> (&Option<String>, bool) {
+        (&call.skin, call.global)
     }
+    let is_failed = |call: &&ThemeCall| call.skin.is_some() && call.problem.is_some();
+    // The skins that need no old call: they work, or an earlier call of them took it.
+    let mut done: HashSet<_> = calls.iter().filter(|c| !is_failed(c)).map(key).collect();
     let mut out: Vec<ThemeCall> = Vec::with_capacity(calls.len());
     for call in calls {
-        let is_failed = call.skin.is_some() && call.problem.is_some();
-        if is_failed && out.iter().any(|had| is_same(had, call)) {
-            continue;
-        }
-        let works = |other: &ThemeCall| other.problem.is_none() && is_same(other, call);
         let had = out.len();
-        if is_failed && !calls.iter().any(works) {
-            out.extend(last.iter().filter(|old| works(old)).cloned());
+        if is_failed(&call) {
+            if !done.insert(key(call)) {
+                continue;
+            }
+            let old = last.iter().filter(|old| !is_failed(old));
+            out.extend(old.filter(|old| key(old) == key(call)).cloned());
         }
         if out.len() == had {
             out.push(call.clone());
