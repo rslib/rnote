@@ -22,7 +22,7 @@ const REACH: f32 = 6.0;
 pub fn scroll_bar(editor: Entity<EditorView>, style: &NodeStyle, p: Skin, cx: &App) -> AnyElement {
     let (above, shown) = editor.read(cx).shown_part();
     let color = style.look.color.map_or(p.muted, |ink| p.ink(ink));
-    let round = px(style.look.round.unwrap_or(0.0));
+    let round = px(style.look.corner().unwrap_or(0.0));
     let bounds: Rc<Cell<Bounds<Pixels>>> = Rc::default();
     let measured = bounds.clone();
     let thumb = canvas(

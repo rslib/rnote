@@ -317,7 +317,8 @@ pub static COMMANDS: &[Row] = &[
     row("Open vault", act!(OpenVault))
         .keys(&["cmd-o"])
         .at(Bar::File, 1, "Open Vault...")
-        .when(When::Always),
+        .when(When::Always)
+        .script("open-vault"),
     row("Open recent vault", act!(OpenRecent(0)))
         .at(Bar::File, 1, "Open Recent Vault")
         .when(When::Always)
@@ -330,7 +331,8 @@ pub static COMMANDS: &[Row] = &[
     row("Close window", act!(CloseWindow))
         .keys(&["secondary-shift-w"])
         .at(Bar::File, 2, "Close Window")
-        .when(When::Always),
+        .when(When::Always)
+        .script("close-window"),
     row("Rename note", act!(RenameFile))
         .at(Bar::File, 3, "Rename...")
         .words("file")
@@ -386,16 +388,20 @@ pub static COMMANDS: &[Row] = &[
     // Format
     edit("Bold", act!(Format::Bold))
         .keys(&["cmd-b"])
-        .at(Bar::Format, 0, "Bold"),
+        .at(Bar::Format, 0, "Bold")
+        .script("bold"),
     edit("Italic", act!(Format::Italic))
         .keys(&["cmd-i"])
-        .at(Bar::Format, 0, "Italic"),
+        .at(Bar::Format, 0, "Italic")
+        .script("italic"),
     edit("Strikethrough", act!(Format::Strike))
         .keys(&["cmd-shift-x"])
-        .at(Bar::Format, 0, "Strikethrough"),
+        .at(Bar::Format, 0, "Strikethrough")
+        .script("strikethrough"),
     edit("Highlight", act!(Format::Highlight))
         .keys(&["cmd-shift-h"])
-        .at(Bar::Format, 0, "Highlight"),
+        .at(Bar::Format, 0, "Highlight")
+        .script("highlight"),
     edit("Code", act!(Format::Code))
         .keys(&["cmd-e"])
         .at(Bar::Format, 0, "Code"),
@@ -508,7 +514,8 @@ pub static COMMANDS: &[Row] = &[
         .at(Bar::View, 4, "Turn Off Skin")
         .while_on(Toggle::NoSkin, "Turn On Skin")
         .words("theme look normal")
-        .when(When::Skin),
+        .when(When::Skin)
+        .script("toggle-skin"),
     row("Lock secret notes", act!(LockSecretNotes))
         .at(Bar::View, 5, "Lock Secret Notes")
         .when(When::CanLock),
@@ -521,11 +528,13 @@ pub static COMMANDS: &[Row] = &[
     row("Minimize window", act!(MinimizeWindow))
         .keys(&["secondary-m"])
         .at(Bar::Window, 0, "Minimize")
-        .when(When::Always),
+        .when(When::Always)
+        .script("minimize-window"),
     row("Zoom window", act!(ZoomWindow))
         .at(Bar::Window, 0, "Zoom")
         .words("maximize")
-        .when(When::Always),
+        .when(When::Always)
+        .script("zoom-window"),
     row("Next tab", act!(NextTab))
         .at(Bar::Window, 1, "Next Tab")
         .when(When::Tabs),
@@ -562,7 +571,8 @@ pub static COMMANDS: &[Row] = &[
         .keys(&["secondary-,"])
         .at(Bar::Rnote, 1, "Settings...")
         .words("preferences options")
-        .when(When::Always),
+        .when(When::Always)
+        .script("toggle-settings"),
     row("Open Config", act!(OpenVaultConfig))
         .at(Bar::Rnote, 1, "Open Configuration")
         .words("config.ts"),
@@ -696,6 +706,12 @@ pub fn needs(action: TypeId) -> &'static [When] {
 pub fn by_script_name(name: &str) -> Option<Box<dyn Action>> {
     let row = COMMANDS.iter().find(|row| row.script == Some(name))?;
     Some((row.action)())
+}
+
+/// What the command that `config.ts` calls `name` needs, or nothing for one of the scripts.
+pub fn needs_of(name: &str) -> Option<When> {
+    let row = COMMANDS.iter().find(|row| row.script == Some(name))?;
+    Some(row.when)
 }
 
 pub fn is_command(action: &dyn Action) -> bool {

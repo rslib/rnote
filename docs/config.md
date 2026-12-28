@@ -38,7 +38,7 @@ A part made in the `function*` without `yield*` is an error that names its line.
 | `hide`, `allow`, `check` and `guard` | Set the [rules for agents](rules.md) |
 | `variable(name, fn)` | Gives the value of `{{name}}` in a template |
 | `command(name, fn)` | Cmd+K lists `name`, such as `"random note"`, and runs it; it can [run a program](commands.md) |
-| `key(stroke, command)` | Binds a [key](#keys) to `ext:<name>` or a built-in such as `open-finder`, `new-note` or `reload-extensions` |
+| `key(stroke, command)` | Binds a [key](#keys) to `ext:<name>` or a [built-in](skin-buttons.md#commands) such as `open-finder` or `new-note` |
 | `slash(name, fn)` | Adds a command to the `/` menu that types what `fn` returns |
 | `block(name, fn)` | Draws the [fences of that name](extensions.md#a-fence-of-your-own) |
 | `panel(id, spec)`, `pane(id, spec)`, `status(id, spec)` | Add a panel, a tab and an item of the status bar, with [keys and clicks](extensions.md#keys-and-clicks-in-a-pane) of their own |

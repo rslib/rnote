@@ -260,3 +260,65 @@ fn a_missing_font_is_left_out_with_a_problem() {
         ]
     );
 }
+
+fn drawn(style: Value) -> Result<SkinNode, String> {
+    let tree = json!({ "kind": "box", "style": style, "children": [] });
+    SkinNode::read(&tree, &["note"], true)
+}
+
+#[test]
+fn a_box_reads_what_a_click_does() {
+    let press = |press: Value| drawn(json!({ "press": press })).map(|node| node.style.press);
+    let command = |name: &str| Ok(Some(Press::Command(name.into())));
+    assert_eq!(press(json!("new-note")), command("new-note"));
+    assert_eq!(press(json!("ext:stamp")), command("ext:stamp"));
+    let turn = Press::Toggle {
+        name: "list".into(),
+        on: false,
+    };
+    let toggle = json!({ "toggle": "list", "isOn": true });
+    assert_eq!(press(toggle), Ok(Some(turn)));
+    let why = press(json!("new-notes")).unwrap_err();
+    assert!(why.contains("Did you mean \"new-note\"?"), "{why}");
+    assert!(press(json!("ext:")).is_err());
+
+    let tree = json!({ "kind": "box", "style": { "press": "new-note" }, "children": [
+        { "kind": "piece", "text": "note", "style": {}, "children": [] },
+    ] });
+    assert!(SkinNode::read(&tree, &["note"], true).is_err());
+    let tree = json!({ "kind": "box", "style": { "press": "new-note" }, "children": [] });
+    let why = SkinNode::read(&tree, &[], false).unwrap_err();
+    assert!(why.contains("rnote takes the clicks"), "{why}");
+}
+
+#[test]
+fn a_fade_has_2_to_8_colors_in_order() {
+    let fade = |stops: Value| drawn(json!({ "fill": { "fade": stops, "to": "right" } }));
+    let look = fade(json!(["#ff0000", ["#accent", 0.2], "#0000ff"]));
+    let look = look.unwrap().style.look;
+    let places = look.fade.as_ref().unwrap().stops.iter().map(|stop| stop.1);
+    assert_eq!(places.collect::<Vec<_>>(), [0.0, 0.2, 1.0]);
+    assert_eq!(look.fill, Some(look.fade.as_ref().unwrap().stops[0].0));
+    assert!(look.has_long_fade());
+    for wrong in [
+        json!([]),
+        json!(["#ff0000"]),
+        json!(["#ff0000", "red"]),
+        json!([["#ff0000", 0.9], ["#ff0000", 0.1]]),
+        json!([["#ff0000", 0], ["#ff0000", 2]]),
+        json!(vec!["#ff0000"; 9]),
+    ] {
+        assert!(fade(wrong.clone()).is_err(), "{wrong}");
+    }
+    let long = json!({ "fade": ["#ff0000", "#00ff00", "#0000ff"], "to": "bottom" });
+    assert!(drawn(json!({ "hover": { "fill": long } })).is_err());
+}
+
+#[test]
+fn a_box_has_four_corners() {
+    let round = |round: Value| drawn(json!({ "round": round })).map(|node| node.style.look.round);
+    assert_eq!(round(json!(4)), Ok(Some([4.0; 4])));
+    assert_eq!(round(json!([8, 8, 0, 0])), Ok(Some([8.0, 8.0, 0.0, 0.0])));
+    assert!(round(json!([8, 8])).is_err());
+    assert!(round(json!(41)).is_err());
+}

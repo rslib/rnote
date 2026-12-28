@@ -75,11 +75,11 @@ When a part is in more than one state, the later one in the table wins.
 
 | Name | What it is | Values |
 |---|---|---|
-| `fill` | The color behind the part | A color |
+| `fill` | The color behind the part | A color, or a [fade](skin-buttons.md#other-ways-to-do-it) of 2 colors |
 | `color` | The words and icons | A color |
 | `border` | The border, 1 px wide on each side without `sides` | A color |
 | `sides` | The width of the border | 0 to 8, or `[top, right, bottom, left]` |
-| `round` | How round the corners are, in px | 0 to 40 |
+| `round` | How round the corners are, in px | 0 to 40, or `[top left, top right, bottom right, bottom left]` |
 | `opacity` | How solid the part is | 0 to 1 |
 | `font` | The font of the words | A font on this device, or `System` |
 | `size` | The size of the words, in px | 9 to 96 |
@@ -108,18 +108,20 @@ yield* ui.noteText({
 | `align` | Where the text starts in a wide note | `center` or `left` |
 | `gap` | The height of an empty line, in px | 8 to 100 |
 | `folds` | When the arrows that fold a heading show | `always` or `hover` |
-| `title` | The first heading, when it is the name of the note | `color`, `font`, `size`, `bold`, `italic` |
+| `title` | The first heading, when it is the name of the note | `color`, `font`, `size`, `bold`, `italic`, `border` |
 | `heading` | All headings | Those of `title`, and `space` |
 | `heading2` | The headings of level 2, over `heading` | The same as `heading` |
 | `heading3` | The headings of level 3 and lower, over `heading` | The same as `heading` |
-| `quote` | A quote and the bar at its left | `color`, `font`, `bold`, `italic`, `border`, `indent` |
+| `quote` | A quote and the bar at its left | `color`, `font`, `bold`, `italic`, `border`, `fill`, `sides`, `round`, `indent` |
 | `done` | The words of a task that is done | `color` |
 | `task` | The box of a task | `color`, `fill`, `border`, `round`, `size`, `mark`, `indent`, `space` |
 | `code` | The box behind a code block and the size of its words | `fill`, `border`, `round`, `size`, `indent` |
 
-The `font` of a `heading` wins over the `headingFont` of `ui.theme`, so one of them is enough.
-`space` is the room above, and `indent` is the room from the left edge to the words, both in px.
-The `mark` of a task is `check` or `brush`, in the `color` of the task.
+- The `font` of a `heading` wins over the `headingFont` of `ui.theme`, so one of them is enough.
+- `space` is the room above, and `indent` is the room from the left edge to the words, both in px.
+- The `border` of a heading is a line under it.
+- A `quote` with `fill` or `sides` is in a box, and its `border` then goes around the box.
+- The `mark` of a task is `check` or `brush`, in the `color` of the task.
 
 ## Colors of the plots
 

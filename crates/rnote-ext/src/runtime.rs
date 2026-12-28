@@ -60,7 +60,7 @@ const VIRTUAL_EFFECT: &str = "effect";
 const VIRTUAL_RNOTE: &str = "rnote";
 const VIRTUAL_SKIN: &str = "rnote/skin";
 pub(crate) const SKIN_SDK: &str =
-    r#"export { box, col, image, label, row, skin } from "rnote:skin";"#;
+    r#"export { box, clock, col, fade, image, label, row, skin } from "rnote:skin";"#;
 pub(crate) const MOD_PREFIX: &str = "rnote-mod:/";
 /// The root of the modules that an import of `lib/` gives.
 pub(crate) const LIB_ROOT: &str = "lib";

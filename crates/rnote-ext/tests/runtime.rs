@@ -3050,7 +3050,7 @@ async fn the_functions_of_a_skin_draw() {
             row(json!([words("2 Maps")]))
         ])
     );
-    let node = SkinNode::read(&trees[0], &[]).unwrap();
+    let node = SkinNode::read(&trees[0], &[], false).unwrap();
     let mut pictures = Vec::new();
     node.pictures(&mut pictures);
     assert_eq!(pictures, std::slice::from_ref(&paper));
@@ -3060,11 +3060,11 @@ async fn the_functions_of_a_skin_draw() {
     assert!(!rt.has_new_picture(), "it tells of a change once");
     let trees = rt.draw_skin(ask(&calls, "window", vec![json!({ "vault": "Sea" })]));
     let trees = trees.await.unwrap();
-    let window = SkinNode::read(&trees[0], &["files", "note"]).unwrap();
+    let window = SkinNode::read(&trees[0], &["files", "note"], true).unwrap();
     assert!(window.has_piece("files") && window.has_piece("note"));
     assert_eq!(window.children[2].kind, SkinNodeKind::Label("SEA".into()));
     assert!(
-        SkinNode::read(&trees[0], &["files"]).is_err(),
+        SkinNode::read(&trees[0], &["files"], true).is_err(),
         "it knows no note"
     );
 }

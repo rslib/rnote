@@ -324,7 +324,7 @@ fn place_in(
     find: &mut impl FnMut(&str, &str) -> Result<Found, String>,
 ) -> Result<(), String> {
     if let Some(fill) = node.pointer_mut("/style/fill")
-        && fill.is_object()
+        && fill.get("image").is_some()
     {
         let text = |name: &str| fill[name].as_str().unwrap_or_default();
         let found = find(text("module"), text("image")).map_err(|why| match text("at") {

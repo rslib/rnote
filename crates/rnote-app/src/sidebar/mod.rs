@@ -42,7 +42,7 @@ use crate::vault::{Vault, VaultEvent, followed};
 use crate::workspace::Workspace;
 use recent::Item;
 use rnote_client::script::PanelSide;
-use rnote_client::script::theme::{PartState, SkinNode, SkinPart};
+use rnote_client::script::theme::{NodeStyle, PartState, SkinNode, SkinPart};
 use tree::{Row, RowKind};
 
 const EXT_SECTION_H: f32 = 240.0;
@@ -647,20 +647,13 @@ impl Sidebar {
             .map(|d| match &tree {
                 Some(tree) => {
                     let mut own = Some(own);
-                    let mut painter = Painter {
-                        skin: p,
-                        drawn: self.workspace.read(cx).drawn.downgrade(),
-                        fills: &[],
-                        in_col: false,
-                        piece: &mut |name, _, _, _| {
-                            let own = own.take_if(|_| name == "before")?;
-                            Some(
-                                placed(h_flex().size_full(), x)
-                                    .children(own.0)
-                                    .into_any_element(),
-                            )
-                        },
+                    let mut piece = |name: &str, _: &NodeStyle, _, _: &mut App| {
+                        let own = own.take_if(|_| name == "before")?;
+                        let words = placed(h_flex().size_full(), x);
+                        Some(words.children(own.0).into_any_element())
                     };
+                    let drawn = self.workspace.read(cx).drawn.downgrade();
+                    let mut painter = Painter::new(p, drawn, &[], &mut piece);
                     d.child(painter.paint(tree, cx).size_full())
                 }
                 // The real name shows until the skin drew the row.

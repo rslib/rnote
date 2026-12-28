@@ -64,6 +64,8 @@ pub struct EditorStyle {
     pub heads: [Face; 4],
     pub quote: Face,
     pub quote_bar: Hsla,
+    /// The box behind a quote, in place of the bar.
+    pub quote_box: Option<QuoteBox>,
     /// The room between the bar of a quote and its words.
     pub quote_indent: Pixels,
     /// The room above a task.
@@ -100,6 +102,16 @@ impl CodeLook {
     }
 }
 
+/// The box behind a quote that is no callout.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QuoteBox {
+    pub fill: Option<Hsla>,
+    /// The width of the border at the top, right, bottom and left.
+    pub sides: [f32; 4],
+    /// From the top left around.
+    pub round: [f32; 4],
+}
+
 /// The letters of some words of a note.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Face {
@@ -107,6 +119,8 @@ pub struct Face {
     pub weight: FontWeight,
     pub is_italic: bool,
     pub color: Hsla,
+    /// The line under the words.
+    pub line: Option<Hsla>,
 }
 
 /// The box of a task.
@@ -117,6 +131,8 @@ pub struct TaskLook {
     pub fill: Option<Hsla>,
     /// The mark of a done task, or `None` for the color of the page.
     pub mark: Option<Hsla>,
+    /// The box of a done task has the border too.
+    pub keeps_border: bool,
     /// The mark is a stroke of a brush that leaves the box.
     pub has_brush: bool,
     pub round: Option<f32>,
@@ -136,7 +152,9 @@ fn worn(mut face: Face, looks: &[&StyleLook], skin: Skin) -> Face {
             };
         }
         face.is_italic = look.italic.unwrap_or(face.is_italic);
-        face.color = look.color.map_or(face.color, |ink| fill(skin.ink(ink)));
+        let ink = |ink| fill(skin.ink(ink));
+        face.color = look.color.map_or(face.color, ink);
+        face.line = look.border.map(ink).or(face.line);
     }
     face
 }
@@ -155,6 +173,7 @@ impl EditorStyle {
             weight,
             is_italic: false,
             color: fill(p.text),
+            line: None,
         };
         let all = words.of(Words::Heading);
         let own = [
@@ -218,6 +237,14 @@ impl EditorStyle {
             heads,
             quote: worn(face(&fonts.text, FontWeight::NORMAL), &[quote], skin),
             quote_bar: ink(quote.border).unwrap_or(fill(p.muted)),
+            quote_box: (quote.fill.is_some() || quote.sides.is_some()).then(|| QuoteBox {
+                fill: ink(quote.fill),
+                sides: quote.sides.unwrap_or(match quote.border {
+                    Some(_) => [1.0; 4],
+                    None => [0.0; 4],
+                }),
+                round: quote.round.unwrap_or_default(),
+            }),
             quote_indent: quote.indent.map_or(QUOTE_INDENT, px),
             task_space: px(task.space.unwrap_or(0.0)),
             task_side: task.size.map(px),
@@ -232,14 +259,15 @@ impl EditorStyle {
                     (own, _) => Some(ink(own).unwrap_or(fill(p.muted))),
                 },
                 mark: ink(task.color),
+                keeps_border: task.fill.is_some() && task.border.is_some(),
                 has_brush: words.has_brush,
-                round: task.round,
+                round: task.corner(),
             },
             code: CodeLook {
                 size: code.size.map(px),
                 fill: ink(code.fill),
                 border: ink(code.border),
-                round: px(code.round.unwrap_or(sizes.radius)),
+                round: px(code.corner().unwrap_or(sizes.radius)),
                 indent: px(code.indent.unwrap_or(code_room)),
             },
         }

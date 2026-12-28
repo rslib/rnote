@@ -12,6 +12,7 @@ use rnote_client::script::settings::Page;
 use serde_json::{Value, json};
 
 use super::skin;
+use crate::drawn::Part;
 use crate::engine::Engine;
 use crate::shell::Shell;
 use crate::state::Saved;
@@ -191,12 +192,12 @@ canvas.plot(flamegraph(hours, { path: "stack", value: "h" }));
 ```
 "##;
 const FILES: [&str; 6] = [
-    "Voyage plan.md",
     "Crew.md",
-    "Supplies.md",
-    "Old maps.md",
-    "Weather log.md",
     "Harbour fees.md",
+    "Old maps.md",
+    "Supplies.md",
+    "Voyage plan.md",
+    "Weather log.md",
 ];
 
 struct Drawn {
@@ -294,7 +295,9 @@ impl Drawn {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let notice = self.ws.read_with(&self.cx, |w, cx| w.notice(cx));
-        panic!("{what}: {notice:?}");
+        let state = |w: &Workspace, cx: &App| w.drawn.read(cx).state(cx);
+        let state = self.ws.read_with(&self.cx, state);
+        panic!("{what}: {notice:?}, {state}");
     }
 
     fn until_drawn(&mut self) {
@@ -432,17 +435,85 @@ fn take_rooms(it: &mut Drawn, name: &str) {
 }
 
 #[test]
-fn examples() {
+fn the_scroll() {
     take_example("scroll", "", (1440., 900.));
     take_example("scroll", "{ coast: false }", (700., 620.));
 }
 
+#[test]
+fn windows_of_2001() {
+    take_example("xp", "{ desktop: true }", (1440., 900.));
+    take_example("xp", "", (700., 620.));
+}
+
 fn own(parts: &str) -> Vec<(PathBuf, Vec<u8>)> {
     let text = format!(
-        "import {{ box, col, label, row, skin }} from \"rnote/skin\";\n\
+        "import {{ box, clock, col, fade, label, row, skin }} from \"rnote/skin\";\n\
          export const own = skin(\"Own\", {{ *setup(ui) {{\n{parts}\n}} }});\n"
     );
     vec![("own.ts".into(), text.into())]
+}
+
+#[test]
+fn a_box_with_press_works() {
+    let parts = "yield* ui.window((w) => { const list = w.toggle('list'); \
+         const button = { width: 100, height: 40, disabled: { opacity: 0.5 } }; \
+         return col({ align: 'stretch' }, \
+         row({ height: 40, fill: fade(['#ffffff', '#cccccc', '#888888']) }, \
+         box({ ...button, press: list }), \
+         box({ ...button, press: 'go-back' }), \
+         box({ ...button, press: 'bold', pressed: { fill: '#ff0000' } }), \
+         box({ ...button, press: 'go-forward' }), clock()), \
+         row({ grow: true, align: 'stretch' }, \
+         list.isOn && w.files({ width: 200 }), w.note({ grow: true }))); });";
+    let mut it = Drawn::new(&own(parts), "", (1000., 620.));
+    it.until_drawn();
+    let has_files = |it: &Drawn| {
+        it.ws.read_with(&it.cx, |w, cx| {
+            let drawn = w.drawn.read(cx);
+            drawn
+                .last(Part::Window, cx)
+                .is_some_and(|t| t.has_piece("files"))
+        })
+    };
+    assert!(has_files(&it));
+    it.click(50., 20.);
+    it.until_drawn();
+    assert!(!has_files(&it));
+    it.click(50., 20.);
+    it.until_drawn();
+    assert!(has_files(&it));
+
+    let ws = it.ws.clone();
+    let text = |it: &Drawn| {
+        let text = |w: &Workspace, cx: &App| w.focused_editor().unwrap().read(cx).text();
+        it.ws.read_with(&it.cx, text)
+    };
+    it.cx
+        .update_window(it.w.into(), |_, window, cx| {
+            let editor = ws.read(cx).focused_editor().unwrap();
+            window.focus(&gpui_kit::Focusable::focus_handle(&editor, cx), cx);
+            editor.update(cx, |ed, cx| ed.go_to_byte(VOYAGE.len(), cx));
+        })
+        .unwrap();
+    it.draw();
+    let before = text(&it);
+    it.click(250., 20.);
+    assert_eq!(
+        text(&it).len(),
+        before.len() + 4,
+        "the note has the keyboard"
+    );
+
+    // Forward has nowhere to go before a step back.
+    ws.update(&mut it.cx, |w, cx| w.open_note("Crew.md", cx));
+    it.until_drawn();
+    let (plan, crew) = (Some("Voyage plan.md"), Some("Crew.md"));
+    for (x, there) in [(350., crew), (150., plan), (350., crew)] {
+        it.click(x, 20.);
+        it.until_drawn();
+        assert_eq!(it.current().as_deref(), there);
+    }
 }
 
 #[test]

@@ -56,6 +56,8 @@ impl DrawnPart {
                 "openSettings",
                 "tabs",
                 "note",
+                "status",
+                "panel",
             ],
             DrawnPart::Note => &["body", "scroll"],
             DrawnPart::File | DrawnPart::SettingsPage => &[],
@@ -76,9 +78,17 @@ impl DrawnPart {
         }
     }
 
+    /// True when its boxes can have `press`. rnote has the clicks of the others.
+    pub fn takes_clicks(self) -> bool {
+        matches!(
+            self,
+            DrawnPart::Window | DrawnPart::Note | DrawnPart::Settings
+        )
+    }
+
     /// The tree that a function gave for this part, or what is wrong in it.
     pub fn read(self, tree: &Value) -> Result<SkinNode, String> {
-        let tree = SkinNode::read(tree, self.pieces())?;
+        let tree = SkinNode::read(tree, self.pieces(), self.takes_clicks())?;
         let holds = |name| tree.has_piece(name) || tree.has_piece("before");
         match self.must_hold() {
             Some((name, said)) if !holds(name) => {
@@ -98,6 +108,8 @@ pub enum SkinNodeKind {
     /// On top of each other.
     Box,
     Label(String),
+    /// The time of now.
+    Clock,
     /// A part that rnote draws, by its name.
     Piece(String),
 }
@@ -160,11 +172,91 @@ pub struct NodeStyle {
     pub at: Option<[Option<f32>; 4]>,
     /// The room between the letters of a label.
     pub spacing: f32,
+    pub has_shadow: bool,
+    /// What a click does.
+    pub press: Option<Press>,
+    /// The looks of a box with `press`.
+    pub pressed: Option<StyleLook>,
+    pub disabled: Option<StyleLook>,
+    /// The mouse moves the window by it.
+    pub moves_window: bool,
 }
 
-const NODE_NAMES: [&str; 10] = [
-    "width", "height", "grow", "pad", "gap", "align", "spread", "at", "spacing", "hover",
+/// What a click on a box does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Press {
+    /// A command by its name in `key()`.
+    Command(String),
+    /// Puts the switch `name` of the window on or off.
+    Toggle { name: String, on: bool },
+}
+
+impl Press {
+    fn read(value: &Value) -> Option<Press> {
+        if let Some(name) = value.as_str() {
+            let is_known = name
+                .strip_prefix("ext:")
+                .map_or(COMMANDS.contains(&name), |own| !own.is_empty());
+            return is_known.then(|| Press::Command(name.into()));
+        }
+        let name = value["toggle"].as_str().filter(|name| !name.is_empty())?;
+        let on = !value["isOn"].as_bool()?;
+        Some(Press::Toggle {
+            name: name.into(),
+            on,
+        })
+    }
+}
+
+/// The commands of rnote that a script can name.
+pub const COMMANDS: [&str; 26] = [
+    "open-finder",
+    "new-note",
+    "open-daily-note",
+    "open-vault",
+    "close-tab",
+    "close-window",
+    "minimize-window",
+    "zoom-window",
+    "open-search",
+    "bold",
+    "italic",
+    "strikethrough",
+    "highlight",
+    "toggle-sidebar",
+    "toggle-right-panel",
+    "toggle-source-mode",
+    "toggle-settings",
+    "open-graph",
+    "open-tasks",
+    "go-back",
+    "go-forward",
+    "split-right",
+    "split-down",
+    "toggle-bottom-panel",
+    "reload-extensions",
+    "toggle-skin",
 ];
+
+const NODE_NAMES: [&str; 15] = [
+    "width",
+    "height",
+    "grow",
+    "pad",
+    "gap",
+    "align",
+    "spread",
+    "at",
+    "spacing",
+    "hover",
+    "shadow",
+    "press",
+    "pressed",
+    "disabled",
+    "movesWindow",
+];
+/// Those of a box that takes clicks.
+const CLICK_NAMES: [&str; 4] = ["press", "pressed", "disabled", "movesWindow"];
 const SPACE: (f32, f32) = (0.0, 2000.0);
 const EDGES: [&str; 4] = ["top", "right", "bottom", "left"];
 
@@ -174,9 +266,20 @@ struct Left {
     spaced: usize,
 }
 
+/// What a tree may hold, and where a node is in it.
+#[derive(Clone, Copy)]
+struct Within<'a> {
+    pieces: &'a [&'a str],
+    takes_clicks: bool,
+    depth: usize,
+    /// A box around it has `press`.
+    in_press: bool,
+}
+
 impl SkinNode {
     /// Reads a tree as the function gave it. `pieces` are the native parts that it may hold.
-    pub fn read(value: &Value, pieces: &[&str]) -> Result<SkinNode, String> {
+    /// With `takes_clicks` a box can have `press`.
+    pub fn read(value: &Value, pieces: &[&str], takes_clicks: bool) -> Result<SkinNode, String> {
         if let Some(why) = value["error"].as_str() {
             return Err(why.into());
         }
@@ -184,16 +287,18 @@ impl SkinNode {
             nodes: MAX_NODES,
             spaced: MAX_LETTERS,
         };
-        Self::read_in(value, pieces, MAX_DEPTH, &mut left)
+        let within = Within {
+            pieces,
+            takes_clicks,
+            depth: MAX_DEPTH,
+            in_press: false,
+        };
+        Self::read_in(value, within, &mut left)
     }
 
-    fn read_in(
-        value: &Value,
-        pieces: &[&str],
-        depth: usize,
-        left: &mut Left,
-    ) -> Result<SkinNode, String> {
-        if left.nodes == 0 || depth == 0 {
+    fn read_in(value: &Value, within: Within, left: &mut Left) -> Result<SkinNode, String> {
+        let pieces = within.pieces;
+        if left.nodes == 0 || within.depth == 0 {
             return Err(format!(
                 "a skin draws at most {MAX_NODES} boxes in one part, {MAX_DEPTH} deep"
             ));
@@ -209,12 +314,17 @@ impl SkinNode {
                 let text = value["text"].as_str().unwrap_or_default();
                 SkinNodeKind::Label(text.chars().take(MAX_LETTERS).collect())
             }
+            "clock" => SkinNodeKind::Clock,
             "piece" if value["text"] == "before" || pieces.iter().any(|p| value["text"] == *p) => {
                 SkinNodeKind::Piece(text())
             }
             _ => return Err(format!("a skin cannot draw {}", show(value))),
         };
-        let style = NodeStyle::read(name, &value["style"])?;
+        let style = NodeStyle::read(name, &value["style"], within.takes_clicks)?;
+        let has_press = style.press.is_some();
+        if within.in_press && (has_press || matches!(kind, SkinNodeKind::Piece(_))) {
+            return Err("a box with press cannot hold another one, or a part of rnote".into());
+        }
         if let SkinNodeKind::Label(text) = &kind
             && style.spacing > 0.0
         {
@@ -225,9 +335,14 @@ impl SkinNode {
             })?;
         }
         let children = value["children"].as_array().map_or(&[][..], Vec::as_slice);
+        let inner = Within {
+            depth: within.depth - 1,
+            in_press: within.in_press || has_press,
+            ..within
+        };
         let children = children
             .iter()
-            .map(|child| Self::read_in(child, pieces, depth - 1, left));
+            .map(|child| Self::read_in(child, inner, left));
         Ok(SkinNode {
             kind,
             style: Box::new(style),
@@ -239,6 +354,18 @@ impl SkinNode {
     pub fn has_piece(&self, name: &str) -> bool {
         matches!(&self.kind, SkinNodeKind::Piece(piece) if piece == name)
             || self.children.iter().any(|child| child.has_piece(name))
+    }
+
+    /// True when a click puts something in the tree on or off.
+    pub fn has_toggle(&self) -> bool {
+        matches!(self.style.press, Some(Press::Toggle { .. }))
+            || self.children.iter().any(SkinNode::has_toggle)
+    }
+
+    /// True when a click in the tree runs the command `name`.
+    pub fn has_command(&self, name: &str) -> bool {
+        matches!(&self.style.press, Some(Press::Command(command)) if command == name)
+            || self.children.iter().any(|child| child.has_command(name))
     }
 
     /// The paths of the pictures in the tree.
@@ -254,7 +381,7 @@ impl SkinNode {
 }
 
 impl NodeStyle {
-    fn read(what: &str, values: &Value) -> Result<NodeStyle, String> {
+    fn read(what: &str, values: &Value, takes_clicks: bool) -> Result<NodeStyle, String> {
         let mut out = NodeStyle::default();
         let mut problem = None;
         let mut no = |why: String| {
@@ -269,10 +396,15 @@ impl NodeStyle {
         for (name, value) in values {
             let need = |need: &str| wrong(what, name, need, value);
             match name.as_str() {
-                "fill" if value.is_object() => match read_picture(value) {
-                    Some(picture) => out.picture = Some(picture),
-                    None => no(need("a color or image(...)")),
-                },
+                name if CLICK_NAMES.contains(&name) && !takes_clicks && *value != false => no(
+                    format!("{what} cannot have {name} here. rnote takes the clicks of this part"),
+                ),
+                "fill" if value.is_object() && value.get("fade").is_none() => {
+                    match read_picture(value) {
+                        Some(picture) => out.picture = Some(picture),
+                        None => no(need("a color, fade(...) or image(...)")),
+                    }
+                }
                 "width" | "height" | "gap" => match number(value, SPACE) {
                     Some(n) if name == "width" => out.width = Some(n),
                     Some(n) if name == "height" => out.height = Some(n),
@@ -308,12 +440,34 @@ impl NodeStyle {
                     Some(at) => out.at = Some(at),
                     None => no(need("an object with top, right, bottom or left")),
                 },
-                "hover" => match value.as_object() {
+                "shadow" | "movesWindow" => match value.as_bool() {
+                    Some(is) if name == "shadow" => out.has_shadow = is,
+                    Some(is) => out.moves_window = is,
+                    None => no(need("true or false")),
+                },
+                "press" => match Press::read(value) {
+                    Some(press) => out.press = Some(press),
+                    None => {
+                        let near = nearest(value.as_str().unwrap_or_default(), COMMANDS.iter());
+                        let command = "the name of a command, such as \"new-note\" or \"ext:<yours>\", or toggle(...)";
+                        no(format!("{}.{near}", need(command)));
+                    }
+                },
+                "hover" | "pressed" | "disabled" => match value.as_object() {
                     Some(look) => {
-                        let hover = out.hover.get_or_insert_default();
+                        let state = match name.as_str() {
+                            "hover" => &mut out.hover,
+                            "pressed" => &mut out.pressed,
+                            _ => &mut out.disabled,
+                        };
+                        let state = state.get_or_insert_default();
+                        let what = format!("{what} {name}");
                         for (name, value) in look {
                             let names = STYLE_NAMES.iter().copied();
-                            hover.take(&format!("{what} hover"), name, value, names, &mut no);
+                            state.take(&what, name, value, names, &mut no);
+                        }
+                        if state.has_long_fade() {
+                            no(format!("{what}: a fade has 2 colors in a state"));
                         }
                     }
                     None => no(need("an object")),
@@ -323,6 +477,9 @@ impl NodeStyle {
                     out.look.take(what, name, value, names, &mut no);
                 }
             }
+        }
+        if out.press.is_none() && (out.pressed.is_some() || out.disabled.is_some()) {
+            problem.get_or_insert(format!("{what} has pressed or disabled and no press"));
         }
         problem.map_or(Ok(out), Err)
     }
@@ -381,7 +538,7 @@ mod tests {
     use super::*;
 
     fn read(value: Value) -> Result<SkinNode, String> {
-        SkinNode::read(&value, &["files"])
+        SkinNode::read(&value, &["files"], true)
     }
 
     #[test]

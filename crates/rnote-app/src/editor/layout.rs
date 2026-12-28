@@ -359,10 +359,21 @@ pub fn space_above(text: &str, first: bool, m: &LineMarks, style: &EditorStyle) 
     }
 }
 
+/// The look of the words of a heading, and none for another line.
+fn head_of<'a>(text: &str, first: bool, m: &LineMarks, style: &'a EditorStyle) -> Option<&'a Face> {
+    match m.kind {
+        LineKind::Heading(1) if is_title(text, first, m, style) => Some(&style.heads[0]),
+        LineKind::Heading(level) => Some(&style.heads[usize::from(level.min(3))]),
+        LineKind::Body | LineKind::Blank => None,
+    }
+}
+
 /// The width of the bar left of a quote line that hides its `>`.
 pub const QUOTE_BAR: Pixels = px(2.0);
 /// The indent of the text of that line.
 pub const QUOTE_INDENT: Pixels = px(12.0);
+/// The room for the line under a heading, which is in its middle.
+pub const HEAD_LINE_ROOM: Pixels = px(7.0);
 
 /// A mark at the start of a line, after the indent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1151,6 +1162,10 @@ pub struct LaidLine {
     pub caret_h: Pixels,
     /// A quote line that hides its `> `: a bar at the left, the text indented.
     pub quote: bool,
+    /// A quote line, also while it shows its `> `.
+    pub is_quoted: bool,
+    /// The line under a heading, in the room below its rows.
+    pub line: Option<Hsla>,
     /// A line of a code block.
     pub is_code: bool,
     indent: Pixels,
@@ -1178,6 +1193,8 @@ impl LaidLine {
             pad_top: px(0.0),
             caret_h: style.caret_height(style.body_size),
             quote: false,
+            is_quoted: false,
+            line: None,
             is_code: false,
             indent: px(0.0),
             task: None,
@@ -1226,7 +1243,11 @@ impl LaidLine {
         } else {
             px(0.0)
         };
-        let indent = match (st.quote, &st.task) {
+        let parses = show.parses();
+        let is_quoted = parses && matches!(lead(text), Some((_, Lead::Quote)));
+        let has_box = is_quoted && style.quote_box.is_some();
+        let line = head_of(text, first, &m, style).and_then(|face| face.line);
+        let indent = match (st.quote || has_box, &st.task) {
             _ if is_code => style.code.indent,
             (true, _) => style.quote_indent,
             (_, Some(_)) => style
@@ -1234,7 +1255,11 @@ impl LaidLine {
                 .map_or(px(0.0), |all| (all - st.size).max(px(0.0))),
             _ => px(0.0),
         };
-        let sides = if is_code { indent * 2.0 } else { indent };
+        let sides = if is_code || has_box {
+            indent * 2.0
+        } else {
+            indent
+        };
         let (shown, to_disp, to_src) = match st.shown {
             Some(s) => (s.text, s.to_disp, s.to_src),
             None => (text.to_string(), Vec::new(), Vec::new()),
@@ -1270,6 +1295,8 @@ impl LaidLine {
             pad_top,
             caret_h: style.caret_height(st.size),
             quote: st.quote,
+            is_quoted,
+            line: line.filter(|_| parses),
             is_code,
             indent,
             task: None,
@@ -1324,9 +1351,23 @@ impl LaidLine {
         self.starts.len()
     }
 
+    /// The bottom of the last row, and of the room for a line under it.
+    fn rows_end(&self) -> Pixels {
+        let below = match self.line {
+            Some(_) => HEAD_LINE_ROOM,
+            None => px(0.0),
+        };
+        self.pad_top + self.row_h * self.rows() as f32 + below
+    }
+
+    /// The top of the line under a heading.
+    pub fn line_y(&self) -> Pixels {
+        self.rows_end() - HEAD_LINE_ROOM / 2.0
+    }
+
     /// The height of all rows and the space above and below them.
     pub fn height(&self) -> Pixels {
-        self.pad_top + self.row_h * self.rows() as f32 + self.extra
+        self.rows_end() + self.extra
     }
 
     /// The length of the source text in bytes.

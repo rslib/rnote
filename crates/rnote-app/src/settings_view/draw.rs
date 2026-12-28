@@ -284,10 +284,20 @@ impl SettingsView {
         Some(open.workspace.read(cx).drawn.clone())
     }
 
+    /// The drawing of a skin that shows now, as far as the last frame knew it.
+    pub fn front<'a>(&self, cx: &'a App) -> Option<&'a SkinNode> {
+        let open = self.open.as_ref().filter(|_| !self.is_asking())?;
+        let drawn = &open.workspace.read(cx).drawn;
+        drawn.read(cx).last(Part::Settings, cx)
+    }
+
     /// The settings as a skin draws them.
     fn tree(&self, narrow: bool, cx: &mut Context<Self>) -> Option<Rc<SkinNode>> {
         let drawn = self.drawn(cx).filter(|_| !self.is_asking())?;
-        let data = serde_json::json!({ "title": self.heading(), "isNarrow": narrow });
+        let vault = self.open.as_ref()?.vault.read(cx).title();
+        let data = serde_json::json!({
+            "vault": vault, "title": self.heading(), "isNarrow": narrow,
+        });
         drawn.update(cx, |d, cx| d.tree(Part::Settings, "", data, cx))
     }
 
@@ -305,13 +315,10 @@ impl SettingsView {
                     let tree =
                         drawn.update(cx, |d, cx| d.tree(Part::SettingsPage, name, data, cx))?;
                     let mut own = Some(name);
-                    let mut painter = Painter {
-                        skin: p,
-                        drawn: drawn.downgrade(),
-                        fills: &[],
-                        in_col: false,
-                        piece: &mut |_, _, _, _| own.take().map(IntoElement::into_any_element),
+                    let mut piece = |_: &str, _: &NodeStyle, _, _: &mut App| {
+                        own.take().map(IntoElement::into_any_element)
                     };
+                    let mut painter = Painter::new(p, drawn.downgrade(), &[], &mut piece);
                     Some(painter.paint(&tree, cx).size_full())
                 });
                 let row = h_flex()
@@ -396,13 +403,8 @@ impl SettingsView {
             };
             Some(el)
         };
-        let mut painter = Painter {
-            skin: p,
-            drawn: self.drawn(cx)?.downgrade(),
-            fills: &["page", "before"],
-            in_col: false,
-            piece: &mut piece,
-        };
+        let drawn = self.drawn(cx)?.downgrade();
+        let mut painter = Painter::new(p, drawn, &["page", "before"], &mut piece);
         Some(painter.paint(tree, cx).size_full())
     }
 

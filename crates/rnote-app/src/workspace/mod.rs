@@ -2783,20 +2783,16 @@ impl Workspace {
                         Some(tree) => {
                             let mut close = Some(close.into_any_element());
                             let mut own = Some(own);
-                            let mut painter = Painter {
-                                skin: p,
-                                drawn: self.drawn.downgrade(),
-                                fills: &[],
-                                in_col: false,
-                                piece: &mut |name, _, _, _| match name {
-                                    "close" => close.take(),
-                                    "before" => {
-                                        let words = h_flex().children(own.take()?.0);
-                                        Some(words.children(close.take()).into_any_element())
-                                    }
-                                    _ => None,
-                                },
+                            let mut piece = |name: &str, _: &NodeStyle, _, _: &mut App| match name {
+                                "close" => close.take(),
+                                "before" => {
+                                    let words = h_flex().children(own.take()?.0);
+                                    Some(words.children(close.take()).into_any_element())
+                                }
+                                _ => None,
                             };
+                            let drawn = self.drawn.downgrade();
+                            let mut painter = Painter::new(p, drawn, &[], &mut piece);
                             d.child(painter.paint(&tree, cx))
                         }
                         None => d.children(own.0).child(close),
@@ -2964,13 +2960,7 @@ impl Workspace {
             _ => None,
         };
         let drawn = self.drawn.downgrade();
-        let mut painter = Painter {
-            skin: p,
-            drawn,
-            fills: &["body", "before"],
-            in_col: false,
-            piece: &mut piece,
-        };
+        let mut painter = Painter::new(p, drawn, &["body", "before"], &mut piece);
         let el = painter.paint(&tree, cx).size_full();
         el.into_any_element()
     }
@@ -2996,7 +2986,7 @@ impl Workspace {
     }
 
     /// The words on the tab of `path`.
-    fn tab_name(&self, path: &str) -> String {
+    pub fn tab_name(&self, path: &str) -> String {
         self.ext_pane_title(path).unwrap_or_else(|| {
             note_tabs::tab_label(path).unwrap_or_else(|| {
                 crate::tasks_view::tab_label(path)

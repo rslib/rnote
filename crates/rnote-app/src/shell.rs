@@ -10,7 +10,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Action, AnyElement, AnyWindowHandle, App, AsyncApp, Bounds, Context, DisplayId, Entity,
+    Action, AnyElement, AnyWindowHandle, App, AsyncApp, Bounds, Context, DisplayId, Div, Entity,
     EntityId, FocusHandle, Focusable, FontWeight, Global, ModifiersChangedEvent, MouseButton,
     NavigationDirection, PathPromptOptions, Pixels, Point, SharedString, Size, Subscription, Task,
     TitlebarOptions, WeakEntity, Window, WindowBounds, WindowControlArea, WindowKind,
@@ -53,6 +53,8 @@ const DRAWER_H: f32 = 220.0;
 const STATUS_H: f32 = 24.0;
 const VAULT_RAIL_W: f32 = 36.0;
 const TRAFFIC_TOP: f32 = HEADER_H;
+/// Under this width a skin hears that the window is narrow.
+const NARROW: f32 = 900.0;
 const RAIL_BTN: f32 = 26.0;
 const RAIL_PAD_B: f32 = 8.0;
 const RAIL_GAP: f32 = 6.0;
@@ -86,6 +88,9 @@ pub struct Shell {
     marked: bool,
     /// The right panel shows beside the panes: closed until Cmd+Option+\ or Cmd+Option+3.
     right_panel_open: bool,
+    /// A skin draws the buttons of the window itself.
+    #[cfg(target_os = "macos")]
+    hides_lights: bool,
     /// The drawer of the bottom panels shows under the panes.
     bottom_panel_open: bool,
     /// The bottom panel picked in the drawer; with none, the first.
@@ -919,6 +924,8 @@ impl Shell {
             focus: cx.focus_handle(),
             marked: false,
             right_panel_open: false,
+            #[cfg(target_os = "macos")]
+            hides_lights: false,
             bottom_panel_open: false,
             bottom_tab: None,
             overlay: false,
@@ -1648,8 +1655,8 @@ impl Shell {
         )
     }
 
-    /// The bar of the `status` items; none when there are none.
-    fn status_bar(&self, p: Skin, cx: &App) -> Option<AnyElement> {
+    /// The `status` items at the left and the right; none when there are none.
+    fn status_items(&self, p: Skin, cx: &App) -> Option<Div> {
         let items = self.workspace()?.read(cx).ext_statuses();
         if items.is_empty() {
             return None;
@@ -1665,20 +1672,41 @@ impl Shell {
         Some(
             h_flex()
                 .debug_selector(|| "status-bar".into())
-                .w_full()
-                .h(px(STATUS_H))
-                .flex_none()
                 .overflow_hidden()
-                .px(px(TAB_PAD))
                 .justify_between()
+                .text_size(px(p.sizes.small()))
+                .child(side(StatusAlign::Left))
+                .child(side(StatusAlign::Right)),
+        )
+    }
+
+    fn status_bar(&self, p: Skin, cx: &App) -> Option<AnyElement> {
+        let bar = self.status_items(p, cx)?.w_full().h(px(STATUS_H));
+        Some(
+            bar.flex_none()
+                .px(px(TAB_PAD))
                 .border_t_1()
                 .border_color(fill(p.line))
                 .bg(fill(p.page))
-                .text_size(px(p.sizes.small()))
-                .child(side(StatusAlign::Left))
-                .child(side(StatusAlign::Right))
                 .into_any_element(),
         )
+    }
+
+    /// Hides the buttons of the Mac while a skin draws its own.
+    #[cfg(target_os = "macos")]
+    fn sync_lights(&mut self, skin: Option<&SkinNode>, window: &Window, cx: &App) {
+        let front = match &self.settings {
+            Some((settings, ..)) => settings.read(cx).front(cx),
+            None => skin,
+        };
+        let asks = |o: &Open| o.workspace.read(cx).drawn.read(cx).has_question;
+        let is_covered = self.flame().is_some() || self.open.as_ref().is_some_and(asks);
+        let has_own = front.is_some_and(|tree| tree.has_command("close-window"));
+        let hides = has_own && !is_covered && !window.is_fullscreen();
+        if std::mem::replace(&mut self.hides_lights, hides) != hides {
+            let x = if hides { -200.0 } else { TRAFFIC_LIGHTS.0 };
+            window.set_traffic_light_position(point(px(x), px(TRAFFIC_LIGHTS.1)));
+        }
     }
 
     fn with_workspace(
@@ -2070,14 +2098,26 @@ fn vault_monogram(path: &Path) -> String {
 
 impl Shell {
     /// The window as a skin draws it. The sidebar and the workspace learn their places.
-    fn window_skin(&self, docked: bool, notes: bool, cx: &mut App) -> Option<Rc<SkinNode>> {
+    fn window_skin(
+        &self,
+        docked: bool,
+        notes: bool,
+        is_narrow: bool,
+        cx: &mut App,
+    ) -> Option<Rc<SkinNode>> {
         let o = self.open.as_ref().filter(|_| notes)?;
         let ws = o.workspace.read(cx);
         let is_drawn = ws.drawn.read(cx).draws(Part::Window, cx) && !ws.makes_password();
         let tree = is_drawn.then(|| {
+            let ws = o.workspace.read(cx);
+            let path = ws.current().unwrap_or_default();
             let data = serde_json::json!({
                 "vault": o.vault.read(cx).title(),
+                "title": if path.is_empty() { String::new() } else { ws.tab_name(path) },
+                "path": path,
                 "hasSidebar": docked,
+                "hasPanel": self.right_panel_open,
+                "isNarrow": is_narrow,
             });
             let drawn = o.workspace.read(cx).drawn.clone();
             drawn.update(cx, |d, cx| d.tree(Part::Window, "", data, cx))
@@ -2106,13 +2146,17 @@ impl Shell {
         cx: &mut App,
     ) -> AnyElement {
         // A skin that forgets the files still has them.
-        let is_beside = docked && !tree.has_piece("files") && !tree.has_piece("before");
+        // One with a switch can have them in a box that is shut now.
+        let has_files = ["files", "before"].iter().any(|name| tree.has_piece(name));
+        let is_beside = docked && !has_files && !tree.has_toggle();
         let docked_files = |files: Entity<Sidebar>| div().h_full().flex_none().child(files);
         let questions = o.workspace.update(cx, |w, cx| w.questions(p, cx));
         let mut main = Some(main);
         // A view that is twice on the screen would share its state.
         let mut files = Some(o.sidebar.clone());
         let (mut lists, mut tabs) = (Some(()), Some(()));
+        let mut status = self.status_items(p, cx);
+        let mut panel = self.right_panel_open.then(|| o.right_panel.clone());
         let mut count = 0;
         let mut piece = |name: &str, style: &NodeStyle, own: Vec<AnyElement>, cx: &mut App| {
             let has_own = !own.is_empty();
@@ -2166,17 +2210,14 @@ impl Shell {
                 "openSettings" => button(|| Box::new(ToggleSettings))
                     .when(!has_own, |d| d.child("Settings"))
                     .into_any_element(),
+                "status" => status.take()?.w_full().into_any_element(),
+                "panel" => div().size_full().child(panel.take()?).into_any_element(),
                 _ => return None,
             };
             Some(el)
         };
-        let mut painter = Painter {
-            skin: p,
-            drawn: o.workspace.read(cx).drawn.downgrade(),
-            fills: &["note", "before"],
-            in_col: false,
-            piece: &mut piece,
-        };
+        let drawn = o.workspace.read(cx).drawn.downgrade();
+        let mut painter = Painter::new(p, drawn, &["note", "before"], &mut piece);
         let tree = painter.paint(tree, cx).size_full();
         let strip = || {
             div()
@@ -2239,11 +2280,18 @@ impl Render for Shell {
         if docked {
             self.overlay = false;
         }
+        self.sync_skin(cx);
+        let skin = self.window_skin(docked, notes, avail_w < NARROW, cx);
+        #[cfg(target_os = "macos")]
+        self.sync_lights(skin.as_deref(), window, cx);
+        let places = |name| skin.as_ref().is_some_and(|tree| tree.has_piece(name));
         let room = avail_w - if docked { SIDEBAR_W } else { 0.0 };
-        let panel_beside = self.right_panel_open && room - PANEL_W >= PANE_MIN_W;
-        let panel_over = self.right_panel_open && !panel_beside;
+        let own_panel = self.right_panel_open && !places("panel");
+        let panel_beside = own_panel && room - PANEL_W >= PANE_MIN_W;
+        let panel_over = own_panel && !panel_beside;
         let drawer = self.bottom_drawer(p, cx).filter(|_| notes);
-        let status = self.status_bar(p, cx).filter(|_| notes);
+        let status = self.status_bar(p, cx);
+        let status = status.filter(|_| notes && !places("status"));
         if let Some(o) = self.open.as_ref().filter(|_| notes) {
             let below = drawer.as_ref().map_or(0.0, |_| DRAWER_H)
                 + status.as_ref().map_or(0.0, |_| STATUS_H);
@@ -2323,7 +2371,6 @@ impl Render for Shell {
                 .into_any_element(),
             None => o.workspace.clone().into_any_element(),
         };
-        let skin = self.window_skin(docked, notes, cx);
         let row = h_flex().flex_1().w_full().min_h_0().children(rail);
         let over = |o: &Open| {
             div()

@@ -860,16 +860,26 @@ declare module "rnote/skin" {
   /** `#RRGGBB`, or a color of the theme, such as `#accent`, which follows light and dark. */
   export type Color = `#${keyof ThemeColors}` | (`#${string}` & {});
 
+  /** Colors that run into each other. */
+  export interface Fade {
+    readonly fade: readonly FadeColor[];
+    readonly to: "bottom" | "right";
+  }
+  /** A color, or a color and its place from 0 to 1. */
+  export type FadeColor = Color | readonly [color: Color, at: number];
+  /** 2 to 8 colors for `fill`, from the top to the bottom. More than 2 are for a box in a drawing. */
+  export function fade(colors: readonly FadeColor[], options?: { to?: "bottom" | "right" }): Fade;
+
   export interface Look {
-    fill?: Color;
+    fill?: Color | Fade;
     /** The color of the words and icons. */
     color?: Color;
     /** The color of the border. It is 1 px wide on each side while `sides` is not there. */
     border?: Color;
     /** The width of the border in px, from 0 to 8, or `[top, right, bottom, left]`. */
     sides?: number | readonly [top: number, right: number, bottom: number, left: number];
-    /** How round the corners are, in px, from 0 to 40. */
-    round?: number;
+    /** How round the corners are, in px, from 0 to 40, or each one from the top left around. */
+    round?: Corners;
     /** From 0 to 1. */
     opacity?: number;
     /** The name of a font on this device, or `System`. */
@@ -879,6 +889,9 @@ declare module "rnote/skin" {
     bold?: boolean;
     italic?: boolean;
   }
+  export type Corners =
+    | number
+    | readonly [topLeft: number, topRight: number, bottomRight: number, bottomLeft: number];
   /** A look, and what changes in it while the part is in a state. */
   export interface ButtonStyle extends Look {
     /** The mouse is over it. */
@@ -930,14 +943,18 @@ declare module "rnote/skin" {
     heading?: Heading;
     heading2?: Heading;
     heading3?: Heading;
-    quote?: Pick<Look, "color" | "font" | "bold" | "italic" | "border"> & {
-      /** From the bar to the words, in px. */
+    /** `border` colors the bar at the left. With `fill` or `sides` the quote is in a box. */
+    quote?: Pick<Look, "color" | "font" | "bold" | "italic" | "border" | "sides" | "round"> & {
+      fill?: Color;
+      /** From the bar or the side of the box to the words, in px. */
       indent?: number;
     };
     /** The words of a task that is done. */
     done?: Pick<Look, "color">;
     /** The box of a task. `color` is its mark, and `size` its side. */
-    task?: Pick<Look, "color" | "fill" | "border" | "round" | "size"> & {
+    task?: Pick<Look, "color" | "border" | "size"> & {
+      fill?: Color;
+      round?: number;
       mark?: "check" | "brush";
       /** From the left of the box to the words, in px. */
       indent?: number;
@@ -945,13 +962,17 @@ declare module "rnote/skin" {
       space?: number;
     };
     /** The box behind a code block, and the size of its words. */
-    code?: Pick<Look, "fill" | "border" | "round" | "size"> & {
+    code?: Pick<Look, "border" | "size"> & {
+      fill?: Color;
+      round?: number;
       /** From the side of the box to the words, in px. */
       indent?: number;
     };
   }
-  /** `size` goes up to 96, and `space` is the room above in px. */
-  export type Heading = Pick<Look, "color" | "font" | "size" | "bold" | "italic"> & { space?: number };
+  /** `size` goes up to 96, `border` colors a line under it, and `space` is the room above in px. */
+  export type Heading = Pick<Look, "color" | "font" | "size" | "bold" | "italic" | "border"> & {
+    space?: number;
+  };
 
   /** A picture from the folder of the skin. */
   export interface Picture {
@@ -965,7 +986,9 @@ declare module "rnote/skin" {
 
   /** How a box looks and where it goes. Every size is in px. */
   export interface BoxStyle extends Omit<Look, "fill"> {
-    fill?: Color | Picture;
+    fill?: Color | Fade | Picture;
+    /** A soft shadow under the box. */
+    shadow?: boolean;
     width?: number;
     height?: number;
     /** Takes the room that the others leave. */
@@ -980,8 +1003,58 @@ declare module "rnote/skin" {
     spread?: "start" | "center" | "end" | "between";
     /** Puts it at these distances from the edges of the box around it, over the others. */
     at?: { top?: number; right?: number; bottom?: number; left?: number };
-    /** What changes while the mouse is over the whole file row or tab. */
+    /** What changes while the mouse is over the whole file row or tab, or over the box with `press`. */
     hover?: Look;
+    /**
+     * What a click does: a command, or `toggle()`. The note keeps the keyboard.
+     * Only `ui.window`, `ui.note` and `ui.settings` have clicks.
+     */
+    press?: Command | Toggle;
+    /** With `press`: the mouse button is down on it. */
+    pressed?: Look;
+    /** With `press`: its command cannot run now, such as `go-back` with nothing before. */
+    disabled?: Look;
+    /** The mouse moves the window by this box. */
+    movesWindow?: boolean;
+  }
+  /** A command of rnote, or `ext:` and the name of one of yours. */
+  export type Command =
+    | "bold"
+    | "close-tab"
+    | "close-window"
+    | "go-back"
+    | "go-forward"
+    | "highlight"
+    | "italic"
+    | "minimize-window"
+    | "new-note"
+    | "open-daily-note"
+    | "open-finder"
+    | "open-graph"
+    | "open-search"
+    | "open-tasks"
+    | "open-vault"
+    | "reload-extensions"
+    | "split-down"
+    | "split-right"
+    | "strikethrough"
+    | "toggle-bottom-panel"
+    | "toggle-right-panel"
+    | "toggle-settings"
+    | "toggle-sidebar"
+    | "toggle-skin"
+    | "toggle-source-mode"
+    | "zoom-window"
+    | `ext:${string}`;
+  /** A switch of the window. A click on a box with it in `press` turns it. */
+  export interface Toggle {
+    readonly toggle: string;
+    readonly isOn: boolean;
+  }
+  /** Parts whose boxes take clicks. */
+  interface TakesClicks {
+    /** The switch `name`, on at first. All drawings of a window share it. */
+    toggle(name: string, options?: { on?: boolean }): Toggle;
   }
   export interface LabelStyle extends BoxStyle {
     /** The room between the letters, from 0 to 20. */
@@ -1015,6 +1088,8 @@ declare module "rnote/skin" {
   export const box: BoxOf;
   /** Words on one line, at most 2,000 letters. */
   export function label(text: string | number, style?: LabelStyle): Drawing;
+  /** The time of now, such as 14:05. */
+  export function clock(style?: LabelStyle): Drawing;
 
   /** Gives one box for the part. `before()` is what the part looked like without this function. */
   export type Draw<T> = (it: Readonly<T>, before: () => Drawing) => Drawing;
@@ -1047,7 +1122,7 @@ declare module "rnote/skin" {
     isSecret: boolean;
     close: Piece;
   }
-  export interface NotePage {
+  export interface NotePage extends TakesClicks {
     title: string;
     path: string;
     /** Its place among the notes that the file list shows, from 0. */
@@ -1060,25 +1135,39 @@ declare module "rnote/skin" {
     /** The part of the scroll bar that moves, as wide as its box, in its `color`. */
     scroll: Piece;
   }
-  export interface AppWindow {
+  export interface AppWindow extends TakesClicks {
     /** The name of the vault. */
     vault: string;
+    /** The name of the open tab, or an empty text. */
+    title: string;
+    /** Its path in the vault, or an empty text. */
+    path: string;
     /** `false` when the window is narrow or the sidebar is hidden. */
     hasSidebar: boolean;
+    /** The panel at the right is open. */
+    hasPanel: boolean;
+    /** The window is less than 900 px wide. */
+    isNarrow: boolean;
     search: ButtonPiece;
     newNote: ButtonPiece;
     openSettings: ButtonPiece;
     /** The words that change the list: Files, Recent, Tasks and Search. */
     lists: Piece;
-    /** The list of the files. Without it rnote puts its own sidebar at the left. */
+    /** The list of the files. Without it and without a switch rnote puts its own sidebar at the left. */
     files: Piece;
     /** The tabs, with `gap` between them. Without it they stay above the note. */
     tabs: Piece;
     /** The open note, or the split. The window must have it. */
     note: Piece;
+    /** What the scripts show with `status()`. Without it rnote has its own line at the bottom. */
+    status: Piece;
+    /** The panel at the right. Without it rnote puts it there itself. */
+    panel: Piece;
   }
 
-  export interface AppSettings {
+  export interface AppSettings extends TakesClicks {
+    /** The name of the vault. */
+    vault: string;
     /** The page that shows, such as `Appearance`. */
     title: string;
     /** `true` when there is little room beside the list of the pages. */
