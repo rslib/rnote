@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use rnote_client::script::skins;
 use rnote_client::script::theme::SkinSource;
 use rnote_client::script::{ExtError, SkinAsk};
 use rquickjs::loader::Loader;
@@ -16,7 +17,8 @@ use tokio::sync::oneshot;
 
 use crate::runtime::{
     EFFECT_BUNDLE, JS_MEMORY_LIMIT, JS_STACK_LIMIT, LIB_ROOT, LogBuffer, MOD_PREFIX, ModLoader,
-    ModResolver, ModuleRoot, SKIN_SDK, format_js_error, install_polyfills,
+    ModResolver, ModuleRoot, SKIN_SDK, SKINS_ROOT, SKINS_SDK, VIRTUAL_SKINS, format_js_error,
+    install_polyfills,
 };
 use crate::watch::is_picture;
 
@@ -201,6 +203,7 @@ impl Engine {
             sdk: vec![
                 ("effect", EFFECT_BUNDLE),
                 ("rnote/skin", SKIN_SDK),
+                (VIRTUAL_SKINS, SKINS_SDK),
                 (DRAW, BOOT),
             ],
             // The runtime of the config ran these modules before, after the user allowed them.
@@ -296,9 +299,9 @@ fn place_pictures(
         let root_of = |module: &str| module.split_once('/').map(|(id, _)| id.to_string());
         let root = root_of(module);
         let is_asked = |source: &SkinSource| root_of(&source.module) == root;
-        // A skin can take another one from the `lib` of the vault.
-        let is_lib = root.as_deref() == Some(LIB_ROOT);
-        if !is_lib && !ask.sources.iter().any(is_asked) {
+        // A skin can take another one from the `lib` of the vault or from rnote.
+        let is_shared = matches!(root.as_deref(), Some(LIB_ROOT | SKINS_ROOT));
+        if !is_shared && !ask.sources.iter().any(is_asked) {
             return Err(NO_FOLDER.into());
         }
         let key = (module.to_string(), path.to_string());
@@ -363,6 +366,12 @@ fn find_picture(
         "" => rel.to_string(),
         folder => format!("{folder}/{rel}"),
     };
+    if module.starts_with(SKINS_ROOT) && skins::has_picture(&rel) {
+        return Ok(Found {
+            path: format!("{}/{rel}", skins::INSIDE),
+            stamp: String::new(),
+        });
+    }
     let (found, meta) = root
         .find_file(&rel)
         .map_err(|_| format!("there is no picture {rel:?} in the folder of the skin"))?;

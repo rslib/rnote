@@ -1044,7 +1044,10 @@ const hostApi = {
       for (const { values, at, global, skin, run } of readActive(themes)) {
         if (skin) {
           try {
-            calls.push(...run().map((part) => ({ ...part, skin, global })));
+            const parts = run();
+            // A skin with no part still takes the place of the one below it.
+            if (parts.length === 0) parts.push({ values: {}, at });
+            calls.push(...parts.map((part) => ({ ...part, skin, global })));
           } catch (failed) {
             const line = scriptLine(failed);
             const problem = String(failed?.message ?? failed);

@@ -12,8 +12,10 @@ use file::File;
 mod change;
 mod file;
 mod paste;
+mod skin;
 
 pub use paste::{Pasted, read_pasted};
+pub use skin::{BUILT_IN, Choice, FOLDER, Made, PLACE, SKIN, skins_in};
 
 /// The text of a new `config.ts`, for the first [`set`].
 pub const STARTER: &str =
@@ -49,6 +51,9 @@ pub struct Config {
     pub calls: Vec<Call>,
     /// Why no edit of this file is possible.
     pub refused: Option<Refused>,
+    skin: Current,
+    /// The number of calls before the one of the skin.
+    pub skin_place: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -81,11 +86,17 @@ pub struct Field {
 }
 
 /// The value that counts in the end, as far as the text of one file tells.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub enum Current {
+    #[default]
     Unset,
-    Plain { value: Value, line: usize },
-    Code { line: usize },
+    Plain {
+        value: Value,
+        line: usize,
+    },
+    Code {
+        line: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +185,9 @@ impl<'a> Path<'a> {
 impl Config {
     /// The value of `path`, such as `theme.light.page` or `templates`.
     pub fn get(&self, path: &str) -> Current {
+        if path == SKIN {
+            return self.skin.clone();
+        }
         let (name, rest) = path.split_once('.').unwrap_or((path, ""));
         let calls = || self.calls.iter().filter(|c| c.name == name);
         if let Some(call) = calls().find(|c| c.found == Found::Nested) {
@@ -234,6 +248,13 @@ impl Config {
     /// Each value with its path. A call of `theme` or `daily` with no field gives none.
     fn entries(&self) -> Vec<(String, Found)> {
         let mut all = Vec::new();
+        match &self.skin {
+            Current::Unset => {}
+            Current::Plain { value, .. } => {
+                all.push((SKIN.into(), Found::Values(vec![value.clone()])));
+            }
+            Current::Code { .. } => all.push((SKIN.into(), Found::Code)),
+        }
         for call in &self.calls {
             let Found::Fields(fields) = &call.found else {
                 all.push((call.name.clone(), call.found.clone()));
@@ -257,8 +278,8 @@ pub fn read(src: &str) -> Config {
     match File::read(src) {
         Ok(file) => file.config(),
         Err(why) => Config {
-            calls: Vec::new(),
             refused: Some(why),
+            ..Config::default()
         },
     }
 }
@@ -295,6 +316,7 @@ pub type Change = (String, Option<Value>);
 /// The text of `src` with all `changes`, in their order. One refused change refuses them all.
 pub fn change(src: &str, changes: &[Change]) -> Result<String, Refused> {
     let one = |text: String, (path, value): &Change| match value {
+        _ if path == SKIN => skin::put(&text, value.as_ref()),
         Some(value) => set(&text, path, value),
         None => unset(&text, path),
     };
@@ -495,5 +517,7 @@ fn read_number(text: &str) -> Option<f64> {
     (whole <= MAX_EXACT).then_some(whole)
 }
 
+#[cfg(test)]
+mod skin_tests;
 #[cfg(test)]
 mod tests;

@@ -219,7 +219,7 @@ const address = (vault: string, path: string) =>
   );
 
 /** A window on a green meadow, in the style of the year 2001. */
-export const xp = skin("XP", {
+export const xp = skin("Windows XP", {
   options: { desktop: false },
 
   *setup(ui, options) {

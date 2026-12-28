@@ -207,7 +207,7 @@ impl<'a> File<'a> {
         false
     }
 
-    fn remove_call(&self, site: &Site) -> Edit {
+    pub(super) fn remove_call(&self, site: &Site) -> Edit {
         let has_end = self.is(site.close + 1, ";");
         let last = site.close + usize::from(has_end);
         let span = self.span(site.first, last);
@@ -228,12 +228,12 @@ impl<'a> File<'a> {
         (span.start..self.skip_blank(span.end), String::new())
     }
 
-    fn span(&self, first: usize, last: usize) -> Range<usize> {
+    pub(super) fn span(&self, first: usize, last: usize) -> Range<usize> {
         self.tokens[first].start..self.tokens[last].end
     }
 
     /// What is between the brackets of the call.
-    fn inside(&self, site: &Site) -> Range<usize> {
+    pub(super) fn inside(&self, site: &Site) -> Range<usize> {
         self.tokens[site.open].end..self.tokens[site.close].start
     }
 
@@ -245,19 +245,19 @@ impl<'a> File<'a> {
         start
     }
 
-    fn starts_line(&self, at: usize) -> bool {
+    pub(super) fn starts_line(&self, at: usize) -> bool {
         self.src[self.line_start(at)..at]
             .trim_matches([' ', '\t'])
             .is_empty()
     }
 
-    fn skip_blank(&self, at: usize) -> usize {
+    pub(super) fn skip_blank(&self, at: usize) -> usize {
         let rest = &self.src[at..];
         self.src.len() - rest.trim_start_matches([' ', '\t']).len()
     }
 
     /// `span` with the spaces after it, and with its line end when nothing else is on its lines.
-    fn whole_line(&self, span: Range<usize>) -> Range<usize> {
+    pub(super) fn whole_line(&self, span: Range<usize>) -> Range<usize> {
         let end = self.skip_blank(span.end);
         let rest = &self.src[end..];
         let line_end = ["\r\n", "\n", "\r"]
@@ -270,7 +270,7 @@ impl<'a> File<'a> {
     }
 
     /// The line end that the text near `at` uses.
-    fn line_end(&self, at: usize) -> &'static str {
+    pub(super) fn line_end(&self, at: usize) -> &'static str {
         let (before, after) = self.src.split_at(at);
         let near = before.rfind('\n').or_else(|| Some(at + after.find('\n')?));
         match near {
@@ -326,7 +326,7 @@ impl<'a> File<'a> {
     }
 
     /// Adds `call` as the last statement of the body.
-    fn add_call(&self, call: &str) -> Result<Edit, Refused> {
+    pub(super) fn add_call(&self, call: &str) -> Result<Edit, Refused> {
         let (open, close) = self.body()?;
         let end = self.tokens[close].start;
         let is_empty = open + 1 == close;
@@ -373,7 +373,7 @@ impl<'a> File<'a> {
     }
 
     /// The spaces at the start of the line of `at`.
-    fn indent(&self, at: usize) -> &'a str {
+    pub(super) fn indent(&self, at: usize) -> &'a str {
         let line = &self.src[self.line_start(at)..];
         &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
     }
@@ -403,14 +403,24 @@ impl<'a> File<'a> {
             };
             return vec![(at..at, format!("{name},{gap}"))];
         }
-        let line = format!("import {{ {name} }} from \"{MODULE}\"");
+        vec![self.add_import_line(&format!("import {{ {name} }} from \"{MODULE}\""))]
+    }
+
+    /// Adds the import `line` after the others.
+    pub(super) fn add_import_line(&self, line: &str) -> Edit {
         let Some(last) = self.imports.last().map(|i| i.last) else {
             let at = self.tokens.first().map_or(self.src.len(), |t| t.start);
-            return vec![(at..at, format!("{line};{}", self.line_end(at)))];
+            return (at..at, format!("{line};{}", self.line_end(at)));
         };
         let end = self.tokens[last].end;
         let mark = if self.is(last, ";") { ";" } else { "" };
         let at = self.after_comments(end);
-        vec![(at..at, format!("{}{line}{mark}", self.line_end(end)))]
+        (at..at, format!("{}{line}{mark}", self.line_end(end)))
+    }
+
+    pub(super) fn has_comment(&self, span: Range<usize>) -> bool {
+        let first = self.all.partition_point(|t| t.start < span.start);
+        let mut inside = self.all[first..].iter().take_while(|t| t.start < span.end);
+        inside.any(|t| matches!(t.kind, TokKind::LineComment | TokKind::BlockComment))
     }
 }

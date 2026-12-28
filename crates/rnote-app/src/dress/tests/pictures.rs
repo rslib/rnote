@@ -545,7 +545,8 @@ fn the_scroll() {
 
 #[test]
 fn windows_of_2001() {
-    take_example("xp", "{ desktop: true }", (1440., 900.));
+    take_example("xp", "{ desktop: true }", (1400., 880.));
+    take_example("xp", "", (1440., 900.));
     take_example("xp", "", (700., 620.));
 }
 

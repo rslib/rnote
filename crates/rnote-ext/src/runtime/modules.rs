@@ -16,7 +16,8 @@ use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{Ctx, Module};
 
 use super::{
-    LIB_ROOT, MAX_MODULE_BYTES, MOD_PREFIX, ModuleRoot, VIRTUAL_EFFECT, VIRTUAL_RNOTE, VIRTUAL_SKIN,
+    LIB_ROOT, MAX_MODULE_BYTES, MOD_PREFIX, ModuleRoot, SKINS_ROOT, VIRTUAL_EFFECT, VIRTUAL_RNOTE,
+    VIRTUAL_SKIN, VIRTUAL_SKINS,
 };
 use crate::ts::strip_typescript_module;
 
@@ -96,7 +97,9 @@ impl Resolver for ModResolver {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<String> {
-        if [VIRTUAL_EFFECT, VIRTUAL_RNOTE, VIRTUAL_SKIN].contains(&name) {
+        let of_skins = base == VIRTUAL_SKINS && name.starts_with(MOD_PREFIX);
+        if of_skins || [VIRTUAL_EFFECT, VIRTUAL_RNOTE, VIRTUAL_SKIN, VIRTUAL_SKINS].contains(&name)
+        {
             return Ok(name.to_string());
         }
         if name.starts_with(INTERNAL_PREFIX)
@@ -158,7 +161,7 @@ impl Resolver for ModResolver {
             Err(rquickjs::Error::new_resolving_message(
                 base,
                 name,
-                "only 'effect', 'rnote', 'rnote/skin', 'lib/' and relative './' imports are allowed",
+                "only 'effect', 'rnote', 'rnote/skin', 'rnote/skins', 'lib/' and relative './' imports are allowed",
             ))
         }
     }
@@ -205,7 +208,8 @@ impl Loader for ModLoader {
             };
             rquickjs::Error::new_loading_message(name, why)
         })?;
-        if root.own.is_none() && !self.mixed.load(Ordering::Acquire) {
+        let is_of_vault = root.own.is_none() && root_id != SKINS_ROOT;
+        if is_of_vault && !self.mixed.load(Ordering::Acquire) {
             let why = "a script of the vault cannot load here";
             return Err(rquickjs::Error::new_loading_message(name, why));
         }

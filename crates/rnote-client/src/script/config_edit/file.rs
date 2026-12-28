@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::skin::SkinName;
 use super::*;
 
 /// A value in the text. The numbers are places in [`File::tokens`].
@@ -108,6 +109,8 @@ pub(super) struct Import<'a> {
     pub(super) names: Option<usize>,
     /// From "rnote", and not only types.
     pub(super) of_rnote: bool,
+    pub(super) is_type: bool,
+    pub(super) module: String,
     pub(super) specs: Vec<Spec<'a>>,
 }
 
@@ -133,10 +136,12 @@ pub(super) struct File<'a> {
     /// The places of the braces of the body, or the place of the wrong `export default`.
     pub(super) body: Result<(usize, usize), Option<usize>>,
     pub(super) sites: Vec<Site<'a>>,
+    /// By the own name of the file for each skin.
+    pub(super) skins: HashMap<&'a str, SkinName<'a>>,
     line_starts: Vec<usize>,
     call_names: HashSet<usize>,
     imported: HashMap<&'a str, usize>,
-    words: HashMap<&'a str, Vec<usize>>,
+    pub(super) words: HashMap<&'a str, Vec<usize>>,
 }
 
 /// Where a file uses a name that is not a setting in the body.
@@ -235,6 +240,7 @@ impl<'a> File<'a> {
         let mut file = File {
             line_starts,
             words,
+            skins: HashMap::new(),
             imported: HashMap::new(),
             call_names: HashSet::new(),
             src,
@@ -280,7 +286,7 @@ impl<'a> File<'a> {
     }
 
     /// The place after the token `i`, or after its brackets.
-    fn step(&self, i: usize) -> usize {
+    pub(super) fn step(&self, i: usize) -> usize {
         match self.pair[i] {
             close if close != TOP && close > i => match self.kind(close) {
                 Some(TokKind::TemplateMid) => close,
@@ -437,6 +443,7 @@ impl<'a> File<'a> {
                         }
                     }
                 }
+                self.add_skins(&import);
                 self.imports.push(import);
                 continue;
             }
@@ -503,6 +510,8 @@ impl<'a> File<'a> {
             last,
             names,
             of_rnote: module == MODULE && !only_types,
+            is_type: only_types,
+            module,
             specs,
         })
     }
@@ -547,7 +556,8 @@ impl<'a> File<'a> {
     }
 
     pub(super) fn uses(&self, name: &str) -> Uses {
-        let imported = self.imported(name);
+        let skin = self.skins.get(name).map(|skin| skin.at);
+        let imported = self.imported(name).or(skin);
         let mut uses = Uses::default();
         for &i in self.words.get(name).into_iter().flatten() {
             if imported == Some(i) {
@@ -598,7 +608,8 @@ impl<'a> File<'a> {
                 && self.is(i + 3, "(");
             if is_call && self.starts_statement(i, open) {
                 let (name, end) = (self.text(i + 2), self.pair[i + 3]);
-                if self.ends_statement(end + 1) && self.imported(name).is_some() {
+                let is_known = self.imported(name).is_some() || self.skins.contains_key(name);
+                if self.ends_statement(end + 1) && is_known {
                     self.call_names.insert(i + 2);
                     sites.push(Site {
                         name,
@@ -668,7 +679,7 @@ impl<'a> File<'a> {
     }
 
     /// Reads the value that starts at `first` and ends before the next comma or `limit`.
-    fn read_value(&self, first: usize, limit: usize, depth: usize) -> Node {
+    pub(super) fn read_value(&self, first: usize, limit: usize, depth: usize) -> Node {
         let mut after = first;
         let mut arrow = false;
         while after < limit && !self.is(after, ",") {
@@ -777,6 +788,9 @@ impl<'a> File<'a> {
         };
         let mut by_name = HashMap::new();
         for site in &self.sites {
+            if self.skins.contains_key(site.name) {
+                continue;
+            }
             let uses = by_name
                 .entry(site.name)
                 .or_insert_with(|| self.uses(site.name));
@@ -802,9 +816,12 @@ impl<'a> File<'a> {
             }
         }
         calls.sort_by_key(|(at, _)| *at);
+        let (skin, skin_place) = self.skin();
         Config {
             calls: calls.into_iter().map(|(_, call)| call).collect(),
             refused: self.body().err(),
+            skin,
+            skin_place,
         }
     }
 

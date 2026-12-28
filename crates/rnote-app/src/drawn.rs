@@ -5,7 +5,9 @@
 
 mod fade;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::io::Cursor;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -1196,7 +1198,11 @@ fn read(path: &std::path::Path) -> Result<Arc<RenderImage>, String> {
     let _one = LOADS.lock().unwrap_or_else(|e| e.into_inner());
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let wrong = |e: String| format!("The skin cannot show {name}: {e}");
-    let reader = image::ImageReader::open(path).map_err(|e| wrong(e.to_string()))?;
+    let bytes = match rnote_client::script::skins::picture(path) {
+        Some(bytes) => Cow::Borrowed(bytes),
+        None => Cow::Owned(std::fs::read(path).map_err(|e| wrong(e.to_string()))?),
+    };
+    let reader = image::ImageReader::new(Cursor::new(bytes));
     let mut reader = reader
         .with_guessed_format()
         .map_err(|e| wrong(e.to_string()))?;

@@ -581,7 +581,8 @@ fn read_gives_each_call_with_its_line_and_its_values() {
         config,
         Config {
             calls: want,
-            refused: None
+            refused: None,
+            ..Config::default()
         }
     );
     assert_eq!(config.get("theme.light.text"), Current::Code { line: 6 });

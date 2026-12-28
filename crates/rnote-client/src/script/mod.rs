@@ -7,6 +7,7 @@ pub mod config_edit;
 mod config_file;
 pub mod lex;
 pub mod settings;
+pub mod skins;
 pub mod theme;
 mod types;
 mod wire;
