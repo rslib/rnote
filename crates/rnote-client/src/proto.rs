@@ -458,6 +458,9 @@ pub struct Presence {
     #[serde(default)]
     pub line: Option<usize>,
     pub time_ms: i64,
+    /// Its last connection ended after this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left: bool,
 }
 
 /// A change record as the engine sends it.

@@ -471,6 +471,8 @@ fn windows_of_2001() {
 #[test]
 fn a_game() {
     take_example("game", "", (1440., 900.));
+    take_example("game", "", (1280., 720.));
+    take_example("game", "", (1000., 700.));
     take_example("game", "{ party: false }", (700., 620.));
 }
 
@@ -578,6 +580,7 @@ fn presence(agent: &str, path: &str, kind: &str) -> Presence {
         kind: kind.into(),
         line: None,
         time_ms: 0,
+        left: false,
     }
 }
 
@@ -661,6 +664,36 @@ fn a_skin_shows_the_agents_and_the_checkboxes_as_they_change() {
         shell.settings().is_none()
     };
     assert!(it.w.update(&mut it.cx, is_shut).unwrap(), "the notes show");
+
+    let long = format!("{VOYAGE}\n{}", "Nine days of open sea.\n".repeat(4000));
+    for (note, body, tasks) in [
+        (
+            "Supplies.md",
+            NoteBody::Text(long.into(), "1".into()),
+            "2 of 4",
+        ),
+        (
+            "Old maps.md",
+            NoteBody::Sealed(VOYAGE.into(), "2".into()),
+            "0 of 0",
+        ),
+    ] {
+        it.vault
+            .update(&mut it.cx, |v, _| v.notes.insert(note.into(), body));
+        it.ws
+            .clone()
+            .update(&mut it.cx, |w, cx| w.open_note(note, cx));
+        it.until_drawn();
+        assert_eq!(words(&it).last().map(String::as_str), Some(tasks), "{note}");
+    }
+
+    let many: Vec<_> = (0..9).map(|i| format!("a{i}")).collect();
+    let many: Vec<_> = many.iter().map(String::as_str).collect();
+    event(&mut it, agents(&many));
+    let seen = many.iter().map(|name| presence(name, "Crew.md", "read"));
+    let presence = seen.collect();
+    event(&mut it, Event::Presence { presence });
+    assert_eq!(words(&it).len(), 8 + 2);
 }
 
 #[test]

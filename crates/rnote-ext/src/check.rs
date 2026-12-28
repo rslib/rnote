@@ -348,7 +348,7 @@ fn samples(part: DrawnPart) -> Vec<Value> {
         DrawnPart::Window => vec![
             json!({
                 "vault": "Notes", "title": "Harbor", "path": "Sea/Harbor.md",
-                "hasSidebar": true, "hasPanel": false, "isNarrow": false,
+                "hasSidebar": true, "hasPanel": false, "isNarrow": false, "isWide": true,
                 "agents": [
                     { "name": "claude", "last": "edit", "title": "Harbor", "path": "Sea/Harbor.md" },
                     { "name": "codex", "last": "read", "title": "Key", "path": "Key.md.enc" },
@@ -357,7 +357,7 @@ fn samples(part: DrawnPart) -> Vec<Value> {
             }),
             json!({
                 "vault": "Notes", "title": "", "path": "", "hasSidebar": false,
-                "hasPanel": true, "isNarrow": true, "agents": [],
+                "hasPanel": true, "isNarrow": true, "isWide": false, "agents": [],
                 "tasks": { "done": 0, "total": 0 },
             }),
         ],

@@ -1567,6 +1567,7 @@ fn the_party_follows_a_rename_and_drops_what_is_gone(cx: &mut gpui_kit::TestAppC
         kind: "read".into(),
         line: None,
         time_ms: 0,
+        left: false,
     };
     let presence = vec![seen("a", "A.md"), seen("b", "B.md"), seen("c", "A.md")];
     d.vault.update(cx, |v, cx| {
@@ -1583,4 +1584,18 @@ fn the_party_follows_a_rename_and_drops_what_is_gone(cx: &mut gpui_kit::TestAppC
     d.vault.read_with(cx, |v, _| {
         assert_eq!(v.presence_for("Sea/A.md").len(), 2);
     });
+    // The file that comes back is another one.
+    d.vault.update(cx, |v, _| {
+        v.files = Arc::new(["B.md", "Sea/A.md"].iter().collect())
+    });
+    assert_eq!(party(cx), ["a Sea/A.md"]);
+    // What the engine still knows of `a` is from before it left.
+    let old = Presence {
+        left: true,
+        ..seen("a", "Sea/A.md")
+    };
+    let presence = vec![old, seen("b", "B.md")];
+    d.vault
+        .update(cx, |v, cx| v.on_event(Event::Presence { presence }, cx));
+    assert_eq!(party(cx), ["b B.md"]);
 }

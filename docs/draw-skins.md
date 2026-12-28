@@ -96,7 +96,7 @@ A box can also be a [button](skin-buttons.md).
 | `ui.settingsPage` | `title`, `index`, `isOpen` | None |
 | `ui.popup` | `kind` | `body`, `close` |
 
-- `ui.window` also gets `hasPanel` and `isNarrow`, and it can place `newNote`, `openSettings`, `panel` and `status`.
+- `ui.window` also gets `hasPanel`, `isNarrow` and `isWide`, and it can place `newNote`, `openSettings`, `panel` and `status`.
   Its `agents` and `tasks` show [who works in the vault](skin-agents.md).
 - `ui.file` also gets `isFolder`, `isUnfolded`, `count` and `isSecret`.
 - `ui.settingsPage` draws each line in `pages`, the list of the settings.

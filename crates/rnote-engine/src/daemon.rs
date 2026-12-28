@@ -1120,11 +1120,21 @@ impl ConnAgent<'_> {
         }
     }
 
+    /// Tells the vaults that `agent` has no connection when none in `a` is its.
+    fn gone(&self, agent: &str, a: &HashMap<u64, String>) {
+        if !a.values().any(|name| name == agent) {
+            for slot in self.engine.vaults.lock().unwrap().values() {
+                slot.vault.agent_left(agent);
+            }
+        }
+    }
+
     fn set(&self, agent: &str) {
         let mut a = self.engine.agents.lock().unwrap();
         if a.get(&self.conn).map(String::as_str) != Some(agent) {
-            if a.insert(self.conn, agent.to_string()).is_some() {
+            if let Some(old) = a.insert(self.conn, agent.to_string()) {
                 self.left();
+                self.gone(&old, &a);
             }
             self.engine.publish_agents(&a);
         }
@@ -1134,8 +1144,9 @@ impl ConnAgent<'_> {
 impl Drop for ConnAgent<'_> {
     fn drop(&mut self) {
         let mut a = self.engine.agents.lock().unwrap();
-        if a.remove(&self.conn).is_some() {
+        if let Some(agent) = a.remove(&self.conn) {
             self.left();
+            self.gone(&agent, &a);
             self.engine.publish_agents(&a);
         }
     }
@@ -1956,6 +1967,7 @@ mod tests {
                 kind: "read".into(),
                 line: None,
                 time_ms: 1,
+                left: false,
             }],
         };
         let suggestions_ev = Event::Suggestions {
