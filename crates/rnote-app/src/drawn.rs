@@ -14,9 +14,10 @@ use std::time::Duration;
 use gpui_kit::component::h_flex;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, BoxShadow, Context, Div, Entity, EntityId, EventEmitter, Global, MouseButton,
-    MouseDownEvent, ObjectFit, RenderImage, SharedString, Stateful, Task, WeakEntity, Window,
-    WindowControlArea, canvas, div, img, point, px, size,
+    AnyElement, App, Bounds, BoxShadow, Context, Corners, DevicePixels, Div, Entity, EntityId,
+    EventEmitter, Global, MouseButton, MouseDownEvent, ObjectFit, Pixels, RenderImage,
+    SharedString, Size, Stateful, Task, WeakEntity, Window, WindowControlArea, canvas, div, point,
+    px, size,
 };
 pub use rnote_client::script::theme::DrawnPart as Part;
 use rnote_client::script::theme::{
@@ -45,7 +46,9 @@ pub const GROUP: &str = "skin-part";
 const TRIES: u32 = 2;
 const WAIT: Duration = Duration::from_millis(300);
 /// The longest side of a picture on the screen and in its file, in px.
-const MAX_SIDE: u32 = 4096;
+const MAX_SIDE: u32 = 4096 - 2 * FRAME;
+/// The frame that `framed` puts around a picture.
+const FRAME: u32 = 1;
 const MAX_FILE_SIDE: u32 = 16_384;
 /// The most memory that one picture takes while it loads.
 const MAX_LOAD: u64 = 256 * 1024 * 1024;
@@ -497,12 +500,17 @@ impl Paper {
         Some(Paper { tree, drawn })
     }
 
+    pub fn height_around(&self) -> f32 {
+        height_around_body(&self.tree).unwrap_or_default()
+    }
+
     /// `body` on the paper, which draws nothing out of its own box.
     /// `close` runs with a click on the close button that the skin placed.
     pub fn around(
         &self,
         body: Div,
         p: Skin,
+        shadow: BoxShadow,
         close: impl Fn(&mut Window, &mut App) + 'static,
         cx: &mut App,
     ) -> Div {
@@ -537,7 +545,17 @@ impl Paper {
         let fills = &["body", "before"];
         let mut painter = Painter::new(p, self.drawn.clone(), fills, &mut piece);
         let paper = painter.paint(&self.tree, cx).w_full();
-        div().w_full().relative().overflow_hidden().child(paper)
+        let style = &self.tree.style;
+        let [top_left, top_right, bottom_right, bottom_left] =
+            style.look.round.unwrap_or_default().map(px);
+        (div().w_full().relative().overflow_hidden())
+            .when(has_ground(style), |d| {
+                (d.rounded_tl(top_left).rounded_tr(top_right))
+                    .rounded_br(bottom_right)
+                    .rounded_bl(bottom_left)
+                    .shadow(vec![shadow])
+            })
+            .child(paper)
     }
 }
 
@@ -777,7 +795,7 @@ impl<'a> Painter<'a> {
         }
         el = el.children(self.long_fade(style, cx));
         match &style.picture {
-            Some(picture) => el.children(self.picture(picture, cx)),
+            Some(picture) => el.children(self.picture(picture, style, cx)),
             None => el,
         }
     }
@@ -793,13 +811,7 @@ impl<'a> Painter<'a> {
         if is_off && has_fill(&style.disabled) {
             return None;
         }
-        let border = match (look.sides, look.border) {
-            (Some(sides), _) => sides.into_iter().fold(0.0, f32::max),
-            (None, border) => f32::from(u8::from(border.is_some())),
-        };
-        let round = look.round.unwrap_or_default();
-        let round = round.map(|round| (round - border).max(0.0));
-        let layer = fade::layer(fade, round, self.skin, cx);
+        let layer = fade::layer(fade, inner_round(look), self.skin, cx);
         let layer = div().absolute().inset_0().child(layer);
         let group = self.group.clone();
         let layer = match has_fill(&style.hover) && !is_off {
@@ -812,17 +824,56 @@ impl<'a> Painter<'a> {
         })
     }
 
-    fn picture(&self, picture: &Picture, cx: &mut App) -> Option<Div> {
+    fn picture(&self, picture: &Picture, style: &NodeStyle, cx: &mut App) -> Option<Div> {
         let image = Pictures::get(picture, &self.drawn, cx)?;
-        let under = div().absolute().inset_0().overflow_hidden();
         let fit = match picture.fit {
-            Fit::Cover => ObjectFit::Cover,
-            Fit::Contain => ObjectFit::Contain,
-            Fit::Stretch => ObjectFit::Fill,
-            Fit::Tile => return Some(under.child(tiles(image))),
+            Fit::Cover => Some(ObjectFit::Cover),
+            Fit::Contain => Some(ObjectFit::Contain),
+            Fit::Stretch => Some(ObjectFit::Fill),
+            Fit::Tile => None,
         };
-        Some(under.child(img(image).absolute().inset_0().size_full().object_fit(fit)))
+        // Only a stretched picture ends where its box ends.
+        let round = match picture.fit {
+            Fit::Stretch => inner_round(&style.look),
+            _ => [0.0; 4],
+        };
+        let under = div().absolute().inset_0().overflow_hidden();
+        Some(under.child(shown(image, fit, round)))
     }
+}
+
+/// The corners of what is inside the border.
+fn inner_round(look: &StyleLook) -> [f32; 4] {
+    let border = match (look.sides, look.border) {
+        (Some(sides), _) => sides.into_iter().fold(0.0, f32::max),
+        (None, border) => f32::from(u8::from(border.is_some())),
+    };
+    (look.round.unwrap_or_default()).map(|round| (round - border).max(0.0))
+}
+
+/// Under a box that paints nothing itself, a shadow would show.
+fn has_ground(style: &NodeStyle) -> bool {
+    style.look.fill.is_some() || style.look.fade.is_some() || style.picture.is_some()
+}
+
+/// The height that a skin takes around the body of a popup, as far as its sizes tell it.
+fn height_around_body(node: &SkinNode) -> Option<f32> {
+    if matches!(&node.kind, SkinNodeKind::Piece(name) if name == "body" || name == "before") {
+        return Some(node.style.pad[0] + node.style.pad[2]);
+    }
+    let (at, inside) = (node.children.iter().enumerate())
+        .find_map(|(i, child)| Some((i, height_around_body(child)?)))?;
+    let mut height = inside + node.style.pad[0] + node.style.pad[2];
+    if node.kind == SkinNodeKind::Col {
+        let in_flow = |child: &&SkinNode| child.style.at.is_none();
+        let others = node.children.iter().enumerate().filter(|(i, _)| *i != at);
+        height += others
+            .map(|(_, child)| child)
+            .filter(in_flow)
+            .map(|child| child.style.height.unwrap_or_default() + node.style.gap)
+            .sum::<f32>();
+    }
+    Some(height)
 }
 
 /// The mouse moves the window by `el`.
@@ -842,7 +893,65 @@ fn mover(el: Div) -> Div {
         .on_mouse_down(MouseButton::Left, press)
 }
 
-fn shadow() -> BoxShadow {
+/// `image` with sides up to `MAX_SIDE`. A clear pixel does not change the color of the others.
+fn smaller(mut image: image::RgbaImage) -> image::RgbaImage {
+    let part = |c: u8, of: u8| ((u32::from(c) * u32::from(of) + 127) / 255) as u8;
+    for px in image.pixels_mut() {
+        let [r, g, b, a] = px.0;
+        px.0 = [part(r, a), part(g, a), part(b, a), a];
+    }
+    let mut image = image::DynamicImage::from(image)
+        .thumbnail(MAX_SIDE, MAX_SIDE)
+        .into_rgba8();
+    let whole = |c: u8, of: u8| (u32::from(c) * 255 / u32::from(of).max(1)).min(255) as u8;
+    for px in image.pixels_mut() {
+        let [r, g, b, a] = px.0;
+        px.0 = [whole(r, a), whole(g, a), whole(b, a), a];
+    }
+    image
+}
+
+/// Puts the pixels at the edge around `image` once more. All pictures share one texture, so a
+/// scaled one would mix with its neighbor there.
+fn framed(image: &image::RgbaImage) -> image::RgbaImage {
+    let (width, height) = image.dimensions();
+    let inside = |at: u32, side: u32| at.saturating_sub(FRAME).min(side - 1);
+    image::RgbaImage::from_fn(width + 2 * FRAME, height + 2 * FRAME, |x, y| {
+        *image.get_pixel(inside(x, width), inside(y, height))
+    })
+}
+
+/// Gives each clear pixel at an edge the color beside it, because a scaled picture mixes the two.
+fn bleed(image: &mut image::RgbaImage) {
+    let (width, height) = (image.width() as usize, image.height() as usize);
+    let bytes: &mut [u8] = image;
+    for y in 0..height {
+        let rows = y.saturating_sub(1)..(y + 2).min(height);
+        for x in 0..width {
+            let at = (y * width + x) * 4;
+            if bytes[at + 3] != 0 {
+                continue;
+            }
+            let (mut sum, mut count) = ([0u32; 3], 0);
+            for row in rows.clone() {
+                let from = (row * width + x.saturating_sub(1)) * 4;
+                let to = (row * width + (x + 2).min(width)) * 4;
+                let (pixels, _) = bytes[from..to].as_chunks::<4>();
+                for px in pixels.iter().filter(|px| px[3] != 0) {
+                    sum.iter_mut()
+                        .zip(px)
+                        .for_each(|(s, c)| *s += u32::from(*c));
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                (0..3).for_each(|i| bytes[at + i] = (sum[i] / count) as u8);
+            }
+        }
+    }
+}
+
+pub fn shadow() -> BoxShadow {
     BoxShadow {
         color: tint(Color(0x000000), 0.32),
         offset: point(px(0.0), px(3.0)),
@@ -920,24 +1029,42 @@ fn label(el: Div, text: &str, spacing: f32) -> Div {
         .child(div().truncate().child(SharedString::from(text.to_string())))
 }
 
-fn tiles(image: Arc<RenderImage>) -> impl IntoElement {
-    canvas(
-        |_, _, _| {},
-        move |bounds, (), window, _| {
-            let own = image.size(0);
-            let (w, h) = (own.width.0 as f32, own.height.0 as f32);
-            let columns = (bounds.size.width.as_f32() / w).ceil() as usize;
-            let rows = (bounds.size.height.as_f32() / h).ceil() as usize;
-            for at in 0..(columns * rows).min(MAX_TILES) {
-                let (x, y) = ((at % columns) as f32 * w, (at / columns) as f32 * h);
-                let origin = bounds.origin + point(px(x), px(y));
-                let tile = gpui_kit::Bounds::new(origin, size(px(w), px(h)));
-                // A tile that the GPU refuses leaves a gap.
-                let _ = window.paint_image(tile, tile, Default::default(), image.clone(), 0, false);
-            }
-        },
-    )
-    .size_full()
+/// `image` in the box, over and over at its own size when it has no `fit`.
+fn shown(image: Arc<RenderImage>, fit: Option<ObjectFit>, round: [f32; 4]) -> impl IntoElement {
+    let paint = move |bounds: Bounds<Pixels>, (), window: &mut Window, _: &mut App| {
+        let own = own_size(&image);
+        let (w, h) = (own.width.0 as f32, own.height.0 as f32);
+        let mut show = |at: Bounds<Pixels>, round: [f32; 4]| {
+            let (x, y) = (at.size.width / w, at.size.height / h);
+            let framed = Bounds::new(at.origin - point(x, y), at.size + size(x * 2.0, y * 2.0));
+            let [top_left, top_right, bottom_right, bottom_left] = round.map(px);
+            let round = Corners {
+                top_left,
+                top_right,
+                bottom_right,
+                bottom_left,
+            };
+            // A picture that the GPU refuses leaves a gap.
+            let _ = window.paint_image(at, framed, round, image.clone(), 0, false);
+        };
+        if let Some(fit) = fit {
+            return show(fit.get_bounds(bounds, own), round);
+        }
+        let columns = (bounds.size.width.as_f32() / w).ceil() as usize;
+        let rows = (bounds.size.height.as_f32() / h).ceil() as usize;
+        for at in 0..(columns * rows).min(MAX_TILES) {
+            let (x, y) = ((at % columns) as f32 * w, (at / columns) as f32 * h);
+            let origin = bounds.origin + point(px(x), px(y));
+            show(Bounds::new(origin, size(px(w), px(h))), [0.0; 4]);
+        }
+    };
+    canvas(|_, _, _| {}, paint).size_full()
+}
+
+/// The size of a picture with no frame around it.
+fn own_size(image: &RenderImage) -> Size<DevicePixels> {
+    let edge = DevicePixels(2 * FRAME as i32);
+    image.size(0).map(|side| side - edge)
 }
 
 /// The pictures of the skins, for all windows.
@@ -1078,13 +1205,110 @@ fn read(path: &std::path::Path) -> Result<Arc<RenderImage>, String> {
     limits.max_image_height = Some(MAX_FILE_SIDE);
     limits.max_alloc = Some(MAX_LOAD);
     reader.limits(limits);
-    let mut image = reader.decode().map_err(|e| wrong(e.to_string()))?;
-    if image.width().max(image.height()) > MAX_SIDE {
-        image = image.thumbnail(MAX_SIDE, MAX_SIDE);
+    let image = reader.decode().map_err(|e| wrong(e.to_string()))?;
+    let has_alpha = image.color().has_alpha();
+    let is_big = image.width().max(image.height()) > MAX_SIDE;
+    let mut bytes = match (is_big, has_alpha) {
+        // A picture in gray is four times as big in colors, so it gets smaller first.
+        (true, false) => framed(&image.thumbnail(MAX_SIDE, MAX_SIDE).into_rgba8()),
+        (true, true) => framed(&smaller(image.into_rgba8())),
+        (false, _) => framed(&image.into_rgba8()),
+    };
+    if has_alpha {
+        bleed(&mut bytes);
     }
-    let mut bytes = image.into_rgba8();
     // The GPU takes blue first.
     bytes.pixels_mut().for_each(|px| px.0.swap(0, 2));
     let frame = image::Frame::new(bytes);
     Ok(Arc::new(RenderImage::new(vec![frame])))
+}
+
+#[cfg(test)]
+mod tests {
+    use rnote_client::script::theme::Ink;
+
+    use super::*;
+
+    fn boxed(kind: SkinNodeKind, style: NodeStyle, children: Vec<SkinNode>) -> SkinNode {
+        SkinNode {
+            kind,
+            style: Box::new(style),
+            children,
+        }
+    }
+
+    #[test]
+    fn a_popup_with_no_ground_has_no_shadow() {
+        let mut style = NodeStyle::default();
+        assert!(!has_ground(&style));
+        style.has_shadow = true;
+        assert!(!has_ground(&style));
+        style.look.fill = Some(Ink::Own(Color(0xffffff)));
+        assert!(has_ground(&style));
+    }
+
+    #[test]
+    fn a_stretched_picture_ends_inside_the_border() {
+        let mut look = StyleLook {
+            round: Some([20.0, 20.0, 0.0, 4.0]),
+            ..Default::default()
+        };
+        assert_eq!(inner_round(&look), [20.0, 20.0, 0.0, 4.0]);
+        look.sides = Some([8.0, 0.0, 0.0, 0.0]);
+        assert_eq!(inner_round(&look), [12.0, 12.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn the_height_around_the_body_counts_pads_and_what_is_above() {
+        let style = |height, pad| NodeStyle {
+            height,
+            pad,
+            ..Default::default()
+        };
+        let piece = |name: &str| SkinNodeKind::Piece(name.into());
+        let body = boxed(piece("body"), style(None, [2.0; 4]), Vec::new());
+        let title = boxed(SkinNodeKind::Row, style(Some(30.0), [0.0; 4]), Vec::new());
+        let mut pig = title.clone();
+        pig.style.at = Some([Some(0.0); 4]);
+        let inside = style(None, [82.0, 9.0, 20.0, 9.0]);
+        let tree = boxed(SkinNodeKind::Col, inside, vec![title.clone(), body, pig]);
+        assert_eq!(height_around_body(&tree), Some(136.0));
+        assert_eq!(height_around_body(&title), None);
+    }
+
+    #[test]
+    fn a_picture_has_its_edge_twice() {
+        let image = image::RgbaImage::from_fn(2, 1, |x, _| image::Rgba([x as u8 + 1; 4]));
+        let framed = framed(&image);
+        assert_eq!(framed.dimensions(), (4, 3));
+        let row: Vec<u8> = (0..4).map(|x| framed.get_pixel(x, 2).0[0]).collect();
+        assert_eq!(row, [1, 1, 2, 2]);
+    }
+
+    #[test]
+    fn a_big_picture_gets_smaller_with_no_dark_edge() {
+        let image = image::RgbaImage::from_fn(MAX_SIDE * 2, 2, |x, _| {
+            image::Rgba(if x % 2 == 0 {
+                [200, 100, 50, 255]
+            } else {
+                [0; 4]
+            })
+        });
+        let small = smaller(image);
+        assert_eq!(small.width(), MAX_SIDE);
+        let [r, g, b, a] = small.get_pixel(9, 0).0;
+        assert!(r.abs_diff(200) < 3 && g.abs_diff(100) < 3 && b.abs_diff(50) < 3 && a > 100);
+    }
+
+    #[test]
+    fn a_clear_pixel_beside_a_color_takes_it_and_stays_clear() {
+        let mut image = image::RgbaImage::new(4, 2);
+        image.put_pixel(0, 0, image::Rgba([200, 100, 50, 255]));
+        image.put_pixel(0, 1, image::Rgba([100, 0, 50, 9]));
+        bleed(&mut image);
+        assert_eq!(image.get_pixel(0, 0).0, [200, 100, 50, 255]);
+        assert_eq!(image.get_pixel(1, 0).0, [150, 50, 50, 0]);
+        assert_eq!(image.get_pixel(1, 1).0, [150, 50, 50, 0]);
+        assert_eq!(image.get_pixel(2, 0).0, [0; 4]);
+    }
 }

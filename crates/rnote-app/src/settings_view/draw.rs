@@ -18,7 +18,7 @@ use rnote_client::script::theme::{NodeStyle, PartState, SkinNode, SkinPart, Styl
 use super::appearance::PAGE_W;
 use super::rows::{Act, Control, Item, Row};
 use super::{SettingsEvent, SettingsView};
-use crate::drawn::{Drawn, GROUP, Painter, Paper, Part};
+use crate::drawn::{Drawn, GROUP, Painter, Paper, Part, shadow};
 use crate::dress::{Dress, MOST_SLICE_ROUND};
 use crate::style::{LIGHTS_END, MEDIUM};
 use crate::theme::{Color, Look, Skin, fill, line_of, tint, window_font};
@@ -537,11 +537,12 @@ impl SettingsView {
     }
 
     /// The settings as a skin draws them.
-    fn tree(&self, narrow: bool, cx: &mut Context<Self>) -> Option<Rc<SkinNode>> {
+    fn tree(&self, width: f32, cx: &mut Context<Self>) -> Option<Rc<SkinNode>> {
         let drawn = self.drawn(cx).filter(|_| !self.is_asking())?;
         let vault = self.open.as_ref()?.vault.read(cx).title();
         let data = serde_json::json!({
-            "vault": vault, "title": self.heading(), "isNarrow": narrow,
+            "vault": vault, "title": self.heading(),
+            "isNarrow": width < NARROW_SKIN, "isWide": width >= crate::shell::WIDE,
         });
         drawn.update(cx, |d, cx| d.tree(Part::Settings, "", data, cx))
     }
@@ -644,7 +645,13 @@ impl SettingsView {
         let (mut back, mut body) = (Some(back), Some(body));
         let mut piece = |name: &str, style: &NodeStyle, own: Vec<AnyElement>, cx: &mut App| {
             let el = match name {
-                "pages" => pages.take()?.into_any_element(),
+                "pages" if style.is_flow_row => pages.take()?.into_any_element(),
+                "pages" => div()
+                    .id("skin-pages")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .child(pages.take()?)
+                    .into_any_element(),
                 "search" if std::mem::take(&mut has_search) => self
                     .search_field(Some(&style.look), p, tones, cx)
                     .w_full()
@@ -1199,7 +1206,7 @@ impl Render for SettingsView {
         let (p, tones) = (look.skin(), Tones::new(look.skin(), look.is_dark()));
         let width = window.viewport_size().width.as_f32();
         let narrow = width < NARROW;
-        let tree = self.tree(width < NARROW_SKIN, cx);
+        let tree = self.tree(width, cx);
         // `before` is the settings of rnote, with their own ground.
         let has_all = tree.as_ref().is_some_and(|tree| tree.has_piece("before"));
         let is_drawn = tree.is_some() && !has_all;
@@ -1278,7 +1285,7 @@ impl Render for SettingsView {
                             };
                             me.update(cx, close).ok();
                         };
-                        paper.around(own, p, close, cx).shadow_md()
+                        paper.around(own, p, shadow(), close, cx)
                     }
                     None => own,
                 })

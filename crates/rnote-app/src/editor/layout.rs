@@ -403,8 +403,23 @@ const BULLET: &str = "\u{2022} ";
 /// An em space, the slot the task box is drawn in: a box of the cap height (about 0.7 em)
 /// leaves about one space after it.
 const TASK_SLOT: &str = "\u{2003}";
+/// A narrower slot, as a part of the text size, leaves no room for the box.
+const THIN_SLOT: f32 = 0.9;
 /// The task box side as a part of the text size: about the cap height.
 const TASK_BOX: f32 = 0.7;
+
+/// The width of [`TASK_SLOT`], because some fonts, such as Avenir Next, have a thin one.
+fn slot_width(st: &Styled, window: &Window) -> Pixels {
+    let Some(first) = st.runs.first() else {
+        return st.size;
+    };
+    let run = TextRun {
+        len: TASK_SLOT.len(),
+        ..first.clone()
+    };
+    let system = window.text_system();
+    system.layout_line(TASK_SLOT, st.size, &[run], None).width
+}
 
 fn lead(text: &str) -> Option<(Range<usize>, Lead)> {
     let b = text.as_bytes();
@@ -1250,9 +1265,14 @@ impl LaidLine {
         let indent = match (st.quote || has_box, &st.task) {
             _ if is_code => style.code.indent,
             (true, _) => style.quote_indent,
-            (_, Some(_)) => style
-                .task_indent
-                .map_or(px(0.0), |all| (all - st.size).max(px(0.0))),
+            (_, Some(_)) => {
+                let slot = slot_width(&st, window);
+                let room = match style.task_indent {
+                    None if slot >= st.size * THIN_SLOT => slot,
+                    room => room.unwrap_or(st.size),
+                };
+                (room - slot).max(px(0.0))
+            }
             _ => px(0.0),
         };
         let sides = if is_code || has_box {

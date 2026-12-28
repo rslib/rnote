@@ -39,7 +39,7 @@ The tools of `rnote-mcp` have the guide and the check, so do not guess a name.
 | A flamegraph | A `canvas` fence in a note | `flamegraph`, `flamegraph-compare` |
 | A fence with a name of its own | `.rnote/config.ts` | `extensions` |
 | Colors, fonts and sizes | `.rnote/config.ts` | `theme` |
-| A new look | `.rnote/skins/<name>.ts` and a line in `config.ts` | `skins`, `draw-skins`, `skin-buttons`, `skin-agents`, `skin-types`, `example-skin`, `example-skin-xp`, `example-skin-game` |
+| A new look | `.rnote/skins/<name>.ts` and a line in `config.ts` | `skins`, `draw-skins`, `skin-buttons`, `skin-agents`, `skin-types`, `example-skin`, `example-skin-xp`, `example-skin-game`, `example-skin-piggy` |
 
 ## A config
 

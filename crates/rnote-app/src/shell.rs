@@ -55,7 +55,7 @@ const VAULT_RAIL_W: f32 = 36.0;
 const TRAFFIC_TOP: f32 = HEADER_H;
 /// Under this width a skin hears that the window is narrow.
 const NARROW: f32 = 900.0;
-const WIDE: f32 = 1200.0;
+pub const WIDE: f32 = 1200.0;
 const RAIL_BTN: f32 = 26.0;
 const RAIL_PAD_B: f32 = 8.0;
 const RAIL_GAP: f32 = 6.0;

@@ -469,6 +469,18 @@ fn windows_of_2001() {
 }
 
 #[test]
+fn a_piggy() {
+    take_example("piggy", "", (1440., 900.));
+    take_example("piggy", "", (1000., 700.));
+    take_example("piggy", "", (700., 620.));
+}
+
+#[test]
+fn a_piggy_that_naps() {
+    take_example("piggy", "{ look: \"moon\" }", (1400., 880.));
+}
+
+#[test]
 fn a_game() {
     take_example("game", "", (1440., 900.));
     take_example("game", "", (1280., 720.));
@@ -1053,6 +1065,32 @@ fn spot(it: &mut Drawn, color: [u8; 3]) -> Option<(f32, f32)> {
 }
 
 #[test]
+fn the_pages_of_the_settings_scroll_in_a_low_window() {
+    let parts = "yield* ui.window((w, before) => before()); \
+         yield* ui.settings((s) => row({ align: 'stretch' }, \
+         col({ width: 200 }, s.pages({ grow: true }), s.back({ height: 40 })), s.page)); \
+         yield* ui.settingsPage({ height: 80 }, (page) => label(page.title));";
+    let mut it = Drawn::new(&own(parts), "", (1200., 440.));
+    it.until_drawn();
+    let view = open_settings(&mut it);
+    let wheel = gpui_kit::ScrollEvent {
+        position: point(px(60.), px(200.)),
+        delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+        ..Default::default()
+    };
+    it.click(1100., 430.);
+    it.cx
+        .update_window(it.w.into(), |_, window, cx| {
+            window.dispatch_event(PlatformInput::Scroll(wheel), cx);
+        })
+        .unwrap();
+    it.draw();
+    it.click(60., 380.);
+    let page = view.read_with(&it.cx, |view, _| view.page());
+    assert_eq!(Some(&page), Page::ALL.last());
+}
+
+#[test]
 fn the_pages_of_the_settings_are_tabs_in_a_row() {
     let parts = "yield* ui.window((w, before) => before()); \
          yield* ui.settings((s) => col({ align: 'stretch' }, s.pages({ flow: 'row' }), s.page)); \
@@ -1213,6 +1251,25 @@ fn a_skin_draws_what_is_behind_the_search() {
     };
     let red = (0..image.height()).filter(is_red).count();
     assert!(red >= 100, "{red} red px over the search");
+}
+
+#[test]
+fn the_search_of_a_skin_ends_inside_a_low_window() {
+    let parts = "yield* ui.window((w, before) => before()); \
+         yield* ui.popup((popup) => col({ fill: '#ff0000', pad: [70, 30, 30, 30] }, popup.body));";
+    let mut it = Drawn::new(&own(parts), "", (1000., 560.));
+    it.until_drawn();
+    let find = Box::new(crate::actions::OpenFinder);
+    it.cx
+        .update_window(it.w.into(), |_, window, cx| {
+            window.dispatch_action(find, cx)
+        })
+        .unwrap();
+    it.until_drawn();
+    let image = it.cx.capture_screenshot(it.w.into()).unwrap();
+    let is_red = |y: &u32| image.get_pixel(1000, *y).0[..3] == [255, 0, 0];
+    let last = (0..image.height()).rev().find(is_red).unwrap() / 2;
+    assert!((535..556).contains(&last), "the search ends at {last}");
 }
 
 #[test]
