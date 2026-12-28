@@ -3800,6 +3800,16 @@ export default function* () { yield* own(); }"#;
     let why = "config.ts:2: the skin \"Own\" failed: not added: ui.file (skins/own.ts:5). Write yield* before each";
     assert_eq!(notice(&d, cx).as_deref(), Some(why));
     assert_eq!(height(cx), Some(60.0));
+
+    // The rest of the config still counts.
+    let config = r#"import { theme } from "rnote";
+import { own } from "./skins/own";
+export default function* () { yield* own(); yield* theme({ radius: 2 }); }"#;
+    std::fs::write(rnote.join("config.ts"), config).unwrap();
+    wait(&d, cx, "the radius", |cx| {
+        cx.read(|cx| cx.global::<Look>().sizes.radius) == 2.0
+    });
+    assert_eq!(height(cx), Some(60.0));
 }
 
 #[gpui_kit::test]

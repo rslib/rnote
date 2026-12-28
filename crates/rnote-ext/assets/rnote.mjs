@@ -537,7 +537,13 @@ function addTheme(given) {
   });
 }
 
-connect({ line: scriptLine, add: (skin, run) => addTheme({ skin, run }) });
+/** True when the config itself calls, and no other script that the stack has first. */
+const inConfig = () => {
+  const at = /rnote-mod:\/([^/\s]+)\/([^():\n]+):\d+/.exec(new Error().stack ?? "");
+  return at !== null && at[1] !== "lib" && /^config\.m?[jt]s$/.test(at[2]);
+};
+
+connect({ line: scriptLine, inConfig, add: (skin, run) => addTheme({ skin, run }) });
 
 export function key(stroke, command, options = {}) {
   const at = ensureName("key", stroke);

@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use gpui_kit::{App, AsyncApp, Global, Hsla, SharedString, WindowAppearance, rgb};
 use rnote_client::script::theme::{
-    COLOR_COUNT, ColorName, FontName, SizeName, Styles, ThemeValues, default_palette,
+    self, COLOR_COUNT, ColorName, FontName, SizeName, Styles, ThemeCall, ThemeValues,
+    default_palette,
 };
 pub use rnote_client::script::theme::{Color, Mode};
 use serde_json::Value;
@@ -250,6 +251,8 @@ struct Themes {
     shown: HashMap<PathBuf, u64>,
     /// The px that Bigger Text and Smaller Text add to the text of notes in this run.
     enlarged: f32,
+    /// What the skins of each vault said when they last worked, and the run that said it.
+    skins: HashMap<PathBuf, (u64, Vec<ThemeCall>)>,
     /// The user turned the skin off in this run.
     skin_off: bool,
 }
@@ -287,7 +290,7 @@ pub fn next_run(cx: &mut App) -> u64 {
 }
 
 /// Takes the theme that `run` gave for the vault `owner`, unless a later one is there. It
-/// shows while a window of that vault is in front. A skin that fails keeps its last good look.
+/// shows while a window of that vault is in front.
 pub fn set_theme(cx: &mut App, owner: PathBuf, run: u64, values: ThemeValues) {
     let themes = cx.default_global::<Themes>();
     if themes.shown.get(&owner).is_some_and(|&shown| shown > run) {
@@ -297,11 +300,19 @@ pub fn set_theme(cx: &mut App, owner: PathBuf, run: u64, values: ThemeValues) {
     if themes.front == Front::Unknown {
         themes.front = Front::Vault(owner.clone());
     }
-    let last = themes.values.get(&owner);
-    if !(values.skin_failed && last.is_some_and(|last| last.has_skin() && !last.skin_failed)) {
-        themes.values.insert(owner, values);
-    }
+    themes.values.insert(owner, values);
     show(cx);
+}
+
+/// Gives each skin that fails in `calls` the look that it had, and keeps this for the next run.
+pub fn mend_skins(cx: &mut App, owner: &Path, run: u64, calls: Vec<ThemeCall>) -> Vec<ThemeCall> {
+    let skins = &mut cx.default_global::<Themes>().skins;
+    let last = skins.get(owner);
+    let mended = theme::mend_skins(&calls, last.map_or(&[], |(_, calls)| calls.as_slice()));
+    if last.is_none_or(|(old, _)| *old <= run) {
+        skins.insert(owner.into(), (run, mended.clone()));
+    }
+    mended
 }
 
 /// The theme that the scripts of the vault `owner` gave in `run` or later.
@@ -319,6 +330,7 @@ pub fn clear_theme(cx: &mut App, owner: &Path) {
     let run = next_run(cx);
     let themes = cx.default_global::<Themes>();
     themes.shown.insert(owner.into(), run);
+    themes.skins.remove(owner);
     if themes.values.remove(owner).is_some() {
         show(cx);
     }
@@ -489,7 +501,6 @@ pub fn open_path_in_editor(path: &Path) {
 #[cfg(test)]
 mod tests {
     use gpui_kit::TestAppContext;
-    use rnote_client::script::theme::ThemeCall;
     use serde_json::json;
 
     use super::*;
@@ -602,33 +613,6 @@ mod tests {
             clear_theme(cx, Path::new("/a"));
             set_theme(cx, "/a".into(), slow, old());
             assert_eq!(page(cx), 0xFFFFFF, "a slow run does not undo a clear");
-        });
-    }
-
-    #[gpui_kit::test]
-    fn a_skin_that_fails_keeps_its_last_good_look(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            install(cx);
-            let radius = |cx: &App| cx.global::<Look>().sizes.radius;
-            let good = |n: f32| crate::dress::tests::skin(&[("theme", json!({ "radius": n }))]);
-            let mut failed = good(3.0);
-            failed.skin_failed = true;
-            let set = |values: ThemeValues, cx: &mut App| {
-                let run = next_run(cx);
-                set_theme(cx, "/a".into(), run, values);
-                assert!(given_theme(cx, Path::new("/a"), run).is_some());
-                radius(cx)
-            };
-            assert_eq!(set(failed.clone(), cx), 3.0, "there is no good look yet");
-            assert_eq!(set(good(1.0), cx), 1.0);
-            assert_eq!(set(failed, cx), 1.0);
-            assert_eq!(set(good(2.0), cx), 2.0);
-            assert_eq!(
-                set(values(json!({})), cx),
-                6.0,
-                "the config has no skin now"
-            );
         });
     }
 

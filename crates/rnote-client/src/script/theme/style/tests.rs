@@ -161,10 +161,16 @@ fn a_skin_of_the_vault_takes_the_place_of_the_own_one() {
 }
 
 #[test]
-fn a_skin_that_fails_says_its_name() {
+fn a_skin_that_fails_says_its_name_and_takes_what_it_last_said() {
+    let good = |global, size| call(global, Some("Own"), Some("tab"), json!({ "size": size }));
+    let plain = |size| call(false, None, None, json!({ "textSize": size }));
     let mut failed = call(false, Some("Own"), None, Value::Null);
     failed.problem = Some("boom".into());
-    let (values, problems) = ThemeValues::read(&[failed]);
+    let (_, problems) = ThemeValues::read(&[failed.clone()]);
     assert_eq!(problems, ["skin.ts:3: the skin \"Own\" failed: boom"]);
-    assert!(values.skin_failed);
+
+    let last = [good(true, 10), plain(18), good(false, 20), good(false, 21)];
+    let mended = mend_skins(&[failed.clone(), plain(19)], &last);
+    assert_eq!(mended, [good(false, 20), good(false, 21), plain(19)]);
+    assert_eq!(mend_skins(&[failed], &[]), [], "it never worked");
 }

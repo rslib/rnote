@@ -171,6 +171,12 @@ impl SettingsView {
         }));
         if let Some(open) = &open {
             events.push(cx.subscribe_in(&open.workspace, window, Self::on_workspace));
+            // The View menu turns a skin off with no run of the scripts.
+            events.push(
+                cx.observe_global_in::<crate::theme::Look>(window, |this, window, cx| {
+                    this.take_facts(window, cx);
+                }),
+            );
             events.push(cx.observe_in(&open.vault, window, |this, _, window, cx| {
                 this.take_facts(window, cx);
                 this.take_offers(window, cx);

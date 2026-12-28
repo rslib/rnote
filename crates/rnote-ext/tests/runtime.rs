@@ -2353,13 +2353,13 @@ export const own = skin("Own", {{
 }});"##
     );
     let calls = skin_calls(config, &skin).await.unwrap();
-    let (values, problems) = ThemeValues::read(&calls);
+    let (_, problems) = ThemeValues::read(&calls);
     assert_eq!(
         calls.len(),
         1,
         "a skin that fails gives nothing else: {calls:?}"
     );
-    assert!(values.skin_failed);
+    assert!(calls[0].problem.is_some());
     problems.into_iter().next().unwrap()
 }
 
@@ -2494,6 +2494,20 @@ async fn a_skin_that_fails_says_where_and_why() {
             format!("config.ts:2: the skin \"Own\" failed: {why}")
         );
     }
+    for (body, why) in [
+        (
+            r#"    yield* ui.tab({ get fill() { throw new Error("gone"); } });"#,
+            "gone",
+        ),
+        (
+            "    const loop = {}; loop.loop = loop;\n    yield* ui.tab(loop);",
+            "circular reference",
+        ),
+    ] {
+        let problem = skin_problem(USES_SKIN, body).await;
+        assert!(problem.starts_with("skin.ts:"), "{problem}");
+        assert!(problem.ends_with(why), "{problem}");
+    }
     // A skin gives only looks: it has no service of the config.
     let body = "    yield* Vault;";
     let config = USES_SKIN;
@@ -2507,6 +2521,24 @@ export const own = skin("Own", {{ *setup() {{ {body} }} }});"#
         calls[0].problem.as_ref().unwrap().contains("Vault"),
         "{calls:?}"
     );
+}
+
+#[tokio::test]
+async fn a_part_that_outlives_its_setup_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let skin = r#"import { skin } from "rnote/skin";
+let kept;
+export const own = skin("Own", { *setup(ui) { kept ??= ui.tab({ size: 20 }); yield* kept; } });"#;
+    std::fs::write(dir.path().join("skin.ts"), skin).unwrap();
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    rt.reload_from_source(USES_SKIN, Some(dir.path()))
+        .await
+        .unwrap();
+    let light = rt.eval_theme("light", json!({})).await.unwrap();
+    assert_eq!(light[0].problem, None);
+    let dark = rt.eval_theme("dark", json!({})).await.unwrap();
+    let why = "ui.tab (skin.ts:3) is from a setup that ended. Make it again";
+    assert_eq!(dark[0].problem.as_deref(), Some(why));
 }
 
 #[tokio::test]
@@ -2533,6 +2565,17 @@ export default function* () { yield* own(); }"#;
         let failed = skin_calls(USES_SKIN, &skin).await.unwrap_err().to_string();
         assert!(failed.contains(why), "{failed}");
     }
+    let config = r#"import { own } from "./config-of-look/config";
+export default function* () { yield* own(); }"#;
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("config-of-look")).unwrap();
+    let skin =
+        r#"import { skin } from "rnote/skin"; export const own = skin("Own", { *setup() {} });"#;
+    std::fs::write(dir.path().join("config-of-look/config.ts"), skin).unwrap();
+    rt.reload_from_source(config, Some(dir.path()))
+        .await
+        .unwrap();
     let unused = r#"import { own } from "./skin"; export default function* () { own(); }"#;
     let skin =
         r#"import { skin } from "rnote/skin"; export const own = skin("Own", { *setup() {} });"#;

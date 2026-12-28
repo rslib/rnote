@@ -212,7 +212,9 @@ impl RenderOnce for ChromeButton {
                 };
                 dress.state(d, PartState::Hover, Some(SEARCH_FILL))
             })
-            .active(|d| dress.again(d, PartState::Pressed))
+            .when(dress.has(PartState::Pressed), |d| {
+                d.active(|d| dress.again(d, PartState::Pressed))
+            })
             .child(Icon::new(self.icon).size(px(TOGGLE_ICON)))
             .on_click(move |_, window, cx| click(window, cx))
     }
@@ -2008,10 +2010,13 @@ impl Workspace {
         let run = crate::theme::next_run(cx);
         self.ext.theme_seq = run;
         let calls = script.theme(mode, palette);
+        let root = self.vault_root(cx);
         cx.spawn(async move |this, cx| {
             let read = match calls.await {
                 Ok(calls) => {
-                    let (mut values, mut problems) = ThemeValues::read(&calls);
+                    let (_, mut problems) = ThemeValues::read(&calls);
+                    let mended = cx.update(|cx| crate::theme::mend_skins(cx, &root, run, calls));
+                    let (mut values, _) = ThemeValues::read(&mended);
                     problems.extend(crate::theme::check_fonts(&mut values, cx).await);
                     Ok((values, problems))
                 }
@@ -2023,7 +2028,6 @@ impl Workspace {
                 }
                 let problems = match read {
                     Ok((values, problems)) => {
-                        let root = w.vault_root(cx);
                         crate::theme::set_theme(cx, root, run, values);
                         problems
                     }
@@ -2675,11 +2679,15 @@ impl Workspace {
                 dress
                     .plain(tab, if active { p.text } else { p.muted })
                     .when(active, |d| dress.again(d, PartState::Selected))
-                    .hover(|d| {
-                        let d = dress.again(d, PartState::Hover);
-                        dress.keep(d, [active.then_some(PartState::Selected)])
+                    .when(dress.has(PartState::Hover), |d| {
+                        d.hover(|d| {
+                            let d = dress.again(d, PartState::Hover);
+                            dress.keep(d, [active.then_some(PartState::Selected)])
+                        })
                     })
-                    .active(|d| dress.again(d, PartState::Pressed))
+                    .when(dress.has(PartState::Pressed), |d| {
+                        d.active(|d| dress.again(d, PartState::Pressed))
+                    })
                     .when(
                         path == secret::NEW
                             || path == secret::CHANGE

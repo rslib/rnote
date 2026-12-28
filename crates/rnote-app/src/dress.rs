@@ -3,9 +3,12 @@
 use std::sync::Arc;
 
 use gpui_kit::{App, FontWeight, Hsla, Styled, px, transparent_black};
-use rnote_client::script::theme::{Ink, PartState, SkinPart, StyleLook, Styles};
+use rnote_client::script::theme::{Ink, PartState, SkinPart, StyleLook, Styles, THIN};
 
 use crate::theme::{Color, Look, Skin, fill, tint};
+
+/// How strong the icons and counts of a row are in the color of a skin.
+const FADED: f32 = 0.7;
 
 /// The style that the skin in use gives one part, for one frame.
 #[derive(Clone)]
@@ -29,9 +32,8 @@ impl Dress {
     pub fn plain<E: Styled>(&self, el: E, color: Color) -> E {
         let style = self.styles.of(self.part);
         let mut el = el.text_color(fill(color));
-        // Each state has the same border, so the words do not move under the mouse.
-        if style.has_border() {
-            el = sides(el.border_color(transparent_black()), [1.0; 4]);
+        if let Some(room) = style.border_room() {
+            el = sides(el.border_color(transparent_black()), room);
         }
         self.wear(el, &style.plain)
     }
@@ -67,6 +69,19 @@ impl Dress {
         }
     }
 
+    pub fn has(&self, state: PartState) -> bool {
+        self.styles.of(self.part).has(state)
+    }
+
+    /// An icon or a count beside the words.
+    pub fn quiet<E: Styled>(&self, el: E) -> E {
+        if self.has_color() {
+            el.opacity(FADED)
+        } else {
+            el.text_color(fill(self.skin.muted))
+        }
+    }
+
     /// True when the skin sets the color of the words, which the icons then take too.
     pub fn has_color(&self) -> bool {
         self.styles.of(self.part).has_color()
@@ -84,7 +99,9 @@ impl Dress {
     /// The height of the part, never lower than its words. `height` is the one of the theme.
     pub fn height(&self, height: f32) -> f32 {
         let style = self.styles.of(self.part);
-        let words = style.biggest_text().map_or(0.0, crate::theme::line_of);
+        let text = self.skin.sizes.ui_size;
+        let words = style.biggest_text().map_or(text, |size| size.max(text));
+        let words = crate::theme::line_of(words);
         style.height.unwrap_or(height).max(words)
     }
 
@@ -96,9 +113,10 @@ impl Dress {
             el = el.text_color(fill(self.color(ink)));
         }
         if let Some(ink) = look.border {
-            el = el.border_color(fill(self.color(ink)));
-        }
-        if let Some(widths) = look.sides {
+            let plain = self.styles.of(self.part).plain.sides;
+            let widths = look.sides.or(plain).unwrap_or(THIN);
+            el = sides(el.border_color(fill(self.color(ink))), widths);
+        } else if let Some(widths) = look.sides {
             el = sides(el, widths);
         }
         if let Some(round) = look.round {

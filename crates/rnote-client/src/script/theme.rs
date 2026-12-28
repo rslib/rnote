@@ -344,6 +344,18 @@ pub struct ThemeCall {
     pub part: Option<String>,
 }
 
+/// Gives each skin that fails in `calls` what it said in `last`, when it last worked.
+pub fn mend_skins(calls: &[ThemeCall], last: &[ThemeCall]) -> Vec<ThemeCall> {
+    let mend = |call: &ThemeCall| {
+        if call.problem.is_none() || call.skin.is_none() {
+            return vec![call.clone()];
+        }
+        let is_same = |old: &&ThemeCall| (&old.skin, old.global) == (&call.skin, call.global);
+        last.iter().filter(is_same).cloned().collect()
+    };
+    calls.iter().flat_map(mend).collect()
+}
+
 /// A color by `ColorName`, or `None` while the config does not set it.
 pub type Colors = [Option<Color>; COLOR_COUNT];
 
@@ -359,8 +371,6 @@ pub struct ThemeValues {
     styles: Styles,
     /// The values without those of a skin, when there is one.
     plain: Option<Box<ThemeValues>>,
-    /// The setup of a skin failed, so its values are not here.
-    pub skin_failed: bool,
 }
 
 impl ThemeValues {
@@ -372,7 +382,6 @@ impl ThemeValues {
         let in_vault = skins().any(|call| !call.global);
         let is_used = |call: &&ThemeCall| !(in_vault && call.global && call.skin.is_some());
         let (mut out, problems) = Self::merge(calls.iter().filter(is_used));
-        out.skin_failed = skins().filter(is_used).any(|call| call.problem.is_some());
         if skins().next().is_some() {
             let plain = calls.iter().filter(|call| call.skin.is_none());
             out.plain = Some(Box::new(Self::merge(plain).0));

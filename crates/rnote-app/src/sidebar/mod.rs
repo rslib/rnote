@@ -16,9 +16,9 @@ use crate::peek::{LIST_PEEK, peeker};
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
-    MouseButton, PromptLevel, ScrollStrategy, Subscription, UniformListScrollHandle, Window,
-    WindowControlArea, div, px, uniform_list,
+    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, MouseButton,
+    PromptLevel, ScrollStrategy, Subscription, UniformListScrollHandle, Window, WindowControlArea,
+    div, px, uniform_list,
 };
 
 use crate::actions::{
@@ -43,8 +43,6 @@ use rnote_client::script::theme::{PartState, SkinPart};
 use tree::{Row, RowKind};
 
 const EXT_SECTION_H: f32 = 240.0;
-/// How strong the icons and counts of a row are in the color of a skin.
-const FADED: f32 = 0.7;
 /// The engine keeps no copy of a larger file that goes to the Trash.
 const LARGE_FILE: u64 = 10 * 1024 * 1024;
 
@@ -481,11 +479,6 @@ impl Sidebar {
         let menu_open = matches!(row.kind, RowKind::Folder { open: true, .. });
         let focus = self.focus.clone();
         let selector = format!("row-{}", row.path);
-        // Icons and counts take the color of the words when the skin sets one.
-        let quiet = |d: Div| match dress.has_color() {
-            true => d.opacity(FADED),
-            false => d.text_color(fill(p.muted)),
-        };
         let row_el = h_flex()
             .id(("row", ix))
             .relative()
@@ -515,38 +508,41 @@ impl Sidebar {
                     ],
                 )
             })
-            .active(|d| dress.again(d, PartState::Pressed))
+            .when(dress.has(PartState::Pressed), |d| {
+                d.active(|d| dress.again(d, PartState::Pressed))
+            })
             .children(guides)
             .when(folder, |d| {
                 d.child(
-                    quiet(div())
+                    div()
                         .w(px(TRIANGLE_SLOT))
                         .flex_none()
                         .flex()
                         .justify_center()
                         .child(
-                            Icon::new(if menu_open {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .size(px(TRIANGLE_PX)),
+                            dress
+                                .quiet(Icon::new(if menu_open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                }))
+                                .size(px(TRIANGLE_PX)),
                         ),
                 )
             })
             .child(
-                div().flex_none().when(!is_open, quiet).child(
-                    Icon::new(if folder {
-                        if menu_open {
-                            IconName::FolderOpen
-                        } else {
-                            IconName::Folder
-                        }
+                Icon::new(if folder {
+                    if menu_open {
+                        IconName::FolderOpen
                     } else {
-                        file_icon(&row.path)
-                    })
-                    .size(px(13.0)),
-                ),
+                        IconName::Folder
+                    }
+                } else {
+                    file_icon(&row.path)
+                })
+                .size(px(13.0))
+                .flex_none()
+                .when(!is_open, |d| dress.quiet(d)),
             )
             .child(div().flex_1().min_w_0().truncate().child(row.name.clone()))
             .when(!folder && rnote_core::is_sealed_path(&row.path), |d| {
@@ -562,7 +558,8 @@ impl Sidebar {
                 },
                 |d, count| {
                     d.child(
-                        quiet(div())
+                        dress
+                            .quiet(div())
                             .flex_none()
                             .text_size(px(p.sizes.small()))
                             .child(count.to_string()),

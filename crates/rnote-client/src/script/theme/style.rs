@@ -89,6 +89,8 @@ pub struct StyleLook {
 pub const STYLE_NAMES: [&str; 10] = [
     "fill", "color", "border", "sides", "round", "opacity", "font", "size", "bold", "italic",
 ];
+/// The border when a skin gives no `sides`.
+pub const THIN: [f32; 4] = [1.0; 4];
 const HEIGHT: &str = "height";
 const HEIGHTS: (f32, f32) = (20.0, 80.0);
 
@@ -108,6 +110,20 @@ impl Style {
     /// True when the skin sets the color of the words in any state.
     pub fn has_color(&self) -> bool {
         self.looks().any(|look| look.color.is_some())
+    }
+
+    /// The border of the part in no state, so wide that no state moves the words.
+    pub fn border_room(&self) -> Option<[f32; 4]> {
+        if let Some(sides) = self.plain.sides {
+            return self.has_border().then_some(sides);
+        }
+        let borders = self.looks().filter(|look| look.border.is_some());
+        let sides = borders.map(|look| look.sides.unwrap_or(THIN));
+        sides.reduce(|a, b| std::array::from_fn(|side| a[side].max(b[side])))
+    }
+
+    pub fn has(&self, state: PartState) -> bool {
+        *self.state(state) != StyleLook::default()
     }
 
     pub fn has_border(&self) -> bool {

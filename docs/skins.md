@@ -62,7 +62,7 @@ It stays off until you select **Turn On Skin** or start rnote again.
 
 `selected` is the open note or the tab in front, and `focus` is the row that the arrow keys move.
 When a part is in more than one state, the later one in the table wins.
-Questions for a password or an approval keep the look of rnote.
+`ui.button` does not change the buttons of a question for a password or an approval.
 
 ## Style
 
@@ -82,6 +82,7 @@ Questions for a password or an approval keep the look of rnote.
 A color is `#RRGGBB`, or `#` and the name of a [theme color](theme.md#colors) such as `#accent`.
 A theme color follows light and dark.
 A state takes the same names except `height`, and it changes only the ones that it has.
+A row is never lower than its words.
 
 ## Options
 
@@ -112,7 +113,7 @@ export const night = skin("Night", {
 |---|---|
 | Two lines set the same name | The later line wins, also when it is a `theme()` after the skin |
 | Your own config and the vault both have a skin | The one of the vault shows |
-| `setup` fails | The last good look stays, and a notice says the file and the line |
+| `setup` fails | The last good look stays, and a notice says why |
 | One value is wrong | It is left out, and a notice says why |
 | A call has no `yield*` | The skin fails, and the notice names the line |
 

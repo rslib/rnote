@@ -55,7 +55,22 @@ fn a_border_of_one_state_has_its_room_in_each_state(cx: &mut TestAppContext) {
         .border_color(transparent_black());
     assert_eq!(dress.plain(plain(), text), at_rest);
     let hover = dress.again(plain(), PartState::Hover);
-    assert_eq!(hover, plain().border_color(fill(dress.skin.accent)));
+    let accent = fill(dress.skin.accent);
+    assert_eq!(hover, plain().border_1().border_color(accent));
+}
+
+#[gpui_kit::test]
+fn a_bar_at_one_side_has_room_only_there(cx: &mut TestAppContext) {
+    let dress = dress(
+        cx,
+        json!({ "selected": { "border": "#accent", "sides": [0, 0, 0, 2] } }),
+    );
+    let bar = |el| sides(el, [0.0, 0.0, 0.0, 2.0]);
+    let text = fill(dress.skin.text);
+    let at_rest = plain().text_color(text).border_color(transparent_black());
+    assert_eq!(dress.plain(plain(), dress.skin.text), bar(at_rest));
+    let accent = plain().border_color(fill(dress.skin.accent));
+    assert_eq!(dress.again(plain(), PartState::Selected), bar(accent));
 }
 
 #[gpui_kit::test]
@@ -90,5 +105,6 @@ fn a_row_is_never_lower_than_its_words(cx: &mut TestAppContext) {
     assert_eq!(dress(cx, json!({ "height": 40 })).height(28.0), 40.0);
     let big = dress(cx, json!({ "height": 20, "selected": { "size": 30 } }));
     assert_eq!(big.height(28.0), crate::theme::line_of(30.0));
-    assert_eq!(dress(cx, json!({ "height": 20 })).height(28.0), 20.0);
+    let low = dress(cx, json!({ "height": 20 }));
+    assert_eq!(low.height(28.0), crate::theme::line_of(13.0));
 }

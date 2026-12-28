@@ -36,10 +36,12 @@ function optionsOf(name, options, given) {
 /** Runs the setup of a skin and gives what it adds to `out`. */
 function run(name, options, setup, given, out) {
   const unused = new Set();
+  let ended = false;
   const part = (title, add) => {
     const it = { title, at: host.line() };
     unused.add(it);
     return Effect.sync(() => {
+      if (ended) throw new Error(`${title} (${it.at}) is from a setup that ended. Make it again`);
       unused.delete(it);
       add(it.at);
     });
@@ -47,10 +49,13 @@ function run(name, options, setup, given, out) {
   const ui = Object.fromEntries(
     PARTS.map((id) => [
       id,
-      (values) =>
-        part(`ui.${id}`, (at) =>
-          out.push({ values: values ?? null, at, ...(id === "theme" ? {} : { part: id }) }),
-        ),
+      (given) => {
+        // Data only: a getter or a loop in it fails here, in this skin alone.
+        const values = JSON.parse(JSON.stringify(given) ?? "null");
+        return part(`ui.${id}`, (at) =>
+          out.push({ values, at, ...(id === "theme" ? {} : { part: id }) }),
+        );
+      },
     ]),
   );
   const before = running;
@@ -59,6 +64,7 @@ function run(name, options, setup, given, out) {
     const values = optionsOf(name, options, given);
     Effect.runSync(Effect.gen(() => setup(Object.freeze(ui), values)));
   } finally {
+    ended = true;
     running = before;
   }
   if (unused.size > 0) {
@@ -79,7 +85,7 @@ export function skin(name, parts) {
       throw new TypeError(`the option ${key} of the skin "${name}" must be true, false or a list of texts`);
     }
   }
-  if (/^config\.m?[jt]s:/.test(host.line())) {
+  if (host.inConfig()) {
     throw new Error(`put the skin "${name}" in a file of its own and import it in the config`);
   }
   return (given = {}) => {
