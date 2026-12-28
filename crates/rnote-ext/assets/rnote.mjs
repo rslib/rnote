@@ -1,4 +1,5 @@
 import { Cause, Effect, Context, Layer, Duration, Option, Scope, SubscriptionRef } from "effect";
+import { connect } from "rnote:skin";
 import { refOf, seal, state as makeState } from "rnote:state";
 
 export { Effect, Context, Layer, Scope };
@@ -313,8 +314,8 @@ function createRegistry() {
 }
 
 /** The first line of a script of the user in the stack, such as `config.ts:4`. */
-function scriptLine() {
-  const at = /rnote-mod:\/[^/\s]+\/([^():\n]+:\d+)/.exec(new Error().stack ?? "");
+function scriptLine(error = new Error()) {
+  const at = /rnote-mod:\/[^/\s]+\/([^():\n]+:\d+)/.exec(error?.stack ?? "");
   return at ? at[1] : "the config";
 }
 
@@ -525,14 +526,24 @@ function named(what, name, run) {
 }
 
 /** Takes any value, because one that is wrong must not stop the load. The app checks it. */
-export function theme(values) {
-  const call = { values, at: scriptLine(), global: false };
+export const theme = (values) => addTheme({ values });
+
+function addTheme(given) {
+  const call = { ...given, at: scriptLine(), global: false };
   const add = themes.add(call);
   return Effect.flatMap(Registry, (reg) => {
     call.global = reg.global;
     return add;
   });
 }
+
+/** True when the config itself calls, and no other script that the stack has first. */
+const inConfig = () => {
+  const at = /rnote-mod:\/([^/\s]+)\/([^():\n]+):\d+/.exec(new Error().stack ?? "");
+  return at !== null && at[1] !== "lib" && /^config\.m?[jt]s$/.test(at[2]);
+};
+
+connect({ line: scriptLine, inConfig, add: (skin, run) => addTheme({ skin, run }) });
 
 export function key(stroke, command, options = {}) {
   const at = ensureName("key", stroke);
@@ -1027,7 +1038,17 @@ const hostApi = {
   runTheme(input, timeoutMs) {
     const eff = Effect.gen(function* () {
       const calls = [];
-      for (const { values, at, global } of readActive(themes)) {
+      for (const { values, at, global, skin, run } of readActive(themes)) {
+        if (skin) {
+          try {
+            calls.push(...run().map((part) => ({ ...part, skin, global })));
+          } catch (failed) {
+            const line = scriptLine(failed);
+            const problem = String(failed?.message ?? failed);
+            calls.push({ problem, skin, global, at: line === "the config" ? at : line });
+          }
+          continue;
+        }
         if (typeof values !== "function") {
           calls.push({ values: values ?? null, at, global });
           continue;

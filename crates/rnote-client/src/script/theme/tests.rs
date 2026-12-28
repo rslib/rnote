@@ -8,6 +8,8 @@ fn call(global: bool, line: u32, values: Value) -> ThemeCall {
         global,
         values,
         problem: None,
+        skin: None,
+        part: None,
     }
 }
 
@@ -243,14 +245,14 @@ fn a_size_takes_both_of_its_limits_and_nothing_past_them() {
 fn a_missing_font_is_left_out_with_a_problem() {
     let fonts = json!({ "textFont": "Nope", "headingFont": "Nope", "codeFont": "Menlo" });
     let (mut values, _) = ThemeValues::read(&[call(false, 1, fonts)]);
-    let problems = values.drop_missing_fonts(|name| name == "Menlo");
+    let problems = values.drop_missing_fonts(&|name| name == "Menlo");
     assert_eq!(problems, ["The font Nope is not on this device"]);
     assert_eq!(values.font(FontName::Text), None);
     assert_eq!(values.font(FontName::Code), Some("Menlo"));
     let fonts = json!({ "textFont": "Nope", "headingFont": "Gone", "codeFont": "Nope" });
     let (mut values, _) = ThemeValues::read(&[call(false, 1, fonts)]);
     assert_eq!(
-        values.drop_missing_fonts(|_| false),
+        values.drop_missing_fonts(&|_| false),
         [
             "The font Nope is not on this device",
             "The font Gone is not on this device",

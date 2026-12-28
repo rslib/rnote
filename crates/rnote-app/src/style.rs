@@ -19,6 +19,8 @@ pub const HINT: f32 = 0.3;
 pub const HEADER_H: f32 = 40.0;
 /// The tabs in a strip: space between them and at the row ends.
 pub const TAB_GAP: f32 = 24.0;
+/// The room beside the words of a tab that a skin draws as a box.
+pub const TAB_BOX_PAD: f32 = 10.0;
 pub const TAB_PAD: f32 = 16.0;
 /// The underline of the open tab in a pane without the focus, as text at this strength.
 pub const TAB_LINE_UNFOCUSED: f32 = 0.24;

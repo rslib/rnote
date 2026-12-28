@@ -1496,7 +1496,12 @@ impl Shell {
                     open.sidebar.update(cx, Sidebar::clear_search_results);
                 }
             }
-            WorkspaceEvent::Scripts { .. } | WorkspaceEvent::Theme => {}
+            WorkspaceEvent::Scripts { .. } => {}
+            WorkspaceEvent::Theme => {
+                // A skin can come while it is off, which changes a command and no color.
+                self.sync_menus(window, cx);
+                cx.notify();
+            }
             WorkspaceEvent::FullFlame(flame) => {
                 self.close_flame(window, cx);
                 if let Some(flame) = flame {

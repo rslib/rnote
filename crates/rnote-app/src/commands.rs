@@ -73,12 +73,14 @@ pub enum When {
     CanLock,
     /// A bottom panel of an extension.
     Drawer,
+    /// The config uses a skin.
+    Skin,
     /// What has the keyboard decides.
     Focus,
 }
 
 impl When {
-    pub const ALL: [When; 18] = [
+    pub const ALL: [When; 19] = [
         When::Always,
         When::Vault,
         When::Close,
@@ -96,6 +98,7 @@ impl When {
         When::Secretable,
         When::CanLock,
         When::Drawer,
+        When::Skin,
         When::Focus,
     ];
 }
@@ -158,6 +161,8 @@ pub enum Toggle {
     Sidebar,
     RightPanel,
     Source,
+    /// The skin of the config is off.
+    NoSkin,
     FullScreen,
 }
 
@@ -499,6 +504,11 @@ pub static COMMANDS: &[Row] = &[
         .at(Bar::View, 4, "Actual Size")
         .words("reset zoom font")
         .when(When::Always),
+    row("Turn the skin off or on", act!(ToggleSkin))
+        .at(Bar::View, 4, "Turn Off Skin")
+        .while_on(Toggle::NoSkin, "Turn On Skin")
+        .words("theme look normal")
+        .when(When::Skin),
     row("Lock secret notes", act!(LockSecretNotes))
         .at(Bar::View, 5, "Lock Secret Notes")
         .when(When::CanLock),

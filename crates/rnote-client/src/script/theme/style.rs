@@ -1,0 +1,288 @@
+//! What a skin says about one part of the window, such as a row of the files.
+
+use super::*;
+
+/// A part that a skin can style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkinPart {
+    File,
+    Tab,
+    Button,
+}
+
+/// A state with a look of its own over the plain one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartState {
+    /// The note that is open, or the tab in front.
+    Selected,
+    /// The row that the arrow keys move.
+    Focus,
+    Hover,
+    Pressed,
+}
+
+const STYLED_COUNT: usize = SkinPart::Button as usize + 1;
+const STATE_COUNT: usize = PartState::Pressed as usize + 1;
+
+const STATES: [(&str, PartState); STATE_COUNT] = [
+    ("selected", PartState::Selected),
+    ("focus", PartState::Focus),
+    ("hover", PartState::Hover),
+    ("pressed", PartState::Pressed),
+];
+
+impl SkinPart {
+    const ALL: [(&str, SkinPart); STYLED_COUNT] = [
+        ("file", SkinPart::File),
+        ("tab", SkinPart::Tab),
+        ("button", SkinPart::Button),
+    ];
+
+    fn has(self, state: PartState) -> bool {
+        match self {
+            SkinPart::File => true,
+            SkinPart::Tab => state != PartState::Focus,
+            SkinPart::Button => matches!(state, PartState::Hover | PartState::Pressed),
+        }
+    }
+
+    fn has_height(self) -> bool {
+        self == SkinPart::File
+    }
+}
+
+/// A color of a skin: its own, or one of the theme in use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ink {
+    Own(Color),
+    Theme(ColorName),
+}
+
+impl Ink {
+    /// Parses `#RRGGBB` or a color of the theme, such as `#accent`.
+    fn parse(text: &str) -> Option<Ink> {
+        let name = text.strip_prefix('#')?;
+        let named = TABLE.iter().find_map(|s| match s.kind {
+            Kind::Color(color, _) if s.name == name => Some(Ink::Theme(color)),
+            _ => None,
+        });
+        named.or_else(|| Color::parse(text).map(Ink::Own))
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StyleLook {
+    pub fill: Option<Ink>,
+    pub color: Option<Ink>,
+    pub border: Option<Ink>,
+    /// The width of the border at the top, right, bottom and left, in px.
+    pub sides: Option<[f32; 4]>,
+    pub round: Option<f32>,
+    pub opacity: Option<f32>,
+    pub font: Option<String>,
+    pub size: Option<f32>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+}
+
+/// The names of a look.
+pub const STYLE_NAMES: [&str; 10] = [
+    "fill", "color", "border", "sides", "round", "opacity", "font", "size", "bold", "italic",
+];
+/// The border when a skin gives no `sides`.
+const THIN: [f32; 4] = [1.0; 4];
+const HEIGHT: &str = "height";
+const HEIGHTS: (f32, f32) = (20.0, 80.0);
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Style {
+    pub plain: StyleLook,
+    states: [StyleLook; STATE_COUNT],
+    /// The height of the part, in px.
+    pub height: Option<f32>,
+}
+
+impl Style {
+    pub fn state(&self, state: PartState) -> &StyleLook {
+        &self.states[state as usize]
+    }
+
+    /// True when the skin sets the color of the words in any state.
+    pub fn has_color(&self) -> bool {
+        self.looks().any(|look| look.color.is_some())
+    }
+
+    /// The border of the part in no state. With none of its own it has room for those of the
+    /// states, so the words stay in place.
+    pub fn border_room(&self) -> Option<[f32; 4]> {
+        if self.plain.border.is_some() || self.plain.sides.is_some() && self.has_border() {
+            return Some(self.plain.sides.unwrap_or(THIN));
+        }
+        let borders = self.looks().filter(|look| look.border.is_some());
+        let sides = borders.map(|look| look.sides.unwrap_or(THIN));
+        sides.reduce(|a, b| std::array::from_fn(|side| a[side].max(b[side])))
+    }
+
+    pub fn has(&self, state: PartState) -> bool {
+        *self.state(state) != StyleLook::default()
+    }
+
+    pub fn has_border(&self) -> bool {
+        self.looks().any(|look| look.border.is_some())
+    }
+
+    pub fn has_fill(&self) -> bool {
+        self.looks().any(|look| look.fill.is_some())
+    }
+
+    /// The biggest text size in any state, in px.
+    pub fn biggest_text(&self) -> Option<f32> {
+        self.looks().filter_map(|look| look.size).reduce(f32::max)
+    }
+
+    fn looks(&self) -> impl Iterator<Item = &StyleLook> {
+        [&self.plain].into_iter().chain(&self.states)
+    }
+}
+
+/// The styles of all parts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Styles([Style; STYLED_COUNT]);
+
+impl Styles {
+    pub fn of(&self, part: SkinPart) -> &Style {
+        &self.0[part as usize]
+    }
+
+    /// Puts a style over the ones before it, name by name.
+    pub(super) fn take(&mut self, part: &str, values: &Value, problem: &mut impl FnMut(String)) {
+        let Some((_, styled)) = SkinPart::ALL.iter().find(|(name, _)| *name == part) else {
+            return problem(format!("a skin has no part {part:?}"));
+        };
+        let what = format!("ui.{part}");
+        let Some(values) = values.as_object() else {
+            return problem(format!("{what} needs an object, not {}", show(values)));
+        };
+        let style = &mut self.0[*styled as usize];
+        let states = STATES.iter().filter(|(_, state)| styled.has(*state));
+        for (name, value) in values {
+            if let Some((_, state)) = states.clone().find(|(state, _)| state == name) {
+                let what = format!("{what} {name}");
+                match value.as_object() {
+                    Some(look) => {
+                        for (name, value) in look {
+                            let into = &mut style.states[*state as usize];
+                            into.take(&what, name, value, STYLE_NAMES.iter().copied(), problem);
+                        }
+                    }
+                    None => problem(format!("{what} needs an object, not {}", show(value))),
+                }
+            } else if name == HEIGHT && styled.has_height() {
+                set(&mut style.height, number(value, HEIGHTS), || {
+                    problem(wrong(&what, name, &between(HEIGHTS), value));
+                });
+            } else {
+                let height = styled.has_height().then_some(HEIGHT);
+                let names = STYLE_NAMES
+                    .iter()
+                    .copied()
+                    .chain(states.clone().map(|s| s.0));
+                let names = names.chain(height);
+                style.plain.take(&what, name, value, names, problem);
+            }
+        }
+    }
+
+    pub(super) fn fonts(&mut self) -> impl Iterator<Item = &mut Option<String>> {
+        self.0.iter_mut().flat_map(|style| {
+            let looks = [&mut style.plain].into_iter().chain(&mut style.states);
+            looks.map(|look| &mut look.font)
+        })
+    }
+
+    pub(super) fn has_fonts(&self) -> bool {
+        self.0
+            .iter()
+            .flat_map(Style::looks)
+            .any(|l| l.font.is_some())
+    }
+}
+
+impl StyleLook {
+    fn take(
+        &mut self,
+        what: &str,
+        name: &str,
+        value: &Value,
+        names: impl Iterator<Item = &'static str>,
+        problem: &mut impl FnMut(String),
+    ) {
+        const ROUND: (f32, f32) = (0.0, 40.0);
+        const SIZES: (f32, f32) = (9.0, 48.0);
+        const OPACITY: (f32, f32) = (0.0, 1.0);
+        const COLOR: &str = "a color such as \"#1b6ca8\" or \"#accent\"";
+        let ink = || value.as_str().and_then(Ink::parse);
+        let mut no = |need: &str| problem(wrong(what, name, need, value));
+        match name {
+            "fill" => set(&mut self.fill, ink(), || no(COLOR)),
+            "color" => set(&mut self.color, ink(), || no(COLOR)),
+            "border" => set(&mut self.border, ink(), || no(COLOR)),
+            "sides" => set(&mut self.sides, sides(value), || {
+                no("a width from 0 to 8, or four as [top, right, bottom, left]");
+            }),
+            "round" => set(&mut self.round, number(value, ROUND), || {
+                no(&between(ROUND))
+            }),
+            "size" => set(&mut self.size, number(value, SIZES), || no(&between(SIZES))),
+            "opacity" => set(&mut self.opacity, number(value, OPACITY), || {
+                no(&between(OPACITY));
+            }),
+            "font" => {
+                let font = value.as_str().map(str::trim);
+                let font = font.filter(|f| !f.is_empty() && f.chars().count() <= LONGEST_FONT);
+                set(&mut self.font, font.map(String::from), || {
+                    no("the name of a font")
+                });
+            }
+            "bold" => set(&mut self.bold, value.as_bool(), || no("true or false")),
+            "italic" => set(&mut self.italic, value.as_bool(), || no("true or false")),
+            _ => problem(format!("{what} has no {name:?}.{}", nearest(name, names))),
+        }
+    }
+}
+
+fn set<T>(into: &mut Option<T>, value: Option<T>, no: impl FnOnce()) {
+    match value {
+        Some(value) => *into = Some(value),
+        None => no(),
+    }
+}
+
+fn wrong(what: &str, name: &str, need: &str, value: &Value) -> String {
+    format!("{what}: {name} needs {need}, not {}", show(value))
+}
+
+fn between((min, max): (f32, f32)) -> String {
+    format!("a number from {min} to {max}")
+}
+
+fn number(value: &Value, (min, max): (f32, f32)) -> Option<f32> {
+    let n = value.as_f64()? as f32;
+    (min..=max).contains(&n).then_some(n)
+}
+
+fn sides(value: &Value) -> Option<[f32; 4]> {
+    const WIDTHS: (f32, f32) = (0.0, 8.0);
+    if let Some(all) = number(value, WIDTHS) {
+        return Some([all; 4]);
+    }
+    let four: Option<Vec<f32>> = value
+        .as_array()?
+        .iter()
+        .map(|v| number(v, WIDTHS))
+        .collect();
+    four?.try_into().ok()
+}
+
+#[cfg(test)]
+mod tests;

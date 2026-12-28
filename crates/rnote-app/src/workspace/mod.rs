@@ -46,6 +46,7 @@ use gpui_kit::{
 
 use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
 use crate::board_view::{BoardView, DROP_STEP};
+use crate::dress::Dress;
 use crate::editor::canvas::{CanvasAsk, Canvases, source_hash};
 use crate::editor::custom_blocks::{BlockConfig, ScriptRequest, Scripts};
 use crate::editor::flame::FlamePlot;
@@ -62,8 +63,8 @@ use crate::peek::{EDITOR_PEEK, Peek, card_place, peeker};
 use crate::sidebar;
 use crate::style::{
     BANNER_GAP, BANNER_H, BUTTON_GAP, FOCUS_DOT, HEADER_H, HINT, LATE_DOT, LATE_DOT_GAP, MEDIUM,
-    Page, SEARCH_FILL, SEARCH_H, SIDEBAR_W, TAB_GAP, TAB_LINE_UNFOCUSED, TAB_MAX_W, TAB_MIN_W,
-    TAB_PAD, TOGGLE_HIT, TOGGLE_ICON, UNDERLINE, sidebar_docked, toggle_x,
+    Page, SEARCH_FILL, SEARCH_H, SIDEBAR_W, TAB_BOX_PAD, TAB_GAP, TAB_LINE_UNFOCUSED, TAB_MAX_W,
+    TAB_MIN_W, TAB_PAD, TOGGLE_HIT, TOGGLE_ICON, UNDERLINE, sidebar_docked, toggle_x,
 };
 use crate::theme::{Look, Skin, fill, tint};
 use crate::vault::{NOTICE_FOR, NoteBody, PathChange, PropOp, Save, Vault, VaultEvent, text_hash};
@@ -87,7 +88,7 @@ use pdfs::PdfEntry;
 pub(crate) use pdfs::{find_highlight, resolve_vault_pdf};
 use props::{PropEdit, PropTree, TitleRename};
 pub(crate) use query::{FileStamp, read_stamped};
-use rnote_client::script::theme::ThemeValues;
+use rnote_client::script::theme::{PartState, SkinPart, ThemeValues};
 use rnote_client::script::{
     CommandAsk, ConfigHashes, ExtError, ExtManifest, ExtUiCommand, KeyBindingSpec, Script,
     ToScript, WorkspaceAction, validate_vault_path,
@@ -169,20 +170,54 @@ pub fn chrome_button(
     p: Skin,
     click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex_none()
-        .self_center()
-        .size(px(TOGGLE_HIT))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(p.sizes.radius))
-        .cursor_pointer()
-        .text_color(fill(p.muted))
-        .hover(|d| d.text_color(fill(p.text)).bg(tint(p.text, SEARCH_FILL)))
-        .child(Icon::new(icon).size(px(TOGGLE_ICON)))
-        .on_click(move |_, window, cx| click(window, cx))
+    ChromeButton {
+        id,
+        icon,
+        p,
+        click: Box::new(click),
+    }
+}
+
+type Click = Box<dyn Fn(&mut Window, &mut App)>;
+
+#[derive(IntoElement)]
+struct ChromeButton {
+    id: &'static str,
+    icon: IconName,
+    p: Skin,
+    click: Click,
+}
+
+impl RenderOnce for ChromeButton {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (p, click) = (self.p, self.click);
+        let dress = Dress::new(SkinPart::Button, cx);
+        let button = div()
+            .id(self.id)
+            .flex_none()
+            .self_center()
+            .size(px(TOGGLE_HIT))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(p.sizes.radius))
+            .cursor_pointer();
+        dress
+            .plain(button, p.muted)
+            .hover(|d| {
+                let d = if dress.has_color() {
+                    d
+                } else {
+                    d.text_color(fill(p.text))
+                };
+                dress.state(d, PartState::Hover, SEARCH_FILL, None)
+            })
+            .when(dress.has(PartState::Pressed), |d| {
+                d.active(|d| dress.again(d, PartState::Pressed))
+            })
+            .child(Icon::new(self.icon).size(px(TOGGLE_ICON)))
+            .on_click(move |_, window, cx| click(window, cx))
+    }
 }
 
 /// What the workspace asks of the window around it.
@@ -1975,10 +2010,13 @@ impl Workspace {
         let run = crate::theme::next_run(cx);
         self.ext.theme_seq = run;
         let calls = script.theme(mode, palette);
+        let root = self.vault_root(cx);
         cx.spawn(async move |this, cx| {
             let read = match calls.await {
                 Ok(calls) => {
-                    let (mut values, mut problems) = ThemeValues::read(&calls);
+                    let (_, mut problems) = ThemeValues::read(&calls);
+                    let mended = cx.update(|cx| crate::theme::mend_skins(cx, &root, run, calls));
+                    let (mut values, _) = ThemeValues::read(&mended);
                     problems.extend(crate::theme::check_fonts(&mut values, cx).await);
                     Ok((values, problems))
                 }
@@ -1990,7 +2028,6 @@ impl Workspace {
                 }
                 let problems = match read {
                     Ok((values, problems)) => {
-                        let root = w.vault_root(cx);
                         crate::theme::set_theme(cx, root, run, values);
                         problems
                     }
@@ -2593,6 +2630,7 @@ impl Workspace {
     fn tabs(&self, v: &PaneView, p: Skin, lone: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let id = v.id;
         let me = cx.entity().downgrade();
+        let dress = &Dress::new(SkinPart::Tab, cx);
         v.tabs
             .iter()
             .enumerate()
@@ -2624,7 +2662,7 @@ impl Workspace {
                 } else {
                     tint(p.text, TAB_LINE_UNFOCUSED)
                 };
-                div()
+                let tab = div()
                     .id(("tab", id as usize * 1000 + i))
                     .group(group_name.clone())
                     .flex()
@@ -2633,11 +2671,22 @@ impl Workspace {
                     .max_w(px(TAB_MAX_W))
                     .h_full()
                     .items_center()
-                    .text_color(if active { fill(p.text) } else { fill(p.muted) })
-                    .when(active, |d| {
-                        d.font_weight(MEDIUM)
-                            .border_b(px(UNDERLINE))
-                            .border_color(line)
+                    .when(dress.is_box(), |d| d.px(px(TAB_BOX_PAD)))
+                    .when(active, |d| d.font_weight(MEDIUM))
+                    .when(active && !dress.has_border(), |d| {
+                        d.border_b(px(UNDERLINE)).border_color(line)
+                    });
+                dress
+                    .plain(tab, if active { p.text } else { p.muted })
+                    .when(active, |d| dress.again(d, PartState::Selected))
+                    .when(dress.has(PartState::Hover), |d| {
+                        d.hover(|d| {
+                            let d = dress.again(d, PartState::Hover);
+                            dress.keep(d, [active.then_some(PartState::Selected)])
+                        })
+                    })
+                    .when(dress.has(PartState::Pressed), |d| {
+                        d.active(|d| dress.again(d, PartState::Pressed))
                     })
                     .when(
                         path == secret::NEW
@@ -2675,10 +2724,12 @@ impl Workspace {
                             .px(px(2.0))
                             .cursor_pointer()
                             .text_size(px(p.sizes.small()))
-                            .text_color(fill(p.muted))
                             .opacity(if active { 0.55 } else { 0.0 })
                             .group_hover(group_name, |s| s.opacity(1.0))
-                            .hover(move |s| s.text_color(fill(p.text)))
+                            .when(!dress.has_color(), |d| {
+                                d.text_color(fill(p.muted))
+                                    .hover(move |s| s.text_color(fill(p.text)))
+                            })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();

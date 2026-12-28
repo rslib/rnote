@@ -26,6 +26,7 @@ use crate::actions::{
     TreeUndo, TreeUp,
 };
 use crate::commands::TREE;
+use crate::dress::Dress;
 use crate::smoke;
 use crate::style::{
     AGENT_DOT, BADGE, BADGE_GAP, BADGES_W, FOOT_H, HEADER_H, MEDIUM, RECENT_GAP, RECENT_PAD_Y,
@@ -38,6 +39,7 @@ use crate::vault::{Vault, VaultEvent, followed};
 use crate::workspace::Workspace;
 use recent::Item;
 use rnote_client::script::PanelSide;
+use rnote_client::script::theme::{PartState, SkinPart};
 use tree::{Row, RowKind};
 
 const EXT_SECTION_H: f32 = 240.0;
@@ -429,13 +431,14 @@ impl Sidebar {
     fn render_row(
         &mut self,
         ix: usize,
+        dress: &Dress,
         p: Skin,
-        row_h: f32,
         open_path: Option<&str>,
         focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let row = self.rows[ix].clone();
+        let row_h = dress.height(p.sizes.row_height);
         let peek = peeker(&self.vault);
         let selected = focused && self.selected.as_deref() == Some(row.path.as_str());
         let folder = matches!(row.kind, RowKind::Folder { .. });
@@ -490,10 +493,25 @@ impl Sidebar {
             .pr(px(ROW_PAD_RIGHT - ROW_INSET))
             .gap(px(4.0))
             .items_center()
-            .text_color(fill(p.text))
-            .when(is_open, |d| d.font_weight(MEDIUM).bg(tint(p.text, 0.06)))
-            .when(selected, |d| d.bg(tint(p.text, 0.10)))
-            .hover(|d| d.bg(tint(p.text, 0.04)))
+            .when(is_open, |d| d.font_weight(MEDIUM));
+        let open = is_open.then_some(PartState::Selected);
+        let row_el = dress
+            .plain(row_el, p.text)
+            .when(is_open, |d| dress.state(d, PartState::Selected, 0.06, None))
+            .when(selected, |d| dress.state(d, PartState::Focus, 0.10, open))
+            .hover(|d| {
+                let d = dress.state(d, PartState::Hover, 0.04, None);
+                let d = dress.keep(d, [open, selected.then_some(PartState::Focus)]);
+                match open {
+                    Some(on) if selected && dress.has(on) => {
+                        dress.state(d, PartState::Focus, 0.10, open)
+                    }
+                    _ => d,
+                }
+            })
+            .when(dress.has(PartState::Pressed), |d| {
+                d.active(|d| dress.again(d, PartState::Pressed))
+            })
             .children(guides)
             .when(folder, |d| {
                 d.child(
@@ -503,13 +521,13 @@ impl Sidebar {
                         .flex()
                         .justify_center()
                         .child(
-                            Icon::new(if menu_open {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .size(px(TRIANGLE_PX))
-                            .text_color(fill(p.muted)),
+                            dress
+                                .quiet(Icon::new(if menu_open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                }))
+                                .size(px(TRIANGLE_PX)),
                         ),
                 )
             })
@@ -525,7 +543,7 @@ impl Sidebar {
                 })
                 .size(px(13.0))
                 .flex_none()
-                .text_color(fill(if is_open { p.text } else { p.muted })),
+                .when(!is_open, |d| dress.quiet(d)),
             )
             .child(div().flex_1().min_w_0().truncate().child(row.name.clone()))
             .when(!folder && rnote_core::is_sealed_path(&row.path), |d| {
@@ -541,10 +559,10 @@ impl Sidebar {
                 },
                 |d, count| {
                     d.child(
-                        div()
+                        dress
+                            .quiet(div())
                             .flex_none()
                             .text_size(px(p.sizes.small()))
-                            .text_color(fill(p.muted))
                             .child(count.to_string()),
                     )
                 },
@@ -1003,7 +1021,7 @@ impl Render for Sidebar {
         self.sync_rows(cx);
         let look = cx.global::<Look>();
         let p = look.skin();
-        let row_h = p.sizes.row_height;
+        let dress = Dress::new(SkinPart::File, cx);
         let (title, path, slow, fresh, open_path, count, agents, down) = {
             let v = self.vault.read(cx);
             (
@@ -1027,7 +1045,7 @@ impl Render for Sidebar {
                 this.update(cx, |s, cx| {
                     let open = open_path.clone();
                     range
-                        .map(|ix| s.render_row(ix, p, row_h, open.as_deref(), focused, cx))
+                        .map(|ix| s.render_row(ix, &dress, p, open.as_deref(), focused, cx))
                         .collect::<Vec<_>>()
                 })
             })

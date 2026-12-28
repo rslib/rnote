@@ -9,6 +9,7 @@ mod board_markdown;
 mod board_rough;
 mod board_view;
 mod commands;
+mod dress;
 mod editor;
 mod engine;
 mod ext_surface;
@@ -78,7 +79,7 @@ fn test_dir() -> PathBuf {
     path
 }
 
-const USAGE: &str = "usage: rnote [--smoke | --smoke-edit | --smoke-restore | --bench --report <file> | --shot <one|end|tasks|menu|preview|split|split3|narrow|peek|pages|moved|start>] [<vault folder>]\n       rnote ctl <vault> <open <path> [--split right|down] | close [path] | split <right|down> | focus <left|right|up|down> | sidebar [on|off|toggle] | right-panel [on|off|toggle] | drawer [on|off|toggle] | pane <id> [--split right|down] | reload | run <command> | notice <message...>>\n       rnote rules check <vault folder>\n       rnote bots <list | add <name> | remove <name>>";
+const USAGE: &str = "usage: rnote [--no-skin] [--smoke | --smoke-edit | --smoke-restore | --bench --report <file> | --shot <one|end|tasks|menu|preview|split|split3|narrow|peek|pages|moved|start>] [<vault folder>]\n       rnote ctl <vault> <open <path> [--split right|down] | close [path] | split <right|down> | focus <left|right|up|down> | sidebar [on|off|toggle] | right-panel [on|off|toggle] | drawer [on|off|toggle] | pane <id> [--split right|down] | reload | run <command> | notice <message...>>\n       rnote rules check <vault folder>\n       rnote bots <list | add <name> | remove <name>>";
 
 struct Args {
     smoke: bool,
@@ -90,6 +91,8 @@ struct Args {
     bench: Option<PathBuf>,
     /// `--shot`: the layout to set for a screenshot.
     shot: Option<shot::Layout>,
+    /// `--no-skin`: starts with the skin off, for a skin that hides too much.
+    no_skin: bool,
     vault: Option<String>,
 }
 
@@ -107,12 +110,14 @@ fn parse_args() -> Result<Args, String> {
         smoke_restore: false,
         bench: None,
         shot: None,
+        no_skin: false,
         vault: None,
     };
     let mut bench = false;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--no-skin" => out.no_skin = true,
             "--smoke" => out.smoke = true,
             "--smoke-edit" => {
                 out.smoke = true;
@@ -436,6 +441,9 @@ fn main() -> ExitCode {
             cx.set_global(saved);
             cx.set_global(EngineHandle(engine.clone()));
             theme::install(cx);
+            if args.no_skin {
+                theme::turn_skin(true, cx);
+            }
             actions::bind_keys(cx);
             shell::on_actions(cx);
             menus::show(

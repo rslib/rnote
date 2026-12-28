@@ -1,0 +1,121 @@
+---
+page-type: reference
+---
+
+# Skins
+
+A skin gives the file rows, the tabs and the buttons of a window a look of their own, on top of a [theme](theme.md).
+It is a script in a file of its own, and each vault can have another one.
+
+```ts
+// .rnote/skins/quiet.ts
+import { skin } from "rnote/skin";
+
+export const quiet = skin("Quiet", {
+  options: { ink: ["Black", "Sepia"], airy: true },
+
+  *setup(ui, options) {
+    yield* ui.theme({
+      base: "Paper",
+      light: { text: options.ink === "Sepia" ? "#4a3222" : "#292820", accent: "#a03f2b" },
+    });
+    yield* ui.file({
+      height: options.airy ? 40 : 30,
+      color: "#muted",
+      hover: { color: "#accent" },
+      selected: { color: "#accent", border: "#accent", sides: [0, 0, 0, 2] },
+    });
+    yield* ui.tab({ selected: { border: "#accent", sides: [0, 0, 1, 0] } });
+    yield* ui.button({ hover: { color: "#accent" } });
+  },
+});
+```
+
+The config adds it with `yield*`.
+
+```ts
+// .rnote/config.ts
+import { config } from "rnote";
+import { quiet } from "./skins/quiet";
+
+export default config(function* () {
+  yield* quiet({ ink: "Sepia" });
+});
+```
+
+Save a file, and the window changes at once.
+
+## Turn a skin off
+
+Select **View > Turn Off Skin**, or type its name after Cmd+K.
+It stays off until you select **Turn On Skin** or start rnote again.
+`rnote --no-skin` starts with each skin off.
+
+## Parts
+
+| Call | What it changes | States |
+|---|---|---|
+| `ui.theme(values)` | The colors, fonts and sizes, with the [names of `theme()`](theme.md#names) | None |
+| `ui.file(style)` | The rows of the files and folders | `hover`, `selected`, `focus`, `pressed` |
+| `ui.tab(style)` | The tabs above a note | `hover`, `selected`, `pressed` |
+| `ui.button(style)` | The icon buttons for the sidebar, the search and the settings | `hover`, `pressed` |
+
+`selected` is the open note or the tab in front, and `focus` is the row that the arrow keys move.
+When a part is in more than one state, the later one in the table wins.
+`ui.button` does not change the buttons of a question for a password or an approval.
+
+## Style
+
+| Name | What it is | Values |
+|---|---|---|
+| `fill` | The color behind the part | A color |
+| `color` | The words and icons | A color |
+| `border` | The border, 1 px wide on each side without `sides` | A color |
+| `sides` | The width of the border | 0 to 8, or `[top, right, bottom, left]` |
+| `round` | How round the corners are, in px | 0 to 40 |
+| `opacity` | How solid the part is | 0 to 1 |
+| `font` | The font of the words | A font on this device, or `System` |
+| `size` | The size of the words, in px | 9 to 48 |
+| `bold` and `italic` | The shape of the letters | `true` or `false` |
+| `height` | The height of a row, only for `ui.file` | 20 to 80 |
+
+A color is `#RRGGBB`, or `#` and the name of a [theme color](theme.md#colors) such as `#accent`.
+A theme color follows light and dark.
+A state takes the same names except `height`, and it changes only the ones that it has.
+A row is never lower than its words.
+Give the part itself the `sides` of its widest state when the words must not move.
+
+## Options
+
+An option is a list of texts with the default first, or `true` or `false`.
+The config gives other values in the call, such as `quiet({ airy: false })`.
+A wrong name or value is an error that lists the good ones.
+
+## Start from another skin
+
+A skin can add another one in its `setup` and then change parts of it.
+
+```ts
+// .rnote/skins/night.ts
+import { skin } from "rnote/skin";
+import { quiet } from "./quiet";
+
+export const night = skin("Night", {
+  *setup(ui) {
+    yield* quiet();
+    yield* ui.theme({ mode: "dark" });
+  },
+});
+```
+
+## Which value wins
+
+| Case | What happens |
+|---|---|
+| Two lines set the same name | The later line wins, also when it is a `theme()` after the skin |
+| Your own config and the vault both have a skin | The one of the vault shows |
+| `setup` fails | The last good look of this skin stays, and a notice says why |
+| One value is wrong | It is left out, and a notice says why |
+| A call has no `yield*` | The skin fails, and the notice names the line |
+
+A skin only gives looks, so its `setup` cannot use `Vault`, `Http` or `cmd`.

@@ -10,7 +10,10 @@ use rnote_ext::{
     HttpRequest, HttpResponse, KeyBindingSpec, ModuleSource, NoopHost, PaneSpec, PanelSide,
     PanelSpec, PointerEvent, RNOTE_DTS, StatusAlign, StatusSpec, SurfaceKind, UiNode, VaultConfig,
     WorkspaceAction, config_edit, strip_typescript_module,
-    theme::{BASES, Kind, Setting, SizeName, TABLE, ThemeCall, ThemeValues},
+    theme::{
+        BASES, Color, ColorName, Kind, STYLE_NAMES, Setting, SizeName, SkinPart, TABLE, ThemeCall,
+        ThemeValues,
+    },
 };
 use serde_json::{Value, json};
 
@@ -225,6 +228,8 @@ fn theme_call(line: u32, values: serde_json::Value) -> ThemeCall {
         global: false,
         values,
         problem: None,
+        skin: None,
+        part: None,
     }
 }
 
@@ -2290,6 +2295,8 @@ export default function* () {
         global,
         values,
         problem: None,
+        skin: None,
+        part: None,
     };
     assert_eq!(
         calls,
@@ -2317,6 +2324,279 @@ export default function* () {
         18.0,
         "the next call still counts"
     );
+}
+
+/// Loads a config that takes `skin.ts`, and gives what the skin says.
+async fn skin_calls(config: &str, skin: &str) -> Result<Vec<ThemeCall>, ExtError> {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("skin.ts"), skin).unwrap();
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let source = ModuleSource {
+        name: "config.ts".into(),
+        source: config.into(),
+        base_dir: Some(dir.path().into()),
+        ..Default::default()
+    };
+    rt.reload_modules(&[source]).await?;
+    rt.eval_theme("light", json!({})).await
+}
+
+/// The one problem of a skin whose setup has `body`.
+async fn skin_problem(config: &str, body: &str) -> String {
+    let skin = format!(
+        r##"import {{ skin }} from "rnote/skin";
+export const own = skin("Own", {{
+  options: {{ ink: ["Black", "Sepia"], tall: true }},
+  *setup(ui, options) {{
+{body}
+  }},
+}});"##
+    );
+    let calls = skin_calls(config, &skin).await.unwrap();
+    let (_, problems) = ThemeValues::read(&calls);
+    assert_eq!(
+        calls.len(),
+        1,
+        "a skin that fails gives nothing else: {calls:?}"
+    );
+    assert!(calls[0].problem.is_some());
+    problems.into_iter().next().unwrap()
+}
+
+const USES_SKIN: &str = r#"import { own } from "./skin";
+export default function* () { yield* own(); }"#;
+
+#[tokio::test]
+async fn a_skin_gives_its_values_with_its_options() {
+    let config = r#"import { config, theme } from "rnote";
+import { own } from "./skin";
+export default config(function* () {
+  yield* own({ ink: "Sepia" });
+  yield* theme({ textSize: 18 });
+});"#;
+    let skin = r##"import { skin } from "rnote/skin";
+const base = skin("Base", {
+  *setup(ui) {
+    yield* ui.theme({ base: "Paper" });
+    yield* ui.file({ height: 40 });
+  },
+});
+export const own = skin("Own", {
+  options: { ink: ["Black", "Sepia"], tall: true },
+  *setup(ui, options) {
+    yield* base();
+    yield* ui.file({ height: 50, font: options.ink, bold: options.tall });
+    yield* ui.tab({ hover: { color: "#accent" } });
+  },
+});"##;
+    let calls = skin_calls(config, skin).await.unwrap();
+    let said = |c: &ThemeCall| {
+        (
+            c.at.clone(),
+            c.skin.clone(),
+            c.part.clone(),
+            c.values.clone(),
+        )
+    };
+    let own = |line: u32, part: Option<&str>, values| {
+        let part = part.map(String::from);
+        (format!("skin.ts:{line}"), Some("Own".into()), part, values)
+    };
+    assert_eq!(
+        calls.iter().map(said).collect::<Vec<_>>(),
+        [
+            own(4, None, json!({ "base": "Paper" })),
+            own(5, Some("file"), json!({ "height": 40 })),
+            own(
+                12,
+                Some("file"),
+                json!({ "height": 50, "font": "Sepia", "bold": true })
+            ),
+            own(13, Some("tab"), json!({ "hover": { "color": "#accent" } })),
+            ("config.ts:5".into(), None, None, json!({ "textSize": 18 })),
+        ]
+    );
+}
+
+/// Runs the skins and the config of `docs/skins.md`.
+#[tokio::test]
+async fn the_skins_of_the_docs_work() {
+    let docs = include_str!("../../../docs/skins.md");
+    let dir = tempfile::tempdir().unwrap();
+    let blocks = docs.split("```ts\n// .rnote/").skip(1);
+    for block in blocks {
+        let (name, rest) = block.split_once('\n').unwrap();
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, rest.split_once("```").unwrap().0).unwrap();
+    }
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let config = std::fs::read_to_string(dir.path().join("config.ts")).unwrap();
+    let night = config
+        .replace("quiet({ ink: \"Sepia\" })", "night()")
+        .replace("quiet", "night");
+    for (config, text) in [(config, 0x4a3222), (night, 0x292820)] {
+        let manifest = rt
+            .reload_from_source(&config, Some(dir.path()))
+            .await
+            .unwrap();
+        assert!(manifest.has_theme);
+        let calls = rt.eval_theme("light", json!({})).await.unwrap();
+        let (values, problems) = ThemeValues::read(&calls);
+        assert_eq!(problems, [""; 0]);
+        assert_eq!(values.styles().of(SkinPart::File).height, Some(40.0));
+        let color = values.colors(false)[ColorName::Text as usize];
+        assert_eq!(color, Color(text));
+    }
+}
+
+/// The types and the docs say the same as the check of a style.
+#[test]
+fn the_types_and_the_docs_have_every_name_of_a_style() {
+    let docs = include_str!("../../../docs/skins.md");
+    let types = RNOTE_DTS
+        .split("declare module \"rnote/skin\"")
+        .nth(1)
+        .unwrap();
+    for name in STYLE_NAMES {
+        assert!(docs.contains(&format!("`{name}`")), "docs/skins.md: {name}");
+        assert!(types.contains(&format!("    {name}?: ")), "types: {name}");
+    }
+}
+
+#[tokio::test]
+async fn a_skin_that_fails_says_where_and_why() {
+    for (body, problem) in [
+        (
+            "    ui.file({ height: 40 });\n    yield* ui.tab({});",
+            "config.ts:2: the skin \"Own\" failed: not added: ui.file (skin.ts:5). Write yield* before each",
+        ),
+        (
+            "    yield* ui.tab({});\n    options.none.none;",
+            "skin.ts:6: the skin \"Own\" failed: cannot read property 'none' of undefined",
+        ),
+    ] {
+        assert_eq!(skin_problem(USES_SKIN, body).await, problem);
+    }
+    for (given, why) in [
+        (r#"{ ink: "Green" }"#, r#"ink must be "Black" or "Sepia""#),
+        ("{ tall: 1 }", "tall must be true or false"),
+        (
+            "{ big: 1 }",
+            r#"it has no option "big". Its options: ink, tall"#,
+        ),
+        ("null", "the options must be an object"),
+    ] {
+        let config = USES_SKIN.replace("own()", &format!("own({given})"));
+        let problem = skin_problem(&config, "    yield* ui.tab({});").await;
+        assert_eq!(
+            problem,
+            format!("config.ts:2: the skin \"Own\" failed: {why}")
+        );
+    }
+    for (body, why) in [
+        (
+            r#"    yield* ui.tab({ get fill() { throw new Error("gone"); } });"#,
+            "gone",
+        ),
+        (
+            "    const loop = {}; loop.loop = loop;\n    yield* ui.tab(loop);",
+            "circular reference",
+        ),
+    ] {
+        let problem = skin_problem(USES_SKIN, body).await;
+        assert!(problem.starts_with("skin.ts:"), "{problem}");
+        assert!(problem.ends_with(why), "{problem}");
+    }
+    // A skin gives only looks: it has no service of the config.
+    let body = "    yield* Vault;";
+    let config = USES_SKIN;
+    let skin = format!(
+        r#"import {{ Vault }} from "rnote";
+import {{ skin }} from "rnote/skin";
+export const own = skin("Own", {{ *setup() {{ {body} }} }});"#
+    );
+    let calls = skin_calls(config, &skin).await.unwrap();
+    assert!(
+        calls[0].problem.as_ref().unwrap().contains("Vault"),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_inner_skin_that_fails_adds_nothing() {
+    let skin = r#"import { Effect } from "effect";
+import { skin } from "rnote/skin";
+const inner = skin("Inner", { *setup(ui) { yield* ui.tab({ size: 20 }); throw new Error("no"); } });
+export const own = skin("Own", {
+  *setup(ui) {
+    yield* Effect.exit(inner());
+    yield* ui.tab({ bold: true });
+  },
+});"#;
+    let calls = skin_calls(USES_SKIN, skin).await.unwrap();
+    let values: Vec<_> = calls.iter().map(|call| &call.values).collect();
+    assert_eq!(values, [&json!({ "bold": true })]);
+}
+
+#[tokio::test]
+async fn a_part_that_outlives_its_setup_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let skin = r#"import { skin } from "rnote/skin";
+let kept;
+export const own = skin("Own", { *setup(ui) { kept ??= ui.tab({ size: 20 }); yield* kept; } });"#;
+    std::fs::write(dir.path().join("skin.ts"), skin).unwrap();
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    rt.reload_from_source(USES_SKIN, Some(dir.path()))
+        .await
+        .unwrap();
+    let light = rt.eval_theme("light", json!({})).await.unwrap();
+    assert_eq!(light[0].problem, None);
+    let dark = rt.eval_theme("dark", json!({})).await.unwrap();
+    let why = "ui.tab (skin.ts:3) is from a setup that ended. Make it again";
+    assert_eq!(dark[0].problem.as_deref(), Some(why));
+}
+
+#[tokio::test]
+async fn a_skin_has_a_file_of_its_own_and_a_setup() {
+    let inline = r#"import { skin } from "rnote/skin";
+const own = skin("Own", { *setup() {} });
+export default function* () { yield* own(); }"#;
+    let failed = skin_calls(inline, "").await.unwrap_err().to_string();
+    assert!(
+        failed.contains("put the skin \"Own\" in a file of its own"),
+        "{failed}"
+    );
+    for (parts, why) in [
+        ("{}", "needs a function* with the name setup"),
+        ("{ setup() {} }", "needs a function* with the name setup"),
+        (
+            "{ options: { a: [] }, *setup() {} }",
+            "must be true, false or a list of texts",
+        ),
+    ] {
+        let skin = format!(
+            r#"import {{ skin }} from "rnote/skin"; export const own = skin("Own", {parts});"#
+        );
+        let failed = skin_calls(USES_SKIN, &skin).await.unwrap_err().to_string();
+        assert!(failed.contains(why), "{failed}");
+    }
+    let config = r#"import { own } from "./config-of-look/config";
+export default function* () { yield* own(); }"#;
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("config-of-look")).unwrap();
+    let skin =
+        r#"import { skin } from "rnote/skin"; export const own = skin("Own", { *setup() {} });"#;
+    std::fs::write(dir.path().join("config-of-look/config.ts"), skin).unwrap();
+    rt.reload_from_source(config, Some(dir.path()))
+        .await
+        .unwrap();
+    let unused = r#"import { own } from "./skin"; export default function* () { own(); }"#;
+    let skin =
+        r#"import { skin } from "rnote/skin"; export const own = skin("Own", { *setup() {} });"#;
+    let failed = skin_calls(unused, skin).await.unwrap_err().to_string();
+    assert!(failed.contains("yield*"), "{failed}");
 }
 
 #[tokio::test]

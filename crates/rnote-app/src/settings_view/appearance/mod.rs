@@ -123,7 +123,7 @@ impl Appearance {
         let mut values = values.clone();
         values.mode = if self.dark { Mode::Dark } else { Mode::Light };
         if let Some(fonts) = &self.fonts {
-            values.drop_missing_fonts(|name| fonts.has(name));
+            values.drop_missing_fonts(&|name| fonts.has(name));
         }
         Look::new(&values, self.dark)
     }

@@ -9,7 +9,13 @@ const DTS: &str = include_str!("../../../../rnote-ext/assets/rnote.d.ts");
 /// The most aliases that one type goes through.
 const MAX_ALIASES: usize = 8;
 
-pub static API: LazyLock<Api> = LazyLock::new(|| Reader::new(DTS).read());
+/// Starts the types of a skin, which a config cannot import.
+const SKIN: &str = "\ndeclare module \"rnote/skin\"";
+
+pub static API: LazyLock<Api> = LazyLock::new(|| {
+    let config = DTS.split(SKIN).next();
+    Reader::new(config.unwrap_or(DTS)).read()
+});
 
 #[derive(Debug, Default)]
 pub struct Api {
