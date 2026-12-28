@@ -8,11 +8,11 @@ use rnote_client::script::settings::SETTINGS;
 use rnote_ext::{
     CanvasShape, CustomBlockOutput, DailyNoteSpec, ExtError, ExtHost, ExtRuntime, HostFuture,
     HttpRequest, HttpResponse, KeyBindingSpec, ModuleSource, NoopHost, PaneSpec, PanelSide,
-    PanelSpec, PointerEvent, RNOTE_DTS, StatusAlign, StatusSpec, SurfaceKind, UiNode, VaultConfig,
-    WorkspaceAction, config_edit, strip_typescript_module,
+    PanelSpec, PointerEvent, RNOTE_DTS, SkinAsk, StatusAlign, StatusSpec, SurfaceKind, UiNode,
+    VaultConfig, WorkspaceAction, config_edit, strip_typescript_module,
     theme::{
-        BASES, Color, ColorName, Kind, STYLE_NAMES, Setting, SizeName, SkinPart, TABLE, ThemeCall,
-        ThemeValues,
+        BASES, Color, ColorName, Kind, STYLE_NAMES, Setting, SizeName, SkinNode, SkinNodeKind,
+        SkinPart, TABLE, ThemeCall, ThemeValues,
     },
 };
 use serde_json::{Value, json};
@@ -230,6 +230,7 @@ fn theme_call(line: u32, values: serde_json::Value) -> ThemeCall {
         problem: None,
         skin: None,
         part: None,
+        draw: None,
     }
 }
 
@@ -2297,6 +2298,7 @@ export default function* () {
         problem: None,
         skin: None,
         part: None,
+        draw: None,
     };
     assert_eq!(
         calls,
@@ -2978,4 +2980,120 @@ async fn password_sources_only_publish_the_metadata_needed_to_unlock() {
     };
     let m = rt.reload_modules(&[renamed]).await.unwrap();
     assert_eq!(json!(m.settings)["password"]["kind"], "vault");
+}
+
+/// A vault folder with `skins/own.ts` and a picture beside it, and the runtime that loaded it.
+async fn drawn_skin(body: &str) -> (tempfile::TempDir, ExtRuntime, Vec<ThemeCall>) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("skins")).unwrap();
+    std::fs::write(dir.path().join("skins/paper.png"), [1, 2, 3]).unwrap();
+    std::fs::write(dir.path().join("skins/own.ts"), body).unwrap();
+    let config = r#"import { config } from "rnote";
+import { own } from "./skins/own";
+export default config(function* () { yield* own({ dark: true }); });"#;
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    rt.reload_from_source(config, Some(dir.path()))
+        .await
+        .unwrap();
+    let calls = rt.eval_theme("light", json!({})).await.unwrap();
+    (dir, rt, calls)
+}
+
+fn ask(calls: &[ThemeCall], part: &str, items: Vec<serde_json::Value>) -> SkinAsk {
+    let (values, problems) = ThemeValues::read(calls);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(values.draws().has(part), "{calls:?}");
+    let sources = values.draws().sources.clone();
+    SkinAsk {
+        sources,
+        part: part.into(),
+        items,
+    }
+}
+
+const DRAWS: &str = r##"import { box, image, label, row, skin } from "rnote/skin";
+const paper = image("./paper.png");
+const base = skin("Base", {
+  *setup(ui) {
+    yield* ui.file((file) => label(`${file.index + 1} ${file.title}`));
+  },
+});
+export const own = skin("Own", {
+  options: { dark: false },
+  *setup(ui, options) {
+    yield* base();
+    yield* ui.file({ height: 52 }, (file, before) =>
+      row({ gap: 24, color: options.dark ? "#ffffff" : "#000000" }, before(), file.isOpen && box({ fill: paper })));
+    yield* ui.window((w) => row(w.files({ grow: true }), w.note, w.vault.toUpperCase()));
+  },
+});"##;
+
+#[tokio::test]
+async fn the_functions_of_a_skin_draw() {
+    let (dir, rt, calls) = drawn_skin(DRAWS).await;
+    let items = vec![
+        json!({ "index": 0, "title": "Crew", "isOpen": true }),
+        json!({ "index": 1, "title": "Maps", "isOpen": false }),
+    ];
+    let trees = rt.draw_skin(ask(&calls, "file", items)).await.unwrap();
+    let paper = dir.path().join("skins/paper.png");
+    let row = |children: serde_json::Value| json!({ "kind": "row", "style": { "gap": 24, "color": "#ffffff" }, "children": children });
+    let words = |text: &str| json!({ "kind": "label", "style": {}, "text": text });
+    let picture = json!({ "image": paper, "fit": "cover" });
+    let sheet = json!({ "kind": "box", "style": { "fill": picture }, "children": [] });
+    assert_eq!(
+        trees,
+        json!([
+            row(json!([words("1 Crew"), sheet])),
+            row(json!([words("2 Maps")]))
+        ])
+    );
+    let node = SkinNode::read(&trees[0], &[]).unwrap();
+    let mut pictures = Vec::new();
+    node.pictures(&mut pictures);
+    assert_eq!(pictures, [paper]);
+    let trees = rt.draw_skin(ask(&calls, "window", vec![json!({ "vault": "Sea" })]));
+    let trees = trees.await.unwrap();
+    let window = SkinNode::read(&trees[0], &["files", "note"]).unwrap();
+    assert!(window.has_piece("files") && window.has_piece("note"));
+    assert_eq!(window.children[2].kind, SkinNodeKind::Label("SEA".into()));
+    assert!(
+        SkinNode::read(&trees[0], &["files"]).is_err(),
+        "it knows no note"
+    );
+}
+
+#[tokio::test]
+async fn a_skin_that_cannot_draw_says_why() {
+    let skin = |draw: &str| {
+        format!(
+            "import {{ box, image, row, skin }} from \"rnote/skin\";\nexport const own = skin(\"Own\", {{\n  options: {{ dark: false }},\n  *setup(ui) {{\n    yield* ui.file((file) => {draw});\n  }},\n}});"
+        )
+    };
+    for (draw, why) in [
+        (
+            "file.none.more",
+            "skins/own.ts:5: cannot read property 'more' of undefined",
+        ),
+        ("null", "the function of ui.file must give one box"),
+        (
+            "box({ fill: image(\"no.png\") })",
+            "skins/own.ts:5: there is no picture \"skins/no.png\" in the folder of the skin",
+        ),
+        (
+            "box({ fill: image(\"../config.ts\") })",
+            "there is no picture",
+        ),
+        ("{ for (;;); }", "ui.file of the skin took too long"),
+    ] {
+        let (_dir, rt, calls) = drawn_skin(&skin(draw)).await;
+        let items = vec![json!({ "index": 0 })];
+        let error = rt.draw_skin(ask(&calls, "file", items.clone())).await;
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains(why), "{draw}: {error}");
+        assert!(
+            rt.draw_skin(ask(&calls, "file", items)).await.is_err(),
+            "it still answers"
+        );
+    }
 }

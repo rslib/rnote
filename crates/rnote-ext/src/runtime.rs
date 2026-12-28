@@ -21,19 +21,22 @@ use tokio::sync::oneshot;
 
 use rnote_client::script::{
     AllowRule, DailyNoteSpec, EverySpec, ExtError, ExtManifest, HttpRequest, LogEntry,
-    MAX_MODULE_BYTES, PointerEvent, Proposal, ProposedFile, Saved, SurfaceKind, ThemeInput, UiNode,
-    Verdict, WorkspaceAction, theme::ThemeCall,
+    MAX_MODULE_BYTES, PointerEvent, Proposal, ProposedFile, Saved, SkinAsk, SurfaceKind,
+    ThemeInput, UiNode, Verdict, WorkspaceAction, theme::ThemeCall,
 };
 
 use crate::command::Commands;
 use crate::host::ExtHost;
+use crate::skin::SkinRuntime;
 use crate::ts::strip_typescript_module;
 use commands::Caller;
 pub(crate) use commands::LoadTime;
 use convert::{parse_block_output, parse_optional_typed, parse_ui_node};
 pub(crate) use modules::matches_disk_case;
 pub(crate) use modules::{ModLoader, ModResolver, OwnFiles};
-use modules::{is_js_module_name, module_candidates, open_safe_module_file, read_module_handle};
+use modules::{
+    is_js_module_name, module_candidates, open_file, open_safe_module_file, read_module_handle,
+};
 pub(crate) use polyfills::install_polyfills;
 use rules::{RuleNote, check_rules, matching, prop_node};
 
@@ -56,11 +59,14 @@ const LAST_CALLS: Duration = Duration::from_secs(1);
 const VIRTUAL_EFFECT: &str = "effect";
 const VIRTUAL_RNOTE: &str = "rnote";
 const VIRTUAL_SKIN: &str = "rnote/skin";
-const SKIN_SDK: &str = r#"export { skin } from "rnote:skin";"#;
+pub(crate) const SKIN_SDK: &str =
+    r#"export { box, col, image, label, row, skin } from "rnote:skin";"#;
 pub(crate) const MOD_PREFIX: &str = "rnote-mod:/";
 /// The root of the modules that an import of `lib/` gives.
 pub(crate) const LIB_ROOT: &str = "lib";
 const ENTRY_NAME: &str = "__entry__.ts";
+
+static GENERATIONS: AtomicU64 = AtomicU64::new(1);
 
 type TimerMap = Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>;
 
@@ -136,6 +142,13 @@ impl ModuleRoot {
         };
         let parts: Option<Vec<_>> = found.iter().map(|part| part.to_str()).collect();
         Some(parts?.join("/"))
+    }
+
+    /// The full path of the file `rel` under this root, and what the disk says about it.
+    pub(crate) fn find_file(&self, rel: &str) -> Result<(PathBuf, std::fs::Metadata), ExtError> {
+        let (found, file) = open_file(&self.dir, rel)?;
+        let meta = file.metadata().map_err(|e| ExtError::Io(e.to_string()))?;
+        Ok((self.dir.join(found), meta))
     }
 
     /// The file that the import `rel` names, and its text.
@@ -283,6 +296,10 @@ impl Drop for DeadlineGuard<'_> {
 }
 
 struct Generation {
+    /// The folders of the scripts, for the runtime of the skins.
+    roots: Arc<HashMap<String, ModuleRoot>>,
+    /// Goes up with each load, so a drawing asks the skin that it was made for.
+    id: u64,
     // Keep runtime alive for the context lifetime.
     _runtime: AsyncRuntime,
     context: AsyncContext,
@@ -404,7 +421,7 @@ impl Generation {
             roots: roots.clone(),
         };
         let loader = ModLoader {
-            roots,
+            roots: roots.clone(),
             mixed: caller.mixed.clone(),
             sdk: vec![
                 (VIRTUAL_EFFECT, EFFECT_BUNDLE),
@@ -495,6 +512,8 @@ impl Generation {
         }
 
         Ok(Self {
+            roots,
+            id: GENERATIONS.fetch_add(1, Ordering::Relaxed),
             _runtime: runtime,
             context,
             manifest: ExtManifest::default(),
@@ -1180,6 +1199,8 @@ pub struct ExtRuntime {
     start: Instant,
     commands: Option<Arc<Commands>>,
     own_files: Mutex<Arc<OwnFiles>>,
+    /// The runtimes that draw skins, the newest last, by the load that they are of.
+    skins: Mutex<Vec<(u64, SkinRuntime)>>,
 }
 
 impl ExtRuntime {
@@ -1209,6 +1230,7 @@ impl ExtRuntime {
             start,
             commands,
             own_files: Mutex::default(),
+            skins: Mutex::default(),
         })
     }
 
@@ -1670,7 +1692,39 @@ impl ExtRuntime {
         })
         .map_err(|e| ExtError::Output(e.to_string()))?;
         let json = call_host_json_arg(&generation, "runTheme", input, DEFAULT_HOOK_TIMEOUT).await?;
-        serde_json::from_value(json).map_err(|e| ExtError::Output(e.to_string()))
+        let mut calls: Vec<ThemeCall> =
+            serde_json::from_value(json).map_err(|e| ExtError::Output(e.to_string()))?;
+        let mut draws = calls.iter_mut().filter_map(|call| call.draw.as_mut());
+        if let Some(first) = draws.next() {
+            first.load = generation.id;
+            draws.for_each(|draw| draw.load = generation.id);
+            self.keep_skins(&generation)?;
+        }
+        Ok(calls)
+    }
+
+    /// Makes the skins of `generation` ready to draw. The ones before them stay, because a
+    /// window shows those until the new ones drew.
+    fn keep_skins(&self, generation: &Generation) -> Result<(), ExtError> {
+        let mut skins = self.skins.lock().unwrap_or_else(|e| e.into_inner());
+        if skins.iter().all(|(load, _)| *load != generation.id) {
+            skins.push((generation.id, SkinRuntime::start(generation.roots.clone())?));
+            let old = skins.len().saturating_sub(2);
+            skins.drain(..old);
+        }
+        Ok(())
+    }
+
+    /// The trees that the functions of the skins give for `ask`.
+    pub async fn draw_skin(&self, ask: SkinAsk) -> Result<JsonValue, ExtError> {
+        let load = ask.sources.first().map(|source| source.load);
+        let skin = {
+            let skins = self.skins.lock().unwrap_or_else(|e| e.into_inner());
+            let found = skins.iter().find(|(id, _)| Some(*id) == load);
+            found.map(|(_, skin)| skin.clone())
+        };
+        let gone = || ExtError::Host("newer scripts are loaded".into());
+        skin.ok_or_else(gone)?.draw(ask).await
     }
 
     /// What the rules of the config say about `change`.

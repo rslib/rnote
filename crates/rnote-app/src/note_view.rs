@@ -8,12 +8,10 @@ use std::rc::Rc;
 use gpui_kit::component::input::{Escape, IndentInline, Input, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{
-    AnyElement, App, ClickEvent, Entity, FontWeight, MouseButton, SharedString, Window, div, px,
-};
+use gpui_kit::{AnyElement, App, ClickEvent, Entity, MouseButton, SharedString, Window, div, px};
 use rnote_core::{PropNode, PropScalar, PropStep, scalar_from_input};
 
-use crate::editor::Decor;
+use crate::editor::{Decor, EditorStyle};
 use crate::sidebar::{recent, tree};
 use crate::style::{
     AGENT_DOT, BACK_BOTTOM, BACK_GAP, BACK_MAX, BACK_TITLE_W, BACK_TOP, BODY_LINE, CRUMB_GAP,
@@ -303,7 +301,8 @@ pub fn head(
 ) -> Decor {
     let crumb = crumb(path);
     Rc::new(move |_, cx| {
-        let heading = cx.global::<Look>().fonts.heading.clone();
+        let style = EditorStyle::new(cx.global::<Look>());
+        let (face, size) = (style.heads[0].clone(), style.title_size);
         v_flex()
             .w_full()
             .pt(px(PAGE_TOP))
@@ -338,11 +337,12 @@ pub fn head(
                         .id("note-title")
                         .cursor_text()
                         .block_mouse_except_scroll()
-                        .font_family(heading)
-                        .text_size(px(p.sizes.title_size))
-                        .line_height(px(p.sizes.title_size * TITLE_LINE))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(fill(p.text))
+                        .font_family(face.family)
+                        .text_size(size)
+                        .line_height(size * TITLE_LINE)
+                        .font_weight(face.weight)
+                        .when(face.is_italic, |d| d.italic())
+                        .text_color(face.color)
                         .child(t)
                         .on_click(move |_, window, cx| on_rename(window, cx))
                         .into_any_element(),
@@ -359,13 +359,14 @@ pub fn head(
                                 .bordered(false)
                                 .focus_bordered(false)
                                 .p_0()
-                                .font_family(heading)
-                                .text_size(px(p.sizes.title_size))
-                                .line_height(px(p.sizes.title_size * TITLE_LINE))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(fill(p.text))
+                                .font_family(face.family)
+                                .text_size(size)
+                                .line_height(size * TITLE_LINE)
+                                .font_weight(face.weight)
+                                .when(face.is_italic, |d| d.italic())
+                                .text_color(face.color)
                                 .w_full(),
-                            px(p.sizes.title_size * TITLE_LINE),
+                            size * TITLE_LINE,
                         ))
                         .into_any_element(),
                 };

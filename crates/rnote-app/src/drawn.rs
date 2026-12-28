@@ -1,0 +1,554 @@
+//! What the functions of a skin drew for one window, and how it goes on the screen.
+//!
+//! A function runs in the script program, so a part that is new or that changed shows what it had
+//! until the answer is here.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui_kit::component::h_flex;
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    AnyElement, App, Context, Div, EventEmitter, Global, ObjectFit, RenderImage, SharedString,
+    WeakEntity, canvas, div, img, point, px, size,
+};
+use rnote_client::script::theme::{
+    Fit, NodeStyle, Picture, Place, SkinDraws, SkinNode, SkinNodeKind,
+};
+use rnote_client::script::{Script, SkinAsk};
+use serde_json::Value;
+
+use crate::dress::wear;
+use crate::theme::{Look, Skin};
+
+/// The most trees of one part that one question asks for.
+const ASK_MOST: usize = 100;
+/// The trees that stay, and those that are left after a clean up.
+const KEEP: usize = 4096;
+const KEEP_LEFT: usize = 2048;
+/// The group of a part, whose nodes have a look while the mouse is over all of it.
+pub const GROUP: &str = "skin-part";
+/// The longest side of a picture, in px.
+const MAX_SIDE: u32 = 4096;
+/// The most times that a picture repeats in one box.
+const MAX_TILES: usize = 4096;
+
+/// A part that a function draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Part {
+    Window,
+    Note,
+    File,
+    Tab,
+}
+
+impl Part {
+    fn name(self) -> &'static str {
+        match self {
+            Part::Window => "window",
+            Part::Note => "note",
+            Part::File => "file",
+            Part::Tab => "tab",
+        }
+    }
+
+    /// The native parts that its tree can hold.
+    fn pieces(self) -> &'static [&'static str] {
+        match self {
+            Part::Window => &[
+                "search",
+                "lists",
+                "files",
+                "newNote",
+                "openSettings",
+                "tabs",
+                "note",
+            ],
+            Part::Note => &["body", "scroll"],
+            Part::File => &[],
+            Part::Tab => &["close"],
+        }
+    }
+}
+
+struct Entry {
+    /// What the tree was drawn from.
+    data: Value,
+    tree: Option<Rc<SkinNode>>,
+    /// The skins that drew it are not the ones of now.
+    is_old: bool,
+    used: u64,
+}
+
+/// A part went wrong. The text says where.
+pub struct SkinFailed(pub String);
+
+/// The trees of one window.
+#[derive(Default)]
+pub struct Drawn {
+    script: Option<Script>,
+    draws: Arc<SkinDraws>,
+    trees: HashMap<(Part, String), Entry>,
+    /// What the window still needs, the newest last.
+    waiting: Vec<(Part, String, Value)>,
+    is_asking: bool,
+    /// Goes up with each tree that the window reads.
+    clock: u64,
+    /// The last problem, which is told once.
+    failed: Option<String>,
+}
+
+impl EventEmitter<SkinFailed> for Drawn {}
+
+impl Drawn {
+    pub fn set_script(&mut self, script: Option<Script>) {
+        self.script = script;
+        self.is_asking = false;
+    }
+
+    /// Takes the skins of the look in use.
+    fn sync(&mut self, cx: &App) {
+        let draws = &cx.global::<Look>().draws;
+        if Arc::ptr_eq(&self.draws, draws) {
+            return;
+        }
+        if self.draws != *draws {
+            self.waiting.clear();
+            self.failed = None;
+            self.trees
+                .values_mut()
+                .for_each(|entry| entry.is_old = true);
+            self.trees.retain(|(part, _), _| draws.has(part.name()));
+        }
+        self.draws = draws.clone();
+    }
+
+    /// True when a function of the skin draws `part`.
+    pub fn draws(part: Part, cx: &App) -> bool {
+        cx.global::<Look>().draws.has(part.name())
+    }
+
+    /// The tree of the thing `id` with this data, or the last one while a new one is on its way.
+    pub fn tree(
+        &mut self,
+        part: Part,
+        id: &str,
+        data: Value,
+        cx: &mut Context<Self>,
+    ) -> Option<Rc<SkinNode>> {
+        self.sync(cx);
+        if !self.draws.has(part.name()) {
+            return None;
+        }
+        self.clock += 1;
+        let key = (part, id.to_string());
+        let entry = self.trees.get_mut(&key);
+        let tree = entry.as_ref().and_then(|entry| entry.tree.clone());
+        if let Some(entry) = entry {
+            entry.used = self.clock;
+            if !entry.is_old && entry.data == data {
+                return tree;
+            }
+        }
+        let (part, id) = key;
+        let is_same = |w: &(Part, String, Value)| w.0 == part && w.1 == id;
+        if let Some(at) = self.waiting.iter().rposition(is_same) {
+            self.waiting.remove(at);
+        }
+        self.waiting.push((part, id, data));
+        self.ask(cx);
+        tree
+    }
+
+    /// True when a skin drew the window and nothing waits.
+    #[cfg(test)]
+    pub fn is_settled(&self, cx: &App) -> bool {
+        let has_window = self.trees.iter().any(|((part, _), entry)| {
+            *part == Part::Window && entry.tree.is_some() && !entry.is_old
+        });
+        let pictures = cx.try_global::<Pictures>();
+        let is_loaded = pictures.is_none_or(|all| all.0.values().all(|one| one.image.is_some()));
+        has_window && is_loaded && !self.is_asking && self.waiting.is_empty()
+    }
+
+    /// Asks for the parts that wait, once this frame named them all.
+    fn ask(&mut self, cx: &mut Context<Self>) {
+        if self.is_asking || self.waiting.is_empty() || self.script.is_none() {
+            return;
+        }
+        self.is_asking = true;
+        cx.spawn(async move |this, cx| {
+            while let Ok(Some((part, asked, trees))) = this.update(cx, |this, _| this.question()) {
+                let trees = trees.await.map_err(|e| e.to_string());
+                let read = cx.background_spawn(async move {
+                    trees.map(|trees| {
+                        let pieces = part.pieces();
+                        let read = trees.iter().map(|tree| SkinNode::read(tree, pieces));
+                        read.collect::<Vec<_>>()
+                    })
+                });
+                let read = read.await;
+                if this
+                    .update(cx, |this, cx| this.take(part, asked, read, cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The next question: the newest part that waits, with others of its kind.
+    #[allow(clippy::type_complexity)]
+    fn question(
+        &mut self,
+    ) -> Option<(
+        Part,
+        Asked,
+        impl Future<Output = Result<Vec<Value>, rnote_client::script::ExtError>> + use<>,
+    )> {
+        let script = self.script.clone();
+        let (Some(script), Some((part, ..))) = (script, self.waiting.last()) else {
+            self.is_asking = false;
+            return None;
+        };
+        let part = *part;
+        let mut items = Vec::new();
+        for at in (0..self.waiting.len()).rev() {
+            if self.waiting[at].0 == part && items.len() < ASK_MOST {
+                let (_, id, data) = self.waiting.remove(at);
+                items.push((id, data));
+            }
+        }
+        let ask = SkinAsk {
+            sources: self.draws.sources.clone(),
+            part: part.name().into(),
+            items: items.iter().map(|(_, data)| data.clone()).collect(),
+        };
+        let asked = Asked {
+            items,
+            draws: self.draws.clone(),
+        };
+        Some((part, asked, script.skin(ask)))
+    }
+
+    fn take(
+        &mut self,
+        part: Part,
+        asked: Asked,
+        trees: Result<Vec<Result<SkinNode, String>>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if asked.draws != self.draws {
+            return;
+        }
+        let count = asked.items.len();
+        let mut trees = match trees {
+            Ok(trees) => trees,
+            Err(why) => vec![Err(why); count],
+        };
+        trees.resize_with(count, || Err("the skin gave no box".into()));
+        let mut failed = None;
+        for ((id, data), tree) in asked.items.into_iter().zip(trees) {
+            let tree = match tree {
+                Ok(tree) if part == Part::Window && !holds(&tree, "note") => {
+                    failed = Some("ui.window must hold w.note".into());
+                    None
+                }
+                Ok(tree) if part == Part::Note && !holds(&tree, "body") => {
+                    failed = Some("ui.note must hold note.body".into());
+                    None
+                }
+                Ok(tree) => Some(Rc::new(tree)),
+                Err(why) => {
+                    failed = Some(why);
+                    None
+                }
+            };
+            let used = self.clock;
+            let entry = self.trees.entry((part, id)).or_insert(Entry {
+                data: Value::Null,
+                tree: None,
+                is_old: false,
+                used,
+            });
+            // The last good tree stays when the function fails.
+            entry.tree = tree.or(entry.tree.take());
+            (entry.data, entry.is_old) = (data, false);
+        }
+        if self.trees.len() > KEEP {
+            let mut used: Vec<u64> = self.trees.values().map(|entry| entry.used).collect();
+            used.sort_unstable();
+            let first = used[used.len() - KEEP_LEFT];
+            self.trees.retain(|_, entry| entry.used >= first);
+        }
+        if let Some(why) = failed.filter(|why| self.failed.as_ref() != Some(why)) {
+            self.failed = Some(why.clone());
+            cx.emit(SkinFailed(format!("The skin did not draw: {why}")));
+        }
+        cx.notify();
+    }
+}
+
+/// True when the tree holds the part `name`, or all that rnote draws.
+fn holds(tree: &SkinNode, name: &str) -> bool {
+    tree.has_piece(name) || tree.has_piece("before")
+}
+
+struct Asked {
+    items: Vec<(String, Value)>,
+    draws: Arc<SkinDraws>,
+}
+
+/// Gives the native part with this name. What the skin puts in it comes with its style.
+pub type PieceOf<'a> =
+    dyn FnMut(&str, &NodeStyle, Vec<AnyElement>, &mut App) -> Option<AnyElement> + 'a;
+
+/// Puts a tree on the screen. `piece` gives the native parts by name.
+pub struct Painter<'a> {
+    pub skin: Skin,
+    pub drawn: WeakEntity<Drawn>,
+    pub piece: &'a mut PieceOf<'a>,
+}
+
+impl Painter<'_> {
+    pub fn paint(&mut self, node: &SkinNode, cx: &mut App) -> Div {
+        let style = &node.style;
+        let el = self.boxed(node, cx);
+        let el = match &node.kind {
+            SkinNodeKind::Row => {
+                let el = el.flex().flex_row();
+                along(
+                    el.when(style.align.is_none(), |el| el.items_center()),
+                    style,
+                )
+                .children(self.children(node, cx))
+            }
+            SkinNodeKind::Col => {
+                along(el.flex().flex_col(), style).children(self.children(node, cx))
+            }
+            SkinNodeKind::Box => {
+                // The first child with no place of its own gives the box its size.
+                let first = node
+                    .children
+                    .iter()
+                    .position(|child| child.style.at.is_none());
+                let children = node.children.iter().enumerate().map(|(i, child)| {
+                    let el = self.paint(child, cx);
+                    if child.style.at.is_some() {
+                        return el;
+                    }
+                    let is_free = child.style.width.is_none();
+                    let el = el.when(is_free, |el| el.flex_1().min_w_0().min_h_0());
+                    match Some(i) == first {
+                        true => el,
+                        false => div().absolute().inset_0().flex().child(el),
+                    }
+                });
+                let children: Vec<_> = children.collect();
+                el.flex().children(children)
+            }
+            SkinNodeKind::Label(text) => label(el, text, style.spacing),
+            SkinNodeKind::Piece(name) => {
+                let children = self.children(node, cx);
+                el.flex().children((self.piece)(name, style, children, cx))
+            }
+        };
+        place(el, style)
+    }
+
+    fn children(&mut self, node: &SkinNode, cx: &mut App) -> Vec<AnyElement> {
+        let paint = |child| self.paint(child, cx).into_any_element();
+        node.children.iter().map(paint).collect()
+    }
+
+    /// The box of a node with its fill, border and size.
+    fn boxed(&mut self, node: &SkinNode, cx: &mut App) -> Div {
+        let (style, skin) = (&node.style, self.skin);
+        let mut el = wear(div().relative(), &style.look, skin);
+        if style.look.border.is_some() && style.look.sides.is_none() {
+            el = el.border_1();
+        }
+        if let Some(hover) = style.hover.clone() {
+            el = el.group_hover(GROUP, move |el| wear(el, &hover, skin));
+        }
+        let [top, right, bottom, left] = style.pad;
+        el = el.pt(px(top)).pr(px(right)).pb(px(bottom)).pl(px(left));
+        if let Some(width) = style.width {
+            el = el.w(px(width)).flex_none();
+        }
+        if let Some(height) = style.height {
+            el = el.h(px(height)).flex_none();
+        }
+        match &style.picture {
+            Some(picture) => el.children(self.picture(picture, cx)),
+            None => el,
+        }
+    }
+
+    fn picture(&self, picture: &Picture, cx: &mut App) -> Option<Div> {
+        let image = Pictures::get(picture, &self.drawn, cx)?;
+        let under = div().absolute().inset_0().overflow_hidden();
+        let fit = match picture.fit {
+            Fit::Cover => ObjectFit::Cover,
+            Fit::Contain => ObjectFit::Contain,
+            Fit::Stretch => ObjectFit::Fill,
+            Fit::Tile => return Some(under.child(tiles(image))),
+        };
+        Some(under.child(img(image).size_full().object_fit(fit)))
+    }
+}
+
+fn along(el: Div, style: &NodeStyle) -> Div {
+    let el = el.gap(px(style.gap));
+    let el = match style.align {
+        Some(Place::Start) => el.items_start(),
+        Some(Place::Center) => el.items_center(),
+        Some(Place::End) => el.items_end(),
+        Some(Place::Stretch) => el.items_stretch(),
+        Some(Place::Between) | None => el,
+    };
+    match style.spread {
+        Some(Place::Start) => el.justify_start(),
+        Some(Place::Center) => el.justify_center(),
+        Some(Place::End) => el.justify_end(),
+        Some(Place::Between) => el.justify_between(),
+        Some(Place::Stretch) | None => el,
+    }
+}
+
+/// Where a node goes in the box around it.
+fn place(el: Div, style: &NodeStyle) -> Div {
+    let mut el = if style.grow {
+        el.flex_1().min_w_0().min_h_0()
+    } else {
+        el
+    };
+    let Some([top, right, bottom, left]) = style.at else {
+        return el;
+    };
+    el = el.absolute();
+    if let Some(top) = top {
+        el = el.top(px(top));
+    }
+    if let Some(right) = right {
+        el = el.right(px(right));
+    }
+    if let Some(bottom) = bottom {
+        el = el.bottom(px(bottom));
+    }
+    if let Some(left) = left {
+        el = el.left(px(left));
+    }
+    el
+}
+
+fn label(el: Div, text: &str, spacing: f32) -> Div {
+    if spacing > 0.0 {
+        // The text system has no room between letters, so each letter is a box.
+        let letters = text.chars().map(|c| SharedString::from(c.to_string()));
+        let line = h_flex().flex_none().gap(px(spacing));
+        return el.child(line.children(letters.map(|c| match c.as_ref() {
+            " " => div().w(px(2.0 * spacing)).into_any_element(),
+            _ => c.into_any_element(),
+        })));
+    }
+    el.min_w_0()
+        .child(div().truncate().child(SharedString::from(text.to_string())))
+}
+
+fn tiles(image: Arc<RenderImage>) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            let own = image.size(0);
+            let (w, h) = (own.width.0 as f32, own.height.0 as f32);
+            let columns = (bounds.size.width.as_f32() / w).ceil() as usize;
+            let rows = (bounds.size.height.as_f32() / h).ceil() as usize;
+            for at in 0..(columns * rows).min(MAX_TILES) {
+                let (x, y) = ((at % columns) as f32 * w, (at / columns) as f32 * h);
+                let origin = bounds.origin + point(px(x), px(y));
+                let tile = gpui_kit::Bounds::new(origin, size(px(w), px(h)));
+                // A tile that the GPU refuses leaves a gap.
+                let _ = window.paint_image(tile, tile, Default::default(), image.clone(), 0, false);
+            }
+        },
+    )
+    .size_full()
+}
+
+/// The pictures of the skins, for all windows.
+#[derive(Default)]
+struct Pictures(HashMap<PathBuf, Loaded>);
+
+struct Loaded {
+    stamp: String,
+    /// `None` while it loads and when it is no picture.
+    image: Option<Arc<RenderImage>>,
+}
+
+impl Global for Pictures {}
+
+impl Pictures {
+    /// The picture, or the one that it takes the place of while it loads.
+    fn get(picture: &Picture, drawn: &WeakEntity<Drawn>, cx: &mut App) -> Option<Arc<RenderImage>> {
+        let all = &mut cx.default_global::<Pictures>().0;
+        let entry = all.entry(picture.path.clone()).or_insert(Loaded {
+            stamp: String::new(),
+            image: None,
+        });
+        let image = entry.image.clone();
+        if entry.stamp != picture.stamp {
+            entry.stamp.clone_from(&picture.stamp);
+            let (picture, drawn) = (picture.clone(), drawn.clone());
+            cx.spawn(async move |cx| {
+                let path = picture.path.clone();
+                let image = cx.background_spawn(async move { read(&path) }).await;
+                cx.update(|cx| {
+                    let all = &mut cx.default_global::<Pictures>().0;
+                    let entry = all.get_mut(&picture.path);
+                    let entry = entry.filter(|entry| entry.stamp == picture.stamp);
+                    let old = entry.and_then(|entry| {
+                        let new = image.as_ref().ok().cloned();
+                        std::mem::replace(&mut entry.image, new)
+                    });
+                    if let Some(old) = old {
+                        cx.drop_image(old, None);
+                    }
+                    drawn
+                        .update(cx, |_, cx| {
+                            if let Err(why) = image {
+                                cx.emit(SkinFailed(why));
+                            }
+                            cx.notify();
+                        })
+                        .ok();
+                    cx.refresh_windows();
+                });
+            })
+            .detach();
+        }
+        image
+    }
+}
+
+fn read(path: &std::path::Path) -> Result<Arc<RenderImage>, String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let wrong = |e: String| format!("The skin cannot show {name}: {e}");
+    let reader = image::ImageReader::open(path).map_err(|e| wrong(e.to_string()))?;
+    let reader = reader
+        .with_guessed_format()
+        .map_err(|e| wrong(e.to_string()))?;
+    let mut image = reader.decode().map_err(|e| wrong(e.to_string()))?;
+    if image.width().max(image.height()) > MAX_SIDE {
+        image = image.resize(MAX_SIDE, MAX_SIDE, image::imageops::FilterType::Triangle);
+    }
+    let mut bytes = image.into_rgba8();
+    // The GPU takes blue first.
+    bytes.pixels_mut().for_each(|px| px.0.swap(0, 2));
+    let frame = image::Frame::new(bytes);
+    Ok(Arc::new(RenderImage::new(vec![frame])))
+}

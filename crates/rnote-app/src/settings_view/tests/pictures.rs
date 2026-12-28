@@ -63,6 +63,7 @@ impl Pictures {
                 values: json!({ "mode": theme, theme: { "accent": "#1b6ca8" } }),
                 problem: None,
                 skin: None,
+                draw: None,
                 part: None,
             };
             let (values, problems) = ThemeValues::read(&[call]);

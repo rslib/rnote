@@ -10,6 +10,7 @@ fn values(values: Value) -> ThemeValues {
         problem: None,
         skin: None,
         part: None,
+        draw: None,
     };
     let (values, problems) = ThemeValues::read(&[call]);
     assert!(problems.is_empty(), "{problems:?}");

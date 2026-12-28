@@ -835,6 +835,7 @@ async fn run(rt: &ExtRuntime, call: Call) -> Result<Value, ExtError> {
         serde_json::to_value(value).map_err(|e| ExtError::Output(e.to_string()))
     }
     match call {
+        Call::Skin(ask) => rt.draw_skin(ask).await,
         Call::Block { name, source, note } => {
             json(rt.eval_block(&name, &source, &note, EVENT_TIMEOUT).await?)
         }

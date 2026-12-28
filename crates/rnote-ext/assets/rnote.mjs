@@ -543,7 +543,10 @@ const inConfig = () => {
   return at !== null && at[1] !== "lib" && /^config\.m?[jt]s$/.test(at[2]);
 };
 
-connect({ line: scriptLine, inConfig, add: (skin, run) => addTheme({ skin, run }) });
+/** The file of the caller with the number of its folder, such as `0/skins/quiet.ts`. */
+const callerModule = () => /rnote-mod:\/([^/\s]+\/[^():\n]+):\d+/.exec(new Error().stack ?? "")?.[1] ?? "";
+
+connect({ line: scriptLine, module: callerModule, inConfig, add: (skin, run) => addTheme({ skin, run }) });
 
 export function key(stroke, command, options = {}) {
   const at = ensureName("key", stroke);

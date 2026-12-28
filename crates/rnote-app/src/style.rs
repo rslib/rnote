@@ -186,11 +186,15 @@ impl Page {
     /// The column in a pane `pane_w` px wide, centered, at most the line width of `sizes`
     /// scaled to its text, with at least `SIDE_MIN` (`SIDE_MIN_SPLIT` in a split) on each side.
     /// A wider pane only widens the sides.
-    pub fn new(pane_w: f32, sizes: Sizes, split: bool) -> Page {
+    /// With `is_left` it starts at the left side.
+    pub fn new(pane_w: f32, sizes: Sizes, split: bool, is_left: bool) -> Page {
         let side = if split { SIDE_MIN_SPLIT } else { SIDE_MIN };
         let text_w = sizes.column().min(pane_w - 2.0 * side).max(0.0);
         Page {
-            text_x: ((pane_w - text_w) / 2.0).max(0.0),
+            text_x: match is_left {
+                true => side,
+                false => ((pane_w - text_w) / 2.0).max(0.0),
+            },
             text_w,
         }
     }
@@ -219,24 +223,24 @@ mod tests {
     #[test]
     fn the_column_is_centered_in_its_pane() {
         let sizes = Look::default().sizes;
-        let p = Page::new(1020.0, sizes, false);
+        let p = Page::new(1020.0, sizes, false, false);
         assert_eq!((p.text_x, p.text_w), (180.0, 660.0));
-        let p = Page::new(594.0, sizes, false);
+        let p = Page::new(594.0, sizes, false, false);
         assert_eq!((p.text_x, p.text_w), (32.0, 530.0));
-        let p = Page::new(594.0, sizes, true);
+        let p = Page::new(594.0, sizes, true, false);
         assert_eq!((p.text_x, p.text_w), (24.0, 546.0));
-        let p = Page::new(520.0, sizes, true);
+        let p = Page::new(520.0, sizes, true, false);
         assert_eq!((p.text_x, p.text_w), (24.0, 472.0));
         let small = Sizes {
             text_size: 16.0,
             ..sizes
         };
         // 16 px text scales the column; a wider pane only widens the sides.
-        let p = Page::new(1020.0, small, false);
+        let p = Page::new(1020.0, small, false, false);
         assert!((p.text_w - 660.0 * 16.0 / 17.0).abs() < 1e-3);
         assert!((p.text_x * 2.0 + p.text_w - 1020.0).abs() < 1e-3);
-        assert_eq!(Page::new(2000.0, sizes, false).text_w, 660.0);
-        assert_eq!(Page::new(40.0, sizes, false).text_w, 0.0);
+        assert_eq!(Page::new(2000.0, sizes, false, false).text_w, 660.0);
+        assert_eq!(Page::new(40.0, sizes, false, false).text_w, 0.0);
     }
 
     #[test]

@@ -7,10 +7,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 mod in_use;
+mod node;
 mod parts;
 mod style;
 mod suggest;
 pub use in_use::*;
+pub use node::*;
 pub use parts::*;
 pub use style::*;
 pub use suggest::*;
@@ -344,6 +346,43 @@ pub struct ThemeCall {
     /// The part that `values` is the style of. Without it they are values of the theme.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part: Option<String>,
+    /// The skin whose function draws the part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draw: Option<SkinSource>,
+}
+
+/// A skin with the options that the config gave it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkinSource {
+    /// The file that makes it, after the number of its folder.
+    pub module: String,
+    pub name: String,
+    pub options: Value,
+    /// The load of the scripts that it is from.
+    #[serde(default)]
+    pub load: u64,
+}
+
+/// The skins with functions, in the order of the config, and the parts that they draw.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SkinDraws {
+    pub sources: Vec<SkinSource>,
+    parts: Vec<String>,
+}
+
+impl SkinDraws {
+    pub fn has(&self, part: &str) -> bool {
+        self.parts.iter().any(|p| p == part)
+    }
+
+    fn add(&mut self, part: &str, source: &SkinSource) {
+        if !self.has(part) {
+            self.parts.push(part.into());
+        }
+        if !self.sources.contains(source) {
+            self.sources.push(source.clone());
+        }
+    }
 }
 
 /// Gives a skin that fails in `calls` what it said in `last`, when it last worked. A skin that
@@ -385,6 +424,7 @@ pub struct ThemeValues {
     fonts: [Option<String>; FONT_COUNT],
     sizes: [Option<f32>; SIZE_COUNT],
     styles: Styles,
+    draws: SkinDraws,
     /// The values without those of a skin, when there is one.
     plain: Option<Box<ThemeValues>>,
 }
@@ -418,6 +458,10 @@ impl ThemeValues {
         &self.styles
     }
 
+    pub fn draws(&self) -> &SkinDraws {
+        &self.draws
+    }
+
     fn merge<'a>(calls: impl Iterator<Item = &'a ThemeCall>) -> (ThemeValues, Vec<String>) {
         let mut out = ThemeValues::default();
         // The light and dark colors of the user's own scripts, then those of the vault.
@@ -433,6 +477,9 @@ impl ThemeValues {
                 continue;
             }
             if let Some(part) = &call.part {
+                if let Some(source) = &call.draw {
+                    out.draws.add(part, source);
+                }
                 out.styles.take(part, &call.values, &mut problem);
                 continue;
             }

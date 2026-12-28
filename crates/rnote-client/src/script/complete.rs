@@ -464,6 +464,7 @@ fn colors(name: ColorName, is_dark: bool) -> Vec<(Color, String)> {
             problem: None,
             skin: None,
             part: None,
+            draw: None,
         };
         let colors: [Color; COLOR_COUNT] = ThemeValues::read(&[call]).0.colors(is_dark);
         let color = colors[name as usize];

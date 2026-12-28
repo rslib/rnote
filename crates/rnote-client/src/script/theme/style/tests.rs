@@ -10,6 +10,7 @@ fn call(global: bool, skin: Option<&str>, part: Option<&str>, values: Value) -> 
         problem: None,
         skin: skin.map(String::from),
         part: part.map(String::from),
+        draw: None,
     }
 }
 

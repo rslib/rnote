@@ -100,7 +100,7 @@ impl Resolver for ModResolver {
             return Ok(name.to_string());
         }
         if name.starts_with(INTERNAL_PREFIX)
-            && ([VIRTUAL_RNOTE, VIRTUAL_SKIN].contains(&base) || base.starts_with(INTERNAL_PREFIX))
+            && ([VIRTUAL_RNOTE, VIRTUAL_SKIN].contains(&base) || !base.starts_with(MOD_PREFIX))
         {
             return Ok(name.to_string());
         }
@@ -312,6 +312,12 @@ pub(super) fn open_safe_module_file(
     rel: &str,
 ) -> Result<(PathBuf, std::fs::File), ExtError> {
     open_first(base_dir, rel, module_candidates(rel)?)
+}
+
+/// Opens the file `rel` with exactly this name.
+pub(super) fn open_file(base_dir: &Path, rel: &str) -> Result<(PathBuf, std::fs::File), ExtError> {
+    module_candidates(rel)?;
+    open_first(base_dir, rel, vec![rel.into()])
 }
 
 /// Opens the first of `candidates` that is a file. `rel` is for the errors.

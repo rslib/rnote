@@ -16,6 +16,7 @@ pub fn skin(parts: &[(&str, Value)]) -> ThemeValues {
         problem: None,
         skin: Some("Own".into()),
         part: (*part != "theme").then(|| part.to_string()),
+        draw: None,
     };
     let calls: Vec<_> = parts.iter().map(call).collect();
     let (values, problems) = ThemeValues::read(&calls);

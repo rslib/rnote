@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::trust::{CommandKind, command_key};
 
+use super::theme::SkinSource;
 use super::types::{
     ExtError, ExtManifest, ExtUiCommand, PointerEvent, Proposal, ProposedFile, Saved, SurfaceKind,
 };
@@ -77,6 +78,14 @@ pub enum ConfigAnswer {
     Refused { why: String },
 }
 
+/// Asks the skins of a window to draw one part, such as `file`, for each of `items`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkinAsk {
+    pub sources: Vec<SkinSource>,
+    pub part: String,
+    pub items: Vec<Value>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Call {
     Block {
@@ -133,6 +142,8 @@ pub enum Call {
         id: String,
         ms: f64,
     },
+    /// Gets a tree for each item, in a list.
+    Skin(SkinAsk),
     Judge(Proposal),
     /// What the checks say about the note as it is.
     Problems(ProposedFile),

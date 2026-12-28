@@ -40,12 +40,13 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, AsyncWindowContext, Bounds, ClickEvent, Context, Entity, EntityId, Focusable,
     Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, PlatformInput, Point,
-    SharedString, Subscription, Task, WeakEntity, Window, WindowControlArea, anchored, deferred,
-    div, px,
+    SharedString, Subscription, Task, WeakEntity, Window, WindowControlArea, anchored, canvas,
+    deferred, div, px,
 };
 
 use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
 use crate::board_view::{BoardView, DROP_STEP};
+use crate::drawn::{Drawn, GROUP, Painter, Part, SkinFailed};
 use crate::dress::Dress;
 use crate::editor::canvas::{CanvasAsk, Canvases, source_hash};
 use crate::editor::custom_blocks::{BlockConfig, ScriptRequest, Scripts};
@@ -88,7 +89,7 @@ use pdfs::PdfEntry;
 pub(crate) use pdfs::{find_highlight, resolve_vault_pdf};
 use props::{PropEdit, PropTree, TitleRename};
 pub(crate) use query::{FileStamp, read_stamped};
-use rnote_client::script::theme::{PartState, SkinPart, ThemeValues};
+use rnote_client::script::theme::{NodeStyle, PartState, SkinPart, ThemeValues};
 use rnote_client::script::{
     CommandAsk, ConfigHashes, ExtError, ExtManifest, ExtUiCommand, KeyBindingSpec, Script,
     ToScript, WorkspaceAction, validate_vault_path,
@@ -134,6 +135,13 @@ struct Frame {
     /// window buttons and shows the sidebar button.
     lights: bool,
     split: bool,
+}
+
+/// How a skin places the workspace in its window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SkinLayout {
+    /// The tabs of the only pane are not over the note.
+    pub has_tabs: bool,
 }
 
 /// The window area the panes share, in px, for the split rule.
@@ -245,6 +253,14 @@ pub enum WorkspaceEvent {
 /// One window's panes on a vault. Each window has its own layout; the vault's main
 /// window saves its layout for the next start.
 pub struct Workspace {
+    /// What the functions of a skin drew for this window.
+    pub drawn: Entity<Drawn>,
+    /// The window has the layout of a skin.
+    layout_of_skin: Option<SkinLayout>,
+    /// The room of the panes on the screen, when a skin gives it.
+    room: Option<gpui_kit::Size<Pixels>>,
+    /// The notes by path, for the number of the open one, with the tree that they are of.
+    numbers: Option<(u64, Vec<String>)>,
     secrets: secret::Keys,
     vault: Entity<Vault>,
     id: EntityId,
@@ -518,6 +534,12 @@ impl Workspace {
             cx.notify();
         });
         let events = cx.subscribe(&vault, Self::on_vault_event);
+        let drawn = cx.new(|_| Drawn::default());
+        cx.observe(&drawn, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&drawn, |this, _, failed: &SkinFailed, cx| {
+            this.set_notice(failed.0.clone(), cx);
+        })
+        .detach();
         let look = cx.observe_global::<Look>(Self::follow_appearance);
         cx.on_release(|this, cx| {
             this.leave(cx);
@@ -571,6 +593,10 @@ impl Workspace {
             }
         });
         let mut ws = Workspace {
+            drawn,
+            layout_of_skin: None,
+            room: None,
+            numbers: None,
             secrets: secret::Keys::default(),
             vault,
             id: cx.entity_id(),
@@ -2635,14 +2661,7 @@ impl Workspace {
             .iter()
             .enumerate()
             .map(|(i, path)| {
-                let name = self.ext_pane_title(path).unwrap_or_else(|| {
-                    note_tabs::tab_label(path).unwrap_or_else(|| {
-                        crate::tasks_view::tab_label(path)
-                            .or_else(|| crate::graph_view::tab_label(path))
-                            .unwrap_or_else(|| sidebar::tree::title(path))
-                            .to_string()
-                    })
-                });
+                let name = self.tab_name(path);
                 let dragged = DraggedTab {
                     key: (id, path.clone()),
                     name: name.clone(),
@@ -2656,7 +2675,22 @@ impl Workspace {
                 let mid_path = path.clone();
                 let at = (id, path.clone());
                 let late = self.eds.late.contains(&at) || self.secrets.is_late(&at);
-                let group_name = gpui_kit::SharedString::from(format!("tab-{id}-{i}"));
+                let data = json!({
+                    "title": name,
+                    "path": path,
+                    "index": i,
+                    "isOpen": active,
+                    "isPreview": preview,
+                    "isSecret": rnote_core::is_sealed_path(path),
+                });
+                let tree = self
+                    .drawn
+                    .update(cx, |d, cx| d.tree(Part::Tab, path, data, cx));
+                let is_drawn = tree.is_some();
+                let group_name = match is_drawn {
+                    true => SharedString::from(GROUP),
+                    false => format!("tab-{id}-{i}").into(),
+                };
                 let line = if v.focused || lone {
                     fill(p.text)
                 } else {
@@ -2667,15 +2701,35 @@ impl Workspace {
                     .group(group_name.clone())
                     .flex()
                     .flex_shrink(1.0)
-                    .min_w(px(TAB_MIN_W))
-                    .max_w(px(TAB_MAX_W))
-                    .h_full()
+                    .when(!is_drawn, |d| {
+                        d.min_w(px(TAB_MIN_W)).max_w(px(TAB_MAX_W)).h_full()
+                    })
                     .items_center()
                     .when(dress.is_box(), |d| d.px(px(TAB_BOX_PAD)))
-                    .when(active, |d| d.font_weight(MEDIUM))
-                    .when(active && !dress.has_border(), |d| {
+                    .when(active && !is_drawn, |d| d.font_weight(MEDIUM))
+                    .when(active && !is_drawn && !dress.has_border(), |d| {
                         d.border_b(px(UNDERLINE)).border_color(line)
                     });
+                let close = div()
+                    .id(("tab-close", id as usize * 1000 + i))
+                    .debug_selector(move || format!("tab-close-{id}-{i}"))
+                    .flex_none()
+                    .ml(px(4.0))
+                    .px(px(2.0))
+                    .cursor_pointer()
+                    .when(!is_drawn, |d| d.text_size(px(p.sizes.small())))
+                    .opacity(if active { 0.55 } else { 0.0 })
+                    .group_hover(group_name, |s| s.opacity(1.0))
+                    .when(!is_drawn && !dress.has_color(), |d| {
+                        d.text_color(fill(p.muted))
+                            .hover(move |s| s.text_color(fill(p.text)))
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.close_tab_in(id, &close_path, cx);
+                    }))
+                    .child("×");
                 dress
                     .plain(tab, if active { p.text } else { p.muted })
                     .when(active, |d| dress.again(d, PartState::Selected))
@@ -2688,55 +2742,46 @@ impl Workspace {
                     .when(dress.has(PartState::Pressed), |d| {
                         d.active(|d| dress.again(d, PartState::Pressed))
                     })
-                    .when(
-                        path == secret::NEW
-                            || path == secret::CHANGE
-                            || rnote_core::is_sealed_path(path),
-                        |d| {
-                            let note = NoteTab::Pages.note(path).unwrap_or(path);
-                            d.child(lock_icon(self.is_unlocked(note), p).mr(px(6.)))
-                        },
-                    )
-                    .child(
-                        div()
-                            .debug_selector(move || format!("tab-title-{id}-{i}"))
-                            .min_w_0()
-                            .truncate()
-                            .when(preview, |d| d.italic())
-                            .child(name),
-                    )
-                    .when(late, |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .ml(px(LATE_DOT_GAP))
-                                .size(px(LATE_DOT))
-                                .rounded_full()
-                                .bg(fill(p.muted)),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(("tab-close", id as usize * 1000 + i))
-                            .debug_selector(move || format!("tab-close-{id}-{i}"))
-                            .flex_none()
-                            .ml(px(4.0))
-                            .px(px(2.0))
-                            .cursor_pointer()
-                            .text_size(px(p.sizes.small()))
-                            .opacity(if active { 0.55 } else { 0.0 })
-                            .group_hover(group_name, |s| s.opacity(1.0))
-                            .when(!dress.has_color(), |d| {
-                                d.text_color(fill(p.muted))
-                                    .hover(move |s| s.text_color(fill(p.text)))
+                    .map(|d| match tree {
+                        Some(tree) => {
+                            let mut close = Some(close.into_any_element());
+                            let mut painter = Painter {
+                                skin: p,
+                                drawn: self.drawn.downgrade(),
+                                piece: &mut |name, _, _, _| close.take_if(|_| name == "close"),
+                            };
+                            d.child(painter.paint(&tree, cx))
+                        }
+                        None => d
+                            .when(
+                                path == secret::NEW
+                                    || path == secret::CHANGE
+                                    || rnote_core::is_sealed_path(path),
+                                |d| {
+                                    let note = NoteTab::Pages.note(path).unwrap_or(path);
+                                    d.child(lock_icon(self.is_unlocked(note), p).mr(px(6.)))
+                                },
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("tab-title-{id}-{i}"))
+                                    .min_w_0()
+                                    .truncate()
+                                    .when(preview, |d| d.italic())
+                                    .child(name),
+                            )
+                            .when(late, |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .ml(px(LATE_DOT_GAP))
+                                        .size(px(LATE_DOT))
+                                        .rounded_full()
+                                        .bg(fill(p.muted)),
+                                )
                             })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.close_tab_in(id, &close_path, cx);
-                            }))
-                            .child("×"),
-                    )
+                            .child(close),
+                    })
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(move |this, _, _, cx| {
@@ -2763,6 +2808,183 @@ impl Workspace {
                     .into_any_element()
             })
             .collect()
+    }
+
+    /// Takes the place that a skin gives the workspace, or `None` for the one of rnote.
+    pub fn set_skin_layout(&mut self, layout: Option<SkinLayout>) {
+        self.layout_of_skin = layout;
+    }
+
+    /// The tabs of the only pane with no strip round them.
+    pub fn placed_tabs(&mut self, gap: f32, cx: &mut Context<Self>) -> AnyElement {
+        let Some(area) = self.area else {
+            return div().into_any_element();
+        };
+        let (root, panes) = self.pane_views(area, cx);
+        let p = cx.global::<Look>().skin();
+        let lone = panes.first().filter(|_| matches!(root, Node::Pane(_)));
+        let tabs = lone.map(|v| self.tabs(v, p, true, cx)).unwrap_or_default();
+        h_flex()
+            .id("skin-tabs")
+            .w_full()
+            .min_w_0()
+            .overflow_x_scroll()
+            .gap(px(gap))
+            .children(tabs)
+            .into_any_element()
+    }
+
+    /// True when a skin draws what is behind the note and gives its room.
+    fn is_clear(&self, cx: &App) -> bool {
+        self.layout_of_skin.is_some() || Drawn::draws(Part::Note, cx)
+    }
+
+    /// `body`, which tells how much room it got when a skin gives it.
+    fn measured(&self, body: AnyElement, is_clear: bool, cx: &Context<Self>) -> AnyElement {
+        if !is_clear {
+            return body;
+        }
+        let me = cx.weak_entity();
+        let had = self.room;
+        let measure = canvas(
+            move |bounds, _, cx| {
+                if had != Some(bounds.size) {
+                    me.update(cx, |w, cx| {
+                        w.room = Some(bounds.size);
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            },
+            |_, (), _, _| {},
+        );
+        div()
+            .size_full()
+            .relative()
+            .child(measure.absolute().inset_0())
+            .child(body)
+            .into_any_element()
+    }
+
+    /// The page of the only pane in the box that a skin draws round it.
+    fn in_note_skin(
+        &mut self,
+        v: &PaneView,
+        body: AnyElement,
+        p: Skin,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if !Drawn::draws(Part::Note, cx) {
+            return body;
+        }
+        let Some(path) = v.tabs.get(v.active) else {
+            return body;
+        };
+        let (index, count) = self.number_of(path, cx);
+        let data = serde_json::json!({
+            "title": self.tab_name(path),
+            "path": path,
+            "index": index,
+            "count": count,
+            "isSecret": rnote_core::is_sealed_path(path),
+        });
+        // One place for all notes, so a change of note never shows a page with no box.
+        let tree = self
+            .drawn
+            .update(cx, |d, cx| d.tree(Part::Note, "", data, cx));
+        let Some(tree) = tree else {
+            return body;
+        };
+        let editor = self.eds.open.get(&(v.id, path.clone()));
+        let editor = editor.map(|ed| ed.view.clone());
+        let mut body = Some(body);
+        let mut piece = |name: &str, style: &NodeStyle, _: Vec<AnyElement>, cx: &mut App| match name
+        {
+            "body" | "before" => body
+                .take()
+                .map(|body| div().size_full().child(body).into_any_element()),
+            "scroll" => Some(crate::editor::scroll_bar(editor.clone()?, style, p, cx)),
+            _ => None,
+        };
+        let drawn = self.drawn.downgrade();
+        let mut painter = Painter {
+            skin: p,
+            drawn,
+            piece: &mut piece,
+        };
+        let el = painter.paint(&tree, cx).size_full();
+        el.into_any_element()
+    }
+
+    /// The place of the note `path` in the vault and the number of notes.
+    fn number_of(&mut self, path: &str, cx: &App) -> (usize, usize) {
+        let v = self.vault.read(cx);
+        if self
+            .numbers
+            .as_ref()
+            .is_none_or(|(rev, _)| *rev != v.tree_rev)
+        {
+            let rows =
+                sidebar::tree::rows(&v.files, &v.state.open_folders, &v.config.attachments_dir);
+            let notes = rows
+                .into_iter()
+                .filter(|row| row.kind == sidebar::tree::RowKind::Note);
+            self.numbers = Some((v.tree_rev, notes.map(|row| row.path).collect()));
+        }
+        let notes = self.numbers.as_ref().map_or(&[][..], |(_, notes)| notes);
+        let index = notes.iter().position(|note| note == path);
+        (index.unwrap_or(0), notes.len())
+    }
+
+    /// The words on the tab of `path`.
+    fn tab_name(&self, path: &str) -> String {
+        self.ext_pane_title(path).unwrap_or_else(|| {
+            note_tabs::tab_label(path).unwrap_or_else(|| {
+                crate::tasks_view::tab_label(path)
+                    .or_else(|| crate::graph_view::tab_label(path))
+                    .unwrap_or_else(|| sidebar::tree::title(path))
+                    .to_string()
+            })
+        })
+    }
+
+    /// The layout of the panes in `area`, and what each one shows.
+    fn pane_views(&self, area: PaneArea, cx: &App) -> (Node, Vec<PaneView>) {
+        let v = self.vault.read(cx);
+        let l = &self.layout;
+        let avail = area.w;
+        let root = l.view(avail, area.h);
+        let rects: Vec<(PaneId, Rect)> = layout::rects_of(&root);
+        let panes: Vec<PaneView> = l
+            .panes
+            .iter()
+            .map(|pane| {
+                let r = rects.iter().find(|(id, _)| *id == pane.id).map_or(
+                    Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 1.0,
+                        h: 1.0,
+                    },
+                    |(_, r)| *r,
+                );
+                PaneView {
+                    id: pane.id,
+                    tabs: pane.tabs.clone(),
+                    active: pane.active,
+                    body: pane
+                        .tabs
+                        .get(pane.active)
+                        .map(|t| v.notes.get(t).cloned().unwrap_or(NoteBody::Loading)),
+                    focused: pane.id == l.focused,
+                    width: avail * r.w,
+                    top: r.y <= 1e-4,
+                    left: r.x <= 1e-4,
+                    preview: pane.preview.clone(),
+                }
+            })
+            .collect();
+        (root, panes)
     }
 
     /// The one strip of chrome above a page: the pane's tabs and, in a split, the focus
@@ -3019,7 +3241,8 @@ impl Workspace {
         {
             self.pending_caret.remove(&id);
         }
-        let page = Page::new(v.width, p.sizes, f.split);
+        let is_left = cx.global::<Look>().styles.note.is_left;
+        let page = Page::new(v.width, p.sizes, f.split, is_left);
         let body = if v
             .tabs
             .get(v.active)
@@ -3279,7 +3502,7 @@ impl Workspace {
         v_flex()
             .size_full()
             .overflow_hidden()
-            .bg(fill(p.page))
+            .when(!self.is_clear(cx), |d| d.bg(fill(p.page)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| this.focus_pane(id, cx)),
@@ -3508,51 +3731,21 @@ impl Render for Workspace {
         let style = EditorStyle::new(look);
         let window_w = (window.viewport_size().width.as_f32() - self.left_inset).max(0.0);
         let view_h = window.viewport_size().height;
-        let docked = sidebar_beside(window_w, self.sidebar_hidden);
-        let avail = (window_w - if docked { SIDEBAR_W } else { 0.0 } - self.right_inset).max(0.0);
-        self.area = Some(PaneArea {
-            w: avail,
-            h: window.viewport_size().height.as_f32() - self.bottom_inset,
-        });
-        let (root, panes) = {
-            let v = self.vault.read(cx);
-            let l = &self.layout;
-            let root = l.view(
-                avail,
-                window.viewport_size().height.as_f32() - self.bottom_inset,
-            );
-            let rects: Vec<(PaneId, Rect)> = layout::rects_of(&root);
-            let panes: Vec<PaneView> = l
-                .panes
-                .iter()
-                .map(|pane| {
-                    let r = rects.iter().find(|(id, _)| *id == pane.id).map_or(
-                        Rect {
-                            x: 0.0,
-                            y: 0.0,
-                            w: 1.0,
-                            h: 1.0,
-                        },
-                        |(_, r)| *r,
-                    );
-                    PaneView {
-                        id: pane.id,
-                        tabs: pane.tabs.clone(),
-                        active: pane.active,
-                        body: pane
-                            .tabs
-                            .get(pane.active)
-                            .map(|t| v.notes.get(t).cloned().unwrap_or(NoteBody::Loading)),
-                        focused: pane.id == l.focused,
-                        width: avail * r.w,
-                        top: r.y <= 1e-4,
-                        left: r.x <= 1e-4,
-                        preview: pane.preview.clone(),
-                    }
-                })
-                .collect();
-            (root, panes)
+        let is_skinned = self.layout_of_skin.is_some();
+        let docked = is_skinned || sidebar_beside(window_w, self.sidebar_hidden);
+        let is_clear = self.is_clear(cx);
+        let area = match self.room.filter(|_| is_clear) {
+            Some(room) => PaneArea {
+                w: room.width.as_f32(),
+                h: room.height.as_f32(),
+            },
+            None => PaneArea {
+                w: (window_w - if docked { SIDEBAR_W } else { 0.0 } - self.right_inset).max(0.0),
+                h: view_h.as_f32() - self.bottom_inset,
+            },
         };
+        self.area = Some(area);
+        let (root, panes) = self.pane_views(area, cx);
         let open: HashSet<EdKey> = panes
             .iter()
             .flat_map(|v| v.tabs.iter().map(move |t| (v.id, t.clone())))
@@ -3588,7 +3781,10 @@ impl Render for Workspace {
             lights: !docked,
             split: lone.is_none(),
         };
-        let header = lone.map(|v| self.strip(Some(v), &f, cx));
+        let is_placed = self.layout_of_skin.is_some_and(|skin| skin.has_tabs);
+        let header = lone
+            .filter(|_| !is_placed)
+            .map(|v| self.strip(Some(v), &f, cx));
         // The cards of the page must know what is over them.
         let reader = self.reader_card(p, cx);
         let command = self.command_card(p, cx);
@@ -3599,8 +3795,15 @@ impl Render for Workspace {
         self.lines_in = lines_in.or(Some(self.layout.focused));
         let previous = std::mem::take(&mut self.embeds);
         let body = match lone {
-            Some(v) => self.pane(v, &f, window, cx),
-            None => self.node(&root, &panes, &f, window, cx),
+            Some(v) => {
+                let body = self.pane(v, &f, window, cx);
+                let body = self.measured(body, is_clear, cx);
+                self.in_note_skin(v, body, p, cx)
+            }
+            None => {
+                let body = self.node(&root, &panes, &f, window, cx);
+                self.measured(body, is_clear, cx)
+            }
         };
         if self.embeds != previous {
             self.vault.update(cx, |v, cx| v.trim_later(cx));
@@ -3628,7 +3831,7 @@ impl Render for Workspace {
             .flex_1()
             .min_w_0()
             .h_full()
-            .bg(fill(p.page))
+            .when(!is_skinned, |d| d.bg(fill(p.page)))
             .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| {
                 this.drag_out = None;
             }))

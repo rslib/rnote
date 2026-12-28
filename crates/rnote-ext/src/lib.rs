@@ -10,6 +10,7 @@ mod http;
 pub mod program;
 mod runtime;
 mod server;
+mod skin;
 mod storage;
 mod ts;
 mod vault;

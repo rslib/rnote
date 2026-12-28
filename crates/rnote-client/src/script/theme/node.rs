@@ -1,0 +1,272 @@
+//! What the function of a skin draws: a tree of boxes, words and native parts.
+
+use std::path::PathBuf;
+
+use super::*;
+
+/// The most nodes in one tree.
+const MAX_NODES: usize = 512;
+const MAX_DEPTH: usize = 32;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SkinNodeKind {
+    /// Side by side.
+    Row,
+    /// One below the other.
+    Col,
+    /// On top of each other.
+    Box,
+    Label(String),
+    /// A part that rnote draws, by its name.
+    Piece(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkinNode {
+    pub kind: SkinNodeKind,
+    pub style: Box<NodeStyle>,
+    pub children: Vec<SkinNode>,
+}
+
+/// Where the things of a box go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    Start,
+    Center,
+    End,
+    /// The first and the last at the edges. Only along the box.
+    Between,
+    /// As high or as wide as the box. Only across the box.
+    Stretch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fit {
+    /// Fills the box and loses what does not fit.
+    Cover,
+    Contain,
+    Stretch,
+    /// Repeats at its own size.
+    Tile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picture {
+    pub path: PathBuf,
+    /// Another one when the file changes.
+    pub stamp: String,
+    pub fit: Fit,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NodeStyle {
+    pub look: StyleLook,
+    /// What changes while the mouse is over the whole part.
+    pub hover: Option<StyleLook>,
+    pub picture: Option<Picture>,
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    /// Takes the room that the others leave.
+    pub grow: bool,
+    /// The room at the top, right, bottom and left inside the box.
+    pub pad: [f32; 4],
+    pub gap: f32,
+    /// Across the box.
+    pub align: Option<Place>,
+    /// Along the box.
+    pub spread: Option<Place>,
+    /// The place from the top, right, bottom and left of the box around it, out of the row.
+    pub at: Option<[Option<f32>; 4]>,
+    /// The room between the letters of a label.
+    pub spacing: f32,
+}
+
+const NODE_NAMES: [&str; 10] = [
+    "width", "height", "grow", "pad", "gap", "align", "spread", "at", "spacing", "hover",
+];
+const SPACE: (f32, f32) = (0.0, 2000.0);
+const EDGES: [&str; 4] = ["top", "right", "bottom", "left"];
+
+impl SkinNode {
+    /// Reads a tree as the function gave it. `pieces` are the native parts that it may hold.
+    pub fn read(value: &Value, pieces: &[&str]) -> Result<SkinNode, String> {
+        if let Some(why) = value["error"].as_str() {
+            return Err(why.into());
+        }
+        let mut left = MAX_NODES;
+        Self::read_in(value, pieces, MAX_DEPTH, &mut left)
+    }
+
+    fn read_in(
+        value: &Value,
+        pieces: &[&str],
+        depth: usize,
+        left: &mut usize,
+    ) -> Result<SkinNode, String> {
+        if *left == 0 || depth == 0 {
+            return Err(format!(
+                "a skin draws at most {MAX_NODES} boxes in one part, {MAX_DEPTH} deep"
+            ));
+        }
+        *left -= 1;
+        let text = || value["text"].as_str().unwrap_or_default().to_string();
+        let name = value["kind"].as_str().unwrap_or_default();
+        let kind = match name {
+            "row" => SkinNodeKind::Row,
+            "col" => SkinNodeKind::Col,
+            "box" => SkinNodeKind::Box,
+            "label" => SkinNodeKind::Label(text()),
+            "piece" if value["text"] == "before" || pieces.iter().any(|p| value["text"] == *p) => {
+                SkinNodeKind::Piece(text())
+            }
+            _ => return Err(format!("a skin cannot draw {}", show(value))),
+        };
+        let children = value["children"].as_array().map_or(&[][..], Vec::as_slice);
+        let children = children
+            .iter()
+            .map(|child| Self::read_in(child, pieces, depth - 1, left));
+        Ok(SkinNode {
+            kind,
+            style: Box::new(NodeStyle::read(name, &value["style"])?),
+            children: children.collect::<Result<_, _>>()?,
+        })
+    }
+
+    /// True when the tree holds the native part `name`.
+    pub fn has_piece(&self, name: &str) -> bool {
+        matches!(&self.kind, SkinNodeKind::Piece(piece) if piece == name)
+            || self.children.iter().any(|child| child.has_piece(name))
+    }
+
+    /// The paths of the pictures in the tree.
+    pub fn pictures(&self, out: &mut Vec<PathBuf>) {
+        out.extend(
+            self.style
+                .picture
+                .iter()
+                .map(|picture| picture.path.clone()),
+        );
+        self.children.iter().for_each(|child| child.pictures(out));
+    }
+}
+
+impl NodeStyle {
+    fn read(what: &str, values: &Value) -> Result<NodeStyle, String> {
+        let mut out = NodeStyle::default();
+        let mut problem = None;
+        let mut no = |why: String| {
+            problem.get_or_insert(why);
+        };
+        let Some(values) = values.as_object() else {
+            return Err(format!(
+                "{what} needs an object as its style, not {}",
+                show(values)
+            ));
+        };
+        for (name, value) in values {
+            let need = |need: &str| wrong(what, name, need, value);
+            match name.as_str() {
+                "fill" if value.is_object() => match read_picture(value) {
+                    Some(picture) => out.picture = Some(picture),
+                    None => no(need("a color or image(...)")),
+                },
+                "width" | "height" | "gap" => match number(value, SPACE) {
+                    Some(n) if name == "width" => out.width = Some(n),
+                    Some(n) if name == "height" => out.height = Some(n),
+                    Some(n) => out.gap = n,
+                    None => no(need(&between(SPACE))),
+                },
+                "spacing" => match number(value, (0.0, 20.0)) {
+                    Some(n) => out.spacing = n,
+                    None => no(need(&between((0.0, 20.0)))),
+                },
+                "grow" => match value.as_bool() {
+                    Some(grow) => out.grow = grow,
+                    None => no(need("true or false")),
+                },
+                "pad" => match pad(value) {
+                    Some(pad) => out.pad = pad,
+                    None => no(need(
+                        "a number, [up and down, sides] or [top, right, bottom, left]",
+                    )),
+                },
+                "align" | "spread" => {
+                    let along = name == "spread";
+                    match place(value, along) {
+                        Some(place) if along => out.spread = Some(place),
+                        Some(place) => out.align = Some(place),
+                        None if along => {
+                            no(need("\"start\", \"center\", \"end\" or \"between\""));
+                        }
+                        None => no(need("\"start\", \"center\", \"end\" or \"stretch\"")),
+                    }
+                }
+                "at" => match at(value) {
+                    Some(at) => out.at = Some(at),
+                    None => no(need("an object with top, right, bottom or left")),
+                },
+                "hover" => match value.as_object() {
+                    Some(look) => {
+                        let hover = out.hover.get_or_insert_default();
+                        for (name, value) in look {
+                            let names = STYLE_NAMES.iter().copied();
+                            hover.take(&format!("{what} hover"), name, value, names, &mut no);
+                        }
+                    }
+                    None => no(need("an object")),
+                },
+                _ => {
+                    let names = STYLE_NAMES.iter().chain(&NODE_NAMES).copied();
+                    out.look.take(what, name, value, names, &mut no);
+                }
+            }
+        }
+        problem.map_or(Ok(out), Err)
+    }
+}
+
+fn read_picture(value: &Value) -> Option<Picture> {
+    let fit = match value["fit"].as_str()? {
+        "cover" => Fit::Cover,
+        "contain" => Fit::Contain,
+        "stretch" => Fit::Stretch,
+        "tile" => Fit::Tile,
+        _ => return None,
+    };
+    let path = value["image"].as_str()?.into();
+    let stamp = value["stamp"].as_str().unwrap_or_default().into();
+    Some(Picture { path, stamp, fit })
+}
+
+fn pad(value: &Value) -> Option<[f32; 4]> {
+    if let Some(all) = number(value, SPACE) {
+        return Some([all; 4]);
+    }
+    let some: Option<Vec<f32>> = value.as_array()?.iter().map(|v| number(v, SPACE)).collect();
+    match some?[..] {
+        [y, x] => Some([y, x, y, x]),
+        [top, right, bottom, left] => Some([top, right, bottom, left]),
+        _ => None,
+    }
+}
+
+fn place(value: &Value, along: bool) -> Option<Place> {
+    match value.as_str()? {
+        "start" => Some(Place::Start),
+        "center" => Some(Place::Center),
+        "end" => Some(Place::End),
+        "between" if along => Some(Place::Between),
+        "stretch" if !along => Some(Place::Stretch),
+        _ => None,
+    }
+}
+
+fn at(value: &Value) -> Option<[Option<f32>; 4]> {
+    let edges = value.as_object()?;
+    let mut out = [None; 4];
+    for (name, value) in edges {
+        let edge = EDGES.iter().position(|edge| edge == name)?;
+        out[edge] = Some(number(value, (-SPACE.1, SPACE.1))?);
+    }
+    (!edges.is_empty()).then_some(out)
+}

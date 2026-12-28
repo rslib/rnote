@@ -68,6 +68,7 @@ impl Pictures {
                 problem: None,
                 skin: None,
                 part: None,
+                draw: None,
             };
             let (values, _) = rnote_client::script::theme::ThemeValues::read(&[call]);
             crate::theme::set_theme(cx, root.clone(), 0, values);

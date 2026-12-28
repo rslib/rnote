@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use gpui_kit::{App, AsyncApp, Global, Hsla, SharedString, WindowAppearance, rgb};
 use rnote_client::script::theme::{
-    self, COLOR_COUNT, ColorName, FontName, SizeName, Styles, ThemeCall, ThemeValues,
-    default_palette,
+    self, COLOR_COUNT, ColorName, FontName, Ink, SizeName, SkinDraws, Styles, ThemeCall,
+    ThemeValues, default_palette,
 };
 pub use rnote_client::script::theme::{Color, Mode};
 use serde_json::Value;
@@ -158,6 +158,16 @@ pub struct Skin {
     pub sizes: Sizes,
 }
 
+impl Skin {
+    /// The color that a skin names.
+    pub fn ink(&self, ink: Ink) -> Color {
+        match ink {
+            Ink::Own(color) => color,
+            Ink::Theme(name) => self.palette.of(name),
+        }
+    }
+}
+
 impl std::ops::Deref for Skin {
     type Target = Palette;
 
@@ -183,6 +193,8 @@ pub struct Look {
     pub fonts: Fonts,
     /// What the skin says about the parts of a window.
     pub styles: Arc<Styles>,
+    /// The parts that functions of the skin draw.
+    pub draws: Arc<SkinDraws>,
 }
 
 impl Global for Look {}
@@ -207,6 +219,7 @@ impl Look {
             sizes: Sizes::new(values),
             fonts: Fonts::new(values),
             styles: Arc::new(values.styles().clone()),
+            draws: Arc::new(values.draws().clone()),
         }
     }
 
@@ -516,6 +529,7 @@ mod tests {
             problem: None,
             skin: None,
             part: None,
+            draw: None,
         };
         let (values, problems) = ThemeValues::read(&[call]);
         assert!(problems.is_empty(), "{problems:?}");
