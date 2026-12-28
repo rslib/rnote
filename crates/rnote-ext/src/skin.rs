@@ -399,8 +399,10 @@ fn style_pictures(call: &mut JsonValue) -> impl Iterator<Item = &mut JsonValue> 
     let task = call.pointer_mut("/values/task").filter(|_| is_note);
     let task = task.and_then(JsonValue::as_object_mut);
     let all = task.into_iter().flatten();
-    all.filter(|(name, value)| TASK_PICTURES.contains(&name.as_str()) && value.is_object())
-        .map(|(_, value)| value)
+    all.filter(|(name, value)| {
+        TASK_PICTURES.contains(&name.as_str()) && value.get("image").is_some()
+    })
+    .map(|(_, value)| value)
 }
 
 /// True when the style in `call` has a picture.

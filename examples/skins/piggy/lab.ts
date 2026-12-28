@@ -5,7 +5,6 @@ const picture = (name: string) => image({ light: `lab-${name}.png`, dark: `lab-$
 const art = {
   back: picture("back"),
   claude: picture("claude"),
-  close: picture("close"),
   codex: picture("codex"),
   done: picture("done"),
   ears: picture("ears"),

@@ -312,17 +312,24 @@ async fn the_example_skins_have_no_problem() {
             let file = file.unwrap();
             fs::copy(file.path(), to.join(file.file_name())).unwrap();
         }
-        let config = format!(
-            "import {{ config }} from \"rnote\";\nimport {{ {name} }} from \"./{name}/{name}\";\n\
-             export default config(function* () {{ yield* {name}(); }});\n"
-        );
-        let draft = Draft {
-            files: [("config.ts".to_string(), config)].into(),
-            canvas: Vec::new(),
+        let looks: &[&str] = match name {
+            "piggy" => &["", "{ look: \"moon\" }", "{ look: \"lab\" }"],
+            _ => &[""],
         };
-        let checked = check_draft(draft, &folder).await;
-        assert!(checked.ok, "{name}: {:?}", checked.problems);
-        assert!(checked.drawn.contains(&"window"), "{name}");
+        for look in looks {
+            let config = format!(
+                "import {{ config }} from \"rnote\";\nimport {{ {name} }} from \"./{name}/{name}\";\n\
+                 export default config(function* () {{ yield* {name}({look}); }});\n"
+            );
+            let draft = Draft {
+                files: [("config.ts".to_string(), config)].into(),
+                canvas: Vec::new(),
+            };
+            let checked = check_draft(draft, &folder).await;
+            assert!(checked.ok, "{name} {look}: {:?}", checked.problems);
+            assert!(checked.drawn.contains(&"window"), "{name} {look}");
+            fs::remove_file(folder.join(".rnote/config.ts")).unwrap();
+        }
         count += 1;
     }
     assert!(count >= 2);

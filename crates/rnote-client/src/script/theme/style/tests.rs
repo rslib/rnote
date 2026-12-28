@@ -277,6 +277,11 @@ fn a_task_takes_two_pictures() {
         ("open", json!("#112233"), "open needs image(...)"),
         (
             "open",
+            json!({ "light": "#112233", "dark": "#ddeeff" }),
+            "open needs image(...)",
+        ),
+        (
+            "open",
             json!({ "error": "skins/own.ts:3: gone" }),
             "ui.noteText task: open: skins/own.ts:3: gone",
         ),
