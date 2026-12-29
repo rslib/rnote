@@ -177,8 +177,12 @@ pub fn run(home: &Path, begin: impl FnOnce(&mut App)) -> ! {
             last = now;
         }
     }));
-    // The panic has already said why.
-    let Err(_) = ended;
+    let Err(why) = ended;
+    let text = why.downcast_ref::<String>().map(String::as_str);
+    let text = text.or_else(|| why.downcast_ref::<&str>().copied());
+    // An agent sees only the last line.
+    let why = text.unwrap_or("no reason").replace('\n', " ");
+    eprintln!("rnote: the preview broke: {why}");
     let _ = stop_engine(&home.join("run"));
     remove(home);
     exit(1)
