@@ -16,6 +16,7 @@ async fn check(files: &[(&str, &str)], canvas: &[&str]) -> Checked {
     let draft = Draft {
         files: files.collect(),
         canvas: canvas.iter().map(ToString::to_string).collect(),
+        ..Draft::default()
     };
     check_draft(draft, &folder).await
 }
@@ -330,7 +331,7 @@ async fn the_example_skins_have_no_problem() {
             );
             let draft = Draft {
                 files: [("config.ts".to_string(), config)].into(),
-                canvas: Vec::new(),
+                ..Draft::default()
             };
             let checked = check_draft(draft, &folder).await;
             assert!(checked.ok, "{name} {look}: {:?}", checked.problems);

@@ -82,7 +82,29 @@ Three tools help an agent to program rnote, such as a rule, a command, a plot or
 A draft can have 500 files, 20 canvas blocks and 4 MiB of text, and it stops after 20 seconds.
 The tools work with no vault, so they take no `vault`.
 
-`preview` takes `files` and `canvas` too, and these options.
+### Pictures of a draft
+
+A draft of a skin can have pictures, and `check_scripts` and `preview` both take their folder in `pictures`.
+It is the full path of a folder with the name `.rnote`, such as `/tmp/try/.rnote`.
+Each picture has the same place in it as in the vault.
+
+```json
+{
+  "files": { "config.ts": "...", "skins/paper.ts": "..." },
+  "pictures": "/tmp/try/.rnote"
+}
+```
+
+Here `image("paper.png")` in `skins/paper.ts` shows `/tmp/try/.rnote/skins/paper.png`.
+
+- Only png, jpg, webp and gif files are read, and no links.
+- The most is 5,000 files in the folder and 256 MB of pictures.
+- The `.rnote` folder of a vault and the config folder of the owner are good too. Any other folder is an error, because it can hold private pictures.
+- A picture that is not there is a problem of the check.
+
+### Options of a preview
+
+`preview` takes `files`, `canvas` and `pictures` too, and these options.
 
 | Option | What it does |
 |---|---|

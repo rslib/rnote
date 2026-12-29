@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use rnote_client::script::skins::{self, MAX_PICTURE_BYTES};
+use rnote_client::script::skins::{self, MAX_PICTURE_BYTES, is_picture};
 use rnote_client::script::theme::{NOTE_TEXT, SkinSource, TASK_PICTURES};
 use rnote_client::script::{ExtError, SkinAsk};
 use rquickjs::loader::Loader;
@@ -20,7 +20,6 @@ use crate::runtime::{
     ModResolver, ModuleRoot, SKIN_SDK, SKINS_ROOT, SKINS_SDK, VIRTUAL_SKINS, format_js_error,
     install_polyfills,
 };
-use crate::watch::is_picture;
 
 /// The module that `BOOT` is.
 const DRAW: &str = "rnote:draw";

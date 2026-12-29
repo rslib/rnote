@@ -90,6 +90,26 @@ fn a_preview_has_the_draft_in_light_and_in_dark() {
 }
 
 #[test]
+fn a_preview_has_the_pictures_of_the_draft() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join(".rnote");
+    std::fs::create_dir_all(folder.join("skins")).unwrap();
+    let red = image::Rgba([255, 0, 0, 255]);
+    let red = RgbaImage::from_pixel(2000, 2000, red);
+    red.save(folder.join("skins/red.png")).unwrap();
+    let config = "import { config } from 'rnote';
+import { own } from './skins/own';
+export default config(function* () { yield* own(); });";
+    let skin = "import { col, image, skin } from 'rnote/skin';
+export const own = skin('Own', { *setup(ui) {
+  yield* ui.window((w) => col({ fill: image('red.png'), pad: 100 }, w.note({ grow: true })));
+} });";
+    let files = json!({ "config.ts": config, "skins/own.ts": skin });
+    let drawn = picture(json!({ "note": "Hi", "draft": { "files": files, "pictures": folder } }));
+    assert!(colored(&drawn, 150) > 100_000);
+}
+
+#[test]
 fn a_command_of_a_draft_never_runs() {
     let mark = tempfile::tempdir().unwrap();
     let file = mark.path().join("ran");

@@ -154,9 +154,42 @@ async fn sees_a_draft(a: &Agent, app: &Path) {
     );
     let asked: Value = serde_json::from_slice(&std::fs::read(asked).unwrap()).unwrap();
     let want = json!({
-        "draft": { "files": {}, "canvas": canvas }, "note": null, "dark": true, "show": "search",
+        "draft": { "files": {}, "canvas": canvas, "pictures": null },
+        "note": null, "dark": true, "show": "search",
     });
     assert_eq!(asked, want);
+
+    // Any other folder can have pictures of the owner, and the agent only has these tools.
+    for (tool, folder) in [
+        ("preview", "/tmp"),
+        ("preview", ".rnote"),
+        ("check_scripts", "/tmp/.rnote/.."),
+        ("check_scripts", "/tmp/.rnote/skins"),
+    ] {
+        let args = json!({ "canvas": canvas, "pictures": folder });
+        let why = a.err(tool, args).await;
+        assert!(why.contains("with the name .rnote"), "{why}");
+    }
+    let folder = app.with_file_name(".rnote");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("paper.png"), "png").unwrap();
+    let config = "import { config } from 'rnote';
+import { own } from './own';
+export default config(function* () { yield* own(); });";
+    for (name, is_there) in [("paper.png", true), ("papr.png", false)] {
+        let skin = format!(
+            "import {{ col, image, skin }} from 'rnote/skin';
+export const own = skin('Own', {{ *setup(ui) {{
+  yield* ui.window((w) => col({{ fill: image('{name}') }}, w.note({{ grow: true }})));
+}} }});"
+        );
+        let files = json!({ "config.ts": config, "own.ts": skin });
+        let args = json!({ "files": files, "pictures": folder });
+        let checked = a.ok("check_scripts", args).await;
+        assert_eq!(checked["ok"], is_there, "{checked}");
+        let problems = checked["problems"].to_string();
+        assert_eq!(problems.contains("there is no picture"), !is_there);
+    }
 }
 
 /// An agent reads the guide and tries the scripts of the skill.
