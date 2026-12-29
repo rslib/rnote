@@ -2108,7 +2108,7 @@ fn hint_set_keys(commands: &mut [Command], set: &[KeyBindingSpec], cx: &gpui_kit
     for command in commands {
         if let Some(key) = actions::set_key(&*command.action, set, cx) {
             command.key_hint = key.into();
-        } else if actions::takes_key(&command.key_hint, set, cx) {
+        } else if actions::takes_key(&*command.action, set, cx) {
             command.key_hint = "".into();
         }
     }

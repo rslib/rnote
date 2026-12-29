@@ -761,6 +761,15 @@ pub fn bindings(cx: &App) -> Vec<KeyBinding> {
     COMMANDS.iter().flat_map(of).collect()
 }
 
+/// The key that the lists show for `action`, before `config.ts`.
+pub fn first_key(action: &dyn Action, cx: &App) -> Option<KeyBinding> {
+    let row = COMMANDS
+        .iter()
+        .find(|row| (row.action)().partial_eq(action))?;
+    let key = row.keys_on(cx).first()?;
+    Some(bind(key, (row.action)(), row.context, cx))
+}
+
 /// Binds `key`, which can have `secondary`, in `context`.
 pub fn bind(
     key: &str,

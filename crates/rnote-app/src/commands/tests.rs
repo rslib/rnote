@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use gpui_kit::{OperatingSystem, PlatformInfo, TestAppContext};
+use gpui_kit::{Keystroke, OperatingSystem, PlatformInfo, TestAppContext};
 
 use super::*;
 
@@ -130,6 +130,42 @@ fn shift_with_a_symbol_is_the_key_that_linux_sends(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui_kit::test]
+fn a_symbol_of_the_config_shows_as_the_user_wrote_it(cx: &mut TestAppContext) {
+    on(OperatingSystem::Linux, cx);
+    cx.update(|cx| {
+        crate::actions::bind_keys(cx);
+        let spec = |key: &str| rnote_client::script::KeyBindingSpec {
+            key: key.into(),
+            command: "new-note".into(),
+            when: None,
+        };
+        for (key, has_shift) in [("cmd-)", false), ("cmd-shift-9", true), ("cmd-|", false)] {
+            let set = [spec(key)];
+            crate::actions::apply_ext_keymap(cx, "/vault".into(), &set);
+            let list = crate::actions::key_list(&[], &set, cx);
+            let line = list.iter().find(|line| line.name == "New note").unwrap();
+            let shown = line
+                .keys
+                .iter()
+                .any(|k| k.contains(key.chars().last().unwrap()));
+            assert!(shown, "{key}: {:?}", line.keys);
+            let shift =
+                gpui_kit::component::kbd::Kbd::format(&Keystroke::parse("shift-a").unwrap());
+            let shift = shift.trim_end_matches('A');
+            assert_eq!(
+                line.keys.iter().any(|k| k.contains(shift)),
+                has_shift,
+                "{key}"
+            );
+            assert_eq!(
+                crate::actions::takes_key(&SplitDown, &set, cx),
+                key == "cmd-|"
+            );
+        }
+    });
+}
+
 /// An app key wins over the same key of a text field, so the two must not meet by accident.
 #[cfg(target_os = "linux")]
 #[gpui_kit::test]
@@ -147,7 +183,7 @@ fn a_text_field_keeps_its_keys(cx: &mut TestAppContext) {
         let app = bindings(cx);
         let app = app.iter().filter(|b| b.predicate().is_none());
         let both: Vec<_> = app.map(text).filter(|key| field.contains(key)).collect();
-        // Only a window with panes takes these.
+        // The panes take these on purpose, as Cmd+Option and an arrow on macOS.
         let panes = ["left", "right", "up", "down"].map(|side| format!("alt-shift-{side}"));
         assert_eq!(both, panes);
     });

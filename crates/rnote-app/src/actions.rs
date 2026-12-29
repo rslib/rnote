@@ -239,6 +239,17 @@ pub fn key_list(commands: &[String], set: &[KeyBindingSpec], cx: &App) -> Vec<Ke
     });
     let all = listed.chain(scripts);
 
+    // A symbol that the user wrote stays: its key is not the one of a US keyboard.
+    let is_symbol = |b: &&KeyBindingSpec| {
+        let key = commands::main_key(&b.key);
+        commands::as_typed(&key, cx) == key
+    };
+    let symbols = set.iter().filter(is_symbol);
+    let symbols: Vec<KeyBinding> = symbols.filter_map(|b| ext_binding(b, cx)).collect();
+    let stroke_text = |key: &KeyBinding| {
+        let is_symbol = symbols.iter().any(|b| b.keystrokes() == key.keystrokes());
+        stroke_text(key, is_symbol, cx)
+    };
     let set: Vec<KeyBinding> = set.iter().filter_map(|b| ext_binding(b, cx)).collect();
     let map = cx.key_bindings();
     let map = map.borrow();
@@ -246,7 +257,7 @@ pub fn key_list(commands: &[String], set: &[KeyBindingSpec], cx: &App) -> Vec<Ke
     for (i, binding) in map.bindings().enumerate() {
         live.insert(
             (
-                stroke_text(binding, cx),
+                stroke_text(binding),
                 binding.predicate().map(|p| p.to_string()),
             ),
             i,
@@ -256,11 +267,10 @@ pub fn key_list(commands: &[String], set: &[KeyBindingSpec], cx: &App) -> Vec<Ke
         .map(|(name, action)| {
             let runs = |b: &KeyBinding| b.action().partial_eq(&*action);
             let keys = map.bindings().enumerate().filter(|(i, b)| {
-                let key = (stroke_text(b, cx), b.predicate().map(|p| p.to_string()));
+                let key = (stroke_text(b), b.predicate().map(|p| p.to_string()));
                 runs(b) && live.get(&key) == Some(i)
             });
-            let mut keys: Vec<SharedString> =
-                keys.map(|(_, b)| stroke_text(b, cx).into()).collect();
+            let mut keys: Vec<SharedString> = keys.map(|(_, b)| stroke_text(b).into()).collect();
             // Text fields bind the keys of the Edit menu again.
             keys.dedup();
             KeyLine {
@@ -274,10 +284,10 @@ pub fn key_list(commands: &[String], set: &[KeyBindingSpec], cx: &App) -> Vec<Ke
     lines
 }
 
-fn stroke_text(binding: &KeyBinding, cx: &App) -> String {
+fn stroke_text(binding: &KeyBinding, is_symbol: bool, cx: &App) -> String {
     let strokes = binding.keystrokes().iter().map(|key| {
         let mut modifiers = *key.modifiers();
-        let symbol = commands::with_shift(key.key(), cx);
+        let symbol = commands::with_shift(key.key(), cx).filter(|_| !is_symbol);
         modifiers.shift |= symbol.is_some();
         Kbd::format(&Keystroke {
             modifiers,
@@ -288,12 +298,14 @@ fn stroke_text(binding: &KeyBinding, cx: &App) -> String {
     strokes.collect::<Vec<_>>().join(" ")
 }
 
-/// True when `config.ts` gives `key`, in words, to a command that runs everywhere.
-pub fn takes_key(key: &str, set: &[KeyBindingSpec], cx: &App) -> bool {
-    let takes = |b: &KeyBindingSpec| {
-        b.when.is_none() && commands::spell(b.key.trim(), cx) == key && ext_binding(b, cx).is_some()
+/// True when `config.ts` gives the first key of `action` to a command that runs everywhere.
+pub fn takes_key(action: &dyn Action, set: &[KeyBindingSpec], cx: &App) -> bool {
+    let Some(key) = commands::first_key(action, cx) else {
+        return false;
     };
-    set.iter().any(takes)
+    let set = set.iter().filter(|b| b.when.is_none());
+    set.filter_map(|b| ext_binding(b, cx))
+        .any(|b| b.keystrokes() == key.keystrokes())
 }
 
 /// The key that `config.ts` gives `action`, in words.
