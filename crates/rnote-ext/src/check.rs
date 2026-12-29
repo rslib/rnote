@@ -100,7 +100,7 @@ impl Checked {
     }
 
     /// Takes `dir` out, which is of no use to the agent and not where the files go.
-    fn hide(&mut self, dir: &Path) {
+    pub(crate) fn hide(&mut self, dir: &Path) {
         let folder = format!("{}/", dir.join(RNOTE_DIR).display());
         let lines = self.problems.iter_mut().chain(&mut self.unchecked);
         for line in lines.chain(&mut self.log) {

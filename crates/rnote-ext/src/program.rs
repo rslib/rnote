@@ -158,6 +158,7 @@ fn check_in(
         ..Checked::default()
     });
     checked.add_types(types(dir.path(), has_scripts, &blocks));
+    checked.hide(dir.path());
     Ok(checked)
 }
 
