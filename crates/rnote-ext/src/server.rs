@@ -584,7 +584,7 @@ impl Shared {
         self.commands.stop();
         self.tell(|state| {
             state.load += 1;
-            state.manifest = ExtManifest::default();
+            (state.manifest, state.scripts) = (ExtManifest::default(), None);
             (state.code, state.command) = (None, None);
             // The rules went away too, so agents must not take this for a vault with none.
             state.failed = true;

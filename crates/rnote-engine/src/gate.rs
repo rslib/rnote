@@ -49,6 +49,8 @@ struct Link {
 #[derive(Clone, Default)]
 pub(crate) struct Loaded {
     pub configs: ConfigHashes,
+    /// The number of its scripts.
+    pub scripts: Option<u64>,
     pub settings: VaultConfig,
     pub has_theme: bool,
     pub daily_by_code: bool,
@@ -64,6 +66,7 @@ impl Loaded {
         let manifest = &state.manifest;
         Self {
             configs: state.configs,
+            scripts: state.scripts,
             settings: manifest.settings.clone(),
             has_theme: manifest.has_theme,
             daily_by_code: manifest.has_daily_note,

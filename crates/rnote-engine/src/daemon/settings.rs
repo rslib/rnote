@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use rnote_client::script::theme::{ThemeValues, check_size, default_palette};
+use rnote_client::script::theme::{ThemeRun, ThemeValues, check_size, default_palette};
 use rnote_client::script::{Script as Scripts, read_global_config, read_vault_config};
 
 use super::*;
@@ -99,7 +99,9 @@ impl Slot {
         let mut state = Default::default();
         if let Some((scripts, loaded)) = loaded {
             if loaded.has_theme {
-                let theme = loaded.theme.get_or_try_init(|| self.theme(&scripts));
+                let theme = loaded
+                    .theme
+                    .get_or_try_init(|| self.theme(&scripts, loaded.scripts));
                 given = theme.await?.clone();
             }
             state = loaded;
@@ -108,20 +110,23 @@ impl Slot {
     }
 
     /// The theme that the scripts give, each mode from a run in that mode.
-    async fn theme(&self, scripts: &Scripts) -> Result<ThemeValues> {
+    async fn theme(&self, scripts: &Scripts, of: Option<u64>) -> Result<ThemeValues> {
         let mut closed = self.closed.subscribe();
         let runs = async {
-            let light = scripts.theme("light", default_palette(false)).await?.calls;
-            let dark = scripts.theme("dark", default_palette(true)).await?.calls;
+            let light = scripts.theme("light", default_palette(false)).await?;
+            let dark = scripts.theme("dark", default_palette(true)).await?;
             Ok::<_, rnote_client::script::ExtError>((light, dark))
         };
+        let no_run = || Error::Conflict("the theme of this vault did not run; try again".into());
         let (light, dark) = tokio::select! {
-            runs = runs => runs.map_err(|_| {
-                Error::Conflict("the theme of this vault did not run; try again".into())
-            })?,
+            runs = runs => runs.map_err(|_| no_run())?,
             _ = closed.wait_for(|closed| *closed) => return Err(closing()),
         };
-        let read = |calls: &[_]| ThemeValues::read(calls).0;
-        Ok(ThemeValues::of_modes(read(&light), read(&dark)))
+        // Newer scripts took their place, and their state is on its way.
+        if light.scripts != of || dark.scripts != of {
+            return Err(no_run());
+        }
+        let read = |run: ThemeRun| ThemeValues::read(&run.calls).0;
+        Ok(ThemeValues::of_modes(read(light), read(dark)))
     }
 }

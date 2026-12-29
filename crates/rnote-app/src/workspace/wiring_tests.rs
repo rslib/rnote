@@ -3768,6 +3768,30 @@ fn an_extension_theme_colors_the_palette_until_a_reload_drops_it(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn a_theme_of_other_scripts_than_the_window_knows_waits_for_their_state(cx: &mut TestAppContext) {
+    let config =
+        |page: &str| format!(r##"yield* theme(() => ({{ light: {{ page: "{page}" }} }}));"##);
+    let d = ext_vault(&[("A.md", "# A\n")], &config("#102030"), cx);
+    let page = |cx: &mut TestAppContext| cx.read(|cx| cx.global::<Look>().palette.page);
+    wait(&d, cx, "the theme", |cx| page(cx) == Color(0x102030));
+
+    let given = |cx: &TestAppContext| d.ws.read_with(cx, |w, cx| w.script_facts(cx).theme);
+    d.ws.update(cx, |w, cx| {
+        w.ext.scripts = None;
+        w.run_theme(cx);
+    });
+    for _ in 0..20 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(given(cx).is_none());
+
+    write_ext_config(&d.root, &config("#203040"));
+    wait(&d, cx, "the new theme", |cx| page(cx) == Color(0x203040));
+    assert!(given(cx).is_some());
+}
+
+#[gpui_kit::test]
 fn a_skin_shows_when_its_file_changes_and_stays_when_it_breaks(cx: &mut TestAppContext) {
     use rnote_client::script::theme::SkinPart;
 
