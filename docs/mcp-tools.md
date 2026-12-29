@@ -91,6 +91,7 @@ The tools work with no vault, so they take no `vault`.
 | `show` | `note`, `settings` or `search`. The default is `note`. |
 
 A draft with problems gives no picture.
+With no draft, the reply is `{ ok: true }` and the picture shows rnote with no scripts.
 The window has sample notes and never yours, and a command of the draft does not run.
 `preview` needs macOS and takes some seconds.
 

@@ -872,6 +872,14 @@ impl EditorView {
         self.after_move(cx);
     }
 
+    /// Shows the first line with the caret at the end, so no block at the top opens for it.
+    #[cfg(target_os = "macos")]
+    pub fn read_from_top(&mut self, cx: &mut Context<Self>) {
+        self.go_to_byte(usize::MAX, cx);
+        self.autoscroll = false;
+        self.scroll_to_line(0, cx);
+    }
+
     /// Puts the caret on the heading or block that `subpath` names, such as `#Heading`,
     /// `Heading`, `#^id` or `^id`. False when the note holds none.
     pub fn go_to_subpath(&mut self, subpath: &str, cx: &mut Context<Self>) -> bool {

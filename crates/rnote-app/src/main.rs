@@ -115,7 +115,7 @@ impl Args {
     /// How a scripted run shows its window, or None in a normal run.
     fn run(&self, is_shown: bool) -> Option<shell::Scripted> {
         self.scripted().then_some(match self.shot {
-            _ if is_shown => shell::Scripted::Shown,
+            _ if is_shown && !self.preview => shell::Scripted::Shown,
             Some(_) => shell::Scripted::Corner,
             None => shell::Scripted::Clear,
         })

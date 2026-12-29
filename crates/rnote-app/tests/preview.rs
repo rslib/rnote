@@ -2,8 +2,10 @@
 #![cfg(target_os = "macos")]
 
 use std::io::Write;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use image::RgbaImage;
 use serde_json::{Value, json};
@@ -72,6 +74,11 @@ fn a_preview_has_the_draft_in_light_and_in_dark() {
         let skin = "import { config } from 'rnote';\nimport { piggy } from 'rnote/skins';\nexport default config(function* () { yield* piggy(); });\n";
         let skin =
             all.spawn(move || picture(json!({ "draft": { "files": { "config.ts": skin } } })));
+        // The sample is higher than the window, and it shows from its title on.
+        let sample = picture(json!({}));
+        let title = (120..156).flat_map(|y| (430..600).map(move |x| (x, y)));
+        let inked = title.filter(|(x, y)| sample.get_pixel(*x, *y).0[0] < 80);
+        assert!(inked.count() > 500);
         let plain = plain.join().unwrap();
         assert!(light(&plain) > 200);
         assert!(light(&dark.join().unwrap()) < 60);
@@ -91,6 +98,47 @@ fn a_command_of_a_draft_never_runs() {
     let output = run(&json!({ "note": "Hi", "draft": { "files": { "config.ts": config } } }));
     assert!(output.status.success());
     assert!(!file.exists());
+}
+
+#[test]
+fn a_killed_preview_leaves_no_engine_and_the_next_one_removes_its_folder() {
+    let app = Path::new(env!("CARGO_BIN_EXE_rnote"));
+    let temp = tempfile::Builder::new()
+        .prefix("rnt")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let start = |note: &str| {
+        let mut child = Command::new(app)
+            .arg("preview")
+            .env("TMPDIR", temp.path())
+            .env("RNOTE_ENGINE", app.with_file_name("rnote-engine"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let text = json!({ "note": note }).to_string();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(text.as_bytes()).unwrap();
+        child
+    };
+    let until = |what: &str, is_done: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !is_done() {
+            assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let mut child = start("```canvas\nwhile (true) {}\n```\n");
+    let home = temp.path().join(format!("rnp-{}", child.id()));
+    let socket = home.join("run/engine.sock");
+    let answers = || UnixStream::connect(&socket).is_ok();
+    until("the engine starts", &answers);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    until("the engine ends", &|| !answers());
+    assert!(home.exists());
+    assert!(start("Hi").wait().unwrap().success());
+    assert_eq!(temp.path().read_dir().unwrap().count(), 0);
 }
 
 #[test]

@@ -22,3 +22,5 @@ fn main() {
     println!("quiet");
 }
 ```
+
+Work ends, and the tools go back in their place.

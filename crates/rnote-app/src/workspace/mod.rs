@@ -2593,14 +2593,11 @@ impl Workspace {
         self.scroll_focused(|count| count.saturating_sub(keep), cx);
     }
 
-    /// Shows the focused tab from its top as a reader sees it, with the caret on no block.
+    /// Shows the focused tab from its top, as a reader sees it.
     #[cfg(target_os = "macos")]
     pub fn read_from_top(&mut self, cx: &mut Context<Self>) {
         if let Some(ed) = self.focused_editor() {
-            ed.update(cx, |e, cx| {
-                e.go_to_byte(usize::MAX, cx);
-                e.scroll_to_line(0, cx);
-            });
+            ed.update(cx, |e, cx| e.read_from_top(cx));
         }
     }
 

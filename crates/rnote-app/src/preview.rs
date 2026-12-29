@@ -5,6 +5,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::time::Duration;
@@ -26,6 +27,9 @@ const MOVE_TIME: Duration = Duration::from_secs(4);
 const POLL: Duration = Duration::from_millis(50);
 /// Two pictures that far apart must be the same.
 const STILL: Duration = Duration::from_millis(250);
+
+/// The name of the folder of a preview, before the ID of its process.
+const NAME: &str = "rnp-";
 
 const SHOWN: &str = "Quiet tools.md";
 const BEHIND: &str = "Essays/Draft.md";
@@ -60,13 +64,12 @@ impl Run {
         let read = std::io::stdin().take(limit).read_to_string(&mut text);
         read.map_err(|e| e.to_string())?;
         let preview: Preview = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-        let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
-        // The path of a socket has room for about 100 bytes.
-        let name = format!("rnp-{}-{:x}", std::process::id(), now.subsec_nanos());
         let home = std::env::temp_dir()
             .canonicalize()
             .and_then(|dir| {
-                let home = dir.join(name);
+                remove_old(&dir);
+                // The path of a socket has room for about 100 bytes, so the name is short.
+                let home = dir.join(format!("{NAME}{}", std::process::id()));
                 fs::DirBuilder::new().mode(0o700).create(&home)?;
                 Ok(home)
             })
@@ -77,16 +80,20 @@ impl Run {
             std::env::set_var("RNOTE_DATA_DIR", run.home.join("data"));
             std::env::set_var("RNOTE_RUNTIME_DIR", run.home.join("run"));
             std::env::set_var("XDG_CONFIG_HOME", run.home.join("config"));
+            // The question of a command names the home folder and looks for programs in it.
+            std::env::set_var("HOME", run.home.join("home"));
+            std::env::set_var(rnote_client::client::END_WITH_APP, "1");
         }
         if let Err(why) = run.fill() {
-            run.clean();
+            remove(&run.home);
             return Err(why);
         }
         let home = run.home.clone();
         std::thread::spawn(move || {
             std::thread::sleep(LIMIT);
             eprintln!("rnote: the preview took too long");
-            let _ = fs::remove_dir_all(home);
+            let _ = stop_engine(&home.join("run"));
+            remove(&home);
             exit(1);
         });
         Ok(run)
@@ -110,22 +117,49 @@ impl Run {
             put(&vault.join(name), text).map_err(|e| e.to_string())?;
         }
         put(&vault.join(SHOWN), &shown(&self.preview)).map_err(|e| e.to_string())?;
+        fs::create_dir(self.home.join("home")).map_err(|e| e.to_string())?;
         self.preview.draft.write_in(&vault)?;
         // Only this folder has the answer, so it holds for no other vault.
         CodeTrust::new(CodeTrust::default_path())
             .allow_always(&vault)
             .map_err(|e| e.to_string())
     }
+}
 
-    fn clean(&self) {
-        // The engine can write a last file while it stops.
-        for _ in 0..10 {
-            if fs::remove_dir_all(&self.home).is_ok() || !self.home.exists() {
-                return;
-            }
-            std::thread::sleep(POLL);
+fn remove(home: &Path) {
+    // The engine can write a last file while it stops.
+    for _ in 0..40 {
+        if fs::remove_dir_all(home).is_ok() || !home.exists() {
+            return;
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Removes the folders in `dir` of previews that something killed.
+fn remove_old(dir: &Path) {
+    let Ok(all) = fs::read_dir(dir) else { return };
+    for entry in all.flatten() {
+        let name = entry.file_name();
+        let pid = name.to_str().and_then(|name| name.strip_prefix(NAME));
+        let Some(pid) = pid.and_then(|pid| pid.parse::<libc::pid_t>().ok()) else {
+            continue;
+        };
+        // SAFETY: signal 0 only asks if the process is there.
+        let is_gone = unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if is_gone || pid.unsigned_abs() == std::process::id() {
+            let _ = fs::remove_dir_all(entry.path());
         }
     }
+}
+
+/// Stops the engine with no runtime of the app, which can be the part that hangs.
+fn stop_engine(run: &Path) -> std::io::Result<()> {
+    let mut engine = UnixStream::connect(rnote_client::paths::socket_path(run))?;
+    engine.set_read_timeout(Some(Duration::from_secs(1)))?;
+    engine.write_all(b"{\"id\":1,\"op\":\"shutdown\"}\n")?;
+    engine.read(&mut [0]).map(drop)
 }
 
 /// The text of the note that shows: the one that was given or the sample, then the blocks.
@@ -169,7 +203,7 @@ pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, window: &Window
             engine.call::<serde_json::Value>(None, Op::Shutdown)
         });
         let _ = stop.await;
-        cx.update(|cx| cx.global::<Run>().clean());
+        cx.update(|cx| remove(&cx.global::<Run>().home));
         exit(code);
     })
     .detach();
@@ -183,6 +217,9 @@ async fn draw(
 ) -> Result<RgbaImage, String> {
     let exec = cx.background_executor().clone();
     while cx.update(|cx| vault.read(cx).files.is_empty() || workspace.read(cx).area().is_none()) {
+        if let Some(why) = cx.update(|cx| vault.read(cx).error.clone()) {
+            return Err(why);
+        }
         exec.timer(POLL).await;
     }
     cx.update(|cx| {
