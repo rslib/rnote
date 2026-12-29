@@ -756,9 +756,11 @@ async fn a_settings_theme_read_leaves_save_errors_for_a_visible_call() {
         true,
     );
     let mut a = p.open();
-    a.loaded().await;
+    let state = a.loaded().await;
     for mode in ["light", "dark"] {
-        a.script.theme(mode, json!({})).await.unwrap();
+        let run = a.script.theme(mode, json!({})).await.unwrap();
+        assert!(run.scripts.is_some());
+        assert_eq!(run.scripts, state.scripts);
     }
     let first = a
         .script

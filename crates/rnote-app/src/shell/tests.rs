@@ -1061,7 +1061,7 @@ fn only_a_run_that_is_not_scripted_saves_its_windows_now_and_then(cx: &mut TestA
         restore: None,
     };
     let saved = |cx: &mut TestAppContext| cx.update(|cx| cx.global::<Saved>().app.windows.len());
-    cx.update(|cx| cx.set_global(Scripted));
+    cx.update(|cx| cx.set_global(Scripted::Clear));
     let _first = cx.update(|cx| open_planned(vec![opening()], cx));
     cx.run_until_parked();
     cx.executor().advance_clock(SESSION_EVERY);

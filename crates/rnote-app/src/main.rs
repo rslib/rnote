@@ -27,6 +27,8 @@ mod panel;
 mod paths;
 mod pdf_view;
 mod peek;
+#[cfg(target_os = "macos")]
+mod quiet;
 mod rules_check;
 pub mod secret;
 mod settings_view;
@@ -84,6 +86,7 @@ fn test_dir() -> PathBuf {
 
 const USAGE: &str = "usage: rnote [--no-skin] [--smoke | --smoke-edit | --smoke-restore | --bench --report <file> | --shot <one|end|tasks|menu|preview|split|split3|narrow|peek|pages|moved|start>] [<vault folder>]\n       rnote ctl <vault> <open <path> [--split right|down] | close [path] | split <right|down> | focus <left|right|up|down> | sidebar [on|off|toggle] | right-panel [on|off|toggle] | drawer [on|off|toggle] | pane <id> [--split right|down] | reload | run <command> | notice <message...>>\n       rnote rules check <vault folder>\n       rnote check [<vault folder>]\n       rnote bots <list | add <name> | remove <name>>\n       rnote skills <list | install | remove> [<tool>... | --dir <folder>]";
 
+#[derive(Default)]
 struct Args {
     smoke: bool,
     /// The smoke run also types into the note and follows a link.
@@ -104,18 +107,19 @@ impl Args {
     fn scripted(&self) -> bool {
         self.smoke || self.bench.is_some() || self.shot.is_some()
     }
+
+    /// How a scripted run shows its window, or None in a normal run.
+    fn run(&self, is_shown: bool) -> Option<shell::Scripted> {
+        self.scripted().then_some(match self.shot {
+            _ if is_shown => shell::Scripted::Shown,
+            Some(_) => shell::Scripted::Corner,
+            None => shell::Scripted::Clear,
+        })
+    }
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut out = Args {
-        smoke: false,
-        smoke_edit: false,
-        smoke_restore: false,
-        bench: None,
-        shot: None,
-        no_skin: false,
-        vault: None,
-    };
+    let mut out = Args::default();
     let mut bench = false;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -481,62 +485,69 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            fonts::register(cx);
-            let saved = Saved::load();
-            let recent = saved.app.recent.clone();
-            cx.set_global(saved);
-            cx.set_global(EngineHandle(engine.clone()));
-            theme::install(cx);
-            if args.no_skin {
-                theme::turn_skin(true, cx);
+    let is_shown = std::env::var("RNOTE_SHOW_WINDOW").is_ok_and(|v| v == "1");
+    let run = args.run(is_shown);
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    // On macOS this only leaves out the icon in the Dock. On Linux it leaves out the windows.
+    #[cfg(target_os = "macos")]
+    let app = match run {
+        None | Some(shell::Scripted::Shown) => app,
+        Some(_) => app.with_windowing(gpui_kit::WindowingRequest::Headless),
+    };
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        fonts::register(cx);
+        let saved = Saved::load();
+        let recent = saved.app.recent.clone();
+        cx.set_global(saved);
+        cx.set_global(EngineHandle(engine.clone()));
+        theme::install(cx);
+        if args.no_skin {
+            theme::turn_skin(true, cx);
+        }
+        actions::bind_keys(cx);
+        shell::on_actions(cx);
+        menus::show(
+            menus::Shown {
+                recent,
+                ..Default::default()
+            },
+            cx,
+        );
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
             }
-            actions::bind_keys(cx);
-            shell::on_actions(cx);
-            menus::show(
-                menus::Shown {
-                    recent,
-                    ..Default::default()
-                },
+        })
+        .detach();
+        if args.smoke {
+            smoke::arm(
+                start,
+                engine.clone(),
+                args.smoke_edit,
+                args.smoke_restore,
                 cx,
             );
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            })
-            .detach();
-            if args.smoke {
-                smoke::arm(
-                    start,
-                    engine.clone(),
-                    args.smoke_edit,
-                    args.smoke_restore,
-                    cx,
-                );
+        }
+        if let Some(report) = args.bench.clone() {
+            bench::arm(start, engine.clone(), report, cx);
+        }
+        let size = match args.shot {
+            Some(layout) => {
+                shot::arm(layout, cx);
+                shot::size_from(std::env::var("RNOTE_SHOT_SIZE").ok().as_deref())
+                    .unwrap_or(shell::FRESH_SIZE)
             }
-            if let Some(report) = args.bench.clone() {
-                bench::arm(start, engine.clone(), report, cx);
-            }
-            let size = match args.shot {
-                Some(layout) => {
-                    shot::arm(layout, cx);
-                    shot::size_from(std::env::var("RNOTE_SHOT_SIZE").ok().as_deref())
-                        .unwrap_or(shell::FRESH_SIZE)
-                }
-                None => shell::FRESH_SIZE,
-            };
-            if args.scripted() {
-                cx.set_global(shell::Scripted);
-            }
-            let fresh = shell::fresh_bounds(size, cx);
-            let screens = shell::screens(cx);
-            let plan = shell::plan_start(args.vault.clone(), cx.global::<Saved>(), &screens, fresh);
-            shell::open_planned(plan, cx).detach();
-        });
+            None => shell::FRESH_SIZE,
+        };
+        if let Some(run) = run {
+            cx.set_global(run);
+        }
+        let fresh = shell::fresh_bounds(size, cx);
+        let screens = shell::screens(cx);
+        let plan = shell::plan_start(args.vault.clone(), cx.global::<Saved>(), &screens, fresh);
+        shell::open_planned(plan, cx).detach();
+    });
     ExitCode::SUCCESS
 }
 
@@ -554,6 +565,23 @@ mod tests {
         let parsed = parse(&args).unwrap();
         assert_eq!(parsed.vault, "v");
         parsed.action
+    }
+
+    #[test]
+    fn only_a_scripted_run_hides_its_window() {
+        let smoke = Args {
+            smoke: true,
+            ..Args::default()
+        };
+        let shot = Args {
+            shot: Some(shot::Layout::One),
+            ..Args::default()
+        };
+        assert_eq!(Args::default().run(false), None);
+        assert_eq!(Args::default().run(true), None);
+        assert_eq!(smoke.run(false), Some(shell::Scripted::Clear));
+        assert_eq!(shot.run(false), Some(shell::Scripted::Corner));
+        assert_eq!(shot.run(true), Some(shell::Scripted::Shown));
     }
 
     #[test]

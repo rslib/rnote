@@ -89,7 +89,7 @@ use pdfs::PdfEntry;
 pub(crate) use pdfs::{find_highlight, resolve_vault_pdf};
 use props::{PropEdit, PropTree, TitleRename};
 pub(crate) use query::{FileStamp, read_stamped};
-use rnote_client::script::theme::{NodeStyle, PartState, SkinPart, ThemeValues};
+use rnote_client::script::theme::{NodeStyle, PartState, SkinPart, ThemeRun, ThemeValues};
 use rnote_client::script::{
     CommandAsk, ConfigHashes, ExtError, ExtManifest, ExtUiCommand, KeyBindingSpec, Script,
     ToScript, WorkspaceAction, validate_vault_path,
@@ -476,6 +476,8 @@ struct ExtState {
     loaded: bool,
     /// The texts that it read.
     configs: ConfigHashes,
+    /// The number of its scripts.
+    scripts: Option<u64>,
     /// Why it did not.
     problem: Option<String>,
     /// Answers the canvas blocks.
@@ -2080,9 +2082,12 @@ impl Workspace {
         self.ext.theme_seq = run;
         let calls = script.theme(mode, palette);
         let root = self.vault_root(cx);
+        let scripts = self.ext.scripts;
         cx.spawn(async move |this, cx| {
             let read = match calls.await {
-                Ok(calls) => {
+                // The state of the scripts that took their place comes next and asks again.
+                Ok(given) if given.scripts != scripts => return,
+                Ok(ThemeRun { calls, .. }) => {
                     let (_, mut problems) = ThemeValues::read(&calls);
                     let mended = cx.update(|cx| crate::theme::mend_skins(cx, &root, run, calls));
                     let (mut values, _) = ThemeValues::read(&mended);

@@ -44,6 +44,7 @@ gpui-fast-apple = "0.1.22"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSFontDescriptor", "NSPasteboard"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDistributedNotificationCenter", "NSNotification", "NSString", "NSArray", "NSDictionary", "NSSet", "NSValue"] }
+raw-window-handle = "0.6"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 oo7 = { version = "0.6.0", default-features = false, features = ["async-std", "native_crypto"] }
