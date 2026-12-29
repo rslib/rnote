@@ -418,7 +418,7 @@ fn find_picture(
     path: &str,
 ) -> Result<Found, String> {
     if !is_picture(Path::new(path)) {
-        return Err(format!("{path:?} is not a png, jpg, webp or gif"));
+        return Err(format!("{path:?} is not a png, jpg, jpeg, webp or gif"));
     }
     let root = module.split_once('/').and_then(|(id, rest)| {
         let folder = rest.rsplit_once('/').map_or("", |(folder, _)| folder);

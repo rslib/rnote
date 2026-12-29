@@ -67,7 +67,7 @@ Three tools help an agent to program rnote, such as a rule, a command, a plot or
 | Tool | What it does |
 |---|---|
 | `guide` | Returns the text of a `topic`: a page of these docs, `types`, `skin-types` or `example-skin`. Without `topic` it lists them all. The text is of the version of rnote that runs. |
-| `check_scripts` | Tries a draft and changes nothing. `files` has the text of each file by its path in `.rnote`, and `canvas` has the sources of canvas blocks. It returns `{ ok, problems, unchecked, loaded, drawn, canvas, log }`. |
+| `check_scripts` | Tries a draft and changes nothing. `files` has the text of each file by its path in `.rnote`, `canvas` has the sources of canvas blocks and `pictures` is [the folder of the pictures](#pictures-of-a-draft). It returns `{ ok, problems, unchecked, loaded, drawn, canvas, log }`. |
 | `preview` | Checks a draft in the same way, then draws it in a hidden window. It returns the reply of `check_scripts` and a PNG of the window. |
 
 | Field of the reply | Holds |
@@ -97,7 +97,8 @@ Each picture has the same place in it as in the vault.
 
 Here `image("paper.png")` in `skins/paper.ts` shows `/tmp/try/.rnote/skins/paper.png`.
 
-- Only png, jpg, webp and gif files are read, and no links.
+- Only png, jpg, jpeg, webp and gif files are read, and no links.
+- Hidden files and folders, `node_modules` and what is more than 10 folders deep are left out.
 - The most is 5,000 files in the folder and 256 MB of pictures.
 - The `.rnote` folder of a vault and the config folder of the owner are good too. Any other folder is an error, because it can hold private pictures.
 - A picture that is not there is a problem of the check.

@@ -3259,7 +3259,7 @@ async fn a_skin_that_cannot_draw_says_why() {
         ),
         (
             "box({ fill: image(\"../config.ts\") })",
-            "is not a png, jpg, webp or gif",
+            "is not a png, jpg, jpeg, webp or gif",
         ),
         (
             "box({ fill: image(\"../../own.png\") })",

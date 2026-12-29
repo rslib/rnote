@@ -160,8 +160,13 @@ async fn sees_a_draft(a: &Agent, app: &Path) {
     assert_eq!(asked, want);
 
     // Any other folder can have pictures of the owner, and the agent only has these tools.
+    let linked = app.with_file_name("linked");
+    std::fs::create_dir(&linked).unwrap();
+    std::os::unix::fs::symlink("/tmp", linked.join(".rnote")).unwrap();
+    let linked = format!("{}/.rnote/", linked.display());
     for (tool, folder) in [
         ("preview", "/tmp"),
+        ("preview", linked.as_str()),
         ("preview", ".rnote"),
         ("check_scripts", "/tmp/.rnote/.."),
         ("check_scripts", "/tmp/.rnote/skins"),

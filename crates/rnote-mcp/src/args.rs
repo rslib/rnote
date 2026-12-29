@@ -409,11 +409,14 @@ impl CheckScriptsArgs {
 /// way to the disk, so it must not see the pictures of the owner in any folder it names.
 fn pictures_folder(path: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
     let Some(path) = path else { return Ok(None) };
+    // A slash at the end would hide that it is a link.
+    let path: PathBuf = path.components().collect();
     let is_config = default_config_dir().is_some_and(|config| config == path);
     let has_name = path.file_name().is_some_and(|name| name == RNOTE_DIR);
-    if !path.is_absolute() || !(has_name || is_config) {
+    let is_link = std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_symlink());
+    if !path.is_absolute() || !(is_config || has_name && !is_link) {
         return Err(format!(
-            "pictures: {path:?} is not the full path of a folder with the name {RNOTE_DIR}"
+            "pictures: {path:?} is not the full path of a folder with the name {RNOTE_DIR}, or it is a link"
         ));
     }
     Ok(Some(path))

@@ -36,7 +36,6 @@ fn is_ignored_watch_name(name: &str) -> bool {
         || name.ends_with(".tmp")
 }
 
-/// True for a picture that a skin can show.
 fn is_relevant_ext_path(
     path: &Path,
     rnote_root: &Path,
