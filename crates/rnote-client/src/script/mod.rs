@@ -5,6 +5,7 @@ mod client;
 pub mod complete;
 pub mod config_edit;
 mod config_file;
+mod draft;
 pub mod lex;
 pub mod settings;
 pub mod skins;
@@ -14,6 +15,7 @@ mod wire;
 
 pub use client::{Script, ScriptEvent, read_line, write_line, write_lines};
 pub use config_file::*;
+pub use draft::{Draft, Preview, Show};
 pub use rnote_core::{CustomBlockOutput, VaultConfig};
 pub use types::*;
 pub use wire::*;

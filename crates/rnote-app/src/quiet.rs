@@ -3,7 +3,7 @@
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool};
 use objc2::{MainThreadMarker, class, msg_send};
-use objc2_foundation::{NSArray, NSPoint, NSRect};
+use objc2_foundation::{NSArray, NSPoint, NSRect, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::shell::Scripted;
@@ -43,6 +43,24 @@ pub fn show(window: &mut Window, scripted: Scripted, cx: &mut App) {
     }
     // macOS makes a window smaller that is higher than the screen, and gpui cannot hear that here.
     window.bounds_changed(cx);
+}
+
+/// Makes the windows of this app dark or light, whatever the system has.
+pub fn set_dark(is_dark: bool) {
+    let name = match is_dark {
+        true => "NSAppearanceNameDarkAqua",
+        false => "NSAppearanceNameAqua",
+    };
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    // SAFETY: main thread, and the calls are of `NSAppearance` and `NSApplication`.
+    unsafe {
+        let look: Option<Retained<AnyObject>> =
+            msg_send![class!(NSAppearance), appearanceNamed: &*NSString::from_str(name)];
+        let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+        let _: () = msg_send![&*app, setAppearance: look.as_deref()];
+    }
 }
 
 /// The top left of a window that has only `DOTS` of its corner on a screen, on the right of all

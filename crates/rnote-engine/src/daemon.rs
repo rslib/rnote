@@ -1569,6 +1569,17 @@ pub fn start(test_data: Option<&Path>) {
     }
 }
 
+/// Ends once the app is gone, for an engine that a killed app must not leave behind.
+async fn app_gone() {
+    if std::env::var_os(rnote_client::client::END_WITH_APP).is_none() {
+        return std::future::pending().await;
+    }
+    // The system gives a process with no parent to process 1.
+    while std::os::unix::process::parent_id() != 1 {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
 async fn serve_vaults(trash: Option<crate::write::trash::Mover>) -> io::Result<()> {
     let rt = registry::ensure_runtime_dir()?;
     let lock = fs::File::options()
@@ -1605,6 +1616,7 @@ async fn serve_vaults(trash: Option<crate::write::trash::Mover>) -> io::Result<(
             }
             _ = engine.shutdown.notified() => break,
             _ = term.recv() => break,
+            () = app_gone() => break,
             _ = tokio::signal::ctrl_c() => break,
         }
     }

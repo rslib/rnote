@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use rmcp::schemars;
+use rnote_client::script::{Draft, Preview, Show};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -355,4 +356,55 @@ pub(super) struct CheckScriptsArgs {
     /// The sources of canvas blocks, without the fences. They can import `lib/` from files.
     #[serde(default)]
     pub(super) canvas: Vec<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub(super) struct PreviewArgs {
+    /// The text of each file by its path in `.rnote`, with the `config.ts` that uses the skin or
+    /// the theme. A picture cannot be sent, so its place stays empty.
+    #[serde(default)]
+    pub(super) files: BTreeMap<String, String>,
+    /// The sources of canvas blocks, without the fences. The picture has the ones that fit in
+    /// the window, so give one or two.
+    #[serde(default)]
+    pub(super) canvas: Vec<String>,
+    /// The Markdown of the note that shows. Leave it out for a sample with each kind of text.
+    pub(super) note: Option<String>,
+    /// Draws the window as in the dark mode of the system.
+    #[serde(default)]
+    pub(super) dark: bool,
+    /// What the window shows.
+    #[serde(default)]
+    pub(super) show: ShowArg,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum ShowArg {
+    #[default]
+    Note,
+    Settings,
+    Search,
+}
+
+impl PreviewArgs {
+    pub(super) fn draft(&self) -> Draft {
+        Draft {
+            files: self.files.clone(),
+            canvas: self.canvas.clone(),
+        }
+    }
+
+    pub(super) fn preview(&self) -> Preview {
+        Preview {
+            draft: self.draft(),
+            note: self.note.clone(),
+            dark: self.dark,
+            show: match self.show {
+                ShowArg::Note => Show::Note,
+                ShowArg::Settings => Show::Settings,
+                ShowArg::Search => Show::Search,
+            },
+        }
+    }
 }

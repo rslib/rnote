@@ -125,6 +125,40 @@ fn disk(root: &Path, p: &str) -> String {
     std::fs::read_to_string(root.join(p)).unwrap()
 }
 
+/// Writes a program that stands for the app and gives `text` as the picture.
+fn fake_app(dir: &Path, text: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let app = dir.join("fake-app");
+    let script = format!("#!/bin/sh\ncat > \"$0.asked\"\nprintf {text}\n");
+    std::fs::write(&app, script).unwrap();
+    std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o700)).unwrap();
+    app
+}
+
+/// An agent sees a good draft, and gets only the problems of a bad one.
+async fn sees_a_draft(a: &Agent, app: &Path) {
+    let asked = app.with_extension("asked");
+    let canvas = ["canvas.plot(dot([{ x: 1, y: 2 }], { x: 'x', y: 'y' }));"];
+    let bad = a.call("preview", json!({ "canvas": ["nope();"] })).await;
+    assert_eq!(bad.content.len(), 1, "{bad:?}");
+    assert!(text_of(&bad).contains("nope is not defined"), "{bad:?}");
+    assert!(!asked.exists());
+
+    let args = json!({ "canvas": canvas, "dark": true, "show": "search" });
+    let good = a.call("preview", args).await;
+    assert!(text_of(&good).contains("\"ok\":true"), "{good:?}");
+    let image = good.content[1].as_image().unwrap();
+    assert_eq!(
+        (image.data.as_str(), image.mime_type.as_str()),
+        ("cG5n", "image/png")
+    );
+    let asked: Value = serde_json::from_slice(&std::fs::read(asked).unwrap()).unwrap();
+    let want = json!({
+        "draft": { "files": {}, "canvas": canvas }, "note": null, "dark": true, "show": "search",
+    });
+    assert_eq!(asked, want);
+}
+
 /// An agent reads the guide and tries the scripts of the skill.
 async fn programs_rnote(a: &Agent) {
     let topics = text_of(&a.call("guide", json!({})).await);
@@ -187,11 +221,14 @@ async fn an_agent_works_a_vault_over_mcp() {
     .unwrap();
     std::fs::set_permissions(&tsc, std::fs::Permissions::from_mode(0o755)).unwrap();
 
+    let app = fake_app(data.path(), "png");
+
     let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_rnote-mcp")).configure(|c| {
         c.args(["--agent", "e2e", "--vault"])
             .arg(&root)
             .env("RNOTE_ENGINE", &engine)
             .env("RNOTE_TSC", &tsc)
+            .env("RNOTE_APP", &app)
             .env("RNOTE_DATA_DIR", data.path())
             .env("RNOTE_RUNTIME_DIR", run.path())
             .env("XDG_CONFIG_HOME", data.path().join("config"));
@@ -230,6 +267,7 @@ async fn an_agent_works_a_vault_over_mcp() {
         "settings_suggest",
         "guide",
         "check_scripts",
+        "preview",
     ] {
         assert!(tools.iter().any(|n| n == t), "missing tool {t}");
     }
@@ -245,6 +283,7 @@ async fn an_agent_works_a_vault_over_mcp() {
     let list = a.ok("list", json!({})).await;
     assert_eq!(paths(&list, "path"), ["a.md", "b.md"]);
     programs_rnote(&a).await;
+    sees_a_draft(&a, &app).await;
     assert!(!root.join(".rnote/config.ts").exists());
 
     a.ok(

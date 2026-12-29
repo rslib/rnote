@@ -30,6 +30,7 @@ Read the rnote guide first, and check the script before you save it.
    The tools also work without the skill, but then the agent knows less about the steps.
 2. Ask for what you want.
    The agent reads the `guide`, writes a draft and tries it with `check_scripts`.
+   For a look or a plot it also calls `preview` and sees a picture of it.
 3. Read the change.
    A bar over the note says that the scripts of the vault changed, and **Review** shows the files.
 4. Click **Allow**, and the change works at once.
@@ -53,8 +54,18 @@ Its scripts stop after 20 seconds.
 The draft gets no notes, no network and no `cmd`.
 When a script needs one of these, the reply names it in `unchecked`, and what comes after it is not tried.
 The commands, the rules and the timers only load, and a file that no script imports does not run at all.
-The check does not say if a look is good, so look at it in the app.
 The first check [downloads the type checker](extensions.md#check-the-types).
+
+## What the preview sees
+
+The check does not say if a look is good, so the agent can ask for a picture with `preview`.
+rnote draws the draft in a window that you do not see, and the agent gets the picture.
+The agent can ask for light or dark, and for a note, the settings or the search.
+
+- The window has sample notes, so the agent never sees yours.
+- The draft has no network and cannot run `cmd`.
+- The picture shows one moment, so the agent cannot see a click or a movement.
+- Only rnote on macOS can draw it.
 
 ## Edge cases
 
@@ -64,11 +75,11 @@ The first check [downloads the type checker](extensions.md#check-the-types).
 | There is no internet the first time | `unchecked` says that the types are not checked, and the rest of the check works |
 | The config runs `cmd` while it loads | `unchecked` says so, and the config after that line is not tried |
 | A key has a name that rnote does not know, such as `cmd-retrun` | The check does not see it, and the key does nothing |
-| A skin has pictures | The agent names them with an empty text, and the check does not look in them |
+| A skin has pictures | The agent names them with an empty text, and the check does not look in them. Their place stays empty in a preview |
 | The agent changes a rule for agents | It holds after you allow the scripts, and until then agents can do nothing in the vault |
 
 ## What's next
 
 - [The config.ts file](config.md) lists what a config can add.
 - [Skins](skins.md) starts with colors and ends with your own pictures.
-- [Tools for agents](mcp-tools.md) lists what the two tools take and return.
+- [Tools for agents](mcp-tools.md) lists what the three tools take and return.

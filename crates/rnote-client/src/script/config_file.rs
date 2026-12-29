@@ -81,24 +81,44 @@ pub fn check_draft(draft: &str) -> Result<String, String> {
 
 /// What the engine program prints in `role` for `text` on its stdin, or `None` when it fails.
 fn ask_engine(role: &str, text: &str) -> io::Result<Option<String>> {
+    let output = ask_program(&crate::client::engine_exe(), role, text)?;
+    let answer = || String::from_utf8_lossy(&output.stdout).into_owned();
+    Ok(output.status.success().then(answer))
+}
+
+/// Runs `program` in `role` with `text` on its stdin, which it reads before it prints.
+pub(super) fn ask_program(
+    program: &Path,
+    role: &str,
+    text: &str,
+) -> io::Result<std::process::Output> {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    let mut child = Command::new(crate::client::engine_exe())
+    let mut child = Command::new(program)
         .arg(role)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()?;
-    // The other side reads all of it before it prints.
     let written = child
         .stdin
         .take()
         .expect("piped stdin")
         .write_all(text.as_bytes());
     let output = child.wait_with_output()?;
-    written?;
-    let answer = || String::from_utf8_lossy(&output.stdout).into_owned();
-    Ok(output.status.success().then(answer))
+    match written {
+        // One that ends before it read all has a reason of its own.
+        Err(e) if output.status.success() => Err(e),
+        _ => Ok(output),
+    }
+}
+
+/// The last line that a program wrote on its stderr, which says why it failed.
+pub(super) fn last_line(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let line = text.lines().rfind(|line| !line.trim().is_empty());
+    let line = line.unwrap_or("it stopped and gave no reason");
+    line.strip_prefix("rnote: ").unwrap_or(line).into()
 }
 
 /// Writes the user's own config in `folder`. The target of a link gets the text. It does not

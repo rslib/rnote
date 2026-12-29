@@ -56,7 +56,8 @@ To change rnote with scripts, read `config` and `types` first. `types` has each 
 `example-skin-piggy-lab`
 
 Check the draft with check_scripts. It also checks the types, \
-and it downloads the type checker the first time. The scripts go in the `.rnote` folder of the vault, and no tool \
+and it downloads the type checker the first time. For a look or a plot, call preview with the \
+same draft and look at the picture. The scripts go in the `.rnote` folder of the vault, and no tool \
 here writes there. Write the files yourself if you can, else give them to the owner. rnote asks \
 the owner before changed scripts run.
 

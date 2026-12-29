@@ -107,7 +107,7 @@ pub fn check_config() -> ! {
 
 /// Tries the draft on stdin and prints what is wrong in it as JSON. It opens no vault.
 pub fn check_scripts() -> ! {
-    use crate::check::Draft;
+    use rnote_client::script::Draft;
     std::panic::set_hook(Box::new(|_| {}));
     let mut text = String::new();
     let limit = rnote_client::script::MAX_DRAFT_BYTES as u64;
@@ -127,7 +127,7 @@ pub fn check_scripts() -> ! {
 /// Tries `draft` for at most `time`, and then checks its types. A script can still run after that,
 /// until the process ends.
 fn check_in(
-    draft: crate::check::Draft,
+    draft: rnote_client::script::Draft,
     time: Duration,
     types: impl FnOnce(&Path, bool, &[String]) -> Found,
 ) -> io::Result<crate::check::Checked> {
@@ -241,7 +241,7 @@ mod tests {
 
     #[test]
     fn a_draft_that_never_ends_stops() {
-        let draft = crate::check::Draft {
+        let draft = rnote_client::script::Draft {
             canvas: vec!["while (true) {}".into(); 3],
             ..Default::default()
         };

@@ -28,6 +28,8 @@ mod paths;
 mod pdf_view;
 mod peek;
 #[cfg(target_os = "macos")]
+mod preview;
+#[cfg(target_os = "macos")]
 mod quiet;
 mod rules_check;
 pub mod secret;
@@ -97,6 +99,8 @@ struct Args {
     bench: Option<PathBuf>,
     /// `--shot`: the layout to set for a screenshot.
     shot: Option<shot::Layout>,
+    /// `rnote preview`: the hidden window is only for a picture.
+    preview: bool,
     /// `--no-skin`: starts with the skin off, for a skin that hides too much.
     no_skin: bool,
     vault: Option<String>,
@@ -105,13 +109,13 @@ struct Args {
 impl Args {
     /// A smoke, bench or shot run: a private engine, and a window that never takes the keyboard.
     fn scripted(&self) -> bool {
-        self.smoke || self.bench.is_some() || self.shot.is_some()
+        self.smoke || self.bench.is_some() || self.shot.is_some() || self.preview
     }
 
     /// How a scripted run shows its window, or None in a normal run.
     fn run(&self, is_shown: bool) -> Option<shell::Scripted> {
         self.scripted().then_some(match self.shot {
-            _ if is_shown => shell::Scripted::Shown,
+            _ if is_shown && !self.preview => shell::Scripted::Shown,
             Some(_) => shell::Scripted::Corner,
             None => shell::Scripted::Clear,
         })
@@ -451,6 +455,7 @@ fn main() -> ExitCode {
         editor::svg::run_helper();
         return ExitCode::SUCCESS;
     }
+    let is_preview = std::env::args().nth(1).as_deref() == Some("preview");
     let start = Instant::now();
     #[cfg(feature = "dhat")]
     if let Ok(mut h) = HEAP.lock() {
@@ -462,7 +467,28 @@ fn main() -> ExitCode {
                 .build(),
         );
     }
-    let args = match parse_args() {
+    #[cfg(not(target_os = "macos"))]
+    if is_preview {
+        eprintln!("rnote: only rnote on macOS can draw a preview");
+        return ExitCode::FAILURE;
+    }
+    #[cfg(target_os = "macos")]
+    let preview = match is_preview.then(preview::Run::begin).transpose() {
+        Ok(preview) => preview,
+        Err(why) => {
+            eprintln!("rnote: {why}");
+            return ExitCode::FAILURE;
+        }
+    };
+    #[cfg(target_os = "macos")]
+    let of_preview = preview.as_ref().map(|run| Args {
+        preview: true,
+        vault: Some(run.vault().to_string_lossy().into_owned()),
+        ..Args::default()
+    });
+    #[cfg(not(target_os = "macos"))]
+    let of_preview: Option<Args> = None;
+    let args = match of_preview.map_or_else(parse_args, Ok) {
         Ok(a) => a,
         Err(m) => {
             eprintln!("{m}");
@@ -501,6 +527,11 @@ fn main() -> ExitCode {
         let recent = saved.app.recent.clone();
         cx.set_global(saved);
         cx.set_global(EngineHandle(engine.clone()));
+        #[cfg(target_os = "macos")]
+        if let Some(run) = preview {
+            quiet::set_dark(run.is_dark());
+            cx.set_global(run);
+        }
         theme::install(cx);
         if args.no_skin {
             theme::turn_skin(true, cx);
@@ -582,6 +613,11 @@ mod tests {
         assert_eq!(smoke.run(false), Some(shell::Scripted::Clear));
         assert_eq!(shot.run(false), Some(shell::Scripted::Corner));
         assert_eq!(shot.run(true), Some(shell::Scripted::Shown));
+        let preview = Args {
+            preview: true,
+            ..Args::default()
+        };
+        assert_eq!(preview.run(true), Some(shell::Scripted::Clear));
     }
 
     #[test]

@@ -61,13 +61,14 @@ That bot has a key and answers with these tools.
 
 ## Script tools
 
-Two tools help an agent to program rnote, such as a rule, a command, a plot or a skin.
+Three tools help an agent to program rnote, such as a rule, a command, a plot or a skin.
 [Let an agent program rnote](agent-scripts.md) shows how to use them.
 
 | Tool | What it does |
 |---|---|
 | `guide` | Returns the text of a `topic`: a page of these docs, `types`, `skin-types` or `example-skin`. Without `topic` it lists them all. The text is of the version of rnote that runs. |
 | `check_scripts` | Tries a draft and changes nothing. `files` has the text of each file by its path in `.rnote`, and `canvas` has the sources of canvas blocks. It returns `{ ok, problems, unchecked, loaded, drawn, canvas, log }`. |
+| `preview` | Checks a draft in the same way, then draws it in a hidden window. It returns the reply of `check_scripts` and a PNG of the window. |
 
 | Field of the reply | Holds |
 |---|---|
@@ -79,7 +80,20 @@ Two tools help an agent to program rnote, such as a rule, a command, a plot or a
 | `log` | What the scripts wrote with `console` |
 
 A draft can have 500 files, 20 canvas blocks and 4 MiB of text, and it stops after 20 seconds.
-Both tools work with no vault, so they take no `vault`.
+The tools work with no vault, so they take no `vault`.
+
+`preview` takes `files` and `canvas` too, and these options.
+
+| Option | What it does |
+|---|---|
+| `note` | The Markdown of the note that shows. The default is a sample with each kind of text. |
+| `dark` | With `true` the window is as in the dark mode of the system |
+| `show` | `note`, `settings` or `search`. The default is `note`. |
+
+A draft with problems gives no picture.
+With no draft, the reply is `{ ok: true }` and the picture shows rnote with no scripts.
+The window has sample notes and never yours, and a command of the draft does not run.
+`preview` needs macOS and takes some seconds.
 
 ## Paper tools
 

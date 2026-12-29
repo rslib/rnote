@@ -1,22 +1,22 @@
 //! Tries a draft of scripts for an agent. The draft gets no vault, no network and no commands,
 //! and it runs in a process of its own.
 
-use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder};
-use std::io::{self, Write};
+use std::io;
 use std::os::unix::fs::DirBuilderExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use rnote_client::safe_fs::RNOTE_DIR;
 use rnote_client::script::theme::{DrawnPart, ThemeValues, default_palette};
 use rnote_client::script::{
-    CanvasEvent, DrawAsk, EXT_CONFIG_FILE, ExtError, ExtManifest, KeyBindingSpec, LogLevel, SkinAsk,
+    CanvasEvent, Draft, DrawAsk, EXT_CONFIG_FILE, ExtError, ExtManifest, KeyBindingSpec, LogLevel,
+    SkinAsk,
 };
 use rnote_core::VaultConfig;
 use rnote_core::plot::{Plot, PlotLook, layout_plot};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -28,9 +28,6 @@ use crate::{CanvasRuntime, ExtRuntime, NoopHost};
 
 /// The most problems and lines of the log that one answer has.
 const MAX_LINES: usize = 50;
-const MAX_CANVASES: usize = 20;
-const MAX_FILES: usize = 500;
-const MAX_DEPTH: usize = 10;
 /// How long one canvas block may take to draw.
 const DRAW_TIME: Duration = Duration::from_secs(5);
 /// How long a block that drew must do nothing more, because its last plot counts.
@@ -48,16 +45,6 @@ const LIMITS: [&str; 5] = [
     "denied: network access disabled",
     "no command can run here",
 ];
-
-/// What an agent wants to know about before it saves it.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Draft {
-    /// The text of each file by its path in `.rnote`.
-    pub files: BTreeMap<String, String>,
-    /// The sources of canvas blocks.
-    pub canvas: Vec<String>,
-}
 
 #[derive(Debug, Default, Serialize)]
 pub struct Checked {
@@ -183,31 +170,7 @@ pub(crate) fn place(draft: &Draft, dir: &Path) -> Result<DiscoveredExtensions, S
     if draft.files.is_empty() && draft.canvas.is_empty() {
         return Err("give files or canvas".into());
     }
-    if draft.canvas.len() > MAX_CANVASES {
-        return Err(format!("the most is {MAX_CANVASES} canvas blocks"));
-    }
-    if draft.files.len() > MAX_FILES {
-        return Err(format!("the most is {MAX_FILES} files"));
-    }
-    for (name, text) in &draft.files {
-        let rel = Path::new(name);
-        let rel = rel.strip_prefix(RNOTE_DIR).unwrap_or(rel);
-        let is_plain = |c: Component| matches!(c, Component::Normal(_));
-        if rel.as_os_str().is_empty() || !rel.components().all(is_plain) {
-            return Err(format!("{name:?} is not a path in the {RNOTE_DIR} folder"));
-        }
-        if rel.components().count() > MAX_DEPTH {
-            return Err(format!("{name:?} is in {MAX_DEPTH} folders or more"));
-        }
-        let path = dir.join(RNOTE_DIR).join(rel);
-        let made = fs::create_dir_all(path.parent().expect("it is in a folder"));
-        let file = made.and_then(|()| fs::File::create_new(&path));
-        file.and_then(|mut file| file.write_all(text.as_bytes()))
-            .map_err(|e| match e.kind() {
-                io::ErrorKind::AlreadyExists => format!("{name:?} is there two times"),
-                _ => format!("{name}: {e}"),
-            })?;
-    }
+    draft.write_in(dir)?;
     discover_extensions(dir, None).map_err(|e| e.to_string())
 }
 

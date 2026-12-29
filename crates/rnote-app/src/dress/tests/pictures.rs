@@ -1514,6 +1514,30 @@ fn a_skin_draws_what_is_behind_the_search() {
 }
 
 #[test]
+fn the_small_text_of_the_picked_result_goes_with_its_color() {
+    let parts = "yield* ui.window((w, before) => before()); \
+         yield* ui.result({ selected: { fill: '#000000', color: '#00ff00' } });";
+    let mut it = Drawn::new(&own(parts), "", (1000., 620.));
+    it.until_drawn();
+    it.vault.update(&mut it.cx, |v, _| {
+        v.files = Arc::new(["Harbour/Boat names.md"].into_iter().collect());
+        v.tree_rev += 1;
+    });
+    let find = Box::new(crate::actions::OpenFinder);
+    it.cx
+        .update_window(it.w.into(), |_, window, cx| {
+            window.dispatch_action(find, cx)
+        })
+        .unwrap();
+    it.until_drawn();
+    let image = it.cx.capture_screenshot(it.w.into()).unwrap();
+    // The path has 70 % of the green, and at most some edges of the title have that too.
+    let is_faded = |px: &&image::Rgba<u8>| px.0[..3] == [0, 178, 0] || px.0[..3] == [0, 179, 0];
+    let faded = image.pixels().filter(is_faded).count();
+    assert!(faded > 60, "{faded} px");
+}
+
+#[test]
 fn the_search_of_a_skin_ends_inside_a_low_window() {
     let parts = "yield* ui.window((w, before) => before()); \
          yield* ui.popup((popup) => col({ fill: '#ff0000', pad: [70, 30, 30, 30] }, popup.body));";
