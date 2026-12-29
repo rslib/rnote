@@ -646,6 +646,17 @@ impl Canvases {
         inner.blocks.iter().filter_map(last).collect()
     }
 
+    /// A block in view has no picture yet, and it can still get one.
+    #[cfg(target_os = "macos")]
+    pub fn is_busy(&self) -> bool {
+        let inner = self.inner.borrow();
+        inner.blocks.iter().any(|b| match &b.face {
+            Face::Loading => true,
+            Face::Plot => b.shown && b.scenes.is_empty() && b.flame.is_none(),
+            Face::Asks | Face::Quiet | Face::Error(_) => false,
+        })
+    }
+
     /// The keyboard is in the search of a flamegraph.
     pub fn types(&self, window: &Window, cx: &App) -> bool {
         let inner = self.inner.borrow();

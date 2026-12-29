@@ -347,9 +347,14 @@ impl Drawn {
         let has_window = self.trees.iter().any(|((part, _), entry)| {
             *part == Part::Window && entry.tree.is_some() && !entry.is_old
         });
+        has_window && !self.is_busy(cx)
+    }
+
+    /// A part or a picture of a skin is on its way.
+    #[cfg(target_os = "macos")]
+    pub fn is_busy(&self, cx: &App) -> bool {
         let pictures = cx.try_global::<Pictures>();
-        let is_loaded = pictures.is_none_or(|all| !all.is_loading());
-        has_window && is_loaded && !self.is_asking && self.waiting.is_empty()
+        self.is_asking || !self.waiting.is_empty() || pictures.is_some_and(Pictures::is_loading)
     }
 
     /// Asks for the parts that wait, once this frame named them all.
@@ -1118,7 +1123,7 @@ fn weight(image: &RenderImage) -> usize {
 }
 
 impl Pictures {
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     fn is_loading(&self) -> bool {
         self.all
             .values()

@@ -295,6 +295,16 @@ impl Workspace {
         }
     }
 
+    /// The scripts did not load yet, or something of them that shows is on its way.
+    #[cfg(target_os = "macos")]
+    pub fn is_script_busy(&self, cx: &App) -> bool {
+        let has_theme = self.script_facts(cx).theme.is_some();
+        let canvases = self.ext.blocks.canvases.as_ref();
+        !(*self.ext.ready.borrow() && (has_theme || !self.ext.theme_problems.is_empty()))
+            || self.drawn.read(cx).is_busy(cx)
+            || canvases.is_some_and(|all| all.is_busy())
+    }
+
     /// The connection to the scripts, or why there is none.
     pub fn script(&self) -> Result<Script, String> {
         match (&self.ext.script, &self.ext.down) {

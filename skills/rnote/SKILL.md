@@ -20,9 +20,11 @@ The tools of `rnote-mcp` have the guide and the check, so do not guess a name.
 4. Call `check_scripts` with all files of the draft and fix each problem.
    Do it again until `ok` is true.
    What is in `unchecked` needs the notes, the network or the owner, so read that part again but do not take it out.
-5. Save the files in `.rnote`.
+5. For a theme, a skin or a plot, call `preview` with the same draft and look at the picture.
+   Fix what looks wrong and call it again.
+6. Save the files in `.rnote`.
    A plot goes in a note, in a `canvas` fence.
-6. Tell the owner what changed.
+7. Tell the owner what changed.
    rnote asks them before changed scripts of a vault run.
    That answer is theirs, so never edit a `trusted-*.json` file.
 
@@ -77,7 +79,9 @@ Then add `yield* paper();` to the config, with `import { paper } from "./skins/p
 For a skin that comes with rnote, use `import { piggy } from "rnote/skins";` with `scroll`, `xp`, `game` or `piggy`.
 Start with `ui.theme`, `ui.file`, `ui.tab` and `ui.noteText`.
 Draw the window with `ui.window` last.
-Look at the app or ask the owner for a picture, because the check does not see if a look is good.
+Call `preview` after each part, because the check does not see if a look is good.
+Call it with `dark`, and with `show` as `settings` and `search`, before you save.
+Look for text that you cannot read, text that is cut and parts that cover each other.
 
 ## The types
 

@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+base64 = "0.22"
 libc = "0.2.191"
 rmcp = { version = "3.13.0", default-features = false, features = ["server", "transport-io", "macros"] }
 rnote-client = { version = "0.1.0", path = "../rnote-client" }

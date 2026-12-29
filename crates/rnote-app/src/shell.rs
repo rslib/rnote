@@ -1221,6 +1221,8 @@ impl Shell {
         window.set_window_title(&vault.read(cx).title());
         self.templates = templates(vault.read(cx));
         crate::shot::start(vault.clone(), workspace.clone(), cx);
+        #[cfg(target_os = "macos")]
+        crate::preview::start(vault.clone(), workspace.clone(), window, cx);
         self.open = Some(Open {
             vault,
             sidebar,

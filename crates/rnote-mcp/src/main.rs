@@ -12,6 +12,7 @@ mod props;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use base64::Engine as _;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
@@ -32,7 +33,7 @@ use args::{
     BoardAddEdgesArgs, BoardAddNodesArgs, BoardLayoutArgs, BoardReadArgs, BoardRemoveArgs,
     CheckScriptsArgs, CreateArgs, DeleteArgs, EditArgs, GuideArgs, HistoryArgs, ListArgs,
     NearbyArgs, NoteSetPropertyArgs, PAPERS_MAX, PaperCitedByArgs, PapersSearchArgs, PathArgs,
-    PdfAddHighlightArgs, PdfPathArgs, PdfReadPagesArgs, PdfSearchArgs, RenameArgs,
+    PdfAddHighlightArgs, PdfPathArgs, PdfReadPagesArgs, PdfSearchArgs, PreviewArgs, RenameArgs,
     ReviewAnswerArgs, ReviewsArgs, RollbackArgs, SearchArgs, SettingsReadArgs, SettingsSuggestArgs,
     TaskSetStatusArgs, TaskToggleItemArgs, TasksListArgs, VaultArgs, WorkspaceControlArgs,
     WriteArgs,
@@ -1337,14 +1338,41 @@ impl Server {
     )]
     async fn check_scripts(&self, Parameters(a): Parameters<CheckScriptsArgs>) -> CallToolResult {
         let draft = serde_json::json!({ "files": a.files, "canvas": a.canvas }).to_string();
-        // Each one is a process, so an agent that asks for many waits, also when it cancels.
-        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let check = move || {
-            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let _one = one_draft();
             rnote_client::script::check_draft(&draft)
         };
         match tokio::task::spawn_blocking(check).await {
             Ok(Ok(checked)) => CallToolResult::success(vec![ContentBlock::text(checked)]),
+            Ok(Err(e)) => tool_error(bad(e)),
+            Err(e) => tool_error(format!("engine: {e}")),
+        }
+    }
+
+    #[tool(
+        description = "See how a draft of a theme, a skin or a plot looks. It checks the draft as check_scripts does and draws it in a hidden window of rnote with sample notes, never with the notes of the owner. Returns the answer of the check and a PNG of the window. A draft with problems gives no picture. show is note, settings or search. It takes some seconds, and it needs macOS."
+    )]
+    async fn preview(&self, Parameters(a): Parameters<PreviewArgs>) -> CallToolResult {
+        let draw = move || {
+            let _one = one_draft();
+            let draft = serde_json::to_string(&a.draft()).map_err(|e| e.to_string())?;
+            let is_empty = a.files.is_empty() && a.canvas.is_empty();
+            let checked = match is_empty {
+                true => serde_json::json!({ "ok": true }).to_string(),
+                false => rnote_client::script::check_draft(&draft)?,
+            };
+            let answer: serde_json::Value =
+                serde_json::from_str(&checked).map_err(|e| e.to_string())?;
+            let mut out = vec![ContentBlock::text(checked)];
+            if answer["ok"] == true {
+                let png = a.preview().draw()?;
+                let png = base64::engine::general_purpose::STANDARD.encode(png);
+                out.push(ContentBlock::image(png, "image/png"));
+            }
+            Ok::<_, String>(out)
+        };
+        match tokio::task::spawn_blocking(draw).await {
+            Ok(Ok(out)) => CallToolResult::success(out),
             Ok(Err(e)) => tool_error(bad(e)),
             Err(e) => tool_error(format!("engine: {e}")),
         }
@@ -1367,11 +1395,17 @@ impl Server {
     }
 }
 
+/// Each draft is a process, so an agent that asks for many waits, also when it cancels.
+fn one_draft() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Notes in Markdown vaults. Read a note first: edit, write and delete need the hash that read returns. The owner sets rules in the vault. A change that needs approval returns status pending_suggestion and is not on disk yet. A denied error says why, so change the text or stop. To change how rnote works or looks, or to draw a plot, call guide first and check_scripts before you save.",
+            "Notes in Markdown vaults. Read a note first: edit, write and delete need the hash that read returns. The owner sets rules in the vault. A change that needs approval returns status pending_suggestion and is not on disk yet. A denied error says why, so change the text or stop. To change how rnote works or looks, or to draw a plot, call guide first and check_scripts before you save. Call preview to see how it looks.",
         )
     }
 
