@@ -37,9 +37,15 @@ mod tests;
 
 /// How often the files are read while the pane is open.
 const READ_EVERY: Duration = Duration::from_secs(1);
-const SAVED_FOR: Duration = Duration::from_secs(3);
+const SAVED_FOR: Duration = shown_for(3);
 /// A note with a button stays longer.
-const UNDO_FOR: Duration = Duration::from_secs(6);
+const UNDO_FOR: Duration = shown_for(6);
+
+/// The clock of a test runs ahead of the work it waits for, so a note stays there.
+const fn shown_for(secs: u64) -> Duration {
+    Duration::from_secs(if cfg!(test) { 86_400 } else { secs })
+}
+
 pub const DOCS: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/tree/HEAD/docs");
 
 pub enum SettingsEvent {

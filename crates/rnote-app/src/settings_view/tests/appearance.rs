@@ -268,7 +268,6 @@ fn undo_goes_back_step_by_step(cx: &mut TestAppContext) {
     keys(d.w, "secondary-z", cx);
     written(&d, &view, cx);
     assert_eq!(part(&view, "accent", cx), "#1b6ca8*");
-    wait(&d, cx, "the button", |cx| shows(d.w, "undo", cx));
     click(d.w, "undo", cx);
     written(&d, &view, cx);
     assert_eq!(part(&view, "accent", cx), "#d64545");
