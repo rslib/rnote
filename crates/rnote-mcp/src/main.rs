@@ -1349,7 +1349,7 @@ impl Server {
     }
 
     #[tool(
-        description = "See how a draft of a theme, a skin or a plot looks. It checks the draft as check_scripts does and draws it in a hidden window of rnote with sample notes, never with the notes of the owner. Returns the answer of the check and a PNG of the window. A draft with problems gives no picture. show is note, settings or search. It takes some seconds, and it needs macOS."
+        description = "See how a draft of a theme, a skin or a plot looks. It checks the draft as check_scripts does and draws it in a window that is only in memory, with sample notes, never with the notes of the owner. Returns the answer of the check and a PNG of the window. A draft with problems gives no picture. show is note, settings or search. It takes some seconds."
     )]
     async fn preview(&self, Parameters(a): Parameters<PreviewArgs>) -> CallToolResult {
         let draw = move || {

@@ -1,5 +1,4 @@
-//! `rnote preview` draws with the real program. Only macOS can.
-#![cfg(target_os = "macos")]
+//! `rnote preview` draws with the real program.
 
 use std::io::Write;
 use std::os::unix::net::UnixStream;

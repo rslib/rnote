@@ -68,7 +68,7 @@ Three tools help an agent to program rnote, such as a rule, a command, a plot or
 |---|---|
 | `guide` | Returns the text of a `topic`: a page of these docs, `types`, `skin-types` or `example-skin`. Without `topic` it lists them all. The text is of the version of rnote that runs. |
 | `check_scripts` | Tries a draft and changes nothing. `files` has the text of each file by its path in `.rnote`, `canvas` has the sources of canvas blocks and `pictures` is [the folder of the pictures](#pictures-of-a-draft). It returns `{ ok, problems, unchecked, loaded, drawn, canvas, log }`. |
-| `preview` | Checks a draft in the same way, then draws it in a hidden window. It returns the reply of `check_scripts` and a PNG of the window. |
+| `preview` | Checks a draft in the same way, then draws it in a window that is only in memory. It returns the reply of `check_scripts` and a PNG of the window. |
 
 | Field of the reply | Holds |
 |---|---|
@@ -116,7 +116,8 @@ Here `image("paper.png")` in `skins/paper.ts` shows `/tmp/try/.rnote/skins/paper
 A draft with problems gives no picture.
 With no draft, the reply is `{ ok: true }` and the picture shows rnote with no scripts.
 The window has sample notes and never yours, and a command of the draft does not run.
-`preview` needs macOS and takes some seconds.
+`preview` takes some seconds and needs no screen.
+On Linux it needs a Vulkan driver, and the package `mesa-vulkan-drivers` has one that works with no graphics card.
 
 ## Paper tools
 

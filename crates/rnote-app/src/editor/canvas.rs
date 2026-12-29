@@ -647,7 +647,6 @@ impl Canvases {
     }
 
     /// A block in view has no picture yet, and it can still get one.
-    #[cfg(target_os = "macos")]
     pub fn is_busy(&self) -> bool {
         let inner = self.inner.borrow();
         inner.blocks.iter().any(|b| match &b.face {

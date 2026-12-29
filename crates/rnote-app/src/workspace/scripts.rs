@@ -296,7 +296,6 @@ impl Workspace {
     }
 
     /// The scripts did not load yet, or something of them that shows is on its way.
-    #[cfg(target_os = "macos")]
     pub fn is_script_busy(&self, cx: &App) -> bool {
         let has_theme = self.script_facts(cx).theme.is_some();
         let canvases = self.ext.blocks.canvases.as_ref();
