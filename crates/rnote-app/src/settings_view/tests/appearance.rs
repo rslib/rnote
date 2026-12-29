@@ -282,6 +282,28 @@ fn undo_goes_back_step_by_step(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_read_that_sees_our_own_write_keeps_the_steps_of_undo(cx: &mut TestAppContext) {
+    let (d, view) = open_look("", "", cx);
+    type_hex(&d, &view, ColorName::Accent, "#1b6ca8", cx);
+    written(&d, &view, cx);
+    assert!(view.read_with(cx, |v, _| v.can_undo()));
+    for (is_own, stays) in [(true, true), (false, false)] {
+        let new = format!("{}\n", config(&d));
+        d.w.update(cx, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                // The write is on the disk and its answer is not here.
+                v.writing = is_own.then(|| (ConfigScope::Vault, new.clone()));
+                std::fs::write(d.root.join(".rnote/config.ts"), &new).unwrap();
+                v.read(true, window, cx);
+            })
+        })
+        .unwrap();
+        written(&d, &view, cx);
+        assert_eq!(view.read_with(cx, |v, _| v.can_undo()), stays);
+    }
+}
+
+#[gpui_kit::test]
 fn the_keys_work_after_a_button_that_goes_away(cx: &mut TestAppContext) {
     let calls = "  yield* theme({ light: { accent: \"#111111\" } });\n";
     let (d, view) = open_look(calls, "", cx);
