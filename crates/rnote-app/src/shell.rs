@@ -163,6 +163,27 @@ fn window_options(
     }
 }
 
+/// A scripted window floats over what the user does. Without this, their mouse would click in it
+/// and make it draw while the bench measures it at rest.
+#[cfg(target_os = "macos")]
+fn ignore_mouse() {
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{MainThreadMarker, class, msg_send};
+    use objc2_foundation::NSArray;
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    // SAFETY: main thread; each window of the app is an `NSWindow`.
+    unsafe {
+        let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+        let windows: Retained<NSArray<AnyObject>> = msg_send![&*app, windows];
+        for window in windows.iter() {
+            let _: () = msg_send![&*window, setIgnoresMouseEvents: true];
+        }
+    }
+}
+
 /// The size of a window that no other one gives a size.
 pub const FRESH_SIZE: (f32, f32) = (1280.0, 820.0);
 
@@ -197,6 +218,10 @@ pub fn open_shell(
     let scripted = cx.has_global::<Scripted>();
     let options = window_options(bounds, display, scripted);
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+        #[cfg(target_os = "macos")]
+        if scripted {
+            ignore_mouse();
+        }
         cx.new(|cx| Shell::new(vault, note, window, cx))
     });
     if !scripted {
