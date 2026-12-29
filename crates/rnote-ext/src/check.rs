@@ -92,10 +92,20 @@ impl Checked {
         }
     }
 
-    pub(crate) fn refused(why: &str) -> Self {
+    pub(crate) fn refused(why: &str, dir: &Path) -> Self {
         let mut out = Self::default();
         out.no(why);
+        out.hide(dir);
         out
+    }
+
+    /// Takes `dir` out, which is of no use to the agent and not where the files go.
+    fn hide(&mut self, dir: &Path) {
+        let folder = format!("{}/", dir.join(RNOTE_DIR).display());
+        let lines = self.problems.iter_mut().chain(&mut self.unchecked);
+        for line in lines.chain(&mut self.log) {
+            *line = line.replace(&folder, "");
+        }
     }
 
     pub(crate) fn add_types(&mut self, found: Found) {
@@ -147,13 +157,7 @@ pub(crate) async fn try_draft(draft: Draft, found: DiscoveredExtensions, dir: &P
     if let Err(e) = try_canvases(draft.canvas, found.scripts, &mut out).await {
         out.no(e);
     }
-    // The folder is of no use to the agent, and it is not where the files go.
-    let folder = format!("{}/", dir.join(RNOTE_DIR).display());
-    let lines = out.problems.iter_mut().chain(&mut out.unchecked);
-    for line in lines.chain(&mut out.log) {
-        *line = line.replace(&folder, "");
-    }
-
+    out.hide(dir);
     out.ok = out.problems.is_empty();
     out
 }

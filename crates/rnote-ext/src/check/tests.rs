@@ -3,7 +3,7 @@ use super::*;
 async fn check_draft(draft: Draft, dir: &Path) -> Checked {
     match place(&draft, dir) {
         Ok(found) => try_draft(draft, found, dir).await,
-        Err(why) => Checked::refused(&why),
+        Err(why) => Checked::refused(&why, dir),
     }
 }
 
@@ -340,4 +340,16 @@ async fn the_example_skins_have_no_problem() {
         count += 1;
     }
     assert!(count >= 2);
+}
+
+#[tokio::test]
+async fn a_refused_draft_does_not_show_its_folder() {
+    let manifest = r#"{ "entry": "node_modules/x.ts" }"#;
+    let files = [
+        ("extensions/p/manifest.json", manifest),
+        ("extensions/p/node_modules/x.ts", "export {};"),
+    ];
+    let checked = check(&files, &[]).await;
+    let why = &checked.problems[0];
+    assert!(why.starts_with("extensions/p/node_modules/x.ts "), "{why}");
 }

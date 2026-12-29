@@ -135,7 +135,7 @@ fn check_in(
     let dir = DraftDir::new()?;
     let found = match place(&draft, dir.path()) {
         Ok(found) => found,
-        Err(why) => return Ok(Checked::refused(&why)),
+        Err(why) => return Ok(Checked::refused(&why, dir.path())),
     };
     let has_scripts = draft
         .files

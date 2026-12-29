@@ -22,6 +22,8 @@ const OWNER_WAIT: Duration = Duration::from_secs(600);
 const TIME: Duration = Duration::from_secs(20);
 const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
 const MAX_LINE: usize = 1000;
+/// The reason in place of one that names another file.
+const HIDDEN: &str = "the type is wrong, and the reason names a path outside of the draft";
 const SCRIPTS: &str = "scripts.json";
 const BLOCKS: &str = "blocks.json";
 
@@ -190,58 +192,66 @@ fn run(tsc: &Path, dir: &Path, project: &str) -> Result<Vec<String>, String> {
 }
 
 /// Reads the output of `tsc`, which ends with the files that it read. A draft must not tell an
-/// agent what is in another file, so one that reads or names a file outside of `dir` and of
-/// `lib`, which has the types of the language, gets no answer.
+/// agent what is in another file, so one that reads a file outside of `dir` gets no answer. The
+/// types of the language are in `lib`.
 fn read(text: &str, dir: &Path, lib: &Path) -> Result<Vec<String>, String> {
-    let is_outside = |path: &Path| !path.starts_with(dir) && !path.starts_with(lib);
-    let outside = || Err("a script reads a file outside of the draft".into());
-    let mut problems: Vec<String> = Vec::new();
+    let mut problems: Vec<(String, String)> = Vec::new();
     let mut is_whole = false;
     for line in text.lines() {
         if line.starts_with('/') {
             let path = Path::new(line);
             is_whole |= path == dir.join(RNOTE_DTS_FILE);
-            if is_outside(path) {
-                return outside();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let is_lib = path.parent() == Some(lib) && name.starts_with("lib.");
+            if !path.starts_with(dir) && !is_lib {
+                return Err("a script reads a file outside of the draft".into());
             }
             continue;
         }
         // Such as the `main` of a package, which is not in the list.
-        let mut named = line.match_indices("'/").map(|(at, _)| &line[at + 1..]);
-        if named.any(|path| is_outside(Path::new(path))) {
-            return outside();
-        }
-        if let Some(last) = problems.last_mut().filter(|_| line.starts_with(' ')) {
-            if last.len() < MAX_LINE {
-                last.push(' ');
-                last.push_str(line.trim());
+        let mut paths = line.match_indices("'/").map(|(at, _)| &line[at + 1..]);
+        let is_outside = |path: &str| !path.starts_with("/'") && !Path::new(path).starts_with(dir);
+        let names_other = paths.any(is_outside);
+        match problems.last_mut().filter(|_| line.starts_with(' ')) {
+            Some((_, why)) if why == HIDDEN => {}
+            Some((_, why)) if names_other => *why = HIDDEN.into(),
+            Some((_, why)) if why.len() < MAX_LINE => {
+                why.push(' ');
+                why.push_str(line.trim());
             }
-        } else if !line.trim().is_empty() {
-            problems.push(problem(line));
+            None if !line.trim().is_empty() => {
+                let (place, why) = problem(line);
+                let why = if names_other { HIDDEN } else { why };
+                problems.push((place, why.into()));
+            }
+            _ => {}
         }
     }
+    let problems = problems.into_iter();
     match is_whole {
-        true => Ok(problems),
+        true => Ok(problems.map(|(at, why)| format!("{at}{why}")).collect()),
         false => Err("the type checker stopped".into()),
     }
 }
 
-/// `config.ts(3,58): error TS2345: why` as the other problems of a draft have it.
-fn problem(line: &str) -> String {
+/// The place and the reason of `config.ts(3,58): error TS2345: why`, as the other problems of a
+/// draft have it.
+fn problem(line: &str) -> (String, &str) {
     let Some((at, why)) = line.split_once(": error TS") else {
-        return line.strip_prefix("error ").unwrap_or(line).into();
+        return (String::new(), line.strip_prefix("error ").unwrap_or(line));
     };
     let why = why.split_once(": ").map_or(why, |(_, why)| why);
     let place = at.strip_suffix(')').and_then(|at| at.rsplit_once('('));
     let Some((file, place)) = place else {
-        return format!("{at}: {why}");
+        return (format!("{at}: "), why);
     };
     let row = place.split(',').next().unwrap_or_default();
     let block = file.strip_prefix("canvas-");
-    match block.and_then(|name| name.strip_suffix(".ts")) {
-        Some(n) => format!("canvas {n}: line {row}: {why}"),
-        None => format!("{}:{row}: {why}", in_draft(file)),
-    }
+    let place = match block.and_then(|name| name.strip_suffix(".ts")) {
+        Some(n) => format!("canvas {n}: line {row}: "),
+        None => format!("{}:{row}: ", in_draft(file)),
+    };
+    (place, why)
 }
 
 #[cfg(test)]

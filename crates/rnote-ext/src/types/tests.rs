@@ -39,7 +39,21 @@ fn a_draft_that_reads_another_file_gets_no_answer() {
 .rnote/config.ts(1,1): error TS7016: Cannot find '/home/me/x'. '/home/me/x/dist/secret.js' has any.
 /tmp/draft/rnote.d.ts
 ";
-    assert!(read(package, Path::new(DIR), Path::new("/data/tsc/7.1.2/lib")).is_err());
+    let lib = Path::new("/data/tsc/7.1.2/lib");
+    let hidden = [format!("config.ts:1: {HIDDEN}")];
+    assert_eq!(read(package, Path::new(DIR), lib).unwrap(), hidden);
+    let later = "\
+.rnote/config.ts(1,1): error TS1: No.
+  It is '/home/me/x/dist/secret.js'.
+    Its token is wrong.
+.rnote/config.ts(2,1): error TS2: Operator '/' is wrong.
+/tmp/draft/rnote.d.ts
+";
+    let found = read(later, Path::new(DIR), lib).unwrap();
+    assert_eq!(found[0], hidden[0]);
+    assert_eq!(found[1], "config.ts:2: Operator '/' is wrong.");
+    let beside = "/tmp/draft/rnote.d.ts\n/data/tsc/7.1.2/lib/keys.ts\n";
+    assert!(read(beside, Path::new(DIR), lib).is_err());
     let like_lib = "/tmp/draft/rnote.d.ts\n/home/me/lib.keys.d.ts\n";
     assert!(read(like_lib, Path::new(DIR), Path::new("/data/tsc/7.1.2/lib")).is_err());
     let cut = ".rnote/config.ts(1,1): error TS2322: Type 'Secret' is wrong.\n";
@@ -110,8 +124,9 @@ fn real_types() {
                 &way.replace("{}", other.join(name).to_str().unwrap()),
             );
             let found = check_draft_types(dir.path(), true, &[]);
-            assert!(found.problems.is_empty(), "{way}: {found:?}");
-            assert!(found.unchecked.unwrap().contains("outside of the draft"));
+            let told = format!("{found:?}");
+            assert!(told.contains("outside of the draft"), "{way}: {told}");
+            assert!(!told.contains("secret"), "{way}: {told}");
         }
     }
 }
