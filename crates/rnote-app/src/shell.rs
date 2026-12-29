@@ -130,7 +130,14 @@ pub const MOVE_UNSAVED: &str = "Move the tab after its edits are saved.";
 const MOVED_OFFSET: f32 = 32.0;
 
 /// Set in a scripted run (`--smoke`, `--bench`, `--shot`): no window takes the keyboard.
-pub struct Scripted;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Scripted {
+    /// See-through on macOS, so the user does not notice it.
+    Clear,
+    /// Past the corner of the screen on macOS, where `screencapture -l` still gets a picture.
+    Corner,
+    Shown,
+}
 
 impl Global for Scripted {}
 
@@ -152,6 +159,7 @@ fn window_options(
         window_min_size: Some(size(px(MIN_W), px(MIN_H))),
         // A scripted run must not take the keyboard from whatever the user types in.
         focus: !scripted,
+        show: !(scripted && cfg!(target_os = "macos")),
         // gpui stops drawing a covered window, and an unfocused one sits under
         // the user's windows; a pop-up floats above them without the keyboard.
         kind: if scripted {
@@ -160,34 +168,6 @@ fn window_options(
             WindowKind::Normal
         },
         ..Default::default()
-    }
-}
-
-/// Stops the moves of the mouse, which gpui still takes when the input region is empty.
-#[cfg(target_os = "macos")]
-fn ignore_moves() {
-    use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-    use objc2::{MainThreadMarker, class, msg_send};
-    use objc2_foundation::NSArray;
-    if MainThreadMarker::new().is_none() {
-        return;
-    }
-    // SAFETY: main thread; the windows and the views of the app answer these calls.
-    unsafe {
-        let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
-        let windows: Retained<NSArray<AnyObject>> = msg_send![&*app, windows];
-        for window in windows.iter() {
-            let content: Option<Retained<AnyObject>> = msg_send![&*window, contentView];
-            let Some(content) = content else { continue };
-            let views: Retained<NSArray<AnyObject>> = msg_send![&*content, subviews];
-            for view in views.iter() {
-                let areas: Retained<NSArray<AnyObject>> = msg_send![&*view, trackingAreas];
-                for area in areas.iter() {
-                    let _: () = msg_send![&*view, removeTrackingArea: &*area];
-                }
-            }
-        }
     }
 }
 
@@ -222,14 +202,13 @@ pub fn open_shell(
     note: Option<String>,
     cx: &mut App,
 ) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<Shell>)>> {
-    let scripted = cx.has_global::<Scripted>();
+    let run = cx.try_global::<Scripted>().copied();
+    let scripted = run.is_some();
     let options = window_options(bounds, display, scripted);
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-        // It floats over what the user does, and their mouse would make it draw at rest.
-        if scripted {
-            window.set_input_region(Some(&[]));
-            #[cfg(target_os = "macos")]
-            ignore_moves();
+        #[cfg(target_os = "macos")]
+        if let Some(run) = run {
+            crate::quiet::show(window, run);
         }
         cx.new(|cx| Shell::new(vault, note, window, cx))
     });

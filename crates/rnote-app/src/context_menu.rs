@@ -15,6 +15,7 @@ use gpui_kit::{
 use rnote_client::script::theme::SkinPart;
 
 use crate::dress::Dress;
+use crate::shell::Scripted;
 use crate::theme::{fill, tint, window_font};
 use crate::workspace::Workspace;
 
@@ -269,6 +270,9 @@ impl Render for ContextMenu {
             .position(self.at)
             .snap_to_window_with_margin(px(EDGE))
             .child(dress.frame(list).children(rows));
+        let list = deferred(list).with_priority(POPUP_PRIORITY);
+        // The window of a scripted run is hidden, and a panel beside it would not be.
+        let is_scripted = cx.has_global::<Scripted>();
         // What is behind the menu does not scroll.
         let view = window.viewport_size();
         let cover = div().w(view.width).h(view.height);
@@ -276,6 +280,9 @@ impl Render for ContextMenu {
         div()
             .absolute()
             .child(deferred(cover).with_priority(POPUP_PRIORITY))
-            .child(deferred(list).with_priority(POPUP_PRIORITY).beyond_window())
+            .child(match is_scripted {
+                true => list,
+                false => list.beyond_window(),
+            })
     }
 }

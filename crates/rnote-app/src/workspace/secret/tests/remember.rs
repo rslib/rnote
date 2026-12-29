@@ -683,7 +683,7 @@ fn screen_lock_blocks_new_reads(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn scripted_previews_never_read_the_store(cx: &mut TestAppContext) {
     let d = Desk::new(cx);
-    cx.update(|cx| cx.set_global(crate::shell::Scripted));
+    cx.update(|cx| cx.set_global(crate::shell::Scripted::Clear));
     let path = d.dir.path().to_str().unwrap();
     let (_vault, _) = setup_at(path, cx);
     let (win, ws) = window_at(path, cx);

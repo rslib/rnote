@@ -27,6 +27,8 @@ mod panel;
 mod paths;
 mod pdf_view;
 mod peek;
+#[cfg(target_os = "macos")]
+mod quiet;
 mod rules_check;
 pub mod secret;
 mod settings_view;
@@ -530,7 +532,12 @@ fn main() -> ExitCode {
                 None => shell::FRESH_SIZE,
             };
             if args.scripted() {
-                cx.set_global(shell::Scripted);
+                let is_shown = std::env::var("RNOTE_SHOW_WINDOW").is_ok_and(|v| v == "1");
+                cx.set_global(match args.shot {
+                    _ if is_shown => shell::Scripted::Shown,
+                    Some(_) => shell::Scripted::Corner,
+                    None => shell::Scripted::Clear,
+                });
             }
             let fresh = shell::fresh_bounds(size, cx);
             let screens = shell::screens(cx);
