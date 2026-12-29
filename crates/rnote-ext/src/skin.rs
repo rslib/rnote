@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use rnote_client::script::skins::{self, MAX_PICTURE_BYTES};
+use rnote_client::script::skins::{self, MAX_PICTURE_BYTES, is_picture};
 use rnote_client::script::theme::{NOTE_TEXT, SkinSource, TASK_PICTURES};
 use rnote_client::script::{ExtError, SkinAsk};
 use rquickjs::loader::Loader;
@@ -20,7 +20,6 @@ use crate::runtime::{
     ModResolver, ModuleRoot, SKIN_SDK, SKINS_ROOT, SKINS_SDK, VIRTUAL_SKINS, format_js_error,
     install_polyfills,
 };
-use crate::watch::is_picture;
 
 /// The module that `BOOT` is.
 const DRAW: &str = "rnote:draw";
@@ -419,7 +418,7 @@ fn find_picture(
     path: &str,
 ) -> Result<Found, String> {
     if !is_picture(Path::new(path)) {
-        return Err(format!("{path:?} is not a png, jpg, webp or gif"));
+        return Err(format!("{path:?} is not a png, jpg, jpeg, webp or gif"));
     }
     let root = module.split_once('/').and_then(|(id, rest)| {
         let folder = rest.rsplit_once('/').map_or("", |(folder, _)| folder);

@@ -1,8 +1,10 @@
 //! The arguments of each tool, as an agent sees them in the schema.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use rmcp::schemars;
+use rnote_client::safe_fs::{RNOTE_DIR, default_config_dir};
 use rnote_client::script::{Draft, Preview, Show};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -350,24 +352,30 @@ pub(super) struct GuideArgs {
 #[derive(Deserialize, schemars::JsonSchema)]
 pub(super) struct CheckScriptsArgs {
     /// The text of each file by its path in `.rnote`, such as `config.ts` or `skins/paper.ts`.
-    /// Give all files that the draft imports, and a picture with an empty text.
+    /// Give all files that the draft imports. Pictures come from `pictures`.
     #[serde(default)]
     pub(super) files: BTreeMap<String, String>,
     /// The sources of canvas blocks, without the fences. They can import `lib/` from files.
     #[serde(default)]
     pub(super) canvas: Vec<String>,
+    /// The full path of a folder with the name `.rnote` that has the pictures of the draft in
+    /// their places, such as `/tmp/try/.rnote` with `skins/paper.png`. The config folder of the
+    /// owner is good too. Only pictures are read from it.
+    pub(super) pictures: Option<PathBuf>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub(super) struct PreviewArgs {
     /// The text of each file by its path in `.rnote`, with the `config.ts` that uses the skin or
-    /// the theme. A picture cannot be sent, so its place stays empty.
+    /// the theme. Pictures come from `pictures`.
     #[serde(default)]
     pub(super) files: BTreeMap<String, String>,
     /// The sources of canvas blocks, without the fences. The picture has the ones that fit in
     /// the window, so give one or two.
     #[serde(default)]
     pub(super) canvas: Vec<String>,
+    /// The folder with the pictures of the draft, as in `check_scripts`.
+    pub(super) pictures: Option<PathBuf>,
     /// The Markdown of the note that shows. Leave it out for a sample with each kind of text.
     pub(super) note: Option<String>,
     /// Draws the window as in the dark mode of the system.
@@ -387,24 +395,48 @@ pub(super) enum ShowArg {
     Search,
 }
 
-impl PreviewArgs {
-    pub(super) fn draft(&self) -> Draft {
-        Draft {
-            files: self.files.clone(),
-            canvas: self.canvas.clone(),
-        }
+impl CheckScriptsArgs {
+    pub(super) fn draft(self) -> Result<Draft, String> {
+        Ok(Draft {
+            files: self.files,
+            canvas: self.canvas,
+            pictures: pictures_folder(self.pictures)?,
+        })
     }
+}
 
-    pub(super) fn preview(&self) -> Preview {
-        Preview {
-            draft: self.draft(),
-            note: self.note.clone(),
+/// The folder that an agent named, if it is one that holds scripts. An agent can have no other
+/// way to the disk, so it must not see the pictures of the owner in any folder it names.
+fn pictures_folder(path: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
+    let Some(path) = path else { return Ok(None) };
+    // A slash at the end would hide that it is a link.
+    let path: PathBuf = path.components().collect();
+    let is_config = default_config_dir().is_some_and(|config| config == path);
+    let has_name = path.file_name().is_some_and(|name| name == RNOTE_DIR);
+    let is_link = std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_symlink());
+    if !path.is_absolute() || !(is_config || has_name && !is_link) {
+        return Err(format!(
+            "pictures: {path:?} is not the full path of a folder with the name {RNOTE_DIR}, or it is a link"
+        ));
+    }
+    Ok(Some(path))
+}
+
+impl PreviewArgs {
+    pub(super) fn preview(self) -> Result<Preview, String> {
+        Ok(Preview {
+            draft: Draft {
+                files: self.files,
+                canvas: self.canvas,
+                pictures: pictures_folder(self.pictures)?,
+            },
+            note: self.note,
             dark: self.dark,
             show: match self.show {
                 ShowArg::Note => Show::Note,
                 ShowArg::Settings => Show::Settings,
                 ShowArg::Search => Show::Search,
             },
-        }
+        })
     }
 }

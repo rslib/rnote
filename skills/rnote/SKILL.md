@@ -112,8 +112,9 @@ rnote check <vault folder>
 
 ```json
 {
-  "files": { "config.ts": "...", "skins/paper.ts": "...", "skins/paper.jpg": "" },
-  "canvas": ["canvas.plot(dot([{ x: 1, y: 2 }], { x: \"x\", y: \"y\" }));"]
+  "files": { "config.ts": "...", "skins/paper.ts": "..." },
+  "canvas": ["canvas.plot(dot([{ x: 1, y: 2 }], { x: \"x\", y: \"y\" }));"],
+  "pictures": "/tmp/try/.rnote"
 }
 ```
 
@@ -123,5 +124,6 @@ rnote check <vault folder>
   What comes after such a line is not tried, and `unchecked` names it.
 - Only files that the config or a block imports run.
   An empty `drawn` means that no function of a skin ran.
-- Name each picture with an empty text, so the check knows that it is there.
+- Put the pictures of a skin in a new folder with the name `.rnote`, such as `/tmp/try/.rnote/skins/paper.png`, and give its full path in `pictures`.
+  If you cannot write files, name each picture in `files` with an empty text.
 - It checks [the types](#the-types) of the draft, also in files that nothing imports.

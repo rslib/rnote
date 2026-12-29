@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use rnote_client::safe_fs::{GITIGNORE_FILE, RNOTE_DIR};
 use rnote_client::script::ExtError;
+use rnote_client::script::skins::is_picture;
 use tokio::sync::mpsc;
 
 use crate::discover::{
@@ -33,13 +34,6 @@ fn is_ignored_watch_name(name: &str) -> bool {
             | "remembered.json"
     ) || name.ends_with(".lock")
         || name.ends_with(".tmp")
-}
-
-/// True for a picture that a skin can show.
-pub(crate) fn is_picture(path: &Path) -> bool {
-    const NAMES: [&str; 5] = ["png", "jpg", "jpeg", "webp", "gif"];
-    let name = path.extension().and_then(|name| name.to_str());
-    name.is_some_and(|name| NAMES.iter().any(|known| name.eq_ignore_ascii_case(known)))
 }
 
 fn is_relevant_ext_path(

@@ -1337,10 +1337,9 @@ impl Server {
         description = "Try a draft of scripts before you save it. It loads the config, runs the theme, draws each part of a skin and each canvas block with sample facts, checks the types, and changes nothing in the vault. The first call can take a minute, because it downloads the type checker of TypeScript. The draft sees an empty vault, has no network and cannot run cmd. Returns {ok, problems, unchecked, loaded, drawn, canvas, log}, with the file and line of a problem. unchecked says what it could not try, which is no error of yours."
     )]
     async fn check_scripts(&self, Parameters(a): Parameters<CheckScriptsArgs>) -> CallToolResult {
-        let draft = serde_json::json!({ "files": a.files, "canvas": a.canvas }).to_string();
         let check = move || {
             let _one = one_draft();
-            rnote_client::script::check_draft(&draft)
+            check_draft(&a.draft()?)
         };
         match tokio::task::spawn_blocking(check).await {
             Ok(Ok(checked)) => CallToolResult::success(vec![ContentBlock::text(checked)]),
@@ -1355,17 +1354,17 @@ impl Server {
     async fn preview(&self, Parameters(a): Parameters<PreviewArgs>) -> CallToolResult {
         let draw = move || {
             let _one = one_draft();
-            let draft = serde_json::to_string(&a.draft()).map_err(|e| e.to_string())?;
-            let is_empty = a.files.is_empty() && a.canvas.is_empty();
+            let preview = a.preview()?;
+            let is_empty = preview.draft.files.is_empty() && preview.draft.canvas.is_empty();
             let checked = match is_empty {
                 true => serde_json::json!({ "ok": true }).to_string(),
-                false => rnote_client::script::check_draft(&draft)?,
+                false => check_draft(&preview.draft)?,
             };
             let answer: serde_json::Value =
                 serde_json::from_str(&checked).map_err(|e| e.to_string())?;
             let mut out = vec![ContentBlock::text(checked)];
             if answer["ok"] == true {
-                let png = a.preview().draw()?;
+                let png = preview.draw()?;
                 let png = base64::engine::general_purpose::STANDARD.encode(png);
                 out.push(ContentBlock::image(png, "image/png"));
             }
@@ -1393,6 +1392,11 @@ impl Server {
         };
         self.run(vault, Op::UiCommand { action }, &ctx).await
     }
+}
+
+fn check_draft(draft: &rnote_client::script::Draft) -> Result<String, String> {
+    let draft = serde_json::to_string(draft).map_err(|e| e.to_string())?;
+    rnote_client::script::check_draft(&draft)
 }
 
 /// Each draft is a process, so an agent that asks for many waits, also when it cancels.

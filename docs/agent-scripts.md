@@ -63,6 +63,7 @@ rnote draws the draft in a window that you do not see, and the agent gets the pi
 The agent can ask for light or dark, and for a note, the settings or the search.
 
 - The window has sample notes, so the agent never sees yours.
+- A skin shows its pictures when the agent names [their folder](mcp-tools.md#pictures-of-a-draft).
 - The draft has no network and cannot run `cmd`.
 - The picture shows one moment, so the agent cannot see a click or a movement.
 - Only rnote on macOS can draw it.
@@ -75,7 +76,7 @@ The agent can ask for light or dark, and for a note, the settings or the search.
 | There is no internet the first time | `unchecked` says that the types are not checked, and the rest of the check works |
 | The config runs `cmd` while it loads | `unchecked` says so, and the config after that line is not tried |
 | A key has a name that rnote does not know, such as `cmd-retrun` | The check does not see it, and the key does nothing |
-| A skin has pictures | The agent names them with an empty text, and the check does not look in them. Their place stays empty in a preview |
+| A skin has pictures, but the agent cannot write files | It names them in `files` with an empty text, and their place stays empty in a preview |
 | The agent changes a rule for agents | It holds after you allow the scripts, and until then agents can do nothing in the vault |
 
 ## What's next

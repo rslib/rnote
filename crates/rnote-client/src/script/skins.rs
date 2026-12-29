@@ -41,6 +41,8 @@ pub const PLAIN: &str = "plain";
 pub const INSIDE: &str = "rnote:skins";
 /// The largest file of a picture that rnote reads.
 pub const MAX_PICTURE_BYTES: u64 = 16 * 1024 * 1024;
+/// The ends of a picture that a skin can show.
+const PICTURE_ENDS: [&str; 5] = ["png", "jpg", "jpeg", "webp", "gif"];
 /// The ends of a script, in the order that an import tries them.
 const ENDS: [&str; 4] = ["ts", "mts", "mjs", "js"];
 /// A folder can come from someone else, so what the settings read of it has an end.
@@ -153,6 +155,12 @@ fn scripts_in(folder: &Path, and_below: bool, left: &mut usize) -> Vec<PathBuf> 
         }
     }
     found
+}
+
+/// True when the name of `path` is that of a picture that a skin can show.
+pub fn is_picture(path: &Path) -> bool {
+    let end = path.extension().and_then(|end| end.to_str());
+    end.is_some_and(|end| PICTURE_ENDS.iter().any(|e| end.eq_ignore_ascii_case(e)))
 }
 
 fn read(folder: &Path, file: &Path, left: &mut usize) -> Vec<Skin> {
