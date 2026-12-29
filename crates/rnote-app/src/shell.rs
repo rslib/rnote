@@ -163,10 +163,9 @@ fn window_options(
     }
 }
 
-/// A scripted window floats over what the user does. Without this, their mouse would click in it
-/// and make it draw while the bench measures it at rest.
+/// Stops the moves of the mouse, which gpui also takes in a window that has no input region.
 #[cfg(target_os = "macos")]
-fn ignore_mouse() {
+fn ignore_moves() {
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2::{MainThreadMarker, class, msg_send};
@@ -174,12 +173,20 @@ fn ignore_mouse() {
     if MainThreadMarker::new().is_none() {
         return;
     }
-    // SAFETY: main thread; each window of the app is an `NSWindow`.
+    // SAFETY: main thread; the windows and the views of the app answer these calls.
     unsafe {
         let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
         let windows: Retained<NSArray<AnyObject>> = msg_send![&*app, windows];
         for window in windows.iter() {
-            let _: () = msg_send![&*window, setIgnoresMouseEvents: true];
+            let content: Option<Retained<AnyObject>> = msg_send![&*window, contentView];
+            let Some(content) = content else { continue };
+            let views: Retained<NSArray<AnyObject>> = msg_send![&*content, subviews];
+            for view in views.iter() {
+                let areas: Retained<NSArray<AnyObject>> = msg_send![&*view, trackingAreas];
+                for area in areas.iter() {
+                    let _: () = msg_send![&*view, removeTrackingArea: &*area];
+                }
+            }
         }
     }
 }
@@ -218,9 +225,11 @@ pub fn open_shell(
     let scripted = cx.has_global::<Scripted>();
     let options = window_options(bounds, display, scripted);
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-        #[cfg(target_os = "macos")]
+        // It floats over what the user does, and their mouse would make it draw at rest.
         if scripted {
-            ignore_mouse();
+            window.set_input_region(Some(&[]));
+            #[cfg(target_os = "macos")]
+            ignore_moves();
         }
         cx.new(|cx| Shell::new(vault, note, window, cx))
     });
