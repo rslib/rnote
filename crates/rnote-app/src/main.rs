@@ -82,7 +82,7 @@ fn test_dir() -> PathBuf {
     path
 }
 
-const USAGE: &str = "usage: rnote [--no-skin] [--smoke | --smoke-edit | --smoke-restore | --bench --report <file> | --shot <one|end|tasks|menu|preview|split|split3|narrow|peek|pages|moved|start>] [<vault folder>]\n       rnote ctl <vault> <open <path> [--split right|down] | close [path] | split <right|down> | focus <left|right|up|down> | sidebar [on|off|toggle] | right-panel [on|off|toggle] | drawer [on|off|toggle] | pane <id> [--split right|down] | reload | run <command> | notice <message...>>\n       rnote rules check <vault folder>\n       rnote bots <list | add <name> | remove <name>>\n       rnote skills <list | install | remove> [<tool>... | --dir <folder>]";
+const USAGE: &str = "usage: rnote [--no-skin] [--smoke | --smoke-edit | --smoke-restore | --bench --report <file> | --shot <one|end|tasks|menu|preview|split|split3|narrow|peek|pages|moved|start>] [<vault folder>]\n       rnote ctl <vault> <open <path> [--split right|down] | close [path] | split <right|down> | focus <left|right|up|down> | sidebar [on|off|toggle] | right-panel [on|off|toggle] | drawer [on|off|toggle] | pane <id> [--split right|down] | reload | run <command> | notice <message...>>\n       rnote rules check <vault folder>\n       rnote check [<vault folder>]\n       rnote bots <list | add <name> | remove <name>>\n       rnote skills <list | install | remove> [<tool>... | --dir <folder>]";
 
 struct Args {
     smoke: bool,
@@ -341,6 +341,22 @@ fn rules(args: &[String]) -> ExitCode {
     }
 }
 
+/// `check [<vault folder>]`: the types of the scripts, which the engine program checks.
+fn check_types(args: &[String]) -> ExitCode {
+    if args.len() > 1 || args.iter().any(|a| a.starts_with('-')) {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    }
+    let mut check = std::process::Command::new(rnote_client::client::engine_exe());
+    match check.arg("check-types").args(args).status() {
+        Ok(ended) => ExitCode::from(ended.code().and_then(|c| c.try_into().ok()).unwrap_or(2)),
+        Err(e) => {
+            eprintln!("rnote: rnote-engine: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
 /// `bots list`, `bots add <name>` and `bots remove <name>`.
 fn bots(args: &[String]) -> ExitCode {
     let keys = BotKeys::new(BotKeys::default_path());
@@ -417,6 +433,9 @@ fn main() -> ExitCode {
     }
     if std::env::args().nth(1).as_deref() == Some("rules") {
         return rules(&std::env::args().skip(2).collect::<Vec<_>>());
+    }
+    if std::env::args().nth(1).as_deref() == Some("check") {
+        return check_types(&std::env::args().skip(2).collect::<Vec<_>>());
     }
     if std::env::args().nth(1).as_deref() == Some("bots") {
         return bots(&std::env::args().skip(2).collect::<Vec<_>>());

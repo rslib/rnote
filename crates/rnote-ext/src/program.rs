@@ -11,6 +11,7 @@ use rnote_client::safe_fs::{STATE_DIR, default_config_dir};
 use rnote_client::trust::{CodeTrust, CommandTrust, TrustStore};
 use tokio::net::UnixListener;
 
+use crate::types::check_draft_types;
 use crate::{EngineVault, Server, ServerConfig};
 
 /// How long the program stays with no window, so a window that opens again finds it warm.
@@ -123,10 +124,16 @@ pub fn check_scripts() -> ! {
     std::process::exit(0);
 }
 
-/// Tries `draft` for at most `time`. A script can still run after that, until the process ends.
+/// Tries `draft` for at most `time`, and then checks its types. A script can still run after that,
+/// until the process ends.
 fn check_in(draft: crate::check::Draft, time: Duration) -> io::Result<crate::check::Checked> {
     use crate::check::{Checked, DraftDir, check_draft};
     let dir = DraftDir::new()?;
+    let has_scripts = draft
+        .files
+        .keys()
+        .any(|name| name.ends_with(".ts") || name.ends_with(".mts"));
+    let blocks = draft.canvas.clone();
     let (send, checked) = std::sync::mpsc::channel();
     let folder = dir.path().to_path_buf();
     std::thread::spawn(move || {
@@ -138,10 +145,28 @@ fn check_in(draft: crate::check::Draft, time: Duration) -> io::Result<crate::che
             let _ = send.send(rt.block_on(check_draft(draft, &folder)));
         }
     });
-    Ok(checked.recv_timeout(time).unwrap_or_else(|_| Checked {
+    let mut checked = checked.recv_timeout(time).unwrap_or_else(|_| Checked {
         problems: vec!["the scripts took too long or stopped".into()],
         ..Checked::default()
-    }))
+    });
+    if checked.is_placed {
+        checked.add_types(check_draft_types(dir.path(), has_scripts, &blocks));
+    }
+    Ok(checked)
+}
+
+/// Checks the types of the scripts in a vault, or of the user's own scripts when there is no
+/// folder. It exits with 1 when a type is wrong and with 2 when it cannot check them.
+pub fn check_types(mut args: impl Iterator<Item = OsString>) -> ! {
+    let code = match crate::types::check_folder(args.next().map(PathBuf::from)) {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(why) => {
+            eprintln!("rnote: {why}");
+            2
+        }
+    };
+    std::process::exit(code);
 }
 
 /// Runs only the user's scripts. Closing stdin ends the whole attempt, even during a JS loop.

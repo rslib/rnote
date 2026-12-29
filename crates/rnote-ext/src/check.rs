@@ -23,6 +23,7 @@ use tokio::time::Instant;
 
 use crate::discover::{DiscoveredExtensions, discover_extensions};
 use crate::runtime::places;
+use crate::types::Found;
 use crate::{CanvasRuntime, ExtRuntime, NoopHost};
 
 /// The most problems and lines of the log that one answer has.
@@ -77,6 +78,9 @@ pub struct Checked {
     /// What the scripts wrote with `console`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub log: Vec<String>,
+    /// The files are in the folder.
+    #[serde(skip)]
+    pub is_placed: bool,
 }
 
 impl Checked {
@@ -89,6 +93,17 @@ impl Checked {
         if list.len() < MAX_LINES && !list.contains(&why) {
             list.push(why);
         }
+    }
+
+    pub(crate) fn add_types(&mut self, found: Found) {
+        let room = MAX_LINES.saturating_sub(self.problems.len());
+        self.problems.extend(found.problems.into_iter().take(room));
+        self.unchecked.extend(found.unchecked);
+        if found.is_new {
+            self.log
+                .push("rnote downloaded the type checker of TypeScript and keeps it".into());
+        }
+        self.ok = self.problems.is_empty();
     }
 }
 
@@ -125,6 +140,7 @@ pub async fn check_draft(draft: Draft, dir: &Path) -> Checked {
     let mut out = Checked::default();
     match place(&draft, dir) {
         Ok(found) => {
+            out.is_placed = true;
             if let Err(e) = try_scripts(&draft, &found, &mut out).await {
                 out.no(e);
             }
@@ -144,6 +160,12 @@ pub async fn check_draft(draft: Draft, dir: &Path) -> Checked {
 
     out.ok = out.problems.is_empty();
     out
+}
+
+/// `path` of the folder of a draft, as the draft names it.
+pub(crate) fn in_draft(path: &str) -> &str {
+    let rel = path.strip_prefix(RNOTE_DIR);
+    rel.and_then(|rel| rel.strip_prefix('/')).unwrap_or(path)
 }
 
 /// The reason of an error with the first place of its stack in the files of the draft.

@@ -88,6 +88,26 @@ Your editor knows the types of `"rnote"`, `"rnote/skin"`, `"rnote/skins"` and `"
 It also writes a `.gitignore` for them there when there is none, so git shows only your own scripts.
 It makes these files again when they are gone, but it keeps your changes to `tsconfig.json` and `.gitignore`.
 
+## Check the types
+
+Check the scripts of a vault in the terminal, with no Node and no editor.
+
+```bash
+rnote check ~/Notes
+```
+
+With no folder, it checks your own scripts in `~/.config/rnote`.
+It only reads the scripts and does not run them.
+It exits with 1 when a type is wrong and with 2 when it cannot check them.
+
+The first check downloads the type checker of TypeScript from npm.
+That is 11 MB for one platform, and 30 MB on the disk in the data folder of rnote.
+rnote takes only the one version that it knows, and it compares the hash of the file.
+After that the check works with no internet.
+The app downloads nothing when you open it or a note.
+
+On a machine with no internet, set `RNOTE_TSC` to the path of a `tsc` of TypeScript 7.
+
 ## When scripts load again
 
 The app watches the folders of extensions and configs, and loads the scripts again when the text of one changes, also of a file that your own scripts import.

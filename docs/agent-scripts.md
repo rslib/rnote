@@ -39,7 +39,8 @@ You click **Run** on the plot in place of that.
 
 ## What the check sees
 
-The draft runs in a program of its own that stops after 20 seconds.
+The draft runs in a program of its own.
+Its scripts stop after 20 seconds.
 
 | The check | What it does |
 |---|---|
@@ -47,19 +48,20 @@ The draft runs in a program of its own that stops after 20 seconds.
 | Runs the theme | Once in light and once in dark, and a value that is wrong is a problem |
 | Draws a skin | Each part once, with sample facts such as a secret note and a narrow window |
 | Draws a plot | Also the shapes of its own `draw` |
+| Checks the types | An option that does not exist is a problem, also in a part that did not run |
 
 The draft gets no notes, no network and no `cmd`.
 When a script needs one of these, the reply names it in `unchecked`, and what comes after it is not tried.
 The commands, the rules and the timers only load, and a file that no script imports does not run at all.
 The check does not say if a look is good, so look at it in the app.
-It does not check types.
-The skill tells the agent to do that with `tsc -p .rnote` after you click **Allow**, which reads the [types that rnote writes in the vault](extensions.md#types-in-your-editor).
+The first check [downloads the type checker](extensions.md#check-the-types).
 
 ## Edge cases
 
 | Case | What happens |
 |---|---|
 | You clicked **Always allow this vault** before | The change of the agent runs with no question |
+| There is no internet the first time | `unchecked` says that the types are not checked, and the rest of the check works |
 | The config runs `cmd` while it loads | `unchecked` says so, and the config after that line is not tried |
 | A key has a name that rnote does not know, such as `cmd-retrun` | The check does not see it, and the key does nothing |
 | A skin has pictures | The agent names them with an empty text, and the check does not look in them |

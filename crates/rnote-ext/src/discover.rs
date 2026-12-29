@@ -702,7 +702,7 @@ fn ensure_types(dir: &Path, tsconfig: &str) -> Result<(), ExtError> {
     Ok(())
 }
 
-fn unpack_effect_types() -> Result<Vec<u8>, ExtError> {
+pub(crate) fn unpack_effect_types() -> Result<Vec<u8>, ExtError> {
     zstd::decode_all(EFFECT_DTS).map_err(|e| ExtError::Io(e.to_string()))
 }
 
