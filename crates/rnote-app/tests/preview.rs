@@ -81,6 +81,7 @@ fn a_preview_has_the_draft_in_light_and_in_dark() {
             all.spawn(move || picture(json!({ "draft": { "files": { "config.ts": skin } } })));
         let plain = plain.join().unwrap();
         assert!(light(&plain) > 200);
+        picture(json!({}));
         assert!(light(&dark.join().unwrap()) < 60);
         assert!(colored(&plain, 150) < 1_000);
         assert!(colored(&plot.join().unwrap(), 150) > 5_000);
