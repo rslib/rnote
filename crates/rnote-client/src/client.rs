@@ -59,7 +59,8 @@ struct Req<'a> {
     op: &'a Op,
 }
 
-pub(crate) fn engine_exe() -> PathBuf {
+/// The program of the engine, which also checks scripts.
+pub fn engine_exe() -> PathBuf {
     program("RNOTE_ENGINE", "rnote-engine")
 }
 

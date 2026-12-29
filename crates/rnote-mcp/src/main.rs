@@ -1333,7 +1333,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Try a draft of scripts before you save it. It loads the config, runs the theme, draws each part of a skin and each canvas block with sample facts, and changes nothing. The draft sees an empty vault, has no network and cannot run cmd. Returns {ok, problems, unchecked, loaded, drawn, canvas, log}, with the file and line of a problem. unchecked says what it could not try, which is no error of yours."
+        description = "Try a draft of scripts before you save it. It loads the config, runs the theme, draws each part of a skin and each canvas block with sample facts, checks the types, and changes nothing in the vault. The first call can take a minute, because it downloads the type checker of TypeScript. The draft sees an empty vault, has no network and cannot run cmd. Returns {ok, problems, unchecked, loaded, drawn, canvas, log}, with the file and line of a problem. unchecked says what it could not try, which is no error of yours."
     )]
     async fn check_scripts(&self, Parameters(a): Parameters<CheckScriptsArgs>) -> CallToolResult {
         let draft = serde_json::json!({ "files": a.files, "canvas": a.canvas }).to_string();

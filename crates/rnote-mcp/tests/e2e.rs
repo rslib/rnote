@@ -1,6 +1,7 @@
 //! Runs `rnote-mcp` over stdio on a temp vault, as an agent would, and checks
 //! the tool results and the files on disk. MCP initialize starts the engine.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -157,7 +158,10 @@ async fn programs_rnote(a: &Agent) {
     let checked = a.ok("check_scripts", json!({ "files": files })).await;
     assert_eq!(
         checked["problems"],
-        json!(["config.ts:2: nope is not defined"])
+        json!([
+            "config.ts:2: nope is not defined",
+            "config.ts:2: Cannot find name 'nope'."
+        ])
     );
 }
 
@@ -172,11 +176,22 @@ async fn an_agent_works_a_vault_over_mcp() {
     std::fs::write(root.join("b.md"), "# B\n\nplain text\n").unwrap();
     let sock = run.path().join("engine.sock");
     let _stop = StopEngine(run.path().to_path_buf());
+    // A test never downloads the real one.
+    let tsc = data.path().join("tsc.sh");
+    std::fs::write(
+        &tsc,
+        "#!/bin/sh\ngrep -q '^nope' .rnote/config.ts && \
+         echo \".rnote/config.ts(2,1): error TS2304: Cannot find name 'nope'.\"\n\
+         echo \"$(pwd -P)/rnote.d.ts\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&tsc, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_rnote-mcp")).configure(|c| {
         c.args(["--agent", "e2e", "--vault"])
             .arg(&root)
             .env("RNOTE_ENGINE", &engine)
+            .env("RNOTE_TSC", &tsc)
             .env("RNOTE_DATA_DIR", data.path())
             .env("RNOTE_RUNTIME_DIR", run.path())
             .env("XDG_CONFIG_HOME", data.path().join("config"));

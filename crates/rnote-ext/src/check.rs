@@ -23,6 +23,7 @@ use tokio::time::Instant;
 
 use crate::discover::{DiscoveredExtensions, discover_extensions};
 use crate::runtime::places;
+use crate::types::Found;
 use crate::{CanvasRuntime, ExtRuntime, NoopHost};
 
 /// The most problems and lines of the log that one answer has.
@@ -90,6 +91,33 @@ impl Checked {
             list.push(why);
         }
     }
+
+    pub(crate) fn refused(why: &str, dir: &Path) -> Self {
+        let mut out = Self::default();
+        out.no(why);
+        out.hide(dir);
+        out
+    }
+
+    /// Takes `dir` out, which is of no use to the agent and not where the files go.
+    pub(crate) fn hide(&mut self, dir: &Path) {
+        let folder = format!("{}/", dir.join(RNOTE_DIR).display());
+        let lines = self.problems.iter_mut().chain(&mut self.unchecked);
+        for line in lines.chain(&mut self.log) {
+            *line = line.replace(&folder, "");
+        }
+    }
+
+    pub(crate) fn add_types(&mut self, found: Found) {
+        let room = MAX_LINES.saturating_sub(self.problems.len());
+        self.problems.extend(found.problems.into_iter().take(room));
+        self.unchecked.extend(found.unchecked);
+        if found.is_new {
+            self.log
+                .push("rnote downloaded the type checker of TypeScript and keeps it".into());
+        }
+        self.ok = self.problems.is_empty();
+    }
 }
 
 /// The folder that holds a draft while it is tried. A drop removes it.
@@ -120,30 +148,24 @@ impl Drop for DraftDir {
     }
 }
 
-/// Tries `draft` in the empty folder `dir`.
-pub async fn check_draft(draft: Draft, dir: &Path) -> Checked {
+/// Tries `draft` in `dir`, where `place` found its scripts.
+pub(crate) async fn try_draft(draft: Draft, found: DiscoveredExtensions, dir: &Path) -> Checked {
     let mut out = Checked::default();
-    match place(&draft, dir) {
-        Ok(found) => {
-            if let Err(e) = try_scripts(&draft, &found, &mut out).await {
-                out.no(e);
-            }
-            let files = found.scripts.clone();
-            if let Err(e) = try_canvases(draft.canvas, files, &mut out).await {
-                out.no(e);
-            }
-        }
-        Err(why) => out.no(why),
+    if let Err(e) = try_scripts(&draft, &found, &mut out).await {
+        out.no(e);
     }
-    // The folder is of no use to the agent, and it is not where the files go.
-    let folder = format!("{}/", dir.join(RNOTE_DIR).display());
-    let lines = out.problems.iter_mut().chain(&mut out.unchecked);
-    for line in lines.chain(&mut out.log) {
-        *line = line.replace(&folder, "");
+    if let Err(e) = try_canvases(draft.canvas, found.scripts, &mut out).await {
+        out.no(e);
     }
-
+    out.hide(dir);
     out.ok = out.problems.is_empty();
     out
+}
+
+/// `path` of the folder of a draft, as the draft names it.
+pub(crate) fn in_draft(path: &str) -> &str {
+    let rel = path.strip_prefix(RNOTE_DIR);
+    rel.and_then(|rel| rel.strip_prefix('/')).unwrap_or(path)
 }
 
 /// The reason of an error with the first place of its stack in the files of the draft.
@@ -157,7 +179,7 @@ fn in_one_line(why: &str) -> String {
 }
 
 /// Writes the files and finds the scripts in them, as in a vault.
-fn place(draft: &Draft, dir: &Path) -> Result<DiscoveredExtensions, String> {
+pub(crate) fn place(draft: &Draft, dir: &Path) -> Result<DiscoveredExtensions, String> {
     if draft.files.is_empty() && draft.canvas.is_empty() {
         return Err("give files or canvas".into());
     }

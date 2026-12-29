@@ -25,8 +25,6 @@ The tools of `rnote-mcp` have the guide and the check, so do not guess a name.
 6. Tell the owner what changed.
    rnote asks them before changed scripts of a vault run.
    That answer is theirs, so never edit a `trusted-*.json` file.
-7. When `.rnote/tsconfig.json` is there, [check the types](#the-types) of the saved files.
-   After a fix, start again at step 4.
 
 ## Pick the job
 
@@ -83,10 +81,12 @@ Look at the app or ask the owner for a picture, because the check does not see i
 
 ## The types
 
-`check_scripts` runs a script but does not check its types, so a wrong option can pass.
+`check_scripts` also checks the types of the draft and of its canvas blocks.
+The first call downloads the type checker, which can take a minute.
+When `unchecked` says that the types are not checked, tell the owner why.
 After the owner allows the scripts, rnote writes the types next to `config.ts`, with a `tsconfig.json` that fits.
 For the first script of a vault these files are not there yet.
-Then use `types` and `skin-types` of `guide`, and check the types after the owner allows.
+Then use `types` and `skin-types` of `guide`.
 Never make or edit these files yourself, because rnote writes them.
 
 | File in `.rnote` | What it has |
@@ -95,16 +95,12 @@ Never make or edit these files yourself, because rnote writes them.
 | `effect.d.ts` | `"effect"` |
 
 Search these files for a name in place of a guess.
-When the machine has `tsc`, run it on the saved scripts.
+With a terminal, you can also check the saved scripts of the whole vault.
 Fix each error in the files that you wrote, and tell the owner about the others.
 
 ```bash
-tsc -p .rnote
+rnote check <vault folder>
 ```
-
-- With only Node, `npx -p typescript tsc -p .rnote` does the same, and it downloads the checker the first time.
-- A `canvas` fence is not a file, so `tsc` does not see it.
-  Its names are in `rnote.d.ts` too.
 
 ## What the check does
 
@@ -124,4 +120,4 @@ tsc -p .rnote
 - Only files that the config or a block imports run.
   An empty `drawn` means that no function of a skin ran.
 - Name each picture with an empty text, so the check knows that it is there.
-- It does not [check the types](#the-types).
+- It checks [the types](#the-types) of the draft, also in files that nothing imports.

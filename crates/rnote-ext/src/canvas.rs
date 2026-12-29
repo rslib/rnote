@@ -538,9 +538,32 @@ fn start_block(ctx: &Ctx<'_>, block: u64, shown: bool, code: String) -> Result<(
 /// The block as a module: its imports, then a generator with the rest. The lines keep their
 /// numbers. The names are outside the generator, so a block can use them for its own values.
 fn wrap(source: &str) -> String {
+    strip_typescript_module(&module_of(source, SCOPE))
+}
+
+fn module_of(source: &str, scope: &str) -> String {
     let (imports, body) = source.split_at(imports_end(source));
-    let wrapped = format!("{imports};export default ({SCOPE}) => function* () {{{body}\n}}");
-    strip_typescript_module(&wrapped)
+    format!("{imports};export default ({scope}) => function* () {{{body}\n}}")
+}
+
+/// The block as `wrap` runs it, with the types of the names that it has.
+pub(crate) fn typed(source: &str) -> String {
+    let types = SCOPE.split(',').map(|name| match name.trim() {
+        "canvas" => "canvas: import(\"rnote\").Canvas".into(),
+        name @ ("Effect" | "Stream" | "SubscriptionRef") => {
+            format!("{name}: typeof import(\"effect\").{name}")
+        }
+        name => format!("{name}: typeof import(\"rnote\").{name}"),
+    });
+    let module = module_of(source, &types.collect::<Vec<_>>().join(", "));
+    // `Effect.Effect<number>` needs the name as a type too. The import of a block comes first.
+    let imports = &source[..imports_end(source)];
+    let names = ["Effect", "Stream", "SubscriptionRef"];
+    let names: Vec<_> = (names.into_iter().filter(|n| !imports.contains(n))).collect();
+    format!(
+        "import type {{ {} }} from \"effect\"; {module}",
+        names.join(", ")
+    )
 }
 
 /// Where the imports at the top of `source` end.

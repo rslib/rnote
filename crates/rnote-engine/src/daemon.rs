@@ -1551,6 +1551,7 @@ pub fn start(test_data: Option<&Path>) {
         }
         Some(role) if role == "check-config" => rnote_ext::program::check_config(),
         Some(role) if role == "check-scripts" => rnote_ext::program::check_scripts(),
+        Some(role) if role == "check-types" => rnote_ext::program::check_types(args),
         Some(role) if role == "password" => rnote_ext::program::password(args),
         Some(role) if role == "script" => rnote_ext::program::main(args),
         Some(_) => {

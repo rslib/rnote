@@ -14,6 +14,8 @@ mod server;
 mod skin;
 mod storage;
 mod ts;
+mod tsc;
+mod types;
 mod vault;
 mod watch;
 

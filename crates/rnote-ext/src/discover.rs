@@ -90,12 +90,15 @@ impl DiscoveredExtensions {
 pub fn may_have_scripts(root: &Path, global_dir: Option<&Path>) -> bool {
     let vault = root.join(RNOTE_DIR);
     let mut dirs = [Some(vault.as_path()), global_dir].into_iter().flatten();
-    dirs.any(|dir| {
-        // What cannot be read counts, so the load tells why.
-        let names = sorted_dir_names(&dir.join(EXTENSIONS_DIR));
-        fs::symlink_metadata(dir.join(EXT_CONFIG_FILE)).is_ok()
-            || names.map_or(true, |names| names.iter().any(|n| !n.starts_with('.')))
-    })
+    dirs.any(has_scripts)
+}
+
+/// The same for one folder with a config.
+pub(crate) fn has_scripts(dir: &Path) -> bool {
+    // What cannot be read counts, so the load tells why.
+    let names = sorted_dir_names(&dir.join(EXTENSIONS_DIR));
+    fs::symlink_metadata(dir.join(EXT_CONFIG_FILE)).is_ok()
+        || names.map_or(true, |names| names.iter().any(|n| !n.starts_with('.')))
 }
 
 #[derive(Debug, Deserialize)]
@@ -702,7 +705,7 @@ fn ensure_types(dir: &Path, tsconfig: &str) -> Result<(), ExtError> {
     Ok(())
 }
 
-fn unpack_effect_types() -> Result<Vec<u8>, ExtError> {
+pub(crate) fn unpack_effect_types() -> Result<Vec<u8>, ExtError> {
     zstd::decode_all(EFFECT_DTS).map_err(|e| ExtError::Io(e.to_string()))
 }
 

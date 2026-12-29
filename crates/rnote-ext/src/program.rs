@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,6 +11,7 @@ use rnote_client::safe_fs::{STATE_DIR, default_config_dir};
 use rnote_client::trust::{CodeTrust, CommandTrust, TrustStore};
 use tokio::net::UnixListener;
 
+use crate::types::{Found, check_draft_types};
 use crate::{EngineVault, Server, ServerConfig};
 
 /// How long the program stays with no window, so a window that opens again finds it warm.
@@ -114,7 +115,7 @@ pub fn check_scripts() -> ! {
     let draft = read
         .ok()
         .and_then(|_| serde_json::from_str::<Draft>(&text).ok());
-    let checked = draft.and_then(|draft| check_in(draft, DRAFT_TIME).ok());
+    let checked = draft.and_then(|draft| check_in(draft, DRAFT_TIME, check_draft_types).ok());
     let answer = checked.and_then(|checked| serde_json::to_string(&checked).ok());
     let Some(answer) = answer else {
         std::process::exit(1);
@@ -123,10 +124,24 @@ pub fn check_scripts() -> ! {
     std::process::exit(0);
 }
 
-/// Tries `draft` for at most `time`. A script can still run after that, until the process ends.
-fn check_in(draft: crate::check::Draft, time: Duration) -> io::Result<crate::check::Checked> {
-    use crate::check::{Checked, DraftDir, check_draft};
+/// Tries `draft` for at most `time`, and then checks its types. A script can still run after that,
+/// until the process ends.
+fn check_in(
+    draft: crate::check::Draft,
+    time: Duration,
+    types: impl FnOnce(&Path, bool, &[String]) -> Found,
+) -> io::Result<crate::check::Checked> {
+    use crate::check::{Checked, DraftDir, place, try_draft};
     let dir = DraftDir::new()?;
+    let found = match place(&draft, dir.path()) {
+        Ok(found) => found,
+        Err(why) => return Ok(Checked::refused(&why, dir.path())),
+    };
+    let has_scripts = draft
+        .files
+        .keys()
+        .any(|name| name.ends_with(".ts") || name.ends_with(".mts"));
+    let blocks = draft.canvas.clone();
     let (send, checked) = std::sync::mpsc::channel();
     let folder = dir.path().to_path_buf();
     std::thread::spawn(move || {
@@ -135,13 +150,30 @@ fn check_in(draft: crate::check::Draft, time: Duration) -> io::Result<crate::che
             .enable_all()
             .build();
         if let Ok(rt) = rt {
-            let _ = send.send(rt.block_on(check_draft(draft, &folder)));
+            let _ = send.send(rt.block_on(try_draft(draft, found, &folder)));
         }
     });
-    Ok(checked.recv_timeout(time).unwrap_or_else(|_| Checked {
+    let mut checked = checked.recv_timeout(time).unwrap_or_else(|_| Checked {
         problems: vec!["the scripts took too long or stopped".into()],
         ..Checked::default()
-    }))
+    });
+    checked.add_types(types(dir.path(), has_scripts, &blocks));
+    checked.hide(dir.path());
+    Ok(checked)
+}
+
+/// Checks the types of the scripts in a vault, or of the user's own scripts when there is no
+/// folder. It exits with 1 when a type is wrong and with 2 when it cannot check them.
+pub fn check_types(mut args: impl Iterator<Item = OsString>) -> ! {
+    let code = match crate::types::check_folder(args.next().map(PathBuf::from)) {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(why) => {
+            eprintln!("rnote: {why}");
+            2
+        }
+    };
+    std::process::exit(code);
 }
 
 /// Runs only the user's scripts. Closing stdin ends the whole attempt, even during a JS loop.
@@ -213,8 +245,17 @@ mod tests {
             canvas: vec!["while (true) {}".into(); 3],
             ..Default::default()
         };
-        let checked = check_in(draft, Duration::from_millis(200)).unwrap();
+        // The types need no run, so they are checked all the same.
+        let types = |_: &Path, has_scripts: bool, blocks: &[String]| {
+            assert!(!has_scripts && blocks.len() == 3);
+            Found {
+                problems: vec!["a type".into()],
+                ..Found::default()
+            }
+        };
+        let checked = check_in(draft, Duration::from_millis(200), types).unwrap();
         assert!(!checked.ok);
-        assert_eq!(checked.problems, ["the scripts took too long or stopped"]);
+        let problems = ["the scripts took too long or stopped", "a type"];
+        assert_eq!(checked.problems, problems);
     }
 }
