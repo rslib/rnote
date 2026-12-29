@@ -7,18 +7,17 @@ use objc2_foundation::{NSArray, NSPoint, NSRect};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::shell::Scripted;
-use gpui_kit::Window;
+use gpui_kit::{App, Window};
 
 /// Shows `window`, which is not on the screen yet, as `scripted` says. macOS must see it as a
 /// visible window, because gpui draws no other one.
-pub fn show(window: &Window, scripted: Scripted) {
-    window.set_input_region(Some(&[]));
+pub fn show(window: &mut Window, scripted: Scripted, cx: &mut App) {
     if MainThreadMarker::new().is_none() {
         return;
     }
-    let Ok(RawWindowHandle::AppKit(handle)) =
-        HasWindowHandle::window_handle(window).map(|h| h.as_raw())
-    else {
+    let handle = HasWindowHandle::window_handle(window).map(|h| h.as_raw());
+    let Ok(RawWindowHandle::AppKit(handle)) = handle else {
+        eprintln!("rnote: this window has no view, so it stays hidden");
         return;
     };
     // SAFETY: main thread; the handle is the live view of `window`, and the calls are of
@@ -30,18 +29,20 @@ pub fn show(window: &Window, scripted: Scripted) {
         for area in areas.iter() {
             let _: () = msg_send![view, removeTrackingArea: &*area];
         }
-        let window: Option<Retained<AnyObject>> = msg_send![view, window];
-        let Some(window) = window else { return };
+        let native: Option<Retained<AnyObject>> = msg_send![view, window];
+        let native = native.expect("gpui adds the view when it makes the window");
         if scripted != Scripted::Shown {
-            let _: () = msg_send![&*window, setAlphaValue: 0.0f64];
-            let _: () = msg_send![&*window, setHasShadow: Bool::NO];
+            let _: () = msg_send![&*native, setAlphaValue: 0.0f64];
+            let _: () = msg_send![&*native, setHasShadow: Bool::NO];
         }
-        let _: () = msg_send![&*window, orderFrontRegardless];
-        if scripted == Scripted::Corner {
-            let _: () = msg_send![&*window, setFrameTopLeftPoint: corner()];
-            let _: () = msg_send![&*window, setAlphaValue: 1.0f64];
+        let _: () = msg_send![&*native, orderFrontRegardless];
+        if let Some(at) = corner().filter(|_| scripted == Scripted::Corner) {
+            let _: () = msg_send![&*native, setFrameTopLeftPoint: at];
+            let _: () = msg_send![&*native, setAlphaValue: 1.0f64];
         }
     }
+    // macOS makes a window smaller that is higher than the screen, and gpui cannot hear that here.
+    window.bounds_changed(cx);
 }
 
 /// The top left of a window that has only `DOTS` of its corner on a screen, on the right of all
@@ -50,7 +51,7 @@ pub fn show(window: &Window, scripted: Scripted) {
 /// # Safety
 ///
 /// This is the main thread.
-unsafe fn corner() -> NSPoint {
+unsafe fn corner() -> Option<NSPoint> {
     const DOTS: f64 = 1.0;
     // SAFETY: the caller is on the main thread.
     let screens: Retained<NSArray<AnyObject>> = unsafe { msg_send![class!(NSScreen), screens] };
@@ -62,7 +63,5 @@ unsafe fn corner() -> NSPoint {
             frame.origin.y + DOTS,
         )
     });
-    frames
-        .max_by(|a, b| a.x.total_cmp(&b.x))
-        .unwrap_or(NSPoint::new(0.0, 0.0))
+    frames.max_by(|a, b| a.x.total_cmp(&b.x))
 }

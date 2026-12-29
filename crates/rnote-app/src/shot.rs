@@ -8,8 +8,8 @@
 //! `RNOTE_SHOT_SIDEBAR=open` also opens the sidebar over the page, as on a narrow window.
 //! `RNOTE_SHOT_POINTER=x,y` holds the pointer there, and `x,y,click` clicks there first.
 //! A `;` is between two points.
-//! The window is past the corner of the screen, unless `RNOTE_SHOW_WINDOW=1` shows it, also in
-//! the other scripted runs. `screencapture -o -l <window number>` still gets all of it.
+//! The window is past the corner of the screen, where `screencapture -o -l <window number>`
+//! still gets all of it. `RNOTE_SHOW_WINDOW=1` shows the window of any scripted run.
 //! When the notes are drawn it prints `ready`, then it stays open until `LIMIT` passes or
 //! a SIGTERM comes. Either way it stops its private engine before it exits, unless
 //! `RNOTE_SHOT_KEEP_ENGINE=1` keeps it for the next shot.

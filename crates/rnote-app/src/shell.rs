@@ -130,12 +130,13 @@ pub const MOVE_UNSAVED: &str = "Move the tab after its edits are saved.";
 const MOVED_OFFSET: f32 = 32.0;
 
 /// Set in a scripted run (`--smoke`, `--bench`, `--shot`): no window takes the keyboard.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scripted {
     /// See-through on macOS, so the user does not notice it.
     Clear,
     /// Past the corner of the screen on macOS, where `screencapture -l` still gets a picture.
     Corner,
+    /// Above the other windows, for a user who wants to look.
     Shown,
 }
 
@@ -206,9 +207,13 @@ pub fn open_shell(
     let scripted = run.is_some();
     let options = window_options(bounds, display, scripted);
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+        // The mouse of the user would make it draw at rest.
+        if scripted {
+            window.set_input_region(Some(&[]));
+        }
         #[cfg(target_os = "macos")]
         if let Some(run) = run {
-            crate::quiet::show(window, run);
+            crate::quiet::show(window, run, cx);
         }
         cx.new(|cx| Shell::new(vault, note, window, cx))
     });
