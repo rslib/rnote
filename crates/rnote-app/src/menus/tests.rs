@@ -268,12 +268,12 @@ fn the_keys_of_the_config_show_in_the_menu(cx: &mut TestAppContext) {
     let (win, ws) = app(cx);
     let before = cx.read(built);
     let keys = [
-        key("cmd-shift-9", "new-note"),
+        key("cmd-shift-j", "new-note"),
         key("cmd-b", "toggle-sidebar"),
     ];
     cx.update(|cx| apply_ext_keymap(cx, "/vault".into(), &keys));
     assert_eq!(cx.read(built), before + 1);
-    assert_eq!(shown_key(&NewNote, cx).as_deref(), Some("cmd-shift-9"));
+    assert_eq!(shown_key(&NewNote, cx).as_deref(), Some("cmd-shift-j"));
     assert_eq!(shown_key(&ToggleSidebar, cx).as_deref(), Some("cmd-b"));
     assert_eq!(
         shown_key(&crate::editor::Format::Bold, cx),

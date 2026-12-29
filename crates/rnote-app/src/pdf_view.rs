@@ -1230,7 +1230,7 @@ impl PdfView {
     fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         let m = k.modifiers;
-        if m.secondary(cx) && !m.alt && !m.shift && k.key == "f" {
+        if m.secondary(cx) && !(m.platform && m.control) && !m.alt && !m.shift && k.key == "f" {
             self.open_find(window, cx);
             cx.stop_propagation();
             return;

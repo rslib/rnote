@@ -285,6 +285,10 @@ impl EditorView {
             self.handle_tab(shift, cx);
             return true;
         }
+        let is_arrow = matches!(e.keystroke.key.as_str(), "left" | "right" | "up" | "down");
+        if alt && !is_mac && is_arrow {
+            return false;
+        }
         let motion = match e.keystroke.key.as_str() {
             "left" if by_line => Some(Motion::LineStart),
             "left" if by_word => Some(Motion::WordLeft),

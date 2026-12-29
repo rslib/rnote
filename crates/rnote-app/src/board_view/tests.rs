@@ -689,6 +689,26 @@ fn undo_ends_a_move_before_more_mouse_events(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn on_linux_the_board_takes_ctrl_and_not_super(cx: &mut TestAppContext) {
+    let info = cx.read(|cx| cx.platform_info());
+    cx.set_platform_info(gpui_kit::PlatformInfo {
+        os: gpui_kit::OperatingSystem::Linux,
+        ..info
+    });
+    let (view, cx, _) = open(CARD_CLEAR, cx);
+    drag(&view, (400., 120.), &[(430., 130.)], cx);
+    for (keys, x) in [
+        ("super-z", 380.),
+        ("ctrl-z", 350.),
+        ("super-y", 350.),
+        ("ctrl-y", 380.),
+    ] {
+        cx.simulate_keystrokes(keys);
+        assert_eq!(board_of(&view, cx).nodes[0].x, x, "{keys}");
+    }
+}
+
+#[gpui_kit::test]
 fn undo_of_a_previous_edit_keeps_the_stroke_in_progress(cx: &mut TestAppContext) {
     let (view, cx, _) = open(CARD_CLEAR, cx);
     drag(&view, (400., 120.), &[(430., 130.)], cx);

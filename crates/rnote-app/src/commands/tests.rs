@@ -103,6 +103,54 @@ fn a_key_has_the_words_of_the_system(cx: &mut TestAppContext) {
         assert_eq!(cx.read(|cx| spell(key, cx)), linux);
     }
     assert_eq!(main_key("CMD-j  cmd--"), "secondary-j secondary--");
+    assert_eq!(cx.read(|cx| spell("ctrl-cmd-f", cx)), "Ctrl+F");
+}
+
+#[gpui_kit::test]
+fn shift_with_a_symbol_is_the_key_that_linux_sends(cx: &mut TestAppContext) {
+    for (key, sent) in [
+        ("secondary-shift-\\", "secondary-|"),
+        ("ctrl-Shift-9 shift--", "ctrl-( _"),
+        ("ctrl-shift-n", "ctrl-shift-n"),
+        ("ctrl-shift-enter", "ctrl-shift-enter"),
+        ("ctrl-\\", "ctrl-\\"),
+    ] {
+        on(OperatingSystem::Mac, cx);
+        assert_eq!(cx.read(|cx| as_typed(key, cx)), key);
+        on(OperatingSystem::Linux, cx);
+        assert_eq!(cx.read(|cx| as_typed(key, cx)), sent);
+    }
+    cx.read(|cx| {
+        assert_eq!(with_shift("|", cx).as_deref(), Some("\\"));
+        assert_eq!(with_shift("+", cx), None);
+        let split = bindings(cx)
+            .into_iter()
+            .find(|key| key.action().partial_eq(&SplitDown));
+        assert_eq!(split.unwrap().keystrokes()[0].key(), "|");
+    });
+}
+
+/// An app key wins over the same key of a text field, so the two must not meet by accident.
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn a_text_field_keeps_its_keys(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::component::init(cx);
+        let map = cx.key_bindings();
+        let map = map.borrow();
+        let text = |b: &KeyBinding| b.keystrokes()[0].unparse(OperatingSystem::Linux);
+        let of_field = map.bindings().filter(|b| {
+            let context = b.predicate().map(|p| p.to_string());
+            context.as_deref() == Some("Input")
+        });
+        let field: HashSet<_> = of_field.map(text).collect();
+        let app = bindings(cx);
+        let app = app.iter().filter(|b| b.predicate().is_none());
+        let both: Vec<_> = app.map(text).filter(|key| field.contains(key)).collect();
+        // Only a window with panes takes these.
+        let panes = ["left", "right", "up", "down"].map(|side| format!("alt-shift-{side}"));
+        assert_eq!(both, panes);
+    });
 }
 
 #[cfg(target_os = "macos")]

@@ -821,12 +821,16 @@ fn back_and_forward_keys_walk_the_notes_and_reopen_a_closed_one(cx: &mut TestApp
         VisualTestContext::from_window(win.into(), cx).simulate_keystrokes(k);
         draw(win, cx);
     };
-    keys("secondary-[", cx);
+    let (back, forward) = match cfg!(target_os = "macos") {
+        true => ("cmd-[", "cmd-]"),
+        false => ("alt-left", "alt-right"),
+    };
+    keys(back, cx);
     assert_eq!(current(cx).as_deref(), Some("A.md"));
-    keys("secondary-]", cx);
+    keys(forward, cx);
     assert_eq!(current(cx).as_deref(), Some("B.md"));
     ws.update(cx, |w, cx| w.close_tab(cx));
-    keys("secondary-[", cx);
+    keys(back, cx);
     let pane = ws.read_with(cx, |w, _| w.layout.focused_pane().clone());
     assert_eq!(pane.tabs, ["A.md", "B.md"], "the closed tab opens again");
     assert_eq!(pane.preview.as_deref(), Some("B.md"));

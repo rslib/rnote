@@ -188,7 +188,7 @@ fn rebind(cx: &mut App, bindings: &[KeyBindingSpec]) {
 fn hides(set: &KeyBinding, base: &KeyBinding) -> bool {
     let context = |key: &KeyBinding| key.predicate().map(|p| p.to_string());
     let everywhere = context(set).is_none() && context(base).as_deref() != Some(commands::TREE);
-    stroke_text(set) == stroke_text(base) && (everywhere || context(set) == context(base))
+    set.keystrokes() == base.keystrokes() && (everywhere || context(set) == context(base))
 }
 
 /// `None` for a binding with no key, no command or one that does not parse.
@@ -203,7 +203,7 @@ fn ext_binding(spec: &KeyBindingSpec, cx: &App) -> Option<KeyBinding> {
         None => None,
     };
     KeyBinding::load(
-        &commands::main_key(key),
+        &commands::as_typed(&commands::main_key(key), cx),
         named(command),
         when,
         false,
@@ -246,7 +246,7 @@ pub fn key_list(commands: &[String], set: &[KeyBindingSpec], cx: &App) -> Vec<Ke
     for (i, binding) in map.bindings().enumerate() {
         live.insert(
             (
-                stroke_text(binding),
+                stroke_text(binding, cx),
                 binding.predicate().map(|p| p.to_string()),
             ),
             i,
@@ -256,10 +256,11 @@ pub fn key_list(commands: &[String], set: &[KeyBindingSpec], cx: &App) -> Vec<Ke
         .map(|(name, action)| {
             let runs = |b: &KeyBinding| b.action().partial_eq(&*action);
             let keys = map.bindings().enumerate().filter(|(i, b)| {
-                let key = (stroke_text(b), b.predicate().map(|p| p.to_string()));
+                let key = (stroke_text(b, cx), b.predicate().map(|p| p.to_string()));
                 runs(b) && live.get(&key) == Some(i)
             });
-            let mut keys: Vec<SharedString> = keys.map(|(_, b)| stroke_text(b).into()).collect();
+            let mut keys: Vec<SharedString> =
+                keys.map(|(_, b)| stroke_text(b, cx).into()).collect();
             // Text fields bind the keys of the Edit menu again.
             keys.dedup();
             KeyLine {
@@ -273,11 +274,14 @@ pub fn key_list(commands: &[String], set: &[KeyBindingSpec], cx: &App) -> Vec<Ke
     lines
 }
 
-fn stroke_text(binding: &KeyBinding) -> String {
+fn stroke_text(binding: &KeyBinding, cx: &App) -> String {
     let strokes = binding.keystrokes().iter().map(|key| {
+        let mut modifiers = *key.modifiers();
+        let symbol = commands::with_shift(key.key(), cx);
+        modifiers.shift |= symbol.is_some();
         Kbd::format(&Keystroke {
-            modifiers: *key.modifiers(),
-            key: key.key().into(),
+            modifiers,
+            key: symbol.unwrap_or_else(|| key.key().into()),
             key_char: None,
         })
     });

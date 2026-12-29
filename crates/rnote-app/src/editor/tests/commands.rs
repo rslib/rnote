@@ -160,6 +160,8 @@ fn on_linux_ctrl_moves_and_deletes_by_words(cx: &mut TestAppContext) {
         ("ctrl-home", 0),
         // Super is a key of the desktop.
         ("super-right", 0),
+        ("alt-right", 0),
+        ("alt-shift-down", 0),
         ("ctrl-shift-end", 18),
     ] {
         cx.simulate_keystrokes(keys);

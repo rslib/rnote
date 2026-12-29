@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use gpui_kit::component::input;
-use gpui_kit::{Action, App, KeyBinding, KeyBindingContextPredicate, NoAction, OsAction};
+use gpui_kit::{
+    Action, App, KeyBinding, KeyBindingContextPredicate, NoAction, OperatingSystem, OsAction,
+};
 
 use crate::actions::*;
 use crate::editor::{EDITOR_CONTEXT, Format, PastePlain};
@@ -502,13 +504,13 @@ pub static COMMANDS: &[Row] = &[
         .when(When::Note),
     row("Back", act!(GoBack))
         .keys(&["secondary-["])
-        .elsewhere(&["alt-left", "ctrl-["])
+        .elsewhere(&["alt-left"])
         .at(Bar::View, 2, "Back")
         .when(When::Back)
         .script("go-back"),
     row("Forward", act!(GoForward))
         .keys(&["secondary-]"])
-        .elsewhere(&["alt-right", "ctrl-]"])
+        .elsewhere(&["alt-right"])
         .at(Bar::View, 2, "Forward")
         .when(When::Forward)
         .script("go-forward"),
@@ -767,6 +769,7 @@ pub fn bind(
     cx: &App,
 ) -> KeyBinding {
     let context = context.map(|name| KeyBindingContextPredicate::parse(name).expect("a context"));
+    let key = &as_typed(key, cx);
     KeyBinding::load(key, action, context.map(Into::into), false, None, cx).expect("a key")
 }
 
@@ -785,6 +788,50 @@ pub fn main_key(key: &str) -> String {
         .join(" ")
 }
 
+/// The symbols of a US keyboard, without Shift and with it.
+const SYMBOLS: [&str; 2] = ["`1234567890-=[]\\;',./", "~!@#$%^&*()_+{}|:\"<>?"];
+
+fn other_symbol(key: &str, from: usize) -> Option<char> {
+    let at = SYMBOLS[from].find(key).filter(|_| key.len() == 1)?;
+    SYMBOLS[1 - from][at..].chars().next()
+}
+
+/// `key` as the system sends it. Linux sends `ctrl-|` for `ctrl-shift-\`.
+pub fn as_typed(key: &str, cx: &App) -> String {
+    if cx.platform_info().os != OperatingSystem::Linux {
+        return key.to_string();
+    }
+    let stroke = |stroke: &str| {
+        let (mods, name) = parts(stroke);
+        let mut mods: Vec<&str> = mods.split('-').filter(|part| !part.is_empty()).collect();
+        let is_shift = |part: &&str| part.eq_ignore_ascii_case("shift");
+        let symbol = other_symbol(name, 0).filter(|_| mods.iter().any(is_shift));
+        let Some(symbol) = symbol.map(String::from) else {
+            return stroke.to_string();
+        };
+        mods.retain(|part| !is_shift(part));
+        mods.push(&symbol);
+        mods.join("-")
+    };
+    let strokes = key.split_whitespace().map(stroke);
+    strokes.collect::<Vec<_>>().join(" ")
+}
+
+/// The key to press with Shift for `key` of `as_typed`. Plus has a key of its own on a number pad.
+pub fn with_shift(key: &str, cx: &App) -> Option<String> {
+    let is_linux = cx.platform_info().os == OperatingSystem::Linux;
+    let symbol = other_symbol(key, 1).filter(|_| is_linux && key != "+")?;
+    Some(symbol.into())
+}
+
+/// The modifiers of one stroke and its key.
+fn parts(stroke: &str) -> (&str, &str) {
+    match stroke.strip_suffix("--") {
+        Some(mods) => (mods, "-"),
+        None => stroke.rsplit_once('-').unwrap_or(("", stroke)),
+    }
+}
+
 /// The words for `key`, such as `Cmd+Option+T` or `Ctrl+Alt+T` for `secondary-alt-t`.
 pub fn spell(key: &str, cx: &App) -> String {
     let is_mac = cx.platform_info().is_mac();
@@ -797,10 +844,7 @@ pub fn spell(key: &str, cx: &App) -> String {
         _ => key,
     };
     let key = &key.to_ascii_lowercase();
-    let (mods, name) = match key.strip_suffix("--") {
-        Some(mods) => (mods, "-"),
-        None => key.rsplit_once('-').unwrap_or(("", key.as_str())),
-    };
+    let (mods, name) = parts(key);
     let mut mods: Vec<&str> = mods.split('-').filter(|part| !part.is_empty()).collect();
     mods.sort_by_key(|part| match *part {
         "ctrl" => 0,
@@ -808,7 +852,6 @@ pub fn spell(key: &str, cx: &App) -> String {
         "shift" => 3,
         _ => 1,
     });
-    mods.dedup();
     let mods = mods.into_iter().map(|part| match part {
         "secondary" | "cmd" if is_mac => "Cmd".into(),
         "secondary" | "cmd" | "ctrl" => "Ctrl".into(),
@@ -821,7 +864,10 @@ pub fn spell(key: &str, cx: &App) -> String {
         "enter" if is_mac => "Return".into(),
         other => capitalized(other),
     };
-    mods.chain([name]).collect::<Vec<_>>().join("+")
+    let mut words: Vec<String> = mods.collect();
+    words.dedup();
+    words.push(name);
+    words.join("+")
 }
 
 fn capitalized(word: &str) -> String {

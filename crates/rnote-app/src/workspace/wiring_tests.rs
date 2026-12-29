@@ -6494,7 +6494,9 @@ fn trash_prompts_with_the_file_name_and_cancel_leaves_it_alone(cx: &mut TestAppC
         assert_eq!(title, format!("Move {name} to Trash?"));
         assert!(detail.contains("You can restore the file while it is in Trash."));
         assert_eq!(
-            detail.contains("You can also use rnote to restore the PDF. rnote restores its highlights while history has them."),
+            detail.contains(
+                "or rnote to restore the PDF. rnote restores its highlights while history has them."
+            ),
             path == "doc.pdf"
         );
         vcx.simulate_prompt_answer("Cancel");
@@ -6506,7 +6508,7 @@ fn trash_prompts_with_the_file_name_and_cancel_leaves_it_alone(cx: &mut TestAppC
     vcx.update(|window, cx| sidebar.update(cx, |s, cx| s.ask_delete("doc.pdf", window, cx)));
     vcx.run_until_parked();
     let (_, detail) = vcx.pending_prompt().unwrap();
-    assert!(detail.contains("not with rnote"), "{detail}");
+    assert!(detail.contains("but only with"), "{detail}");
     vcx.simulate_prompt_answer("Cancel");
     vcx.run_until_parked();
     assert_eq!(std::fs::read(d.root.join("sub/A.md")).unwrap(), b"one");

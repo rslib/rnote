@@ -40,7 +40,7 @@ These commands have other keys on Linux, because the desktop uses the first ones
 |---|---|
 | Open today's daily note | Ctrl+Shift+D |
 | Move the focus to a pane | Alt+Shift+Left, Alt+Shift+Right, Alt+Shift+Up, Alt+Shift+Down |
-| Show the note before or after | Alt+Left or Ctrl+[, Alt+Right or Ctrl+] |
+| Show the note before or after | Alt+Left, Alt+Right |
 | Enter or leave full screen | F11 |
 | Redo | Ctrl+Shift+Z or Ctrl+Y |
 | Move the selected file to Trash | Delete |

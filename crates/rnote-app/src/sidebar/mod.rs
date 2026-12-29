@@ -462,16 +462,21 @@ impl Sidebar {
                 .ok();
                 return;
             }
+            const FILES: &str = if cfg!(target_os = "macos") {
+                "Finder"
+            } else {
+                "your file manager"
+            };
             let Ok(answer) = this.update_in(cx, |_, window, cx| {
                 window.prompt(
                     PromptLevel::Warning,
                     &format!("Move {} to Trash?", tree::file_name(&path)),
-                    Some(if is_large {
-                        "You can restore the file while it is in Trash, but not with rnote. It keeps no copy of a file over 10 MiB."
+                    Some(&if is_large {
+                        format!("You can restore the file while it is in Trash, but only with {FILES}. rnote keeps no copy of a file over 10 MiB.")
                     } else if rnote_pdf::is_pdf_path(&path) {
-                        "You can restore the file while it is in Trash. You can also use rnote to restore the PDF. rnote restores its highlights while history has them."
+                        format!("You can restore the file while it is in Trash. Use {FILES} or rnote to restore the PDF. rnote restores its highlights while history has them.")
                     } else {
-                        "You can restore the file while it is in Trash."
+                        "You can restore the file while it is in Trash.".to_string()
                     }),
                     &["Move to Trash", "Cancel"],
                     cx,

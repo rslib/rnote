@@ -269,13 +269,13 @@ impl Workspace {
                 wait(STEP_MS).await;
             }
             if !linked {
-                cx.update(|_, cx| smoke::fail(cx, &format!("Cmd+L did not insert {want}")))
+                cx.update(|_, cx| smoke::fail(cx, &format!("the link key did not insert {want}")))
                     .ok();
                 return;
             }
             cx.update(|_, cx| smoke::mark(cx, "finder")).ok();
 
-            // Cmd+F, a word of the note: the selection lands on it; Escape closes the field.
+            // The find key, a word of the note: the selection lands on it; Escape closes the field.
             let body = next.read_with(cx, |e, _| e.text());
             let word = body
                 .split(|c: char| !c.is_alphabetic())
@@ -308,7 +308,7 @@ impl Workspace {
                 wait(STEP_MS).await;
             }
             if !found {
-                cx.update(|_, cx| smoke::fail(cx, &format!("Cmd+F did not select {word:?}")))
+                cx.update(|_, cx| smoke::fail(cx, &format!("the find did not select {word:?}")))
                     .ok();
                 return;
             }

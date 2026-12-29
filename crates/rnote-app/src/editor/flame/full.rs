@@ -942,10 +942,8 @@ fn keys(tab: Tab, compares: bool, p: Skin, cx: &App) -> Div {
     let find = find.as_str();
     let enter = crate::commands::spell("enter", cx);
     let enter = enter.as_str();
-    let zoom = format!(
-        "Pinch or {}",
-        crate::commands::spell("secondary-scroll", cx)
-    );
+    let zoom = crate::commands::spell("secondary-scroll", cx);
+    let zoom = format!("Pinch or {}", zoom.replace("Scroll", "scroll"));
     let zoom = zoom.as_str();
     let keys: &[(&str, &str)] = match tab {
         Tab::Graph => &[
