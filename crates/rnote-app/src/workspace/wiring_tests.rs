@@ -4954,9 +4954,15 @@ pub(crate) fn fake_engine(
             let path = root.join(arg("path"));
             let disk = std::fs::read_to_string(&path).ok();
             let fail = |kind: &str| Err(json!({"kind": kind, "message": "refused"}));
+            // As the real engine does it, so a test never reads a file that is half written.
+            let replace = |text: &str| {
+                let new = crate::test_dir().join("new");
+                std::fs::write(&new, text).unwrap();
+                std::fs::rename(new, &path).unwrap();
+            };
             let written = |text: String| {
                 std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                std::fs::write(&path, &text).unwrap();
+                replace(&text);
                 Ok(json!({"hash": text_hash(&text)}))
             };
             let reply: Result<serde_json::Value, serde_json::Value> = match arg("op").as_str() {
@@ -4975,7 +4981,7 @@ pub(crate) fn fake_engine(
                         }
                         let once = arg("path").contains("once") && !text.contains("meanwhile");
                         if arg("path").contains("raced") || once {
-                            std::fs::write(&path, format!("{text}meanwhile\n")).unwrap();
+                            replace(&format!("{text}meanwhile\n"));
                         }
                         Ok(json!({"text": text, "hash": text_hash(&text)}))
                     }
