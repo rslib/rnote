@@ -523,6 +523,7 @@ impl Finder {
         };
         let selected = ix == self.selected;
         let dress = Dress::new(SkinPart::Result, cx);
+        let quiet = fill(dress.inside(selected).muted);
         div()
             .id(match row {
                 Row::Note(i) => ("finder-note", i).into(),
@@ -568,7 +569,7 @@ impl Finder {
                             .ml_auto()
                             .pl(px(12.0))
                             .text_size(px(p.sizes.ui(SMALL_PX)))
-                            .text_color(fill(p.muted))
+                            .text_color(quiet)
                             .child(k)
                     })),
             )
@@ -576,7 +577,7 @@ impl Finder {
                 d.child(
                     div()
                         .text_size(px(p.sizes.ui(SMALL_PX)))
-                        .text_color(fill(p.muted))
+                        .text_color(quiet)
                         .truncate()
                         .child(sub),
                 )
