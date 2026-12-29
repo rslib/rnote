@@ -163,7 +163,7 @@ fn window_options(
     }
 }
 
-/// Stops the moves of the mouse, which gpui also takes in a window that has no input region.
+/// Stops the moves of the mouse, which gpui still takes when the input region is empty.
 #[cfg(target_os = "macos")]
 fn ignore_moves() {
     use objc2::rc::Retained;
