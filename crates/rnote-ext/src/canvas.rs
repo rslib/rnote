@@ -555,7 +555,15 @@ pub(crate) fn typed(source: &str) -> String {
         }
         name => format!("{name}: typeof import(\"rnote\").{name}"),
     });
-    module_of(source, &types.collect::<Vec<_>>().join(", "))
+    let module = module_of(source, &types.collect::<Vec<_>>().join(", "));
+    // `Effect.Effect<number>` needs the name as a type too. The import of a block comes first.
+    let imports = &source[..imports_end(source)];
+    let names = ["Effect", "Stream", "SubscriptionRef"];
+    let names: Vec<_> = (names.into_iter().filter(|n| !imports.contains(n))).collect();
+    format!(
+        "import type {{ {} }} from \"effect\"; {module}",
+        names.join(", ")
+    )
 }
 
 /// Where the imports at the top of `source` end.

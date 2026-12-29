@@ -106,7 +106,7 @@ rnote takes only the one version that it knows, and it compares the hash of the 
 After that the check works with no internet.
 The app downloads nothing when you open it or a note.
 
-On a machine with no internet, set `RNOTE_TSC` to the path of a `tsc` of TypeScript 7.
+On a machine with no internet, set `RNOTE_TSC` to the full path of the native program, which is `lib/tsc` in a package such as `@typescript/typescript-linux-x64`.
 
 ## When scripts load again
 

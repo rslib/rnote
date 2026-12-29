@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ use rnote_client::safe_fs::{STATE_DIR, default_config_dir};
 use rnote_client::trust::{CodeTrust, CommandTrust, TrustStore};
 use tokio::net::UnixListener;
 
-use crate::types::check_draft_types;
+use crate::types::{Found, check_draft_types};
 use crate::{EngineVault, Server, ServerConfig};
 
 /// How long the program stays with no window, so a window that opens again finds it warm.
@@ -115,7 +115,7 @@ pub fn check_scripts() -> ! {
     let draft = read
         .ok()
         .and_then(|_| serde_json::from_str::<Draft>(&text).ok());
-    let checked = draft.and_then(|draft| check_in(draft, DRAFT_TIME).ok());
+    let checked = draft.and_then(|draft| check_in(draft, DRAFT_TIME, check_draft_types).ok());
     let answer = checked.and_then(|checked| serde_json::to_string(&checked).ok());
     let Some(answer) = answer else {
         std::process::exit(1);
@@ -126,9 +126,17 @@ pub fn check_scripts() -> ! {
 
 /// Tries `draft` for at most `time`, and then checks its types. A script can still run after that,
 /// until the process ends.
-fn check_in(draft: crate::check::Draft, time: Duration) -> io::Result<crate::check::Checked> {
-    use crate::check::{Checked, DraftDir, check_draft};
+fn check_in(
+    draft: crate::check::Draft,
+    time: Duration,
+    types: impl FnOnce(&Path, bool, &[String]) -> Found,
+) -> io::Result<crate::check::Checked> {
+    use crate::check::{Checked, DraftDir, place, try_draft};
     let dir = DraftDir::new()?;
+    let found = match place(&draft, dir.path()) {
+        Ok(found) => found,
+        Err(why) => return Ok(Checked::refused(&why)),
+    };
     let has_scripts = draft
         .files
         .keys()
@@ -142,16 +150,14 @@ fn check_in(draft: crate::check::Draft, time: Duration) -> io::Result<crate::che
             .enable_all()
             .build();
         if let Ok(rt) = rt {
-            let _ = send.send(rt.block_on(check_draft(draft, &folder)));
+            let _ = send.send(rt.block_on(try_draft(draft, found, &folder)));
         }
     });
     let mut checked = checked.recv_timeout(time).unwrap_or_else(|_| Checked {
         problems: vec!["the scripts took too long or stopped".into()],
         ..Checked::default()
     });
-    if checked.is_placed {
-        checked.add_types(check_draft_types(dir.path(), has_scripts, &blocks));
-    }
+    checked.add_types(types(dir.path(), has_scripts, &blocks));
     Ok(checked)
 }
 
@@ -238,8 +244,17 @@ mod tests {
             canvas: vec!["while (true) {}".into(); 3],
             ..Default::default()
         };
-        let checked = check_in(draft, Duration::from_millis(200)).unwrap();
+        // The types need no run, so they are checked all the same.
+        let types = |_: &Path, has_scripts: bool, blocks: &[String]| {
+            assert!(!has_scripts && blocks.len() == 3);
+            Found {
+                problems: vec!["a type".into()],
+                ..Found::default()
+            }
+        };
+        let checked = check_in(draft, Duration::from_millis(200), types).unwrap();
         assert!(!checked.ok);
-        assert_eq!(checked.problems, ["the scripts took too long or stopped"]);
+        let problems = ["the scripts took too long or stopped", "a type"];
+        assert_eq!(checked.problems, problems);
     }
 }

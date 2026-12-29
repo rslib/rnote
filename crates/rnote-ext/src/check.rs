@@ -78,9 +78,6 @@ pub struct Checked {
     /// What the scripts wrote with `console`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub log: Vec<String>,
-    /// The files are in the folder.
-    #[serde(skip)]
-    pub is_placed: bool,
 }
 
 impl Checked {
@@ -93,6 +90,12 @@ impl Checked {
         if list.len() < MAX_LINES && !list.contains(&why) {
             list.push(why);
         }
+    }
+
+    pub(crate) fn refused(why: &str) -> Self {
+        let mut out = Self::default();
+        out.no(why);
+        out
     }
 
     pub(crate) fn add_types(&mut self, found: Found) {
@@ -135,21 +138,14 @@ impl Drop for DraftDir {
     }
 }
 
-/// Tries `draft` in the empty folder `dir`.
-pub async fn check_draft(draft: Draft, dir: &Path) -> Checked {
+/// Tries `draft` in `dir`, where `place` found its scripts.
+pub(crate) async fn try_draft(draft: Draft, found: DiscoveredExtensions, dir: &Path) -> Checked {
     let mut out = Checked::default();
-    match place(&draft, dir) {
-        Ok(found) => {
-            out.is_placed = true;
-            if let Err(e) = try_scripts(&draft, &found, &mut out).await {
-                out.no(e);
-            }
-            let files = found.scripts.clone();
-            if let Err(e) = try_canvases(draft.canvas, files, &mut out).await {
-                out.no(e);
-            }
-        }
-        Err(why) => out.no(why),
+    if let Err(e) = try_scripts(&draft, &found, &mut out).await {
+        out.no(e);
+    }
+    if let Err(e) = try_canvases(draft.canvas, found.scripts, &mut out).await {
+        out.no(e);
     }
     // The folder is of no use to the agent, and it is not where the files go.
     let folder = format!("{}/", dir.join(RNOTE_DIR).display());
@@ -179,7 +175,7 @@ fn in_one_line(why: &str) -> String {
 }
 
 /// Writes the files and finds the scripts in them, as in a vault.
-fn place(draft: &Draft, dir: &Path) -> Result<DiscoveredExtensions, String> {
+pub(crate) fn place(draft: &Draft, dir: &Path) -> Result<DiscoveredExtensions, String> {
     if draft.files.is_empty() && draft.canvas.is_empty() {
         return Err("give files or canvas".into());
     }

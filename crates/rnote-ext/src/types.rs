@@ -12,7 +12,7 @@ use rnote_client::safe_fs::{RNOTE_DIR, default_config_dir};
 use serde_json::json;
 
 use crate::check::{DraftDir, in_draft};
-use crate::discover::{EFFECT_DTS_FILE, RNOTE_DTS_FILE, may_have_scripts, unpack_effect_types};
+use crate::discover::{EFFECT_DTS_FILE, RNOTE_DTS_FILE, has_scripts, unpack_effect_types};
 use crate::{RNOTE_DTS, canvas, tsc};
 
 /// How long a download may take when an agent waits.
@@ -42,6 +42,9 @@ fn prepare(work: &Path, folder: &Path) -> Result<(), String> {
             "strict": strict,
             "skipLibCheck": true,
             "types": [],
+            // A script can import a `.js` file.
+            "allowJs": true,
+            "checkJs": false,
             "paths": { "lib/*": [folder.join("lib/*")] },
         })
     };
@@ -75,23 +78,21 @@ fn prepare(work: &Path, folder: &Path) -> Result<(), String> {
 /// False when a type is wrong.
 pub(crate) fn check_folder(root: Option<PathBuf>) -> Result<bool, String> {
     let folder = match root {
-        Some(root) => {
-            let folder = root.join(RNOTE_DIR);
-            if !may_have_scripts(&root, None) {
-                return Err(format!("there are no scripts in {}", folder.display()));
-            }
-            folder
-        }
-        None => {
-            let folder = default_config_dir().ok_or("there is no home folder")?;
-            if !may_have_scripts(Path::new(""), Some(&folder)) {
-                return Err(format!("there are no scripts in {}", folder.display()));
-            }
-            folder
-        }
+        Some(root) => root.join(RNOTE_DIR),
+        None => default_config_dir().ok_or("there is no home folder")?,
     };
+    if !has_scripts(&folder) {
+        return Err(format!("there are no scripts in {}", folder.display()));
+    }
     let no_read = |e| format!("{}: {e}", folder.display());
     let folder = folder.canonicalize().map_err(no_read)?;
+    // They stand for other names in the paths that `tsc` reads.
+    if folder.to_string_lossy().contains(['*', '?']) {
+        let folder = folder.display();
+        return Err(format!(
+            "it cannot check {folder}, because the name has * or ?"
+        ));
+    }
     let tsc = tsc::find(OWNER_WAIT, || {
         eprintln!("rnote downloads the type checker of TypeScript (11 MB) and keeps it.");
     })?;
@@ -109,8 +110,8 @@ pub(crate) fn check_folder(root: Option<PathBuf>) -> Result<bool, String> {
             println!("The types are right in {}.", folder.display());
             Ok(true)
         }
-        Some(_) => Ok(false),
-        None => Err("the type checker stopped".into()),
+        Some(1 | 2) => Ok(false),
+        _ => Err(format!("the type checker stopped: {ended}")),
     }
 }
 
@@ -183,24 +184,34 @@ fn run(tsc: &Path, dir: &Path, project: &str) -> Result<Vec<String>, String> {
     if text.len() as u64 > MAX_OUTPUT {
         return Err("the type checker found too much".into());
     }
-    read(&String::from_utf8_lossy(&text), dir)
+    let lib = tsc.canonicalize().map_err(|e| e.to_string())?;
+    let lib = lib.parent().unwrap_or(&lib);
+    read(&String::from_utf8_lossy(&text), dir, lib)
 }
 
 /// Reads the output of `tsc`, which ends with the files that it read. A draft must not tell an
-/// agent what is in another file, so one that reads a file outside of `dir` gets no answer.
-fn read(text: &str, dir: &Path) -> Result<Vec<String>, String> {
+/// agent what is in another file, so one that reads or names a file outside of `dir` and of
+/// `lib`, which has the types of the language, gets no answer.
+fn read(text: &str, dir: &Path, lib: &Path) -> Result<Vec<String>, String> {
+    let is_outside = |path: &Path| !path.starts_with(dir) && !path.starts_with(lib);
+    let outside = || Err("a script reads a file outside of the draft".into());
     let mut problems: Vec<String> = Vec::new();
     let mut is_whole = false;
     for line in text.lines() {
         if line.starts_with('/') {
             let path = Path::new(line);
             is_whole |= path == dir.join(RNOTE_DTS_FILE);
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let is_lib = name.starts_with("lib.") && name.ends_with(".d.ts");
-            if !path.starts_with(dir) && !is_lib {
-                return Err("a script reads a file outside of the draft".into());
+            if is_outside(path) {
+                return outside();
             }
-        } else if let Some(last) = problems.last_mut().filter(|_| line.starts_with(' ')) {
+            continue;
+        }
+        // Such as the `main` of a package, which is not in the list.
+        let mut named = line.match_indices("'/").map(|(at, _)| &line[at + 1..]);
+        if named.any(|path| is_outside(Path::new(path))) {
+            return outside();
+        }
+        if let Some(last) = problems.last_mut().filter(|_| line.starts_with(' ')) {
             if last.len() < MAX_LINE {
                 last.push(' ');
                 last.push_str(line.trim());

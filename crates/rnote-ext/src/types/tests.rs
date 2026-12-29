@@ -15,7 +15,7 @@ error TS5012: Cannot read file.
 /data/tsc/7.1.2/lib/lib.es2022.d.ts
 /tmp/draft/.rnote/config.ts
 ";
-    let found = read(text, Path::new(DIR)).unwrap();
+    let found = read(text, Path::new(DIR), Path::new("/data/tsc/7.1.2/lib")).unwrap();
     assert_eq!(
         found,
         [
@@ -33,10 +33,17 @@ fn a_draft_that_reads_another_file_gets_no_answer() {
 /tmp/draft/rnote.d.ts
 /home/me/keys.ts
 ";
-    let why = read(text, Path::new(DIR)).unwrap_err();
+    let why = read(text, Path::new(DIR), Path::new("/data/tsc/7.1.2/lib")).unwrap_err();
     assert_eq!(why, "a script reads a file outside of the draft");
+    let package = "\
+.rnote/config.ts(1,1): error TS7016: Cannot find '/home/me/x'. '/home/me/x/dist/secret.js' has any.
+/tmp/draft/rnote.d.ts
+";
+    assert!(read(package, Path::new(DIR), Path::new("/data/tsc/7.1.2/lib")).is_err());
+    let like_lib = "/tmp/draft/rnote.d.ts\n/home/me/lib.keys.d.ts\n";
+    assert!(read(like_lib, Path::new(DIR), Path::new("/data/tsc/7.1.2/lib")).is_err());
     let cut = ".rnote/config.ts(1,1): error TS2322: Type 'Secret' is wrong.\n";
-    assert!(read(cut, Path::new(DIR)).is_err());
+    assert!(read(cut, Path::new(DIR), Path::new("/data/tsc/7.1.2/lib")).is_err());
 }
 
 #[test]
@@ -65,16 +72,24 @@ fn real_types() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     };
+    place("lib/one.js", "export const one = 1;\n");
     place("lib/rows.ts", "export const rows = [{ a: 1, b: 2 }];\n");
-    let config = "import { config, key } from \"rnote\";\nimport { rows } from \"lib/rows\";\n\
-                  export default config(function* () {\n  yield* key(\"cmd-1\", rows[0].a);\n});\n";
+    let config = "import { config, key } from \"rnote\";\nimport { rows } from \"lib/rows\"; import { one } from \"lib/one.js\";\n\
+                  export default config(function* () {\n  yield* key(\"cmd-1\", rows[0].a + one);\n});\n";
     place("config.ts", config);
     // A draft can bring its own copy of what rnote writes.
     place("tsconfig.json", "{ \"extends\": \"/none.json\" }");
     place("rnote.d.ts", "declare module \"rnote\" {}");
     let good = "import { rows } from \"lib/rows\";\n// c\n\
                 canvas.plot(dot(rows, { x: 'a', y: 'b', tip: (r) => `${r.a}` }));";
-    let blocks = [good.to_string(), "\n\ncanvas.plott(1);".into()];
+    let typed = "const e: Effect.Effect<number> = Effect.succeed(1);\nyield* e;";
+    let own = format!("import {{ Effect }} from \"effect\";\n{typed}");
+    let blocks = [
+        good.to_string(),
+        "\n\ncanvas.plott(1);".into(),
+        typed.into(),
+        own,
+    ];
     let found = check_draft_types(dir.path(), true, &blocks);
     assert_eq!(found.unchecked, None);
     assert_eq!(found.problems.len(), 2, "{found:?}");
@@ -88,7 +103,7 @@ fn real_types() {
     ] {
         let other = tempfile::tempdir().unwrap();
         let other = other.path().canonicalize().unwrap();
-        for name in ["keys.ts", "keys.json"] {
+        for name in ["keys.ts", "keys.json", "lib.keys.d.ts", "keys.js"] {
             fs::write(other.join(name), "{ \"secret\": 1 }").unwrap();
             place(
                 "config.ts",

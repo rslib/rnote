@@ -1,5 +1,12 @@
 use super::*;
 
+async fn check_draft(draft: Draft, dir: &Path) -> Checked {
+    match place(&draft, dir) {
+        Ok(found) => try_draft(draft, found, dir).await,
+        Err(why) => Checked::refused(&why),
+    }
+}
+
 async fn check(files: &[(&str, &str)], canvas: &[&str]) -> Checked {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().canonicalize().unwrap();

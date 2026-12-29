@@ -1,15 +1,17 @@
 //! The type checker of TypeScript. rnote gets it from npm the first time that somebody checks
 //! types, and keeps it in the data folder.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha512};
 
-/// The path of an own `tsc`, for a machine with no internet.
+/// The path of an own `tsc`, for a machine with no internet. It is the native program, because
+/// the check of a draft gives it no environment.
 const OWN: &str = "RNOTE_TSC";
 const VERSION: &str = "7.1.2";
 /// The most bytes of a package.
@@ -78,15 +80,24 @@ fn find_in(
     let no_write = |e: io::Error| format!("cannot write in {}: {e}", folder.display());
     fs::create_dir_all(folder).map_err(no_write)?;
     // Only one program downloads. The others wait, and then find the file.
+    let end = Instant::now() + time;
     let lock = File::create(folder.join("lock")).map_err(no_write)?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(no_write(io::Error::last_os_error()));
+    while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let why = io::Error::last_os_error();
+        if why.kind() != io::ErrorKind::WouldBlock {
+            return Err(no_write(why));
+        }
+        if Instant::now() >= end {
+            return Err("another rnote still downloads the type checker, so try it again".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
     if tsc.is_file() {
         return Ok(tsc);
     }
     tell();
-    let bytes = download(&package.url, time)
+    let left = end.saturating_duration_since(Instant::now());
+    let bytes = download(&package.url, left)
         .map_err(|e| format!("cannot download the type checker: {e}"))?;
     let hash: String = Sha512::digest(&bytes)
         .iter()
@@ -96,19 +107,22 @@ fn find_in(
         return Err("the download of the type checker is not the file that rnote knows".into());
     }
     let new = folder.join("new");
-    remove_others(folder, None).map_err(no_write)?;
-    unpack(&bytes, &new).map_err(no_write)?;
-    fs::rename(new.join("package"), &home).map_err(no_write)?;
-    remove_others(folder, Some(VERSION)).map_err(no_write)?;
+    let install = || {
+        remove_others(folder)?;
+        unpack(&bytes, &new)?;
+        fs::rename(new.join("package"), &home)?;
+        fs::remove_dir(&new)?;
+        File::open(folder)?.sync_all()
+    };
+    install().map_err(no_write)?;
     Ok(tsc)
 }
 
 /// Removes old versions and what a download that stopped left.
-fn remove_others(folder: &Path, keep: Option<&str>) -> io::Result<()> {
+fn remove_others(folder: &Path) -> io::Result<()> {
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
-        let is_kept = keep.is_some_and(|keep| entry.file_name() == keep);
-        if entry.file_type()?.is_dir() && !is_kept {
+        if entry.file_type()?.is_dir() {
             fs::remove_dir_all(entry.path())?;
         }
     }
@@ -141,16 +155,20 @@ async fn download(url: &str, time: Duration) -> Result<Vec<u8>, String> {
 
 fn unpack(bytes: &[u8], to: &Path) -> io::Result<()> {
     fs::create_dir(to)?;
+    let mut folders = BTreeSet::new();
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
     for entry in archive.entries()? {
         let mut entry = entry?;
         let path = to.join(entry.path()?);
-        // After a power cut, a file with no bytes would stay for ever.
+        // After a power cut, a file with no bytes or no name would stay for ever.
         if entry.unpack_in(to)? && path.is_file() {
             File::open(&path)?.sync_all()?;
+            let above = path.ancestors().skip(1);
+            folders.extend(above.take_while(|p| *p != to).map(Path::to_path_buf));
         }
     }
-    Ok(())
+    let mut folders = folders.iter();
+    folders.try_for_each(|folder| File::open(folder)?.sync_all())
 }
 
 #[cfg(test)]
@@ -229,6 +247,19 @@ mod tests {
         let names = fs::read_dir(dir.path()).unwrap();
         let names: Vec<_> = names.map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names, ["lock"]);
+    }
+
+    #[test]
+    fn it_does_not_wait_for_ever_for_another_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = File::create(dir.path().join("lock")).unwrap();
+        assert_eq!(unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let package = package_of(packed());
+        let short = Duration::from_millis(150);
+        let why = find_in(dir.path(), &package, short, || panic!("no download")).unwrap_err();
+        assert!(why.starts_with("another rnote still downloads"), "{why}");
+        drop(other);
+        assert!(find_in(dir.path(), &package, HOUR, || {}).is_ok());
     }
 
     #[test]
