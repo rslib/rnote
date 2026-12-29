@@ -12,6 +12,10 @@ use serde_json::{Value, json};
 
 /// Runs a preview with the folder `temp` for its files, and checks that none stays.
 fn run(asked: &Value) -> Output {
+    run_for(asked, 20_000)
+}
+
+fn run_for(asked: &Value, ms: u32) -> Output {
     let app = Path::new(env!("CARGO_BIN_EXE_rnote"));
     let engine = app.with_file_name("rnote-engine");
     assert!(
@@ -26,7 +30,8 @@ fn run(asked: &Value) -> Output {
     let mut child = Command::new(app)
         .arg("preview")
         .env("TMPDIR", temp.path())
-        .env("RNOTE_ENGINE", engine)
+        .env("RNOTE_ENGINE", &engine)
+        .env("RNOTE_PREVIEW_MS", ms.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -139,6 +144,18 @@ fn a_killed_preview_leaves_no_engine_and_the_next_one_removes_its_folder() {
     assert!(home.exists());
     assert!(start("Hi").wait().unwrap().success());
     assert_eq!(temp.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn a_preview_that_takes_too_long_says_so_and_leaves_no_folder() {
+    // The block runs for 2 s, so the limit comes first.
+    let output = run_for(
+        &json!({ "note": "```canvas\nwhile (true) {}\n```\n" }),
+        1_800,
+    );
+    assert!(!output.status.success());
+    let why = String::from_utf8_lossy(&output.stderr);
+    assert!(why.contains("the preview took too long"), "{why}");
 }
 
 #[test]

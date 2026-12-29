@@ -613,6 +613,11 @@ mod tests {
         assert_eq!(smoke.run(false), Some(shell::Scripted::Clear));
         assert_eq!(shot.run(false), Some(shell::Scripted::Corner));
         assert_eq!(shot.run(true), Some(shell::Scripted::Shown));
+        let preview = Args {
+            preview: true,
+            ..Args::default()
+        };
+        assert_eq!(preview.run(true), Some(shell::Scripted::Clear));
     }
 
     #[test]

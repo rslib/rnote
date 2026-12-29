@@ -89,8 +89,12 @@ impl Run {
             return Err(why);
         }
         let home = run.home.clone();
+        let short = std::env::var("RNOTE_PREVIEW_MS").ok();
+        let short = short.filter(|_| cfg!(debug_assertions));
+        let short = short.and_then(|ms| Some(Duration::from_millis(ms.parse().ok()?)));
+        let limit = short.unwrap_or(LIMIT);
         std::thread::spawn(move || {
-            std::thread::sleep(LIMIT);
+            std::thread::sleep(limit);
             eprintln!("rnote: the preview took too long");
             let _ = stop_engine(&home.join("run"));
             remove(&home);
@@ -142,7 +146,9 @@ fn remove_old(dir: &Path) {
     for entry in all.flatten() {
         let name = entry.file_name();
         let pid = name.to_str().and_then(|name| name.strip_prefix(NAME));
-        let Some(pid) = pid.and_then(|pid| pid.parse::<libc::pid_t>().ok()) else {
+        let Some(pid): Option<libc::pid_t> =
+            pid.and_then(|pid| pid.parse::<u32>().ok()?.try_into().ok())
+        else {
             continue;
         };
         // SAFETY: signal 0 only asks if the process is there.
