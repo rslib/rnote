@@ -20,7 +20,7 @@ fn open_high(calls: &str, global: &str, cx: &mut TestAppContext) -> (Dir, Entity
     (d, view)
 }
 
-/// The press and the release come in one step, so no answer of a script moves the page between them.
+/// Unlike in the shared `click`, no answer of a script moves the page between press and release.
 fn click(w: WindowHandle<Shell>, what: &'static str, cx: &mut TestAppContext) {
     draw(w, cx);
     let mut vcx = VisualTestContext::from_window(w.into(), cx);
@@ -40,11 +40,6 @@ fn on(view: &Entity<SettingsView>, cx: &TestAppContext) -> String {
     let names = view.read_with(cx, |v, _| v.look.skins.names());
     let on = names.into_iter().find(|name| name.ends_with('*'));
     on.unwrap_or_default()
-}
-
-/// Waits until the skin with `name` has the mark, which can be off while a change loads.
-fn marked((d, view): &(Dir, Entity<SettingsView>), name: &str, cx: &mut TestAppContext) {
-    wait(d, cx, name, |cx| on(view, cx) == name);
 }
 
 fn link(view: &Entity<SettingsView>, cx: &TestAppContext) -> Option<String> {
@@ -102,7 +97,7 @@ fn a_click_puts_a_skin_with_its_options_in_the_config(cx: &mut TestAppContext) {
         text.contains("import { piggy } from \"rnote/skins\";"),
         "{text}"
     );
-    marked(&all, "Piggy*", cx);
+    assert_eq!(on(view, cx), "Piggy*");
     wait(d, cx, "the skin on screen", |cx| {
         view.read_with(cx, |v, _| {
             v.knows_vault_facts() && v.facts.theme.as_ref().is_some_and(|t| t.has_skin())
@@ -130,9 +125,9 @@ fn a_click_puts_a_skin_with_its_options_in_the_config(cx: &mut TestAppContext) {
         cx,
     );
     click_until(&all, "skin-No skin", "scroll", false, cx);
-    marked(&all, "No skin*", cx);
+    assert_eq!(on(view, cx), "No skin*");
     click_until(&all, "undo", "yield* scroll({ coast: false });", true, cx);
-    marked(&all, "Scroll*", cx);
+    assert_eq!(on(view, cx), "Scroll*");
 }
 
 #[gpui_kit::test]
@@ -149,15 +144,15 @@ fn a_vault_can_leave_the_skin_of_all_vaults(cx: &mut TestAppContext) {
     });
 
     click_until(&all, "skin-No skin", "yield* plain();", true, cx);
-    marked(&all, "No skin*", cx);
+    assert_eq!(on(view, cx), "No skin*");
     click_until(&all, "skin-Piggy", "plain", false, cx);
     assert!(!config(d).contains("piggy"), "{}", config(d));
-    marked(&all, "Piggy*", cx);
+    assert_eq!(on(view, cx), "Piggy*");
 
     // The one of all vaults has the moon, so the vault has to say that it has the pals.
     click_until(&all, "skin-look-pals", "yield* piggy();", true, cx);
     click_until(&all, "skin-look-moon", "piggy", false, cx);
-    marked(&all, "Piggy*", cx);
+    assert_eq!(on(view, cx), "Piggy*");
 }
 
 #[gpui_kit::test]

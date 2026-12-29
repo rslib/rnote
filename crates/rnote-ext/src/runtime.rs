@@ -1541,6 +1541,11 @@ impl ExtRuntime {
         self.current.read().await.clone()
     }
 
+    /// The number of the scripts of now. No two loads have the same.
+    pub(crate) async fn scripts(&self) -> u64 {
+        self.active_generation().await.id
+    }
+
     /// The scripts of now, after each of their timers ran once or took too long.
     async fn ready_generation(&self) -> Arc<Generation> {
         let ready = async {

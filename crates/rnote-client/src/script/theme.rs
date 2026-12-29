@@ -330,6 +330,14 @@ pub const TABLE: [Setting; 15 + COLOR_COUNT] = [
     set("type", "Types in code.", fixed(ColorName::Type, 0x2F6C8F, 0x7FB5D6)).shown("Type", ""),
 ];
 
+/// What the scripts of one load give for the theme.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThemeRun {
+    /// The `scripts` of the state that knows them. `None` when others took their place.
+    pub scripts: Option<u64>,
+    pub calls: Vec<ThemeCall>,
+}
+
 /// One call of `theme()` as the scripts give it, its function already run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThemeCall {

@@ -111,8 +111,8 @@ impl Slot {
     async fn theme(&self, scripts: &Scripts) -> Result<ThemeValues> {
         let mut closed = self.closed.subscribe();
         let runs = async {
-            let light = scripts.theme("light", default_palette(false)).await?;
-            let dark = scripts.theme("dark", default_palette(true)).await?;
+            let light = scripts.theme("light", default_palette(false)).await?.calls;
+            let dark = scripts.theme("dark", default_palette(true)).await?.calls;
             Ok::<_, rnote_client::script::ExtError>((light, dark))
         };
         let (light, dark) = tokio::select! {

@@ -199,6 +199,7 @@ impl Workspace {
     fn on_script_state(&mut self, state: ScriptState, cx: &mut Context<Self>) {
         self.ext.loaded = !state.failed;
         self.ext.configs = state.configs;
+        self.ext.scripts = state.scripts;
         let problem = state.notice.clone().filter(|_| state.failed);
         self.ext.problem = problem.clone();
         if let Some(notice) = state.notice {

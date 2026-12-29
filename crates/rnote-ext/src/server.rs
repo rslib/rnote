@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use rnote_client::safe_fs::RNOTE_DIR;
+use rnote_client::script::theme::ThemeRun;
 use rnote_client::script::{
     Call, CanvasAct, ConfigAnswer, ConfigChange, ConfigHashes, ExtError, ExtManifest, ExtUiCommand,
     FromScript, HttpRequest, HttpResponse, ScriptState, ToScript, WorkspaceAction, read_line,
@@ -397,6 +398,7 @@ impl Shared {
         let code = found.vault_code.filter(|_| found.scripts.is_some());
         let codes: Vec<Hash> = code.into_iter().collect();
         let mut runtime = None;
+        let mut scripts = None;
         let mut every = Vec::new();
         let mut failed = false;
         if !found.modules.is_empty() {
@@ -426,6 +428,7 @@ impl Shared {
             }
             match done {
                 Ok((rt, new, timers)) => {
+                    scripts = Some(rt.scripts().await);
                     (runtime, manifest, every) = (Some((rt, runs)), Some(new), timers);
                 }
                 Err(e) => {
@@ -462,6 +465,7 @@ impl Shared {
             (state.failed, state.configs) = (failed, configs);
             if let Some(manifest) = manifest {
                 state.load += 1;
+                state.scripts = scripts;
                 state.manifest = manifest;
             }
         });
@@ -856,7 +860,13 @@ async fn run(rt: &ExtRuntime, call: Call) -> Result<Value, ExtError> {
         Call::Slash { name, note } => json(rt.run_slash(&name, &note).await?),
         Call::Variable { name, ctx } => json(rt.run_var(&name, ctx).await?),
         Call::Hook { event, payload } => json(rt.emit_hook(&event, payload, EVENT_TIMEOUT).await?),
-        Call::Theme { mode, palette } => json(rt.eval_theme(&mode, palette).await?),
+        Call::Theme { mode, palette } => {
+            let before = rt.scripts().await;
+            let calls = rt.eval_theme(&mode, palette).await?;
+            let now = rt.scripts().await;
+            let scripts = (before == now).then_some(now);
+            json(ThemeRun { scripts, calls })
+        }
         Call::Daily { input } => json(rt.eval_daily_note(input).await?),
         Call::Attachments { note } => json(rt.eval_attachments_dir(&note).await?),
         Call::Render { kind, id, ctx } => {

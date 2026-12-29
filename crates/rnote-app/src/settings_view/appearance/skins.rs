@@ -342,9 +342,10 @@ impl SettingsView {
 
     pub(super) fn read_skins(&mut self) {
         // While a change is on its way, what was true before it stays.
-        if self.knows_vault_facts() {
-            let given = self.facts.theme.as_ref();
-            let given = given.and_then(ThemeValues::skin_scope);
+        if self.knows_vault_facts()
+            && let Some(given) = &self.facts.theme
+        {
+            let given = given.skin_scope();
             self.look.skins.hidden = given.filter(|of| matches!(self.skin_in(*of), Ok(None)));
         }
         self.look.skins.all = self.skins_in_use();

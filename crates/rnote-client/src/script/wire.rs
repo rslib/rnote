@@ -201,6 +201,8 @@ pub enum FromScript {
 pub struct ScriptState {
     /// Goes up with each load that worked, so the same number means the same scripts.
     pub load: u64,
+    /// The scripts that gave `manifest`. They run a moment before their state comes.
+    pub scripts: Option<u64>,
     /// Goes up when a picture of a skin changed.
     pub pictures: u64,
     pub manifest: ExtManifest,
