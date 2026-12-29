@@ -734,7 +734,13 @@ pub fn quit(cx: &mut App) {
             attempt.warned = Some(left.iter().map(|d| d.id).collect());
             for s in &shells {
                 s.update(cx, |s, cx| {
-                    s.warn_unsaved("Press Cmd+Q again to quit without them.", cx)
+                    s.warn_unsaved(
+                        &format!(
+                            "Press {} again to quit without them.",
+                            commands::spell("secondary-q", cx)
+                        ),
+                        cx,
+                    )
                 })
                 .ok();
             }
@@ -1788,7 +1794,7 @@ impl Shell {
         let paths = std::sync::Arc::new(v.files.without_folder(&v.config.attachments_dir));
         let call = self.engine_call(cx);
         let ws = o.workspace.read(cx);
-        let mut commands = listed(|when| self.can(when, cx), ws.ext_commands());
+        let mut commands = listed(|when| self.can(when, cx), ws.ext_commands(), cx);
         if self.settings.is_some() {
             commands.retain(|c| !c.action.partial_eq(&ToggleSettings));
         }
@@ -2072,19 +2078,19 @@ impl Shell {
 /// Every command Cmd+K can list. Move tab to new window shows only when the focused pane has
 /// a tab.
 #[cfg(test)]
-pub(crate) fn commands(has_tab: bool, ext: &[String]) -> Vec<Command> {
-    listed(|when| when != When::Tab || has_tab, ext)
+pub(crate) fn commands(has_tab: bool, ext: &[String], cx: &App) -> Vec<Command> {
+    listed(|when| when != When::Tab || has_tab, ext, cx)
 }
 
 /// The commands Cmd+K lists that can run, and the ones of the extensions.
-fn listed(can: impl Fn(When) -> bool, ext: &[String]) -> Vec<Command> {
+fn listed(can: impl Fn(When) -> bool, ext: &[String], cx: &App) -> Vec<Command> {
     let own = commands::in_finder().filter(|row| can(row.when));
     let own = own.map(|row| Command {
         name: row.name.into(),
         key_hint: row
-            .keys
+            .keys_on(cx)
             .first()
-            .map_or("".into(), |key| commands::spell(key).into()),
+            .map_or("".into(), |key| commands::spell(key, cx).into()),
         words: row.search_words().into(),
         action: (row.action)(),
     });
@@ -2387,7 +2393,7 @@ impl Render for Shell {
             .track_focus(&self.focus)
             // Cmd goes up to the focused editor alone; the card may be over another pane.
             .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, _, cx| {
-                if !e.modifiers.platform
+                if !e.modifiers.secondary(cx)
                     && let Some(ws) = this.workspace().cloned()
                 {
                     ws.update(cx, |w, cx| w.drop_peek(cx));
@@ -2484,7 +2490,7 @@ impl Render for Shell {
                             .flex_none()
                             .window_control_area(WindowControlArea::Drag),
                     )
-                    .child(crate::note_view::welcome(p)),
+                    .child(crate::note_view::welcome(p, cx)),
             ),
         };
         let row = match &self.open {

@@ -3988,7 +3988,7 @@ impl Render for Workspace {
 }
 
 /// The Search field: a faint box with the placeholder and the key hint. A click opens Cmd+K.
-pub fn search_field(p: Skin) -> AnyElement {
+pub fn search_field(p: Skin, cx: &App) -> AnyElement {
     div()
         .w_full()
         .flex_none()
@@ -4011,7 +4011,11 @@ pub fn search_field(p: Skin) -> AnyElement {
                     div()
                         .text_size(px(p.sizes.small()))
                         .text_color(tint(p.text, HINT))
-                        .child("\u{2318}K"),
+                        .child(if cx.platform_info().is_mac() {
+                            "\u{2318}K"
+                        } else {
+                            "Ctrl+K"
+                        }),
                 )
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenFinder), cx)),
         )

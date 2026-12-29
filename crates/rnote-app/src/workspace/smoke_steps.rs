@@ -209,12 +209,11 @@ impl Workspace {
                 return;
             };
             let position = caret.center();
-            let modifiers = Modifiers {
-                platform: true,
-                ..Modifiers::default()
-            };
-            cx.update(|window, cx| click(window, position, MouseButton::Left, modifiers, cx))
-                .ok();
+            cx.update(|window, cx| {
+                let modifiers = Modifiers::secondary_key(cx);
+                click(window, position, MouseButton::Left, modifiers, cx)
+            })
+            .ok();
             loop {
                 let shown = this
                     .update(cx, |ws, _| {
@@ -248,7 +247,7 @@ impl Workspace {
                 return;
             };
             // Cmd+K, the first note's name, Cmd+L: a link to it lands at the caret.
-            cx.update(|window, cx| bench_key(&next, "cmd-k", window, cx))
+            cx.update(|window, cx| bench_key(&next, "secondary-k", window, cx))
                 .ok();
             wait(FOCUS_SETTLE_MS).await;
             let name = sidebar::tree::title(&path).to_string();
@@ -257,7 +256,7 @@ impl Workspace {
                 wait(STEP_MS / 4).await;
             }
             wait(STEP_MS).await;
-            press("cmd-l", cx);
+            press("secondary-l", cx);
             let want = format!("[[{name}]]");
             let mut linked = false;
             for _ in 0..40 {
@@ -288,7 +287,7 @@ impl Workspace {
                     .ok();
                 return;
             }
-            cx.update(|window, cx| bench_key(&next, "cmd-f", window, cx))
+            cx.update(|window, cx| bench_key(&next, "secondary-f", window, cx))
                 .ok();
             wait(FOCUS_SETTLE_MS).await;
             for c in word.chars() {

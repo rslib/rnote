@@ -955,7 +955,7 @@ fn backlinks(back: &[Backlink], p: Skin, open: &OpenNote, peek: &PeekFn) -> AnyE
                     .text_color(fill(p.muted))
                     .child(b.line.clone()),
             )
-            .on_click(move |ev: &ClickEvent, _, cx| open(&path, ev.modifiers().platform, cx))
+            .on_click(move |ev: &ClickEvent, _, cx| open(&path, ev.modifiers().secondary(cx), cx))
     });
     let more = back.len().saturating_sub(BACK_MAX);
     v_flex()
@@ -1197,7 +1197,7 @@ pub fn start(
 }
 
 /// A centered pair of lines: a large line and a muted hint.
-fn notice(p: Skin, line: &'static str, hint: &'static str) -> AnyElement {
+fn notice(p: Skin, line: &'static str, hint: String) -> AnyElement {
     v_flex()
         .size_full()
         .items_center()
@@ -1214,8 +1214,13 @@ fn notice(p: Skin, line: &'static str, hint: &'static str) -> AnyElement {
 }
 
 /// What a window with no vault shows.
-pub fn welcome(p: Skin) -> AnyElement {
-    notice(p, "Open a folder to start.", "Cmd+O opens a vault.")
+pub fn welcome(p: Skin, cx: &App) -> AnyElement {
+    let key = crate::commands::spell("secondary-o", cx);
+    notice(
+        p,
+        "Open a folder to start.",
+        format!("{key} opens a vault."),
+    )
 }
 
 #[cfg(test)]

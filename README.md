@@ -41,7 +41,7 @@ Open a folder of Markdown notes as a vault:
 ```
 
 The window shows the folder on the left and the notes you open in the middle.
-Press Cmd+K to find a note by name or by text.
+Press Cmd+K, or Ctrl+K on Linux, to find a note by name or by text.
 The app saves each edit after a short pause.
 Next time, `rnote` with no folder opens the last vault.
 

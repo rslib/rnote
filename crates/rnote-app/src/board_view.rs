@@ -1666,7 +1666,7 @@ impl BoardView {
                 match hit {
                     Some(sel) => {
                         let double = e.click_count >= 2;
-                        let open = e.modifiers.platform || double;
+                        let open = e.modifiers.secondary(cx) || double;
                         if let BoardSel::Node(id) = &sel
                             && let Some(kind) = self
                                 .board
@@ -1904,7 +1904,7 @@ impl BoardView {
 
     fn on_scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let d = e.delta.pixel_delta(px(SCROLL_LINE));
-        if e.modifiers.platform {
+        if e.modifiers.secondary(cx) {
             let at = self.local(e.position);
             let factor = (-d.y.as_f32() / 200.0).exp();
             self.zoom_at(at, self.zoom * factor);

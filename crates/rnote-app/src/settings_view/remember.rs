@@ -61,7 +61,11 @@ impl SettingsView {
             rows.push(Row::new(
                 "remember-input",
                 "Main password",
-                "Press Return to save or Esc to cancel.",
+                if cfg!(target_os = "macos") {
+                    "Press Return to save or Esc to cancel."
+                } else {
+                    "Press Enter to save or Esc to cancel."
+                },
                 Control::Password,
             ));
         }

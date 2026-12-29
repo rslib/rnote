@@ -245,7 +245,7 @@ pub(super) fn element(
         .hover(move |d| d.text_color(theme::fill(p.text)).underline())
         .child(format!("{name} \u{b7} p. {}", hl.page))
         .on_mouse_down(MouseButton::Left, move |e, _, cx| {
-            let (target, split) = (target.clone(), e.modifiers.platform);
+            let (target, split) = (target.clone(), e.modifiers.secondary(cx));
             view.update(cx, |_, cx| cx.emit(EditorEvent::OpenLink { target, split }));
             cx.stop_propagation();
         });

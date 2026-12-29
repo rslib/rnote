@@ -16,13 +16,14 @@ use gpui_kit::component::{Icon, IconName, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Action, AnyElement, App, BoxShadow, ClickEvent, Context, Div, Entity, EventEmitter,
-    FocusHandle, Focusable, HighlightStyle, KeyBinding, ScrollHandle, SharedString, StyledText,
-    Subscription, Task, Window, div, hsla, point, px,
+    FocusHandle, Focusable, HighlightStyle, ScrollHandle, SharedString, StyledText, Subscription,
+    Task, Window, div, hsla, point, px,
 };
 use rnote_client::proto::Op;
 use rnote_client::script::theme::{PartState, SkinPart};
 use serde::Deserialize;
 
+use crate::commands::spell;
 use crate::drawn::{Drawn, Paper};
 use crate::dress::Dress;
 use crate::engine::{EngineError, NoteText};
@@ -69,7 +70,8 @@ gpui_kit::actions!(rnote, [InsertLink]);
 
 /// Binds the finder's own keys. Up, Down, Return and Escape come from the query field.
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("cmd-l", InsertLink, Some(FINDER))]);
+    let key = crate::commands::bind("secondary-l", Box::new(InsertLink), Some(FINDER), cx);
+    cx.bind_keys([key]);
 }
 
 /// A boxed engine reply, as `Engine::call::<serde_json::Value>` gives it.
@@ -834,9 +836,9 @@ impl Render for Finder {
             .gap_x(px(18.0))
             .text_size(small)
             .text_color(fill(p.muted))
-            .child("Return opens")
-            .child("Cmd+Return opens in a split")
-            .child("Cmd+L inserts a link")
+            .child(format!("{} opens", spell("enter", cx)))
+            .child(format!("{} opens in a split", spell("secondary-enter", cx)))
+            .child(format!("{} inserts a link", spell("secondary-l", cx)))
             .child("Up and down move")
             .child(div().ml_auto().child("Type > for commands only"));
         let hints = div()

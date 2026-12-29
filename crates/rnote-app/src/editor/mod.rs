@@ -3078,7 +3078,7 @@ impl Render for EditorView {
                         .as_ref()
                         .is_some_and(|h| h.is_hovered_at(at, window));
                 let at = on.then_some(at);
-                this.hover_at(at, e.modifiers.platform, cx);
+                this.hover_at(at, e.modifiers.secondary(cx), cx);
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))

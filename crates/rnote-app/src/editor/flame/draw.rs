@@ -172,7 +172,7 @@ impl FlamePlot {
     }
 
     /// False when the scroll is for what is around the plot.
-    fn on_scroll(&mut self, e: &ScrollEvent, seen: &Seen, place: &Place) -> bool {
+    fn on_scroll(&mut self, e: &ScrollEvent, seen: &Seen, place: &Place, cx: &App) -> bool {
         let d = e.delta.pixel_delta(px(SCROLL_LINE));
         let (dx, dy) = (d.x.as_f32(), d.y.as_f32());
         let bounds = seen.borrow().bounds;
@@ -183,7 +183,7 @@ impl FlamePlot {
         };
         match place {
             Place::Board(_) => false,
-            _ if e.modifiers.platform => {
+            _ if e.modifiers.secondary(cx) => {
                 let at = (e.position.x - bounds.left()).as_f32() / width;
                 self.zoom_at(at.into(), f64::from(dy / 200.0).exp());
                 true
@@ -459,7 +459,7 @@ pub(super) fn boxes(
             outs.update(cx, |v, _| v.drag = None);
         })
         .on_scroll(move |e, window, cx| {
-            if scrolls.update(cx, |v, _| v.on_scroll(e, &seen_scroll, &place_scroll)) {
+            if scrolls.update(cx, |v, cx| v.on_scroll(e, &seen_scroll, &place_scroll, cx)) {
                 cx.stop_propagation();
                 window.refresh();
             }

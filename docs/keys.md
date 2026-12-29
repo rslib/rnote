@@ -5,6 +5,7 @@ page-type: reference
 # Keys in the app
 
 The keys and clicks of the rnote app, as they are on macOS.
+Linux has the same keys with Ctrl in place of Cmd, and [a few of its own](#on-linux).
 The list of commands in `crates/rnote-app/src/commands.rs` has their keys and their places in the menus.
 Tables, whiteboards, PDFs and the settings have [pages of their own](#keys-in-other-places).
 
@@ -21,6 +22,32 @@ rnote ctl notes drawer toggle
 
 The subcommands are `open <path> [--split right|down]`, `close [path]`, `split <right|down>`, `focus <left|right|up|down>`, `sidebar`, `right-panel` and `drawer` (each `on`, `off` or `toggle`, which is the default), `pane <id> [--split right|down]`, `reload`, `run <command>` and `notice <message...>`.
 To open a vault folder named `ctl`, run `rnote ./ctl`.
+
+## On Linux
+
+All pages write the keys of macOS.
+On Linux, press these keys in their place, also for a click or a scroll.
+
+| macOS | Linux |
+|---|---|
+| Cmd | Ctrl |
+| Option | Alt |
+| Return | Enter |
+
+These commands have other keys on Linux, because the desktop uses the first ones or programs there have a usual key.
+
+| Action | Linux |
+|---|---|
+| Open today's daily note | Ctrl+Shift+D |
+| Move the focus to a pane | Alt+Shift+Left, Alt+Shift+Right, Alt+Shift+Up, Alt+Shift+Down |
+| Show the note before or after | Alt+Left or Ctrl+[, Alt+Right or Ctrl+] |
+| Enter or leave full screen | F11 |
+| Redo | Ctrl+Shift+Z or Ctrl+Y |
+| Move the selected file to Trash | Delete |
+| Move one word | Ctrl+Left, Ctrl+Right |
+| Delete one word | Ctrl+Backspace, Ctrl+Delete |
+| Move to the start or end of the line | Home, End |
+| Move to the start or end of the note | Ctrl+Home, Ctrl+End |
 
 ## Anywhere in the window
 

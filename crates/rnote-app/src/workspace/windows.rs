@@ -821,12 +821,12 @@ fn back_and_forward_keys_walk_the_notes_and_reopen_a_closed_one(cx: &mut TestApp
         VisualTestContext::from_window(win.into(), cx).simulate_keystrokes(k);
         draw(win, cx);
     };
-    keys("cmd-[", cx);
+    keys("secondary-[", cx);
     assert_eq!(current(cx).as_deref(), Some("A.md"));
-    keys("cmd-]", cx);
+    keys("secondary-]", cx);
     assert_eq!(current(cx).as_deref(), Some("B.md"));
     ws.update(cx, |w, cx| w.close_tab(cx));
-    keys("cmd-[", cx);
+    keys("secondary-[", cx);
     let pane = ws.read_with(cx, |w, _| w.layout.focused_pane().clone());
     assert_eq!(pane.tabs, ["A.md", "B.md"], "the closed tab opens again");
     assert_eq!(pane.preview.as_deref(), Some("B.md"));
@@ -1063,7 +1063,7 @@ fn a_link_under_the_card_is_not_named(cx: &mut TestAppContext) {
     };
     let (b, a) = (spot("[[B]]", cx), spot("[[A]]", cx));
     let mut vcx = VisualTestContext::from_window(win.into(), cx);
-    vcx.simulate_mouse_move(b, None, Modifiers::command());
+    vcx.simulate_mouse_move(b, None, crate::main_modifiers());
     cx.executor().advance_clock(crate::peek::EDITOR_PEEK);
     draw(win, cx);
     assert!(ws.read_with(cx, |w, _| w.peek.is_some()));
@@ -1073,7 +1073,7 @@ fn a_link_under_the_card_is_not_named(cx: &mut TestAppContext) {
         card.contains(&a),
         "the card covers the second link: {card:?} {a:?}"
     );
-    vcx.simulate_mouse_move(a, None, Modifiers::command());
+    vcx.simulate_mouse_move(a, None, crate::main_modifiers());
     let named = ed.read_with(cx, |e, _| e.hover_link().map(|h| h.0));
     assert_eq!(named, None);
 }
@@ -1102,7 +1102,7 @@ fn the_card_of_a_short_window_stays_off_the_pointer(cx: &mut TestAppContext) {
         .expect("the link is drawn")
         .center();
     let mut vcx = VisualTestContext::from_window(win.into(), cx);
-    vcx.simulate_mouse_move(at, None, Modifiers::command());
+    vcx.simulate_mouse_move(at, None, crate::main_modifiers());
     cx.executor().advance_clock(crate::peek::EDITOR_PEEK);
     draw(win, cx);
     draw(win, cx);
@@ -1123,7 +1123,7 @@ fn letting_go_of_cmd_anywhere_hides_the_card(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(ws.read_with(cx, |w, _| w.peek.is_some()));
     let mut vcx = VisualTestContext::from_window(win.into(), cx);
-    vcx.simulate_modifiers_change(Modifiers::command());
+    vcx.simulate_modifiers_change(crate::main_modifiers());
     vcx.simulate_modifiers_change(Modifiers::none());
     assert!(ws.read_with(cx, |w, _| w.peek.is_none()));
     // Cmd that goes up in another app never comes here.
@@ -1178,7 +1178,7 @@ fn dropping_the_card_makes_the_editor_forget_its_link(cx: &mut TestAppContext) {
         .expect("the link is drawn")
         .center();
     let mut vcx = VisualTestContext::from_window(win.into(), cx);
-    vcx.simulate_mouse_move(at, None, Modifiers::command());
+    vcx.simulate_mouse_move(at, None, crate::main_modifiers());
     assert!(ed.read_with(cx, |e, _| e.hover_link().is_some()));
     ws.update(cx, |w, cx| w.drop_peek(cx));
     assert!(ed.read_with(cx, |e, _| e.hover_link().is_none()));
@@ -1190,7 +1190,7 @@ fn dropping_the_card_makes_the_editor_forget_its_link(cx: &mut TestAppContext) {
             .expect("the link is drawn")
             .center();
         let mut vcx = VisualTestContext::from_window(win.into(), cx);
-        vcx.simulate_mouse_move(at, None, Modifiers::command());
+        vcx.simulate_mouse_move(at, None, crate::main_modifiers());
         assert!(ed.read_with(cx, |e, _| e.hover_link().is_some()));
     };
     named(cx);
@@ -1229,7 +1229,7 @@ fn the_sidebar_over_a_narrow_page_hides_the_card_and_the_links_under_it(cx: &mut
     );
     // The pointer stays on the page beside the sidebar, so only the toggle drops the card.
     let mut vcx = VisualTestContext::from_window(win.into(), cx);
-    vcx.simulate_mouse_move(beside, None, Modifiers::command());
+    vcx.simulate_mouse_move(beside, None, crate::main_modifiers());
     cx.executor().advance_clock(crate::peek::EDITOR_PEEK);
     cx.run_until_parked();
     assert!(ws.read_with(cx, |w, _| w.peek.is_some()));
@@ -1244,14 +1244,14 @@ fn the_sidebar_over_a_narrow_page_hides_the_card_and_the_links_under_it(cx: &mut
     let mut vcx = VisualTestContext::from_window(win.into(), cx);
     vcx.simulate_modifiers_change(Modifiers::none());
     vcx.simulate_mouse_move(under, None, Modifiers::none());
-    vcx.simulate_modifiers_change(Modifiers::command());
+    vcx.simulate_modifiers_change(crate::main_modifiers());
     assert!(
         ed.read_with(cx, |e, _| e.hover_link().is_none()),
         "the link is under the sidebar"
     );
     vcx.simulate_modifiers_change(Modifiers::none());
     vcx.simulate_mouse_move(beside, None, Modifiers::none());
-    vcx.simulate_modifiers_change(Modifiers::command());
+    vcx.simulate_modifiers_change(crate::main_modifiers());
     assert!(
         ed.read_with(cx, |e, _| e.hover_link().is_some()),
         "the link beside the sidebar still names itself"

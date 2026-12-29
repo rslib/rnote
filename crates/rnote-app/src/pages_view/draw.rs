@@ -484,9 +484,15 @@ impl PagesView {
             Export::Saved(file) => {
                 let name = file.file_name().unwrap_or_default().to_string_lossy();
                 let shown = file.clone();
-                let link = self.link("pages-reveal", "Show in Finder", p, cx, move |_, cx| {
-                    cx.reveal_path(&shown);
-                });
+                let link = self.link(
+                    "pages-reveal",
+                    crate::commands::SHOW_IN_FILES,
+                    p,
+                    cx,
+                    move |_, cx| {
+                        cx.reveal_path(&shown);
+                    },
+                );
                 let saved = h_flex().gap(px(8.)).min_w_0();
                 Some(saved.child(say(format!("Saved {name}").into())).child(link))
             }

@@ -13,12 +13,21 @@ use crate::editor::{EDITOR_CONTEXT, Format, PastePlain};
 /// The key context of the Files tree.
 pub const TREE: &str = "Tree";
 
+/// The name of the command that shows a file in the program of the system for files.
+pub const SHOW_IN_FILES: &str = if cfg!(target_os = "macos") {
+    "Show in Finder"
+} else {
+    "Show in File Manager"
+};
+
 /// One command.
 pub struct Row {
     /// Its name in Cmd+K and on the Keyboard page.
     pub name: &'static str,
     pub action: fn() -> Box<dyn Action>,
     pub keys: &'static [&'static str],
+    /// The keys off macOS, where these are taken or not usual.
+    others: Option<&'static [&'static str]>,
     /// The key context its keys work in; none is the whole window.
     pub context: Option<&'static str>,
     /// Its places in the menu bar.
@@ -180,6 +189,7 @@ const fn row(name: &'static str, action: fn() -> Box<dyn Action>) -> Row {
         name,
         action,
         keys: &[],
+        others: None,
         context: None,
         menu: None,
         words: "",
@@ -205,6 +215,17 @@ impl Row {
     const fn keys(mut self, keys: &'static [&'static str]) -> Row {
         self.keys = keys;
         self
+    }
+
+    const fn elsewhere(mut self, keys: &'static [&'static str]) -> Row {
+        self.others = Some(keys);
+        self
+    }
+
+    /// The keys on the system of `cx`. `secondary` is Cmd on macOS and Ctrl elsewhere.
+    pub fn keys_on(&self, cx: &App) -> &'static [&'static str] {
+        let others = self.others.filter(|_| !cx.platform_info().is_mac());
+        others.unwrap_or(self.keys)
     }
 
     const fn within(mut self, context: &'static str) -> Row {
@@ -290,13 +311,13 @@ macro_rules! act {
 /// Every command, in the order of the menus and of the Keyboard page.
 pub static COMMANDS: &[Row] = &[
     row("Open anything", act!(OpenFinder))
-        .keys(&["cmd-k"])
+        .keys(&["secondary-k"])
         .at(Bar::View, 1, "Commands...")
         .listed(Listed::Keys)
         .script("open-finder"),
     // File
     row("New note", act!(NewNote))
-        .keys(&["cmd-n"])
+        .keys(&["secondary-n"])
         .at(Bar::File, 0, "New Note")
         .script("new-note"),
     row("New secret note", act!(NewSecretNote))
@@ -307,7 +328,8 @@ pub static COMMANDS: &[Row] = &[
         .at(Bar::File, 0, "New from Template")
         .list(List::Templates),
     row("Open Daily Note", act!(OpenDailyNote))
-        .keys(&["cmd-alt-t"])
+        .keys(&["secondary-alt-t"])
+        .elsewhere(&["ctrl-shift-d"])
         .at(Bar::File, 0, "Today's Note")
         .script("open-daily-note"),
     row("New window", act!(NewWindow))
@@ -315,7 +337,7 @@ pub static COMMANDS: &[Row] = &[
         .at(Bar::File, 1, "New Window")
         .when(When::Always),
     row("Open vault", act!(OpenVault))
-        .keys(&["cmd-o"])
+        .keys(&["secondary-o"])
         .at(Bar::File, 1, "Open Vault...")
         .when(When::Always)
         .script("open-vault"),
@@ -324,7 +346,7 @@ pub static COMMANDS: &[Row] = &[
         .when(When::Always)
         .list(List::Recent),
     row("Close tab", act!(CloseTab))
-        .keys(&["cmd-w"])
+        .keys(&["secondary-w"])
         .at(Bar::File, 2, "Close Tab")
         .when(When::Close)
         .script("close-tab"),
@@ -341,9 +363,9 @@ pub static COMMANDS: &[Row] = &[
         .at(Bar::File, 3, "Move To...")
         .words("file")
         .when(When::File),
-    row("Show in Finder", act!(ShowInFinder))
-        .at(Bar::File, 3, "Show in Finder")
-        .words("reveal file folder")
+    row(SHOW_IN_FILES, act!(ShowInFinder))
+        .at(Bar::File, 3, SHOW_IN_FILES)
+        .words("reveal file folder finder")
         .when(When::File),
     row("Move file to Trash", act!(TrashFile))
         .at(Bar::File, 4, "Move to Trash...")
@@ -352,61 +374,62 @@ pub static COMMANDS: &[Row] = &[
     row("Import Canvas or Excalidraw", act!(ImportBoard)),
     // Edit
     edit("Undo", act!(input::Undo))
-        .keys(&["cmd-z"])
+        .keys(&["secondary-z"])
         .at(Bar::Edit, 0, "Undo")
         .os(OsAction::Undo),
     edit("Redo", act!(input::Redo))
-        .keys(&["cmd-shift-z"])
+        .keys(&["secondary-shift-z"])
+        .elsewhere(&["ctrl-shift-z", "ctrl-y"])
         .at(Bar::Edit, 0, "Redo")
         .os(OsAction::Redo),
     edit("Cut", act!(input::Cut))
-        .keys(&["cmd-x"])
+        .keys(&["secondary-x"])
         .at(Bar::Edit, 1, "Cut")
         .os(OsAction::Cut),
     edit("Copy", act!(input::Copy))
-        .keys(&["cmd-c"])
+        .keys(&["secondary-c"])
         .at(Bar::Edit, 1, "Copy")
         .os(OsAction::Copy),
     edit("Paste", act!(input::Paste))
-        .keys(&["cmd-v"])
+        .keys(&["secondary-v"])
         .at(Bar::Edit, 1, "Paste")
         .os(OsAction::Paste),
     edit("Paste as plain text", act!(PastePlain))
-        .keys(&["cmd-shift-v"])
+        .keys(&["secondary-shift-v"])
         .at(Bar::Edit, 1, "Paste as Plain Text"),
     edit("Select all", act!(input::SelectAll))
-        .keys(&["cmd-a"])
+        .keys(&["secondary-a"])
         .at(Bar::Edit, 1, "Select All")
         .os(OsAction::SelectAll),
     edit("Find in note", act!(input::Search))
-        .keys(&["cmd-f"])
+        .keys(&["secondary-f"])
         .at(Bar::Edit, 2, "Find in Note..."),
     row("Search in Vault", act!(OpenSearch))
-        .keys(&["cmd-shift-f"])
+        .keys(&["secondary-shift-f"])
         .at(Bar::Edit, 2, "Find in All Notes...")
         .script("open-search"),
     // Format
     edit("Bold", act!(Format::Bold))
-        .keys(&["cmd-b"])
+        .keys(&["secondary-b"])
         .at(Bar::Format, 0, "Bold")
         .script("bold"),
     edit("Italic", act!(Format::Italic))
-        .keys(&["cmd-i"])
+        .keys(&["secondary-i"])
         .at(Bar::Format, 0, "Italic")
         .script("italic"),
     edit("Strikethrough", act!(Format::Strike))
-        .keys(&["cmd-shift-x"])
+        .keys(&["secondary-shift-x"])
         .at(Bar::Format, 0, "Strikethrough")
         .script("strikethrough"),
     edit("Highlight", act!(Format::Highlight))
-        .keys(&["cmd-shift-h"])
+        .keys(&["secondary-shift-h"])
         .at(Bar::Format, 0, "Highlight")
         .script("highlight"),
     edit("Code", act!(Format::Code))
-        .keys(&["cmd-e"])
+        .keys(&["secondary-e"])
         .at(Bar::Format, 0, "Code"),
     edit("Link", act!(Format::Link))
-        .keys(&["cmd-shift-k"])
+        .keys(&["secondary-shift-k"])
         .at(Bar::Format, 0, "Link..."),
     heading("Heading 1", act!(Format::Heading(1))),
     heading("Heading 2", act!(Format::Heading(2))),
@@ -424,7 +447,7 @@ pub static COMMANDS: &[Row] = &[
         .under("List")
         .listed(Listed::Nowhere),
     edit("Task", act!(Format::Task))
-        .keys(&["cmd-enter"])
+        .keys(&["secondary-enter"])
         .at(Bar::Format, 1, "Task"),
     edit("Quote", act!(Format::Quote))
         .at(Bar::Format, 1, "Quote")
@@ -444,28 +467,28 @@ pub static COMMANDS: &[Row] = &[
         .when(When::Secretable),
     // View
     row("Toggle Sidebar", act!(ToggleSidebar))
-        .keys(&["cmd-shift-s"])
+        .keys(&["secondary-shift-s"])
         .at(Bar::View, 0, "Show Sidebar")
         .while_on(Toggle::Sidebar, "Hide Sidebar")
         .listed(Listed::Keys)
         .script("toggle-sidebar"),
     row("Toggle Right Panel", act!(ToggleRightPanel))
-        .keys(&["cmd-alt-\\"])
+        .keys(&["secondary-alt-\\"])
         .at(Bar::View, 0, "Show Right Panel")
         .while_on(Toggle::RightPanel, "Hide Right Panel")
         .script("toggle-right-panel"),
     row("Toggle Source Mode", act!(ToggleSourceMode))
-        .keys(&["cmd-shift-e"])
+        .keys(&["secondary-shift-e"])
         .at(Bar::View, 0, "Show Markdown Source")
         .while_on(Toggle::Source, "Hide Markdown Source")
         .when(When::Editor)
         .script("toggle-source-mode"),
     row("Open Graph View", act!(OpenGraph))
-        .keys(&["cmd-alt-g"])
+        .keys(&["secondary-alt-g"])
         .at(Bar::View, 1, "Graph")
         .script("open-graph"),
     row("Open Tasks", act!(OpenTasks))
-        .keys(&["cmd-shift-t"])
+        .keys(&["secondary-shift-t"])
         .at(Bar::View, 1, "Tasks")
         .listed(Listed::Keys)
         .script("open-tasks"),
@@ -473,26 +496,28 @@ pub static COMMANDS: &[Row] = &[
         .at(Bar::View, 1, "Note History")
         .when(When::Note),
     row("Open pages", act!(OpenPages))
-        .keys(&["cmd-shift-p"])
+        .keys(&["secondary-shift-p"])
         .at(Bar::File, 3, "Pages and PDF...")
         .words("pdf export print paper")
         .when(When::Note),
     row("Back", act!(GoBack))
-        .keys(&["cmd-["])
+        .keys(&["secondary-["])
+        .elsewhere(&["alt-left", "ctrl-["])
         .at(Bar::View, 2, "Back")
         .when(When::Back)
         .script("go-back"),
     row("Forward", act!(GoForward))
-        .keys(&["cmd-]"])
+        .keys(&["secondary-]"])
+        .elsewhere(&["alt-right", "ctrl-]"])
         .at(Bar::View, 2, "Forward")
         .when(When::Forward)
         .script("go-forward"),
     row("Split right", act!(SplitRight))
-        .keys(&["cmd-\\"])
+        .keys(&["secondary-\\"])
         .at(Bar::View, 3, "Split Right")
         .script("split-right"),
     row("Split down", act!(SplitDown))
-        .keys(&["cmd-shift-\\"])
+        .keys(&["secondary-shift-\\"])
         .at(Bar::View, 3, "Split Down")
         .script("split-down"),
     row("Bigger text", act!(BiggerText))
@@ -520,7 +545,8 @@ pub static COMMANDS: &[Row] = &[
         .at(Bar::View, 5, "Lock Secret Notes")
         .when(When::CanLock),
     row("Full screen", act!(ToggleFullScreen))
-        .keys(&["ctrl-cmd-f"])
+        .keys(&["ctrl-secondary-f"])
+        .elsewhere(&["f11"])
         .at(Bar::View, 5, "Enter Full Screen")
         .while_on(Toggle::FullScreen, "Exit Full Screen")
         .when(When::Always),
@@ -549,7 +575,7 @@ pub static COMMANDS: &[Row] = &[
     // No menu
     row("Move tab to new window", act!(MoveTabToWindow)).when(When::Tab),
     row("Apply Agent Suggestion", act!(ApplyHeldEdit))
-        .keys(&["cmd-alt-j"])
+        .keys(&["secondary-alt-j"])
         .when(When::Suggestion),
     row("Insert Template", act!(InsertTemplate)).when(When::Editor),
     row("Encrypt note", act!(NotePassword)).when(When::Plain),
@@ -621,41 +647,45 @@ pub static COMMANDS: &[Row] = &[
         .when(When::Always),
     // The keyboard in the window
     row("Go to the sidebar", act!(FocusSidebar))
-        .keys(&["cmd-alt-1"])
+        .keys(&["secondary-alt-1"])
         .listed(Listed::Keys),
     row("Go to the note", act!(FocusEditor))
-        .keys(&["cmd-alt-2"])
+        .keys(&["secondary-alt-2"])
         .listed(Listed::Keys),
     row("Go to the right panel", act!(FocusRightPanel))
-        .keys(&["cmd-alt-3"])
+        .keys(&["secondary-alt-3"])
         .listed(Listed::Keys),
     row("Go to the pane on the left", act!(FocusLeft))
-        .keys(&["cmd-alt-left"])
+        .keys(&["secondary-alt-left"])
+        .elsewhere(&["alt-shift-left"])
         .listed(Listed::Keys),
     row("Go to the pane on the right", act!(FocusRight))
-        .keys(&["cmd-alt-right"])
+        .keys(&["secondary-alt-right"])
+        .elsewhere(&["alt-shift-right"])
         .listed(Listed::Keys),
     row("Go to the pane above", act!(FocusUp))
-        .keys(&["cmd-alt-up"])
+        .keys(&["secondary-alt-up"])
+        .elsewhere(&["alt-shift-up"])
         .listed(Listed::Keys),
     row("Go to the pane below", act!(FocusDown))
-        .keys(&["cmd-alt-down"])
+        .keys(&["secondary-alt-down"])
+        .elsewhere(&["alt-shift-down"])
         .listed(Listed::Keys),
     row("First tab", act!(SelectTab(1)))
-        .keys(&["cmd-1"])
+        .keys(&["secondary-1"])
         .listed(Listed::Keys),
-    tab("Tab 2", act!(SelectTab(2))).keys(&["cmd-2"]),
-    tab("Tab 3", act!(SelectTab(3))).keys(&["cmd-3"]),
-    tab("Tab 4", act!(SelectTab(4))).keys(&["cmd-4"]),
-    tab("Tab 5", act!(SelectTab(5))).keys(&["cmd-5"]),
-    tab("Tab 6", act!(SelectTab(6))).keys(&["cmd-6"]),
-    tab("Tab 7", act!(SelectTab(7))).keys(&["cmd-7"]),
-    tab("Tab 8", act!(SelectTab(8))).keys(&["cmd-8"]),
+    tab("Tab 2", act!(SelectTab(2))).keys(&["secondary-2"]),
+    tab("Tab 3", act!(SelectTab(3))).keys(&["secondary-3"]),
+    tab("Tab 4", act!(SelectTab(4))).keys(&["secondary-4"]),
+    tab("Tab 5", act!(SelectTab(5))).keys(&["secondary-5"]),
+    tab("Tab 6", act!(SelectTab(6))).keys(&["secondary-6"]),
+    tab("Tab 7", act!(SelectTab(7))).keys(&["secondary-7"]),
+    tab("Tab 8", act!(SelectTab(8))).keys(&["secondary-8"]),
     row("Last tab", act!(SelectTab(9)))
-        .keys(&["cmd-9"])
+        .keys(&["secondary-9"])
         .listed(Listed::Keys),
     row("Quit", act!(Quit))
-        .keys(&["cmd-q"])
+        .keys(&["secondary-q"])
         .at(Bar::Rnote, 4, "Quit rnote")
         .when(When::Always)
         .listed(Listed::Keys),
@@ -666,8 +696,10 @@ pub static COMMANDS: &[Row] = &[
     tree("Open the folder", act!(TreeRight)).keys(&["right"]),
     tree("Open the row", act!(TreeToggle)).keys(&["space"]),
     tree("Rename the row", act!(TreeRename)).keys(&["enter"]),
-    tree("Move to Trash...", act!(TreeDelete)).keys(&["cmd-backspace"]),
-    tree("Undo the rename", act!(TreeUndo)).keys(&["cmd-z"]),
+    tree("Move to Trash...", act!(TreeDelete))
+        .keys(&["secondary-backspace"])
+        .elsewhere(&["delete"]),
+    tree("Undo the rename", act!(TreeUndo)).keys(&["secondary-z"]),
 ];
 
 const fn heading(name: &'static str, action: fn() -> Box<dyn Action>) -> Row {
@@ -721,23 +753,41 @@ pub fn is_command(action: &dyn Action) -> bool {
 /// The keys of every command.
 pub fn bindings(cx: &App) -> Vec<KeyBinding> {
     let of = |row: &'static Row| {
-        row.keys.iter().map(|key| {
-            let context = row
-                .context
-                .and_then(|name| KeyBindingContextPredicate::parse(name).ok());
-            let context = context.map(Into::into);
-            KeyBinding::load(key, (row.action)(), context, false, None, cx)
-        })
+        let keys = row.keys_on(cx).iter();
+        keys.map(|key| bind(key, (row.action)(), row.context, cx))
     };
-    COMMANDS
-        .iter()
-        .flat_map(of)
-        .filter_map(Result::ok)
-        .collect()
+    COMMANDS.iter().flat_map(of).collect()
 }
 
-/// The words for `key`, such as `Cmd+Option+T` for `cmd-alt-t`.
-pub fn spell(key: &str) -> String {
+/// Binds `key`, which can have `secondary`, in `context`.
+pub fn bind(
+    key: &str,
+    action: Box<dyn Action>,
+    context: Option<&'static str>,
+    cx: &App,
+) -> KeyBinding {
+    let context = context.map(|name| KeyBindingContextPredicate::parse(name).expect("a context"));
+    KeyBinding::load(key, action, context.map(Into::into), false, None, cx).expect("a key")
+}
+
+/// `key` of `config.ts` for this system: `cmd` is the main key, so one config fits each system.
+pub fn main_key(key: &str) -> String {
+    let stroke = |stroke: &str| {
+        let part = |part: &str| match part.eq_ignore_ascii_case("cmd") {
+            true => "secondary".to_string(),
+            false => part.to_string(),
+        };
+        stroke.split('-').map(part).collect::<Vec<_>>().join("-")
+    };
+    key.split_whitespace()
+        .map(stroke)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The words for `key`, such as `Cmd+Option+T` or `Ctrl+Alt+T` for `secondary-alt-t`.
+pub fn spell(key: &str, cx: &App) -> String {
+    let is_mac = cx.platform_info().is_mac();
     // GPUI reads a capital letter as Shift and the letter.
     let is_capital = key.ends_with(|c: char| c.is_ascii_uppercase());
     let key = match key.rsplit_once('-') {
@@ -760,14 +810,15 @@ pub fn spell(key: &str) -> String {
     });
     mods.dedup();
     let mods = mods.into_iter().map(|part| match part {
-        "secondary" if cfg!(target_os = "macos") => "Cmd".into(),
-        "secondary" | "ctrl" => "Ctrl".into(),
-        "alt" => "Option".into(),
-        "super" | "win" => "Cmd".into(),
+        "secondary" | "cmd" if is_mac => "Cmd".into(),
+        "secondary" | "cmd" | "ctrl" => "Ctrl".into(),
+        "alt" if is_mac => "Option".into(),
+        "super" | "win" if is_mac => "Cmd".into(),
+        "super" | "win" => "Super".into(),
         other => capitalized(other),
     });
     let name = match name {
-        "enter" => "Return".into(),
+        "enter" if is_mac => "Return".into(),
         other => capitalized(other),
     };
     mods.chain([name]).collect::<Vec<_>>().join("+")

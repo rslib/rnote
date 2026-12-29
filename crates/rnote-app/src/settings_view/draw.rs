@@ -695,7 +695,7 @@ impl SettingsView {
             .gap(px(12.))
             .pr(px(20.))
             .pl(px(if narrow {
-                LIGHTS_END + 16. - NAV_ICONS_W
+                (LIGHTS_END + 16. - NAV_ICONS_W).max(20.)
             } else {
                 20.
             }))

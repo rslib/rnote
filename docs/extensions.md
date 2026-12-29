@@ -134,7 +134,7 @@ A bar over the note says "This vault has scripts that can read and change its no
 
 | Button | Does |
 |---|---|
-| Review | Shows the `.rnote` folder in Finder |
+| Review | Shows the `.rnote` folder in Finder or your file manager |
 | Allow | Runs the scripts as they are now, and asks again after a script changes |
 | Always allow this vault | Runs them now and after each change, for a vault whose scripts you write |
 

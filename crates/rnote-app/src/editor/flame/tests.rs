@@ -120,9 +120,9 @@ fn on(range: [f64; 2], name: &str) -> View {
 }
 
 fn tools(command: bool) -> Modifiers {
-    Modifiers {
-        platform: command,
-        ..Modifiers::default()
+    match command {
+        true => crate::main_modifiers(),
+        false => Modifiers::default(),
     }
 }
 
@@ -302,7 +302,7 @@ fn the_full_window_closes_with_its_note(cx: &mut TestAppContext) {
         match leave {
             0 => s.d.ws.update(cx, |w, cx| w.open_note("B.md", cx)),
             1 => s.d.ws.update(cx, |w, cx| w.lock_window(cx)),
-            2 => s.keys("cmd-w", cx),
+            2 => s.keys("secondary-w", cx),
             _ => assert!(s.d.ws.update(cx, |w, cx| w.revoke_vault_code(cx))),
         }
         // The last frame holds the plot until the next one is there.

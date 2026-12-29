@@ -43,6 +43,24 @@ fn open<'a>(
     (view, cx)
 }
 
+/// The keys of this system that do what `keys` do on macOS.
+fn here(keys: &str) -> String {
+    if cfg!(target_os = "macos") {
+        return keys.into();
+    }
+    let key = |key: &str| match key {
+        "secondary-up" => "ctrl-home".into(),
+        "secondary-down" => "ctrl-end".into(),
+        "secondary-left" => "home".into(),
+        "secondary-right" => "end".into(),
+        "secondary-shift-right" => "shift-end".into(),
+        "secondary-backspace" => "shift-home backspace".into(),
+        "alt-left" | "alt-right" | "alt-backspace" | "alt-delete" => key.replace("alt", "ctrl"),
+        _ => key.into(),
+    };
+    keys.split(' ').map(key).collect::<Vec<String>>().join(" ")
+}
+
 fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
     cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -235,10 +253,10 @@ fn typing_backspace_undo_and_redo(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("backspace");
     assert_eq!(text(&view, cx), "caf");
     assert_eq!(head(&view, cx), 3);
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert_eq!(text(&view, cx), "caf\u{e9}");
     assert_eq!(head(&view, cx), 5);
-    cx.simulate_keystrokes("cmd-shift-z");
+    cx.simulate_keystrokes("secondary-shift-z");
     assert_eq!(text(&view, cx), "caf");
     assert_eq!(head(&view, cx), 3);
     cx.simulate_keystrokes("enter tab");
@@ -250,25 +268,25 @@ fn typing_backspace_undo_and_redo(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn motions_select_and_clipboard(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "one two\nthree");
-    cx.simulate_keystrokes("cmd-down");
+    cx.simulate_keystrokes(&here("secondary-down"));
     assert_eq!(head(&view, cx), 13);
-    cx.simulate_keystrokes("alt-left");
+    cx.simulate_keystrokes(&here("alt-left"));
     assert_eq!(head(&view, cx), 8);
-    cx.simulate_keystrokes("shift-cmd-right");
+    cx.simulate_keystrokes(&here("secondary-shift-right"));
     let sel = cx.update(|_, cx| view.read(cx).selections().as_slice()[0].range());
     assert_eq!(sel, 8..13);
-    cx.simulate_keystrokes("cmd-x");
+    cx.simulate_keystrokes("secondary-x");
     assert_eq!(text(&view, cx), "one two\n");
-    cx.simulate_keystrokes("cmd-up cmd-v");
+    cx.simulate_keystrokes(&here("secondary-up secondary-v"));
     assert_eq!(text(&view, cx), "threeone two\n");
-    cx.simulate_keystrokes("cmd-a delete");
+    cx.simulate_keystrokes("secondary-a delete");
     assert_eq!(text(&view, cx), "");
 }
 
 #[gpui_kit::test]
 fn ime_marked_text_is_replaced_on_commit(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "a");
-    cx.simulate_keystrokes("cmd-right");
+    cx.simulate_keystrokes(&here("secondary-right"));
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
             v.replace_and_mark_text_in_range(None, "n", None, window, cx);
@@ -296,11 +314,10 @@ fn cmd_click_on_a_wiki_link_opens_it(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, note);
     let log = events(&view, cx);
     let in_link = spot(&view, 9, cx);
-    press(cx, in_link, Modifiers::command(), 1);
+    press(cx, in_link, crate::main_modifiers(), 1);
     let split = Modifiers {
-        platform: true,
         alt: true,
-        ..Default::default()
+        ..crate::main_modifiers()
     };
     press(cx, in_link, split, 1);
     press(cx, in_link, Modifiers::default(), 1);
@@ -319,7 +336,7 @@ fn cmd_click_on_a_wiki_link_opens_it(cx: &mut TestAppContext) {
     );
     assert_eq!(head(&view, cx), 9);
     let outside = spot(&view, 1, cx);
-    press(cx, outside, Modifiers::command(), 1);
+    press(cx, outside, crate::main_modifiers(), 1);
     assert_eq!(log.borrow().len(), 2);
 }
 
@@ -332,20 +349,20 @@ fn cmd_over_a_wiki_link_names_it_until_the_pointer_or_cmd_leaves(cx: &mut TestAp
     let (in_link, outside) = (spot(&view, 9, cx), spot(&view, 1, cx));
     cx.simulate_mouse_move(in_link, None, Modifiers::default());
     assert_eq!(hover(cx), None, "no Cmd, no card");
-    cx.simulate_mouse_move(in_link, None, Modifiers::command());
+    cx.simulate_mouse_move(in_link, None, crate::main_modifiers());
     assert_eq!(hover(cx).map(|h| h.0).as_deref(), Some("Target note"));
     let also_in = spot(&view, 10, cx);
-    cx.simulate_mouse_move(also_in, None, Modifiers::command());
+    cx.simulate_mouse_move(also_in, None, crate::main_modifiers());
     assert_eq!(log.borrow().len(), 1, "the same link says nothing new");
-    cx.simulate_mouse_move(outside, None, Modifiers::command());
+    cx.simulate_mouse_move(outside, None, crate::main_modifiers());
     assert_eq!(hover(cx), None);
-    cx.simulate_mouse_move(in_link, None, Modifiers::command());
+    cx.simulate_mouse_move(in_link, None, crate::main_modifiers());
     cx.simulate_modifiers_change(Modifiers::default());
     assert_eq!(hover(cx), None, "letting go of Cmd ends it");
     assert_eq!(*log.borrow(), vec![EditorEvent::HoverLink; 4]);
     // Below the last line a hit clamps to it, but no link is drawn there.
     let below = point(in_link.x, in_link.y + px(200.0));
-    cx.simulate_mouse_move(below, None, Modifiers::command());
+    cx.simulate_mouse_move(below, None, crate::main_modifiers());
     assert_eq!(hover(cx), None);
 }
 
@@ -358,7 +375,7 @@ fn a_scroll_forgets_the_link_and_a_forgotten_link_names_itself_again(cx: &mut Te
     let log = events(&view, cx);
     let hover = |cx: &mut VisualTestContext| cx.update(|_, cx| view.read(cx).hover_link());
     let in_link = spot(&view, 3, cx);
-    cx.simulate_mouse_move(in_link, None, Modifiers::command());
+    cx.simulate_mouse_move(in_link, None, crate::main_modifiers());
     assert!(hover(cx).is_some());
     cx.simulate_event(ScrollEvent {
         position: in_link,
@@ -373,11 +390,11 @@ fn a_scroll_forgets_the_link_and_a_forgotten_link_names_itself_again(cx: &mut Te
     draw(cx);
     cx.update(|_, cx| view.update(cx, |v, cx| v.scroll_to_line(0, cx)));
     draw(cx);
-    cx.simulate_mouse_move(in_link, None, Modifiers::command());
+    cx.simulate_mouse_move(in_link, None, crate::main_modifiers());
     assert!(hover(cx).is_some());
     let before = log.borrow().len();
     cx.update(|_, cx| view.update(cx, |v, _| v.forget_hover()));
-    cx.simulate_mouse_move(in_link, None, Modifiers::command());
+    cx.simulate_mouse_move(in_link, None, crate::main_modifiers());
     assert_eq!(log.borrow().len(), before + 1, "the same link speaks again");
 }
 
@@ -400,11 +417,11 @@ fn cmd_past_the_end_of_a_wrapped_row_names_nothing(cx: &mut TestAppContext) {
             .iter()
             .any(|e| matches!(e, EditorEvent::OpenLink { .. }))
     };
-    press(cx, margin, Modifiers::command(), 1);
+    press(cx, margin, crate::main_modifiers(), 1);
     assert!(!opened(&log), "a click in the margin opens nothing");
     cx.update(|_, cx| view.update(cx, |v, cx| v.hover_at(Some(last), true, cx)));
     assert!(cx.update(|_, cx| view.read(cx).hover_link()).is_some());
-    press(cx, last, Modifiers::command(), 1);
+    press(cx, last, crate::main_modifiers(), 1);
     assert!(opened(&log));
 }
 
@@ -448,7 +465,7 @@ fn cmd_after_a_key_names_the_link_under_a_resting_pointer(cx: &mut TestAppContex
     cx.simulate_mouse_move(in_link, None, Modifiers::none());
     cx.simulate_keystrokes("right");
     draw(cx);
-    cx.simulate_modifiers_change(Modifiers::command());
+    cx.simulate_modifiers_change(crate::main_modifiers());
     let name = cx.update(|_, cx| view.read(cx).hover_link()).map(|h| h.0);
     assert_eq!(name.as_deref(), Some("Target"));
 }
@@ -457,9 +474,9 @@ fn cmd_after_a_key_names_the_link_under_a_resting_pointer(cx: &mut TestAppContex
 fn a_key_lets_go_of_the_named_link(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "[[Target]] first");
     let in_link = spot(&view, 3, cx);
-    cx.simulate_mouse_move(in_link, None, Modifiers::command());
+    cx.simulate_mouse_move(in_link, None, crate::main_modifiers());
     assert!(cx.update(|_, cx| view.read(cx).hover_link()).is_some());
-    cx.simulate_keystrokes("cmd-right");
+    cx.simulate_keystrokes(&here("secondary-right"));
     assert_eq!(cx.update(|_, cx| view.read(cx).hover_link()), None);
 }
 
@@ -473,7 +490,7 @@ fn cmd_after_the_window_went_inactive_names_no_link_until_the_pointer_moves(
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
     cx.simulate_mouse_move(in_link, None, Modifiers::none());
-    cx.simulate_modifiers_change(Modifiers::command());
+    cx.simulate_modifiers_change(crate::main_modifiers());
     assert!(hover(cx).is_some());
     cx.simulate_modifiers_change(Modifiers::none());
     cx.deactivate_window();
@@ -482,11 +499,11 @@ fn cmd_after_the_window_went_inactive_names_no_link_until_the_pointer_moves(
         !cx.update(|_, cx| view.read(cx).pointer_in),
         "the pointer may be in another app"
     );
-    cx.simulate_modifiers_change(Modifiers::command());
+    cx.simulate_modifiers_change(crate::main_modifiers());
     assert_eq!(hover(cx), None);
     cx.simulate_modifiers_change(Modifiers::none());
     cx.simulate_mouse_move(in_link, None, Modifiers::none());
-    cx.simulate_modifiers_change(Modifiers::command());
+    cx.simulate_modifiers_change(crate::main_modifiers());
     assert!(hover(cx).is_some(), "a move over the text says it is back");
 }
 
@@ -500,7 +517,7 @@ fn cmd_after_the_pointer_leaves_the_window_names_no_link(cx: &mut TestAppContext
         pressed_button: None,
         modifiers: Modifiers::none(),
     });
-    cx.simulate_modifiers_change(Modifiers::command());
+    cx.simulate_modifiers_change(crate::main_modifiers());
     assert_eq!(cx.update(|_, cx| view.read(cx).hover_link()), None);
 }
 
@@ -513,7 +530,7 @@ fn cmd_left_of_a_line_that_starts_with_a_link_names_nothing(cx: &mut TestAppCont
     cx.update(|_, cx| view.update(cx, |v, cx| v.hover_at(Some(left), true, cx)));
     assert_eq!(cx.update(|_, cx| view.read(cx).hover_link()), None);
     let in_link = spot(&view, 3, cx);
-    cx.simulate_mouse_move(in_link, None, Modifiers::command());
+    cx.simulate_mouse_move(in_link, None, crate::main_modifiers());
     let name = cx.update(|_, cx| view.read(cx).hover_link()).map(|h| h.0);
     assert_eq!(name.as_deref(), Some("Target"));
 }
@@ -553,11 +570,11 @@ fn wheel_scrolls_and_keys_keep_the_caret_in_view(cx: &mut TestAppContext) {
     draw(cx);
     let top = cx.update(|_, cx| view.read(cx).top_line());
     assert!(top >= 9, "top line {top}");
-    cx.simulate_keystrokes("cmd-down");
+    cx.simulate_keystrokes(&here("secondary-down"));
     draw(cx);
     let end = note.len();
     assert!(cx.update(|_, cx| view.read(cx).caret_bounds(end)).is_some());
-    cx.simulate_keystrokes("cmd-up");
+    cx.simulate_keystrokes(&here("secondary-up"));
     draw(cx);
     assert_eq!(cx.update(|_, cx| view.read(cx).top_line()), 0);
 }
@@ -606,7 +623,7 @@ fn autosave_waits_for_a_pause(cx: &mut TestAppContext) {
 fn a_clean_conflict_merges_and_saves_again(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "one\n\ntwo\n");
     let log = events(&view, cx);
-    cx.simulate_keystrokes("cmd-down");
+    cx.simulate_keystrokes(&here("secondary-down"));
     cx.simulate_input("three");
     cx.executor().advance_clock(SAVE_PAUSE);
     cx.run_until_parked();
@@ -627,7 +644,7 @@ fn a_clean_conflict_merges_and_saves_again(cx: &mut TestAppContext) {
 fn a_conflicting_merge_shows_the_conflict_and_stops_autosave(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "one\n\ntwo\n");
     let log = events(&view, cx);
-    cx.simulate_keystrokes("cmd-up cmd-right");
+    cx.simulate_keystrokes(&here("secondary-up secondary-right"));
     cx.simulate_input(" mine");
     cx.executor().advance_clock(SAVE_PAUSE);
     cx.run_until_parked();
@@ -654,7 +671,7 @@ fn a_conflicting_merge_shows_the_conflict_and_stops_autosave(cx: &mut TestAppCon
 fn a_second_conflict_in_a_row_stops_autosave(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "one\n\ntwo\n");
     let log = events(&view, cx);
-    cx.simulate_keystrokes("cmd-down");
+    cx.simulate_keystrokes(&here("secondary-down"));
     cx.simulate_input("three");
     cx.executor().advance_clock(SAVE_PAUSE);
     cx.run_until_parked();
@@ -786,7 +803,7 @@ fn a_selection_over_a_wrapped_line_covers_each_row() {
     let line = "Two levels of aggregation cut opens by a lot in the second figure. ".repeat(4);
     let note = format!("{line}\nnext");
     let (view, cx) = open(&mut cx, &note);
-    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_keystrokes("secondary-a");
     draw(cx);
     let (rects, rows) = cx.update(|_, cx| {
         let v = view.read(cx);
@@ -850,7 +867,7 @@ fn a_failed_save_retries_the_queued_edit_with_backoff(cx: &mut TestAppContext) {
 fn conflict_ranges_follow_edits(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "one\n\ntwo\n");
     let log = events(&view, cx);
-    cx.simulate_keystrokes("cmd-up cmd-right");
+    cx.simulate_keystrokes(&here("secondary-up secondary-right"));
     cx.simulate_input(" mine");
     tick(cx, 1_000);
     assert_eq!(saves(&log).len(), 1);
@@ -869,10 +886,10 @@ fn conflict_ranges_follow_edits(cx: &mut TestAppContext) {
         })
     };
     assert_eq!(range(cx), vec![0..10]);
-    cx.simulate_keystrokes("cmd-down");
+    cx.simulate_keystrokes(&here("secondary-down"));
     cx.simulate_input("zz");
     assert_eq!(range(cx), vec![0..10], "an edit after the conflict");
-    cx.simulate_keystrokes("cmd-up");
+    cx.simulate_keystrokes(&here("secondary-up"));
     cx.simulate_input("X:");
     assert_eq!(range(cx), vec![2..12], "an edit before the conflict");
     assert_eq!(&text(&view, cx)[2..12], "one mine\n\n");
@@ -923,7 +940,7 @@ fn autosave_never_writes_marked_text(cx: &mut TestAppContext) {
 fn a_conflict_during_composition_waits_for_the_commit(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "one\n\ntwo\n");
     let log = events(&view, cx);
-    cx.simulate_keystrokes("cmd-down");
+    cx.simulate_keystrokes(&here("secondary-down"));
     cx.simulate_input("x");
     tick(cx, 1_000);
     assert_eq!(saves(&log).len(), 1);
@@ -1074,7 +1091,7 @@ fn marked_range(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Option
 fn a_move_during_composition_keeps_the_mark_and_the_held_save(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "ab");
     let log = events(&view, cx);
-    cx.simulate_keystrokes("cmd-right");
+    cx.simulate_keystrokes(&here("secondary-right"));
     mark(&view, "n", cx);
     tick(cx, 1_500);
     assert!(saves(&log).is_empty());
@@ -1099,7 +1116,7 @@ fn a_move_during_composition_keeps_the_mark_and_the_held_save(cx: &mut TestAppCo
 fn a_move_during_composition_keeps_the_held_merge(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "one\n\ntwo\n");
     let log = events(&view, cx);
-    cx.simulate_keystrokes("cmd-down");
+    cx.simulate_keystrokes(&here("secondary-down"));
     cx.simulate_input("x");
     tick(cx, 1_000);
     assert_eq!(saves(&log).len(), 1);
@@ -1109,7 +1126,7 @@ fn a_move_during_composition_keeps_the_held_merge(cx: &mut TestAppContext) {
             v.conflict("ONE\n\ntwo\n".into(), "h9".into(), cx)
         })
     });
-    cx.simulate_keystrokes("cmd-up");
+    cx.simulate_keystrokes(&here("secondary-up"));
     tick(cx, 1_000);
     assert_eq!(text(&view, cx), "one\n\ntwo\nxn", "the merge still waits");
     assert_eq!(saves(&log).len(), 1);
@@ -1125,9 +1142,9 @@ fn a_move_during_composition_keeps_the_held_merge(cx: &mut TestAppContext) {
 fn a_key_edit_away_from_the_mark_keeps_the_composition(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "ab");
     let log = events(&view, cx);
-    cx.simulate_keystrokes("cmd-right");
+    cx.simulate_keystrokes(&here("secondary-right"));
     mark(&view, "n", cx);
-    cx.simulate_keystrokes("cmd-left enter");
+    cx.simulate_keystrokes(&here("secondary-left enter"));
     assert_eq!(text(&view, cx), "\nabn");
     assert_eq!(
         marked_range(&view, cx),
@@ -1142,7 +1159,7 @@ fn a_key_edit_away_from_the_mark_keeps_the_composition(cx: &mut TestAppContext) 
 fn conflicted(cx: &mut TestAppContext) -> (Entity<EditorView>, &mut VisualTestContext) {
     let (view, cx) = open(cx, "one\n\ntwo\n");
     let log = events(&view, cx);
-    cx.simulate_keystrokes("cmd-up cmd-right");
+    cx.simulate_keystrokes(&here("secondary-up secondary-right"));
     cx.simulate_input(" mine");
     tick(cx, 1_000);
     assert_eq!(saves(&log).len(), 1);
@@ -1168,31 +1185,31 @@ fn ranges(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<Range<us
 fn a_repeated_char_typed_before_a_conflict_shifts_it(cx: &mut TestAppContext) {
     let (view, cx) = conflicted(cx);
     assert_eq!(ranges(&view, cx), vec![0..10]);
-    cx.simulate_keystrokes("cmd-up");
+    cx.simulate_keystrokes(&here("secondary-up"));
     cx.simulate_input("o");
     assert_eq!(ranges(&view, cx), vec![1..11]);
     assert_eq!(&text(&view, cx)[1..11], "one mine\n\n");
-    cx.simulate_keystrokes("cmd-down");
+    cx.simulate_keystrokes(&here("secondary-down"));
     cx.simulate_input("\n");
     cx.simulate_keystrokes("left backspace");
     assert_eq!(ranges(&view, cx), vec![1..11], "a delete after it");
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert_eq!(ranges(&view, cx), vec![1..11], "undo maps by its edits");
 }
 
 #[gpui_kit::test]
 fn undo_of_a_repeated_char_before_a_conflict_keeps_it(cx: &mut TestAppContext) {
     let (view, cx) = conflicted(cx);
-    cx.simulate_keystrokes("cmd-up");
+    cx.simulate_keystrokes(&here("secondary-up"));
     cx.simulate_input("o");
     assert_eq!(ranges(&view, cx), vec![1..11]);
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert_eq!(
         ranges(&view, cx),
         vec![0..10],
         "a text diff puts the undo inside it"
     );
-    cx.simulate_keystrokes("cmd-shift-z");
+    cx.simulate_keystrokes("secondary-shift-z");
     assert_eq!(ranges(&view, cx), vec![1..11], "redo moves it back");
 }
 
@@ -1268,19 +1285,19 @@ fn a_clean_editor_takes_the_disk_text_without_a_save(cx: &mut TestAppContext) {
     assert_eq!(text(&view, cx), "xone\n\nTWO\n");
     assert_eq!(saves(&log).len(), 1, "a reload does not save");
     assert!(!cx.update(|_, cx| view.read(cx).is_dirty()));
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert_eq!(
         text(&view, cx),
         "one\n\nTWO\n",
         "undo takes back the own edit and keeps the reload"
     );
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert_eq!(
         text(&view, cx),
         "one\n\nTWO\n",
         "the reload is no undo step"
     );
-    cx.simulate_keystrokes("cmd-shift-z");
+    cx.simulate_keystrokes("secondary-shift-z");
     cx.simulate_input("y");
     tick(cx, 1_000);
     assert_eq!(
@@ -1294,7 +1311,7 @@ fn a_clean_editor_takes_the_disk_text_without_a_save(cx: &mut TestAppContext) {
 fn a_dirty_editor_merges_the_disk_text_and_saves_once(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "one\n\ntwo\n");
     let log = events(&view, cx);
-    cx.simulate_keystrokes("cmd-up cmd-right");
+    cx.simulate_keystrokes(&here("secondary-up secondary-right"));
     cx.simulate_input(" mine");
     disk(&view, "one\n\nTWO\n", "h5", cx);
     assert_eq!(text(&view, cx), "one mine\n\nTWO\n");
@@ -1334,7 +1351,7 @@ fn the_own_save_coming_back_is_skipped(cx: &mut TestAppContext) {
 fn a_disk_change_during_composition_waits_for_the_commit(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "one\n\ntwo\n");
     let log = events(&view, cx);
-    cx.simulate_keystrokes("cmd-down");
+    cx.simulate_keystrokes(&here("secondary-down"));
     mark(&view, "n", cx);
     disk(&view, "ONE\n\ntwo\n", "h9", cx);
     assert_eq!(text(&view, cx), "one\n\ntwo\nn", "the merge waits");
@@ -1353,11 +1370,11 @@ fn a_disk_change_during_composition_waits_for_the_commit(cx: &mut TestAppContext
 fn settle_takes_one_conflict_at_a_time(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "one\n\ntwo\n");
     let log = events(&view, cx);
-    cx.simulate_keystrokes("cmd-up cmd-right");
+    cx.simulate_keystrokes(&here("secondary-up secondary-right"));
     cx.simulate_input(" mine");
-    cx.simulate_keystrokes("cmd-down");
+    cx.simulate_keystrokes(&here("secondary-down"));
     cx.simulate_keystrokes("up");
-    cx.simulate_keystrokes("cmd-right");
+    cx.simulate_keystrokes(&here("secondary-right"));
     cx.simulate_input(" mine");
     assert_eq!(text(&view, cx), "one mine\n\ntwo mine\n");
     cx.update(|_, cx| {
@@ -1389,7 +1406,7 @@ fn a_finder_link_types_over_the_selection_as_one_undo_step(cx: &mut TestAppConte
     });
     assert_eq!(text(&view, cx), "# A\n\n[[B]] See here.\n");
     assert_eq!(head(&view, cx), 11);
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert_eq!(text(&view, cx), "# A\n\nSee here.\n");
 }
 
@@ -1406,13 +1423,13 @@ fn going_to_a_line_past_the_end_puts_the_caret_at_the_end(cx: &mut TestAppContex
 fn undo_after_a_merge_keeps_the_outside_edit(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "one\n\ntwo\n");
     let log = events(&view, cx);
-    cx.simulate_keystrokes("cmd-up cmd-right");
+    cx.simulate_keystrokes(&here("secondary-up secondary-right"));
     cx.simulate_input(" mine");
     disk(&view, "one\n\nTWO\n", "h5", cx);
     assert_eq!(text(&view, cx), "one mine\n\nTWO\n");
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert_eq!(text(&view, cx), "one\n\nTWO\n", "only the own edit goes");
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert_eq!(text(&view, cx), "one\n\nTWO\n", "the merge is no undo step");
     cx.update(|_, cx| view.update(cx, |v, cx| v.saved("h6".into(), cx)));
     tick(cx, 1_000);
@@ -1524,7 +1541,7 @@ fn cmd_over_the_find_bar_names_no_link_under_it(cx: &mut TestAppContext) {
         .expect("the first row reaches under the bar");
     // Well inside the bar, not on its edge.
     let under = point(under.x, px(FIND_INSET + 8.0));
-    cx.simulate_mouse_move(under, None, Modifiers::command());
+    cx.simulate_mouse_move(under, None, crate::main_modifiers());
     assert!(cx.update(|_, cx| view.read(cx).hover_link()).is_some());
     cx.update(|window, cx| view.update(cx, |v, cx| v.open_find(window, cx)));
     assert_eq!(
@@ -1534,10 +1551,10 @@ fn cmd_over_the_find_bar_names_no_link_under_it(cx: &mut TestAppContext) {
     );
     draw(cx);
     cx.simulate_mouse_move(under, None, Modifiers::none());
-    cx.simulate_mouse_move(under, None, Modifiers::command());
+    cx.simulate_mouse_move(under, None, crate::main_modifiers());
     assert_eq!(cx.update(|_, cx| view.read(cx).hover_link()), None);
     cx.simulate_modifiers_change(Modifiers::none());
-    cx.simulate_modifiers_change(Modifiers::command());
+    cx.simulate_modifiers_change(crate::main_modifiers());
     assert_eq!(
         cx.update(|_, cx| view.read(cx).hover_link()),
         None,
@@ -1573,9 +1590,9 @@ fn a_link_named_after_a_key_is_let_go_on_the_find_bar(cx: &mut TestAppContext) {
     cx.simulate_mouse_move(beside, None, Modifiers::none());
     cx.simulate_keystrokes("right");
     draw(cx);
-    cx.simulate_modifiers_change(Modifiers::command());
+    cx.simulate_modifiers_change(crate::main_modifiers());
     assert!(cx.update(|_, cx| view.read(cx).hover_link()).is_some());
-    cx.simulate_mouse_move(under, None, Modifiers::command());
+    cx.simulate_mouse_move(under, None, crate::main_modifiers());
     assert_eq!(cx.update(|_, cx| view.read(cx).hover_link()), None);
 }
 
@@ -1588,7 +1605,7 @@ fn cmd_f_starts_with_the_selection_and_typing_selects_the_first_match(cx: &mut T
         })
     });
     assert_eq!(find_label(&view, cx), None);
-    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_keystrokes("secondary-f");
     draw(cx);
     assert_eq!(find_label(&view, cx).as_deref(), Some("1 of 1"));
     assert!(!editor_focused(&view, cx), "the field takes the keyboard");
@@ -1667,7 +1684,7 @@ fn only_a_selected_match_paints_over_the_selection(cx: &mut TestAppContext) {
         (under.len(), over.len())
     };
     assert_eq!(rects(cx), (0, 0));
-    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_keystrokes("secondary-f");
     cx.simulate_input("alpha");
     draw(cx);
     assert_eq!(rects(cx), (2, 1));
@@ -1687,7 +1704,7 @@ fn a_multi_line_selection_does_not_seed_the_field(cx: &mut TestAppContext) {
             v.set_selections(Selections::new(vec![Selection::new(0, 7)]), cx)
         })
     });
-    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_keystrokes("secondary-f");
     draw(cx);
     assert_eq!(find_label(&view, cx).as_deref(), Some(""));
     assert_eq!(sel(&view, cx), 0..7);
@@ -1696,20 +1713,20 @@ fn a_multi_line_selection_does_not_seed_the_field(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn return_and_cmd_g_step_through_matches_and_wrap(cx: &mut TestAppContext) {
     let (view, cx) = open_findable(cx, "ab x ab y ab");
-    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_keystrokes("secondary-f");
     cx.simulate_input("ab");
     draw(cx);
     assert_eq!(sel(&view, cx), 0..2);
     cx.simulate_keystrokes("enter");
     assert_eq!(sel(&view, cx), 5..7);
     assert_eq!(find_label(&view, cx).as_deref(), Some("2 of 3"));
-    cx.simulate_keystrokes("cmd-g");
+    cx.simulate_keystrokes("secondary-g");
     assert_eq!(sel(&view, cx), 10..12);
     cx.simulate_keystrokes("enter");
     assert_eq!(sel(&view, cx), 0..2, "next wraps to the first");
     cx.simulate_keystrokes("shift-enter");
     assert_eq!(sel(&view, cx), 10..12, "previous wraps to the last");
-    cx.simulate_keystrokes("cmd-shift-g");
+    cx.simulate_keystrokes("secondary-shift-g");
     assert_eq!(sel(&view, cx), 5..7);
     assert_eq!(text(&view, cx), "ab x ab y ab");
 }
@@ -1717,7 +1734,7 @@ fn return_and_cmd_g_step_through_matches_and_wrap(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn escape_gives_the_keyboard_back_and_cmd_g_still_finds(cx: &mut TestAppContext) {
     let (view, cx) = open_findable(cx, "ab x ab y ab");
-    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_keystrokes("secondary-f");
     cx.simulate_input("ab");
     cx.simulate_keystrokes("enter");
     draw(cx);
@@ -1727,13 +1744,13 @@ fn escape_gives_the_keyboard_back_and_cmd_g_still_finds(cx: &mut TestAppContext)
     assert_eq!(find_label(&view, cx), None, "the field is closed");
     assert!(editor_focused(&view, cx));
     assert_eq!(sel(&view, cx), 5..7, "the selection stays on the match");
-    cx.simulate_keystrokes("cmd-g");
+    cx.simulate_keystrokes("secondary-g");
     assert_eq!(
         sel(&view, cx),
         10..12,
         "the last query, with the field closed"
     );
-    cx.simulate_keystrokes("cmd-shift-g");
+    cx.simulate_keystrokes("secondary-shift-g");
     assert_eq!(sel(&view, cx), 5..7);
     cx.simulate_input("Z");
     assert_eq!(
@@ -1741,7 +1758,7 @@ fn escape_gives_the_keyboard_back_and_cmd_g_still_finds(cx: &mut TestAppContext)
         "ab x Z y ab",
         "typing reaches the note again"
     );
-    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_keystrokes("secondary-f");
     draw(cx);
     assert_eq!(
         find_label(&view, cx).as_deref(),
@@ -1753,7 +1770,7 @@ fn escape_gives_the_keyboard_back_and_cmd_g_still_finds(cx: &mut TestAppContext)
 #[gpui_kit::test]
 fn the_matches_follow_local_outside_and_undo_edits(cx: &mut TestAppContext) {
     let (view, cx) = open_findable(cx, "ab x ab");
-    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_keystrokes("secondary-f");
     cx.simulate_input("ab");
     draw(cx);
     assert_eq!(find_label(&view, cx).as_deref(), Some("1 of 2"));
@@ -1780,7 +1797,7 @@ fn the_matches_follow_local_outside_and_undo_edits(cx: &mut TestAppContext) {
         let f = view.read(cx).focus.clone();
         window.focus(&f, cx);
     });
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert_eq!(text(&view, cx), "x ab x ab ab");
     assert_eq!(matches(&view, cx), [2..4, 7..9, 10..12], "after an undo");
     assert_eq!(find_label(&view, cx).as_deref(), Some("1 of 3"));
@@ -1794,7 +1811,7 @@ fn the_find_start_follows_an_outside_edit(cx: &mut TestAppContext) {
             v.set_selections(Selections::new(vec![Selection::cursor(5)]), cx);
         })
     });
-    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_keystrokes("secondary-f");
     cx.simulate_input("ab");
     draw(cx);
     assert_eq!(find_label(&view, cx).as_deref(), Some("2 of 2"));
@@ -1825,7 +1842,7 @@ fn a_read_held_during_a_save_is_read_again_after_it(cx: &mut TestAppContext) {
             .iter()
             .any(|e| matches!(e, EditorEvent::RereadWanted))
     );
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert_eq!(text(&view, cx), "a\n", "undo still holds the own edit");
 }
 
@@ -1965,10 +1982,10 @@ fn the_head_and_foot_scroll_with_the_text(cx: &mut TestAppContext) {
         Some(px(0.0)),
         "no scroll past the top of the head"
     );
-    cx.simulate_keystrokes("cmd-down");
+    cx.simulate_keystrokes(&here("secondary-down"));
     draw(cx);
     assert_eq!(frame(cx).0, None);
-    cx.simulate_keystrokes("cmd-up");
+    cx.simulate_keystrokes(&here("secondary-up"));
     draw(cx);
     assert_eq!(
         frame(cx).0,
@@ -2219,7 +2236,7 @@ fn only_the_focused_editor_reveals_its_caret_line() {
 #[gpui_kit::test]
 fn the_caret_line_keeps_its_marks_while_the_find_field_has_the_keyboard(cx: &mut TestAppContext) {
     let (view, cx) = open_findable(cx, "## Alpha\n## Beta");
-    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_keystrokes("secondary-f");
     draw(cx);
     assert!(!editor_focused(&view, cx), "the field takes the keyboard");
     assert_eq!(shown(&view, 0, cx), "## Alpha");
@@ -2503,7 +2520,7 @@ fn an_indented_heading_hides_its_indent_and_marks_and_can_be_the_title() {
         Some(px(32.0))
     );
     assert_eq!(shown(&view, 1, cx), "Part");
-    cx.simulate_keystrokes("cmd-down");
+    cx.simulate_keystrokes(&here("secondary-down"));
     draw(cx);
     assert_eq!(shown(&view, 0, cx), "Plan");
 }
@@ -2611,7 +2628,7 @@ fn a_click_on_a_task_box_toggles_it_without_moving_the_caret() {
     press(cx, at, Modifiers::none(), 1);
     draw(cx);
     assert_eq!(text(&view, cx), "x\n- [ ] buy");
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     draw(cx);
     assert_eq!(text(&view, cx), "x\n- [x] buy");
     tick(cx, 1_000);
@@ -2828,11 +2845,11 @@ fn undo_and_redo_of_a_toggle_keep_the_caret() {
     press(cx, at, Modifiers::none(), 1);
     draw(cx);
     assert_eq!(text(&view, cx), "xy\n- [ ] buy", "[X] toggles back");
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     draw(cx);
     assert_eq!(text(&view, cx), "xy\n- [X] buy");
     assert_eq!((head(&view, cx), sel(&view, cx)), (1, 1..1));
-    cx.simulate_keystrokes("cmd-shift-z");
+    cx.simulate_keystrokes("secondary-shift-z");
     draw(cx);
     assert_eq!(text(&view, cx), "xy\n- [ ] buy");
     assert_eq!((head(&view, cx), sel(&view, cx)), (1, 1..1));
@@ -3016,18 +3033,18 @@ fn hide_front_matter_backspace_and_select_all(cx: &mut TestAppContext) {
     assert_eq!(text(&view, cx), note);
     assert_eq!(head(&view, cx), min_byte);
 
-    cx.simulate_keystrokes("cmd-backspace");
+    cx.simulate_keystrokes(&here("secondary-backspace"));
     assert_eq!(text(&view, cx), note);
     assert_eq!(head(&view, cx), min_byte);
 
-    cx.simulate_keystrokes("alt-backspace");
+    cx.simulate_keystrokes(&here("alt-backspace"));
     assert_eq!(text(&view, cx), note);
     assert_eq!(head(&view, cx), min_byte);
 
     // Alt+backspace after leading spaces on the first body line must stop at min_byte.
     cx.simulate_input("  ");
     assert_eq!(text(&view, cx), "---\na: 1\n---\n  Body\nMore");
-    cx.simulate_keystrokes("alt-backspace");
+    cx.simulate_keystrokes(&here("alt-backspace"));
     assert_eq!(text(&view, cx), note);
     assert_eq!(head(&view, cx), min_byte);
 
@@ -3052,7 +3069,7 @@ fn hide_front_matter_backspace_and_select_all(cx: &mut TestAppContext) {
     assert_eq!(head(&view, cx), min_byte);
 
     // Cmd+A selects only the body (min_byte..len).
-    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_keystrokes("secondary-a");
     let full_len = text(&view, cx).len();
     assert_eq!(sel(&view, cx), min_byte..full_len);
 }
@@ -3116,11 +3133,11 @@ fn hide_front_matter_navigation_scroll_head_and_remote_clamp(cx: &mut TestAppCon
         });
     });
     draw(cx);
-    cx.simulate_keystrokes("cmd-down");
+    cx.simulate_keystrokes(&here("secondary-down"));
     draw(cx);
     assert!(cx.update(|_, cx| view.read(cx).top_line()) > 3);
 
-    cx.simulate_keystrokes("cmd-up");
+    cx.simulate_keystrokes(&here("secondary-up"));
     draw(cx);
     assert_eq!(cx.update(|_, cx| view.read(cx).top_line()), 3);
     assert_eq!(head(&view, cx), min_byte);
@@ -3239,7 +3256,7 @@ fn enter_continues_lists_and_leaves_an_empty_one(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter enter");
     assert_eq!(text(&view, cx), "- one\n- two\n");
     assert_eq!(head(&view, cx), 12);
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert_eq!(text(&view, cx), "- one\n- two\n- ", "one undo step");
 
     let (view, cx) = open(cx, "1. a");
@@ -3281,7 +3298,7 @@ fn tab_and_shift_tab_move_list_lines(cx: &mut TestAppContext) {
     assert_eq!(sel(&view, cx), 2..11);
     cx.simulate_keystrokes("shift-tab");
     assert_eq!(text(&view, cx), "- a\n- b");
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert_eq!(
         text(&view, cx),
         "  - a\n  - b",
@@ -3298,33 +3315,33 @@ fn tab_and_shift_tab_move_list_lines(cx: &mut TestAppContext) {
 fn cmd_shortcuts_wrap_and_unwrap(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "hello world");
     select(&view, 6, 11, cx);
-    cx.simulate_keystrokes("cmd-b");
+    cx.simulate_keystrokes("secondary-b");
     assert_eq!(text(&view, cx), "hello **world**");
     assert_eq!(sel(&view, cx), 8..13);
-    cx.simulate_keystrokes("cmd-b");
+    cx.simulate_keystrokes("secondary-b");
     assert_eq!(text(&view, cx), "hello world");
     assert_eq!(sel(&view, cx), 6..11);
-    cx.simulate_keystrokes("cmd-i");
+    cx.simulate_keystrokes("secondary-i");
     assert_eq!(text(&view, cx), "hello *world*");
-    cx.simulate_keystrokes("cmd-i cmd-e");
+    cx.simulate_keystrokes("secondary-i secondary-e");
     assert_eq!(text(&view, cx), "hello `world`");
-    cx.simulate_keystrokes("cmd-e cmd-shift-x");
+    cx.simulate_keystrokes("secondary-e secondary-shift-x");
     assert_eq!(text(&view, cx), "hello ~~world~~");
-    cx.simulate_keystrokes("cmd-shift-x cmd-shift-h");
+    cx.simulate_keystrokes("secondary-shift-x secondary-shift-h");
     assert_eq!(text(&view, cx), "hello ==world==");
 
     let (view, cx) = open(cx, "see text");
     select(&view, 4, 8, cx);
-    cx.simulate_keystrokes("cmd-shift-k");
+    cx.simulate_keystrokes("secondary-shift-k");
     assert_eq!(text(&view, cx), "see [text](url)");
     assert_eq!(sel(&view, cx), 11..14);
 
     let (view, cx) = open(cx, "- item");
     at_end(&view, cx);
-    cx.simulate_keystrokes("cmd-enter");
+    cx.simulate_keystrokes("secondary-enter");
     assert_eq!(text(&view, cx), "- [ ] item");
     assert_eq!(head(&view, cx), 10);
-    cx.simulate_keystrokes("cmd-enter");
+    cx.simulate_keystrokes("secondary-enter");
     assert_eq!(text(&view, cx), "- [x] item");
 }
 
@@ -3352,7 +3369,7 @@ fn typing_closes_pairs_and_steps_over_the_closer(cx: &mut TestAppContext) {
 
     let (view, cx) = open(cx, "");
     cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("(".into())));
-    cx.simulate_keystrokes("cmd-v");
+    cx.simulate_keystrokes("secondary-v");
     assert_eq!(text(&view, cx), "(", "a paste adds no closer");
 
     let (view, cx) = open(cx, "```\n");
@@ -3570,12 +3587,12 @@ fn cmd_click_on_an_external_link_opens_the_url_and_names_no_note(cx: &mut TestAp
     let (view, cx) = open(cx, note);
     let log = events(&view, cx);
     let label = spot(&view, 6, cx);
-    cx.simulate_mouse_move(label, None, Modifiers::command());
+    cx.simulate_mouse_move(label, None, crate::main_modifiers());
     assert!(log.borrow().is_empty(), "no note card for an outside link");
-    press(cx, label, Modifiers::command(), 1);
+    press(cx, label, crate::main_modifiers(), 1);
     assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/a"));
     let bare = spot(&view, note.find("b.org").unwrap(), cx);
-    press(cx, bare, Modifiers::command(), 1);
+    press(cx, bare, crate::main_modifiers(), 1);
     assert_eq!(cx.opened_url().as_deref(), Some("https://b.org/x"));
     assert!(log.borrow().is_empty());
     assert!(cx.update(|_, cx| view.read(cx).hover_link()).is_none());
@@ -3760,7 +3777,7 @@ fn cmd_alt_brackets_fold_and_unfold_the_heading_at_the_caret(cx: &mut TestAppCon
     let (view, cx) = open(cx, FOLDING);
     assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3, 4, 5, 6]);
     select(&view, 6, 6, cx);
-    cx.simulate_keystrokes("cmd-alt-[");
+    cx.simulate_keystrokes("secondary-alt-[");
     draw(cx);
     assert_eq!(
         lines_in_view(&view, cx),
@@ -3777,7 +3794,7 @@ fn cmd_alt_brackets_fold_and_unfold_the_heading_at_the_caret(cx: &mut TestAppCon
     });
     assert_eq!(fold, Some(true));
 
-    cx.simulate_keystrokes("cmd-alt-]");
+    cx.simulate_keystrokes("secondary-alt-]");
     draw(cx);
     assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3, 4, 5, 6]);
     assert_eq!(text(&view, cx), FOLDING, "folding edits nothing");
@@ -4395,9 +4412,9 @@ fn pasting_an_image_emits_paste_image_and_text_still_pastes(cx: &mut TestAppCont
     let (view, cx) = open(cx, "");
     let log = events(&view, cx);
     cx.update(|_, cx| cx.write_to_clipboard(image_clip(&[1, 2, 3], gpui_kit::ImageFormat::Jpeg)));
-    cx.simulate_keystrokes("cmd-v");
+    cx.simulate_keystrokes("secondary-v");
     cx.update(|_, cx| cx.write_to_clipboard(image_clip(&[9], gpui_kit::ImageFormat::Svg)));
-    cx.simulate_keystrokes("cmd-v");
+    cx.simulate_keystrokes("secondary-v");
     assert_eq!(
         *log.borrow(),
         vec![
@@ -4413,7 +4430,7 @@ fn pasting_an_image_emits_paste_image_and_text_still_pastes(cx: &mut TestAppCont
     );
     assert_eq!(text(&view, cx), "");
     cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("hi".into())));
-    cx.simulate_keystrokes("cmd-v");
+    cx.simulate_keystrokes("secondary-v");
     assert_eq!(text(&view, cx), "hi");
     assert_eq!(log.borrow().len(), 2);
 }
@@ -4431,7 +4448,7 @@ fn pasting_copied_files_prefers_their_paths_over_the_file_name_text(cx: &mut Tes
             ],
         })
     });
-    cx.simulate_keystrokes("cmd-v");
+    cx.simulate_keystrokes("secondary-v");
     assert_eq!(
         *log.borrow(),
         vec![EditorEvent::DropFiles {
@@ -4474,7 +4491,7 @@ fn insert_puts_an_embed_at_the_caret_as_one_undo_step(cx: &mut TestAppContext) {
         })
     });
     assert_eq!(text(&view, cx), "a![[pic.png]]b");
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert_eq!(text(&view, cx), "ab");
 }
 
@@ -4513,7 +4530,7 @@ fn a_click_on_a_heading_or_block_link_keeps_the_subpath(cx: &mut TestAppContext)
     for needle in ["Note#H", "Note#^", "#Local", "^blk", "Note]]"] {
         let at = note.find(needle).expect("needle") + 2;
         let p = spot(&view, at, cx);
-        press(cx, p, Modifiers::command(), 1);
+        press(cx, p, crate::main_modifiers(), 1);
     }
     let targets: Vec<String> = log
         .borrow()
@@ -4982,7 +4999,7 @@ fn a_query_fence_lists_the_vault_notes_and_a_row_click_opens_the_note(cx: &mut T
         split: false
     }));
     log.borrow_mut().clear();
-    press(cx, row, Modifiers::command(), 1);
+    press(cx, row, crate::main_modifiers(), 1);
     assert!(log.borrow().contains(&EditorEvent::OpenLink {
         target: "Work/A.md".into(),
         split: true
@@ -5385,10 +5402,7 @@ fn a_cmd_click_on_a_citation_asks_to_open_it(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "\n[@smith2020]");
     let log = events(&view, cx);
     let at = cx.update(|_, cx| view.read(cx).caret_bounds("\nsmi".len()).unwrap());
-    let mods = Modifiers {
-        platform: true,
-        ..Modifiers::default()
-    };
+    let mods = crate::main_modifiers();
     press(cx, point(at.origin.x + px(1.0), at.center().y), mods, 1);
     assert!(log.borrow().contains(&EditorEvent::OpenCitation {
         key: "smith2020".into(),
@@ -5521,8 +5535,8 @@ fn a_click_on_a_column_head_writes_the_sort_line_as_one_undo_step(cx: &mut TestA
         let f = view.read(cx).focus.clone();
         window.focus(&f, cx);
     });
-    cx.simulate_keystrokes("cmd-z");
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
+    cx.simulate_keystrokes("secondary-z");
     assert_eq!(text(&view, cx), src);
 }
 
@@ -5593,7 +5607,7 @@ fn a_true_or_false_cell_toggles_and_cmd_click_opens_the_note(cx: &mut TestAppCon
     let log = events(&view, cx);
     provide_notes(&view, vec![query_note("A.md", "true")], 1, cx);
     click_on("block-cell-0-1", Modifiers::default(), cx);
-    click_on("block-cell-0-1", Modifiers::command(), cx);
+    click_on("block-cell-0-1", crate::main_modifiers(), cx);
     let open = |split| EditorEvent::OpenLink {
         target: "A.md".into(),
         split,
@@ -6206,7 +6220,7 @@ fn a_card_dropped_on_a_lane_writes_its_property(cx: &mut TestAppContext) {
         split,
     };
     click_on("card-1-0", Modifiers::default(), cx);
-    click_on("card-1-0", Modifiers::command(), cx);
+    click_on("card-1-0", crate::main_modifiers(), cx);
     assert_eq!(taken(), [open(false), open(true)]);
 }
 
@@ -6503,7 +6517,7 @@ fn keys_step_over_a_closed_part_and_delete_the_lines_beside_it(cx: &mut TestAppC
     assert!(head(cx) < start);
     cx.simulate_keystrokes("home shift-down backspace");
     assert!(text(&view, cx) == format!("{fence}\nbelow"));
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     cx.update(|_, cx| {
         view.update(cx, |e, cx| {
             e.dragging = true;
@@ -6516,7 +6530,7 @@ fn keys_step_over_a_closed_part_and_delete_the_lines_beside_it(cx: &mut TestAppC
             e.dragging = false;
         })
     });
-    cx.simulate_keystrokes("cmd-down shift-home backspace backspace");
+    cx.simulate_keystrokes(&here("secondary-down shift-home backspace backspace"));
     assert!(text(&view, cx).starts_with(&format!("above\n{fence}")));
     assert!(!text(&view, cx).contains("below"));
 }

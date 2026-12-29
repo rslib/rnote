@@ -202,7 +202,15 @@ fn ext_binding(spec: &KeyBindingSpec, cx: &App) -> Option<KeyBinding> {
         Some(w) => Some(KeyBindingContextPredicate::parse(w).ok()?.into()),
         None => None,
     };
-    KeyBinding::load(key, named(command), when, false, None, cx).ok()
+    KeyBinding::load(
+        &commands::main_key(key),
+        named(command),
+        when,
+        false,
+        None,
+        cx,
+    )
+    .ok()
 }
 
 /// The action of a command by its name in the scripts: one of rnote, else one of theirs.
@@ -279,7 +287,7 @@ fn stroke_text(binding: &KeyBinding) -> String {
 /// True when `config.ts` gives `key`, in words, to a command that runs everywhere.
 pub fn takes_key(key: &str, set: &[KeyBindingSpec], cx: &App) -> bool {
     let takes = |b: &KeyBindingSpec| {
-        b.when.is_none() && commands::spell(b.key.trim()) == key && ext_binding(b, cx).is_some()
+        b.when.is_none() && commands::spell(b.key.trim(), cx) == key && ext_binding(b, cx).is_some()
     };
     set.iter().any(takes)
 }
@@ -288,5 +296,8 @@ pub fn takes_key(key: &str, set: &[KeyBindingSpec], cx: &App) -> bool {
 pub fn set_key(action: &dyn Action, set: &[KeyBindingSpec], cx: &App) -> Option<String> {
     let runs =
         |b: &&KeyBindingSpec| ext_binding(b, cx).is_some_and(|b| b.action().partial_eq(action));
-    set.iter().rev().find(runs).map(|b| commands::spell(&b.key))
+    set.iter()
+        .rev()
+        .find(runs)
+        .map(|b| commands::spell(&b.key, cx))
 }

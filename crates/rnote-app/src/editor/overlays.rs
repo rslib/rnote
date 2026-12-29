@@ -437,7 +437,7 @@ pub(super) fn build_overlays(
                             .cursor(CursorStyle::PointingHand)
                             .on_mouse_down(MouseButton::Left, move |e, _, cx| {
                                 let target = target.clone();
-                                let split = e.modifiers.platform;
+                                let split = e.modifiers.secondary(cx);
                                 v.update(cx, |_, cx| {
                                     cx.emit(EditorEvent::OpenLink { target, split })
                                 });

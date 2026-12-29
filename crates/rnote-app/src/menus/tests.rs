@@ -182,7 +182,7 @@ fn each_item_has_something_that_runs_it(cx: &mut TestAppContext) {
         draw(win, cx);
         cx.simulate_keystrokes(win.into(), "left");
     }
-    cx.simulate_keystrokes(win.into(), "cmd-z cmd-a");
+    cx.simulate_keystrokes(win.into(), "secondary-z secondary-a");
     draw(win, cx);
     use_skin(cx);
     draw(win, cx);
@@ -230,14 +230,14 @@ fn the_menu_bar_is_made_again_only_when_it_changes(cx: &mut TestAppContext) {
     })
     .unwrap();
     draw(win, cx);
-    cx.simulate_keystrokes(win.into(), "a b backspace cmd-z");
+    cx.simulate_keystrokes(win.into(), "a b backspace secondary-z");
     draw(win, cx);
     assert_eq!(cx.read(built), before, "keys and frames make no menu");
-    cx.simulate_keystrokes(win.into(), "cmd-shift-s");
+    cx.simulate_keystrokes(win.into(), "secondary-shift-s");
     draw(win, cx);
     assert_eq!(cx.read(built), before + 1);
     assert!(titles_of("View", cx).starts_with("Show Sidebar|Show Right Panel"));
-    cx.simulate_keystrokes(win.into(), "cmd-alt-\\ cmd-shift-e");
+    cx.simulate_keystrokes(win.into(), "secondary-alt-\\ secondary-shift-e");
     draw(win, cx);
     assert!(
         titles_of("View", cx).starts_with("Show Sidebar|Hide Right Panel|Hide Markdown Source")
@@ -259,8 +259,7 @@ fn shown_key(action: &dyn Action, cx: &mut TestAppContext) -> Option<String> {
         let map = map.borrow();
         let first = map.bindings_for_action(action).next()?;
         let key = first.keystrokes()[0].unparse(cx.platform_info().os);
-        // Linux calls the Cmd key so.
-        Some(key.replace("super", "cmd"))
+        Some(key.replace("ctrl", "cmd"))
     })
 }
 
@@ -286,7 +285,7 @@ fn the_keys_of_the_config_show_in_the_menu(cx: &mut TestAppContext) {
     })
     .unwrap();
     draw(win, cx);
-    cx.simulate_keystrokes(win.into(), "cmd-b");
+    cx.simulate_keystrokes(win.into(), "secondary-b");
     assert!(ws.read_with(cx, |w, _| w.sidebar_hidden()));
 
     cx.update(|cx| apply_ext_keymap(cx, "/vault".into(), &keys));
@@ -312,13 +311,13 @@ fn a_key_of_the_config_runs_in_a_text_field_too(cx: &mut TestAppContext) {
     })
     .unwrap();
     draw(win, cx);
-    cx.simulate_keystrokes(win.into(), "cmd-f");
+    cx.simulate_keystrokes(win.into(), "secondary-f");
     draw(win, cx);
     let in_field = win.update(cx, |_, window, _| {
         let path = window.context_stack();
         path.iter().any(|c| c.contains("Input"))
     });
     assert!(in_field.unwrap(), "the find bar has the keyboard");
-    cx.simulate_keystrokes(win.into(), "cmd-z");
+    cx.simulate_keystrokes(win.into(), "secondary-z");
     assert!(ws.read_with(cx, |w, _| w.sidebar_hidden()));
 }
