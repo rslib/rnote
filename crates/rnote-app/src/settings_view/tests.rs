@@ -317,7 +317,8 @@ fn a_closing_window_waits_for_the_text_of_a_field(cx: &mut TestAppContext) {
         if d.w.read_with(cx, |_, _| ()).is_err() {
             break;
         }
-        cx.executor().advance_clock(Duration::from_millis(50));
+        // As fast as the real time, because the save has a limit.
+        cx.executor().advance_clock(Duration::from_millis(5));
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(
