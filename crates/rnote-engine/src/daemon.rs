@@ -1571,11 +1571,12 @@ pub fn start(test_data: Option<&Path>) {
 
 /// Ends once the app is gone, for an engine that a killed app must not leave behind.
 async fn app_gone() {
-    if std::env::var_os(rnote_client::client::END_WITH_APP).is_none() {
+    let app = std::env::var(rnote_client::client::END_WITH_APP).ok();
+    let Some(app) = app.and_then(|id| id.parse::<u32>().ok()) else {
         return std::future::pending().await;
-    }
-    // The system gives a process with no parent to process 1.
-    while std::os::unix::process::parent_id() != 1 {
+    };
+    // The new parent is not always process 1: systemd takes the orphans of a desktop session.
+    while std::os::unix::process::parent_id() == app {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
 }

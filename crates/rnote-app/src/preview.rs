@@ -4,10 +4,12 @@
 //! away at the end.
 
 use std::cell::RefCell;
+use std::convert::Infallible;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::sync::Arc;
@@ -89,7 +91,8 @@ impl Run {
             std::env::set_var("XDG_CONFIG_HOME", run.home.join("config"));
             // The question of a command names the home folder and looks for programs in it.
             std::env::set_var("HOME", run.home.join("home"));
-            std::env::set_var(rnote_client::client::END_WITH_APP, "1");
+            let id = std::process::id().to_string();
+            std::env::set_var(rnote_client::client::END_WITH_APP, id);
         }
         if let Err(why) = run.fill() {
             remove(&run.home);
@@ -142,7 +145,12 @@ pub fn run(home: &Path, begin: impl FnOnce(&mut App)) -> ! {
     let first = match current_headless_renderer() {
         Ok(renderer) => RefCell::new(renderer),
         Err(e) => {
-            eprintln!("rnote: a preview needs a graphics driver, such as Mesa: {e}");
+            let hint = if cfg!(target_os = "linux") {
+                ", such as Mesa"
+            } else {
+                ""
+            };
+            eprintln!("rnote: a preview needs a graphics driver{hint}: {e}");
             remove(home);
             exit(1);
         }
@@ -157,16 +165,23 @@ pub fn run(home: &Path, begin: impl FnOnce(&mut App)) -> ! {
     );
     // The engine answers from its own threads.
     cx.allow_parking();
-    cx.update(begin);
-    // The timers of this app only move when they are told to.
-    let mut last = Instant::now();
-    loop {
-        cx.run_until_parked();
-        std::thread::sleep(TICK);
-        let now = Instant::now();
-        cx.advance_clock(now - last);
-        last = now;
-    }
+    let ended = catch_unwind(AssertUnwindSafe(|| -> Infallible {
+        cx.update(begin);
+        // The timers of this app only move when they are told to.
+        let mut last = Instant::now();
+        loop {
+            cx.run_until_parked();
+            std::thread::sleep(TICK);
+            let now = Instant::now();
+            cx.advance_clock(now - last);
+            last = now;
+        }
+    }));
+    // The panic has already said why.
+    let Err(_) = ended;
+    let _ = stop_engine(&home.join("run"));
+    remove(home);
+    exit(1)
 }
 
 fn remove(home: &Path) {
@@ -229,14 +244,13 @@ fn shown(preview: &Preview) -> String {
 }
 
 /// True when this run only draws a preview.
-#[cfg(target_os = "macos")]
 pub fn is_on(cx: &App) -> bool {
     cx.has_global::<Run>()
 }
 
 /// Draws the preview once the tree of the vault is in. Does nothing in another run.
 pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, window: &Window, cx: &mut App) {
-    if !cx.has_global::<Run>() {
+    if !is_on(cx) {
         return;
     }
     let window = window.window_handle();
