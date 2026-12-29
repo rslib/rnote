@@ -12,6 +12,26 @@ export const paper = skin("My paper", {
 });
 "##;
 
+/// In a window with room for all skins and options, also under the header of a skin.
+fn open_high(calls: &str, global: &str, cx: &mut TestAppContext) -> (Dir, Entity<SettingsView>) {
+    let (d, view) = open_look(calls, global, cx);
+    cx.simulate_window_resize(d.w.into(), size(px(1100.), px(1100.)));
+    draw(d.w, cx);
+    (d, view)
+}
+
+/// The press and the release come in one step, so no answer of a script moves the page between them.
+fn click(w: WindowHandle<Shell>, what: &'static str, cx: &mut TestAppContext) {
+    draw(w, cx);
+    let mut vcx = VisualTestContext::from_window(w.into(), cx);
+    let at = vcx.debug_bounds(what).expect(what).center();
+    vcx.update(|window, cx| {
+        let (left, none) = (gpui_kit::MouseButton::Left, Modifiers::none());
+        crate::workspace::click(window, at, left, none, cx);
+    });
+    draw(w, cx);
+}
+
 fn names(view: &Entity<SettingsView>, cx: &TestAppContext) -> String {
     view.read_with(cx, |v, _| v.look.skins.names().join(" "))
 }
@@ -20,6 +40,11 @@ fn on(view: &Entity<SettingsView>, cx: &TestAppContext) -> String {
     let names = view.read_with(cx, |v, _| v.look.skins.names());
     let on = names.into_iter().find(|name| name.ends_with('*'));
     on.unwrap_or_default()
+}
+
+/// Waits until the skin with `name` has the mark, which can be off while a change loads.
+fn marked((d, view): &(Dir, Entity<SettingsView>), name: &str, cx: &mut TestAppContext) {
+    wait(d, cx, name, |cx| on(view, cx) == name);
 }
 
 fn link(view: &Entity<SettingsView>, cx: &TestAppContext) -> Option<String> {
@@ -66,7 +91,7 @@ fn put(dir: &Path, name: &str, text: &str) {
 
 #[gpui_kit::test]
 fn a_click_puts_a_skin_with_its_options_in_the_config(cx: &mut TestAppContext) {
-    let all = open_look("  yield* theme({ base: \"Forest\" });\n", "", cx);
+    let all = open_high("  yield* theme({ base: \"Forest\" });\n", "", cx);
     let (d, view) = &all;
     assert_eq!(names(view, cx), "No skin* Scroll Windows XP Game Piggy");
     assert!(!shows(d.w, "skin-option-look", cx));
@@ -77,7 +102,7 @@ fn a_click_puts_a_skin_with_its_options_in_the_config(cx: &mut TestAppContext) {
         text.contains("import { piggy } from \"rnote/skins\";"),
         "{text}"
     );
-    assert_eq!(on(view, cx), "Piggy*");
+    marked(&all, "Piggy*", cx);
     wait(d, cx, "the skin on screen", |cx| {
         view.read_with(cx, |v, _| {
             v.knows_vault_facts() && v.facts.theme.as_ref().is_some_and(|t| t.has_skin())
@@ -105,15 +130,15 @@ fn a_click_puts_a_skin_with_its_options_in_the_config(cx: &mut TestAppContext) {
         cx,
     );
     click_until(&all, "skin-No skin", "scroll", false, cx);
-    assert_eq!(on(view, cx), "No skin*");
+    marked(&all, "No skin*", cx);
     click_until(&all, "undo", "yield* scroll({ coast: false });", true, cx);
-    assert_eq!(on(view, cx), "Scroll*");
+    marked(&all, "Scroll*", cx);
 }
 
 #[gpui_kit::test]
 fn a_vault_can_leave_the_skin_of_all_vaults(cx: &mut TestAppContext) {
     let own = "  yield* piggy({ look: \"moon\" });\n";
-    let all = open_look("", "", cx);
+    let all = open_high("", "", cx);
     let (d, view) = &all;
     let dir = cx.read(|cx| cx.global::<OwnDir>().0.clone());
     std::fs::create_dir_all(&dir).unwrap();
@@ -124,20 +149,20 @@ fn a_vault_can_leave_the_skin_of_all_vaults(cx: &mut TestAppContext) {
     });
 
     click_until(&all, "skin-No skin", "yield* plain();", true, cx);
-    assert_eq!(on(view, cx), "No skin*");
+    marked(&all, "No skin*", cx);
     click_until(&all, "skin-Piggy", "plain", false, cx);
     assert!(!config(d).contains("piggy"), "{}", config(d));
-    assert_eq!(on(view, cx), "Piggy*");
+    marked(&all, "Piggy*", cx);
 
     // The one of all vaults has the moon, so the vault has to say that it has the pals.
     click_until(&all, "skin-look-pals", "yield* piggy();", true, cx);
     click_until(&all, "skin-look-moon", "piggy", false, cx);
-    assert_eq!(on(view, cx), "Piggy*");
+    marked(&all, "Piggy*", cx);
 }
 
 #[gpui_kit::test]
 fn the_page_has_the_own_skins_of_the_folder(cx: &mut TestAppContext) {
-    let all = open_look("", "", cx);
+    let all = open_high("", "", cx);
     let (d, view) = &all;
     click(d.w, "open-skins", cx);
     let folder = d.root.join(".rnote/skins");
@@ -160,7 +185,7 @@ fn the_page_has_the_own_skins_of_the_folder(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_skin_by_code_is_a_link_to_its_line(cx: &mut TestAppContext) {
-    let (d, view) = open_look("", "", cx);
+    let (d, view) = open_high("", "", cx);
     let text = "import { config } from \"rnote\";\nimport { scroll } from \"rnote/skins\";\n\nexport default config(function* () {\n  if (true) yield* scroll();\n});\n";
     let file = d.root.join(".rnote/config.ts");
     std::fs::write(&file, text).unwrap();
@@ -180,7 +205,7 @@ fn a_skin_by_code_is_a_link_to_its_line(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn the_keys_reach_each_card_and_a_search_finds_them(cx: &mut TestAppContext) {
-    let all = open_look("", "", cx);
+    let all = open_high("", "", cx);
     let (d, view) = &all;
     wait(d, cx, "the pictures", |cx| {
         view.read_with(cx, |v, _| v.look.skins.has_pictures())
@@ -212,7 +237,7 @@ fn the_keys_reach_each_card_and_a_search_finds_them(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn an_undo_puts_the_whole_text_back(cx: &mut TestAppContext) {
-    let all = open_look("", "", cx);
+    let all = open_high("", "", cx);
     let (d, view) = &all;
     let text = with_piggy(
         "  yield* piggy({ look: \"moon\" });\n\n  // My colors.\n  yield* theme({ base: \"Ink\" });\n",
@@ -227,7 +252,7 @@ fn an_undo_puts_the_whole_text_back(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn an_own_skin_of_a_vault_is_not_the_one_of_all_vaults(cx: &mut TestAppContext) {
-    let all = open_look("", "", cx);
+    let all = open_high("", "", cx);
     let (d, view) = &all;
     let dir = cx.read(|cx| cx.global::<OwnDir>().0.clone());
     put(&dir, "paper.ts", PAPER);
@@ -252,7 +277,7 @@ fn an_own_skin_of_a_vault_is_not_the_one_of_all_vaults(cx: &mut TestAppContext) 
 
 #[gpui_kit::test]
 fn two_fast_options_both_stay(cx: &mut TestAppContext) {
-    let all = open_look("", "", cx);
+    let all = open_high("", "", cx);
     let (d, view) = &all;
     put(&d.root.join(".rnote"), "paper.ts", PAPER);
     read(&all, cx);
@@ -284,7 +309,7 @@ fn two_fast_options_both_stay(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_skin_that_no_config_says_is_a_link_in_its_scope(cx: &mut TestAppContext) {
-    let all = open_look("", "", cx);
+    let all = open_high("", "", cx);
     let (d, view) = &all;
     let dir = cx.read(|cx| cx.global::<OwnDir>().0.clone());
     std::fs::create_dir_all(&dir).unwrap();
@@ -317,7 +342,7 @@ fn a_skin_that_no_config_says_is_a_link_in_its_scope(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_changed_picture_takes_the_place_of_the_old_one(cx: &mut TestAppContext) {
-    let all = open_look("", "", cx);
+    let all = open_high("", "", cx);
     let (d, view) = &all;
     let folder = d.root.join(".rnote");
     let png = |side: u32| {
@@ -336,7 +361,7 @@ fn a_changed_picture_takes_the_place_of_the_old_one(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_skin_in_the_code_of_a_vault_wins_over_the_one_of_all_vaults(cx: &mut TestAppContext) {
-    let all = open_look("", "", cx);
+    let all = open_high("", "", cx);
     let (d, view) = &all;
     let dir = cx.read(|cx| cx.global::<OwnDir>().0.clone());
     std::fs::create_dir_all(&dir).unwrap();
