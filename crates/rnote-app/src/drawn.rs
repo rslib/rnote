@@ -351,7 +351,6 @@ impl Drawn {
     }
 
     /// A part or a picture of a skin is on its way.
-    #[cfg(target_os = "macos")]
     pub fn is_busy(&self, cx: &App) -> bool {
         let pictures = cx.try_global::<Pictures>();
         self.is_asking || !self.waiting.is_empty() || pictures.is_some_and(Pictures::is_loading)
@@ -1123,7 +1122,6 @@ fn weight(image: &RenderImage) -> usize {
 }
 
 impl Pictures {
-    #[cfg(target_os = "macos")]
     fn is_loading(&self) -> bool {
         self.all
             .values()

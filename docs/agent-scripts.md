@@ -66,7 +66,7 @@ The agent can ask for light or dark, and for a note, the settings or the search.
 - A skin shows its pictures when the agent names [their folder](mcp-tools.md#pictures-of-a-draft).
 - The draft has no network and cannot run `cmd`.
 - The picture shows one moment, so the agent cannot see a click or a movement.
-- Only rnote on macOS can draw it.
+- It needs no screen, so it also works over SSH. On Linux it needs a Vulkan driver, such as the package `mesa-vulkan-drivers`.
 
 ## Edge cases
 

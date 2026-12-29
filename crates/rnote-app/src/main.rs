@@ -27,7 +27,6 @@ mod panel;
 mod paths;
 mod pdf_view;
 mod peek;
-#[cfg(target_os = "macos")]
 mod preview;
 #[cfg(target_os = "macos")]
 mod quiet;
@@ -467,12 +466,6 @@ fn main() -> ExitCode {
                 .build(),
         );
     }
-    #[cfg(not(target_os = "macos"))]
-    if is_preview {
-        eprintln!("rnote: only rnote on macOS can draw a preview");
-        return ExitCode::FAILURE;
-    }
-    #[cfg(target_os = "macos")]
     let preview = match is_preview.then(preview::Run::begin).transpose() {
         Ok(preview) => preview,
         Err(why) => {
@@ -480,14 +473,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    #[cfg(target_os = "macos")]
     let of_preview = preview.as_ref().map(|run| Args {
         preview: true,
         vault: Some(run.vault().to_string_lossy().into_owned()),
         ..Args::default()
     });
-    #[cfg(not(target_os = "macos"))]
-    let of_preview: Option<Args> = None;
     let args = match of_preview.map_or_else(parse_args, Ok) {
         Ok(a) => a,
         Err(m) => {
@@ -513,23 +503,15 @@ fn main() -> ExitCode {
     };
     let is_shown = std::env::var("RNOTE_SHOW_WINDOW").is_ok_and(|v| v == "1");
     let run = args.run(is_shown);
-    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
-    // On macOS this only leaves out the icon in the Dock. On Linux it leaves out the windows.
-    #[cfg(target_os = "macos")]
-    let app = match run {
-        None | Some(shell::Scripted::Shown) => app,
-        Some(_) => app.with_windowing(gpui_kit::WindowingRequest::Headless),
-    };
-    app.run(move |cx| {
+    let home = preview.as_ref().map(|run| run.home().to_path_buf());
+    let begin = move |cx: &mut gpui_kit::App| {
         gpui_kit::init(cx);
         fonts::register(cx);
         let saved = Saved::load();
         let recent = saved.app.recent.clone();
         cx.set_global(saved);
         cx.set_global(EngineHandle(engine.clone()));
-        #[cfg(target_os = "macos")]
         if let Some(run) = preview {
-            quiet::set_dark(run.is_dark());
             cx.set_global(run);
         }
         theme::install(cx);
@@ -578,7 +560,18 @@ fn main() -> ExitCode {
         let screens = shell::screens(cx);
         let plan = shell::plan_start(args.vault.clone(), cx.global::<Saved>(), &screens, fresh);
         shell::open_planned(plan, cx).detach();
-    });
+    };
+    if let Some(home) = home {
+        preview::run(&home, begin);
+    }
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    // On macOS this only leaves out the icon in the Dock. On Linux it leaves out the windows.
+    #[cfg(target_os = "macos")]
+    let app = match run {
+        None | Some(shell::Scripted::Shown) => app,
+        Some(_) => app.with_windowing(gpui_kit::WindowingRequest::Headless),
+    };
+    app.run(begin);
     ExitCode::SUCCESS
 }
 

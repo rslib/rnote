@@ -1,5 +1,4 @@
-//! `rnote preview` draws with the real program. Only macOS can.
-#![cfg(target_os = "macos")]
+//! `rnote preview` draws with the real program.
 
 use std::io::Write;
 use std::os::unix::net::UnixStream;
@@ -123,6 +122,10 @@ fn a_command_of_a_draft_never_runs() {
 
 #[test]
 fn a_killed_preview_leaves_no_engine_and_the_next_one_removes_its_folder() {
+    // As in a desktop session, where an orphan does not go to process 1.
+    #[cfg(target_os = "linux")]
+    // SAFETY: it only says that this process takes the orphans of its children.
+    assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) }, 0);
     let app = Path::new(env!("CARGO_BIN_EXE_rnote"));
     let temp = tempfile::Builder::new()
         .prefix("rnt")

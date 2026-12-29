@@ -873,7 +873,6 @@ impl EditorView {
     }
 
     /// Shows the first line with a hidden caret at the end, so no block at the top opens for it.
-    #[cfg(target_os = "macos")]
     pub fn read_from_top(&mut self, cx: &mut Context<Self>) {
         self.go_to_byte(usize::MAX, cx);
         self.autoscroll = false;

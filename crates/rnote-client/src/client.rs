@@ -59,7 +59,7 @@ struct Req<'a> {
     op: &'a Op,
 }
 
-/// With this variable an engine ends when the app that started it is gone.
+/// The process ID of the app in this variable makes the engine that it starts end with it.
 pub const END_WITH_APP: &str = "RNOTE_ENGINE_WITH_APP";
 
 /// The program of the engine, which also checks scripts.

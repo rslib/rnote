@@ -212,7 +212,7 @@ pub fn open_shell(
             window.set_input_region(Some(&[]));
         }
         #[cfg(target_os = "macos")]
-        if let Some(run) = run {
+        if let Some(run) = run.filter(|_| !crate::preview::is_on(cx)) {
             crate::quiet::show(window, run, cx);
         }
         cx.new(|cx| Shell::new(vault, note, window, cx))
@@ -1221,7 +1221,6 @@ impl Shell {
         window.set_window_title(&vault.read(cx).title());
         self.templates = templates(vault.read(cx));
         crate::shot::start(vault.clone(), workspace.clone(), cx);
-        #[cfg(target_os = "macos")]
         crate::preview::start(vault.clone(), workspace.clone(), window, cx);
         self.open = Some(Open {
             vault,

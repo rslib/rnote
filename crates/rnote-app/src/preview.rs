@@ -1,16 +1,24 @@
 //! `rnote preview`: reads a [`Preview`] as JSON on stdin, draws its draft in a vault of samples
-//! and prints the PNG of the window. The window stays hidden, and nothing of the user is read:
-//! the vault, the config and the engine are in a new folder that goes away at the end.
+//! and prints the PNG of the window. The window is only in memory, so it needs no screen, and
+//! nothing of the user is read: the vault, the config and the engine are in a new folder that goes
+//! away at the end.
 
+use std::cell::RefCell;
+use std::convert::Infallible;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::exit;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use gpui_kit::{AnyWindowHandle, App, AsyncApp, Entity, Global, Window};
+use gpui_kit::platform::{current_headless_renderer, current_platform};
+use gpui_kit::{
+    AnyWindowHandle, App, AsyncApp, Entity, Global, HeadlessAppContext, Window, WindowAppearance,
+};
 use image::RgbaImage;
 use rnote_client::proto::Op;
 use rnote_client::script::{MAX_DRAFT_BYTES, Preview, Show};
@@ -25,6 +33,7 @@ const LIMIT: Duration = Duration::from_secs(20);
 /// How long a look that never stands still, such as one that moves, goes on.
 const MOVE_TIME: Duration = Duration::from_secs(4);
 const POLL: Duration = Duration::from_millis(50);
+const TICK: Duration = Duration::from_millis(2);
 /// Two pictures that far apart must be the same.
 const STILL: Duration = Duration::from_millis(250);
 
@@ -82,7 +91,8 @@ impl Run {
             std::env::set_var("XDG_CONFIG_HOME", run.home.join("config"));
             // The question of a command names the home folder and looks for programs in it.
             std::env::set_var("HOME", run.home.join("home"));
-            std::env::set_var(rnote_client::client::END_WITH_APP, "1");
+            let id = std::process::id().to_string();
+            std::env::set_var(rnote_client::client::END_WITH_APP, id);
         }
         if let Err(why) = run.fill() {
             remove(&run.home);
@@ -103,12 +113,12 @@ impl Run {
         Ok(run)
     }
 
-    pub fn vault(&self) -> PathBuf {
-        self.home.join("Sample")
+    pub fn home(&self) -> &Path {
+        &self.home
     }
 
-    pub fn is_dark(&self) -> bool {
-        self.preview.dark
+    pub fn vault(&self) -> PathBuf {
+        self.home.join("Sample")
     }
 
     fn fill(&self) -> Result<(), String> {
@@ -128,6 +138,54 @@ impl Run {
             .allow_always(&vault)
             .map_err(|e| e.to_string())
     }
+}
+
+/// Runs the app from `begin` with a window that is only in memory. The preview ends the program.
+pub fn run(home: &Path, begin: impl FnOnce(&mut App)) -> ! {
+    let first = match current_headless_renderer() {
+        Ok(renderer) => RefCell::new(renderer),
+        Err(e) => {
+            let hint = if cfg!(target_os = "linux") {
+                ", such as Mesa"
+            } else {
+                ""
+            };
+            eprintln!("rnote: a preview needs a graphics driver{hint}: {e}");
+            remove(home);
+            exit(1);
+        }
+    };
+    let mut cx = HeadlessAppContext::with_platform(
+        current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        move || match first.take() {
+            Some(renderer) => Ok(Some(renderer)),
+            None => current_headless_renderer(),
+        },
+    );
+    // The engine answers from its own threads.
+    cx.allow_parking();
+    let ended = catch_unwind(AssertUnwindSafe(|| -> Infallible {
+        cx.update(begin);
+        // The timers of this app only move when they are told to.
+        let mut last = Instant::now();
+        loop {
+            cx.run_until_parked();
+            std::thread::sleep(TICK);
+            let now = Instant::now();
+            cx.advance_clock(now - last);
+            last = now;
+        }
+    }));
+    let Err(why) = ended;
+    let text = why.downcast_ref::<String>().map(String::as_str);
+    let text = text.or_else(|| why.downcast_ref::<&str>().copied());
+    // An agent sees only the last line.
+    let why = text.unwrap_or("no reason").replace('\n', " ");
+    eprintln!("rnote: the preview broke: {why}");
+    let _ = stop_engine(&home.join("run"));
+    remove(home);
+    exit(1)
 }
 
 fn remove(home: &Path) {
@@ -189,13 +247,23 @@ fn shown(preview: &Preview) -> String {
     text
 }
 
+/// True when this run only draws a preview.
+pub fn is_on(cx: &App) -> bool {
+    cx.has_global::<Run>()
+}
+
 /// Draws the preview once the tree of the vault is in. Does nothing in another run.
 pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, window: &Window, cx: &mut App) {
-    if !cx.has_global::<Run>() {
+    if !is_on(cx) {
         return;
     }
     let window = window.window_handle();
+    let look = match cx.global::<Run>().preview.dark {
+        true => WindowAppearance::Dark,
+        false => WindowAppearance::Light,
+    };
     cx.spawn(async move |cx| {
+        cx.update(|cx| crate::theme::window_appearance_changed(look, cx));
         let drawn = draw(&vault, &workspace, window, cx).await;
         let code = match drawn.and_then(|picture| print(&picture)) {
             Ok(()) => 0,
@@ -215,7 +283,7 @@ pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, window: &Window
     .detach();
 }
 
-/// Waits and then draws, because macOS asks for no frames while the screen is off or locked.
+/// Waits and then draws, because no screen asks for frames.
 async fn frame_in(
     time: Duration,
     window: AnyWindowHandle,
@@ -272,7 +340,7 @@ async fn draw(
             .map_err(|e| e.to_string())
     };
     let mut last = None;
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     loop {
         frame_in(STILL, window, cx).await?;
         let (now, scale) = picture(cx)?;
