@@ -6787,3 +6787,19 @@ fn the_scroll_bar_knows_the_part_in_view() {
     draw(cx);
     assert!(part(cx).0 > 0.99, "{:?}", part(cx));
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[gpui_kit::test]
+fn a_note_reads_from_its_top_with_the_caret_at_its_end(cx: &mut TestAppContext) {
+    let text = "a line\n".repeat(200);
+    let (view, cx) = open(cx, &text);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.go_to_byte(usize::MAX, cx)));
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).top_line()) > 0);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.read_from_top(cx)));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!((v.top_line(), v.head()), (0, text.len()));
+    });
+}

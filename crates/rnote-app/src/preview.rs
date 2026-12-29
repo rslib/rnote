@@ -215,18 +215,29 @@ pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, window: &Window
     .detach();
 }
 
+/// Waits and then draws, because macOS asks for no frames while the screen is off or locked.
+async fn frame_in(
+    time: Duration,
+    window: AnyWindowHandle,
+    cx: &mut AsyncApp,
+) -> Result<(), String> {
+    cx.background_executor().clone().timer(time).await;
+    window
+        .update(cx, |_, window, cx| window.draw(cx).clear(cx))
+        .map_err(|e| e.to_string())
+}
+
 async fn draw(
     vault: &Entity<Vault>,
     workspace: &Entity<Workspace>,
     window: AnyWindowHandle,
     cx: &mut AsyncApp,
 ) -> Result<RgbaImage, String> {
-    let exec = cx.background_executor().clone();
     while cx.update(|cx| vault.read(cx).files.is_empty() || workspace.read(cx).area().is_none()) {
         if let Some(why) = cx.update(|cx| vault.read(cx).error.clone()) {
             return Err(why);
         }
-        exec.timer(POLL).await;
+        frame_in(POLL, window, cx).await?;
     }
     cx.update(|cx| {
         workspace.update(cx, |w, cx| {
@@ -240,7 +251,7 @@ async fn draw(
         text && workspace.read(cx).focused_editor().is_some()
     };
     while !cx.update(|cx| is_open(cx)) || cx.update(|cx| workspace.read(cx).is_script_busy(cx)) {
-        exec.timer(POLL).await;
+        frame_in(POLL, window, cx).await?;
     }
     cx.update(|cx| workspace.update(cx, |w, cx| w.read_from_top(cx)));
     let show = cx.update(|cx| cx.global::<Run>().preview.show);
@@ -263,7 +274,7 @@ async fn draw(
     let mut last = None;
     let start = std::time::Instant::now();
     loop {
-        exec.timer(STILL).await;
+        frame_in(STILL, window, cx).await?;
         let (now, scale) = picture(cx)?;
         let is_busy = cx.update(|cx| workspace.read(cx).is_script_busy(cx));
         if !is_busy && (last.as_ref() == Some(&now) || start.elapsed() > MOVE_TIME) {

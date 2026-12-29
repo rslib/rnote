@@ -79,11 +79,6 @@ fn a_preview_has_the_draft_in_light_and_in_dark() {
         let skin = "import { config } from 'rnote';\nimport { piggy } from 'rnote/skins';\nexport default config(function* () { yield* piggy(); });\n";
         let skin =
             all.spawn(move || picture(json!({ "draft": { "files": { "config.ts": skin } } })));
-        // The sample is higher than the window, and it shows from its title on.
-        let sample = picture(json!({}));
-        let title = (120..156).flat_map(|y| (430..600).map(move |x| (x, y)));
-        let inked = title.filter(|(x, y)| sample.get_pixel(*x, *y).0[0] < 80);
-        assert!(inked.count() > 500);
         let plain = plain.join().unwrap();
         assert!(light(&plain) > 200);
         assert!(light(&dark.join().unwrap()) < 60);
