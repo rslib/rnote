@@ -55,9 +55,10 @@ pub const TOGGLE_HIT: f32 = 28.0;
 /// The gap between the sidebar button and the Search button beside it.
 pub const BUTTON_GAP: f32 = 4.0;
 
-/// The left edge of the sidebar button's hit area, from the window edge.
-pub fn toggle_x() -> f32 {
-    LIGHTS_END + TOGGLE_GAP - (TOGGLE_HIT - TOGGLE_ICON) / 2.0
+/// The left edge of the sidebar button's hit area, from the window edge. `room` is what the
+/// buttons that rnote draws need there.
+pub fn toggle_x(room: f32) -> f32 {
+    LIGHTS_END.max(room) + TOGGLE_GAP - (TOGGLE_HIT - TOGGLE_ICON) / 2.0
 }
 
 /// A point on the first tab of a window `window_w` wide: after the docked sidebar, or
@@ -66,7 +67,7 @@ pub fn first_tab_point(window_w: f32) -> (f32, f32) {
     let strip = if sidebar_docked(window_w) {
         SIDEBAR_W
     } else {
-        toggle_x() + 2.0 * TOGGLE_HIT + BUTTON_GAP
+        toggle_x(0.0) + 2.0 * TOGGLE_HIT + BUTTON_GAP
     };
     (strip + FIRST_TAB_IN, HEADER_H / 2.0)
 }
@@ -255,7 +256,7 @@ mod tests {
             LIGHTS_END, 77.0,
             "measured in the 800 px shot: the green button ends at 77"
         );
-        let icon_x = toggle_x() + (TOGGLE_HIT - TOGGLE_ICON) / 2.0;
+        let icon_x = toggle_x(0.0) + (TOGGLE_HIT - TOGGLE_ICON) / 2.0;
         assert!(icon_x - LIGHTS_END >= 16.0);
         assert_eq!(icon_x, 97.0);
         // Centered on the window buttons, whose center is half the strip down.

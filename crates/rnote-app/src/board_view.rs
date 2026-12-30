@@ -3096,6 +3096,7 @@ impl Render for BoardView {
             .id("rnote-board")
             .size_full()
             .bg(fill(p.page))
+            .map(|d| crate::frame::round_page(d, cx))
             .track_focus(&self.focus)
             .key_context("Board")
             .on_key_down(cx.listener(Self::on_key))

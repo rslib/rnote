@@ -370,7 +370,6 @@ pub fn render(
         .id(("tasks-view", kind as usize))
         .size_full()
         .overflow_y_scroll()
-        .bg(fill(p.page))
         .text_color(fill(p.text))
         .child(
             v_flex()

@@ -7,8 +7,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, Div, Entity, FocusHandle,
     FontWeight, KeyDownEvent, MouseButton, MouseMoveEvent, Pixels, Point, ScrollStrategy, Stateful,
-    Subscription, UniformListScrollHandle, Window, WindowControlArea, canvas, div, px, size,
-    uniform_list,
+    Subscription, UniformListScrollHandle, Window, canvas, div, px, size, uniform_list,
 };
 use rnote_core::plot::PlotLook;
 use rnote_core::plot::flame::{
@@ -19,6 +18,7 @@ use super::compare::{change_el, change_ink, head_el, tag_el};
 use super::draw::{CLOSE, Place, Tip, boxes, fact_el, tip_el};
 use super::{FlameEvent, FlamePlot};
 use crate::editor::canvas::{flame_look, outline, paint_scene};
+use crate::frame;
 use crate::settings_view::{Tones, segment, segments};
 use crate::style::{HEADER_H, LIGHTS_END, MEDIUM};
 use crate::theme::{Color, Look, Skin, fill, tint, window_font};
@@ -395,7 +395,7 @@ impl FlamePlot {
         window.paint_quad(gpui_kit::fill(thumb, tint(p.text, 0.25)).corner_radii(px(1.5)));
     }
 
-    fn bar(&self, tab: Tab, p: Skin, tones: Tones, cx: &mut Context<Self>) -> Div {
+    fn bar(&self, tab: Tab, p: Skin, tones: Tones, window: &Window, cx: &mut Context<Self>) -> Div {
         let compares = self.tree.compares();
         let tabs = [("Graph", Tab::Graph), ("Functions", Tab::Functions)];
         let tabs = tabs.map(|(name, to)| {
@@ -418,16 +418,17 @@ impl FlamePlot {
             }
         };
         let units = compares.then(|| self.units_el(p, tones, cx));
+        let room = frame::room(window, cx);
         h_flex()
             .flex_none()
             .h(px(HEADER_H))
             .w_full()
-            .pl(px(LIGHTS_END + 16.))
-            .pr(px(10.))
+            .pl(px(LIGHTS_END.max(room.left) + 16.))
+            .pr(px(room.right.max(10.)))
             .gap(px(8.))
             .border_b_1()
             .border_color(fill(p.line))
-            .window_control_area(WindowControlArea::Drag)
+            .map(|d| frame::drag_row(d, window))
             .child(segments(p, tones).occlude().children(tabs))
             .children(units)
             .child(div().flex_1())
@@ -995,6 +996,7 @@ impl Render for FlamePlot {
             .debug_selector(|| "flame-window".into())
             .size_full()
             .bg(fill(p.page))
+            .map(|d| frame::round_page(d, cx))
             .text_color(fill(p.text))
             .font_family(window_font(cx))
             .text_size(px(p.sizes.ui(12.5)))
@@ -1005,11 +1007,11 @@ impl Render for FlamePlot {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.leave(window, cx)))
-            .child(self.bar(tab, p, tones, cx));
+            .child(self.bar(tab, p, tones, window, cx));
         let body = h_flex().flex_1().min_h_0().w_full().items_start();
         let body = match tab {
             Tab::Graph => {
-                let is_wide = window.viewport_size().width.as_f32() >= SIDE_MIN;
+                let is_wide = frame::inside(window).size.width.as_f32() >= SIDE_MIN;
                 let has_side = is_wide && !self.tree.is_empty();
                 let side = has_side.then(|| self.side(p, cx));
                 body.child(FullBoxes(cx.entity(), p)).children(side)

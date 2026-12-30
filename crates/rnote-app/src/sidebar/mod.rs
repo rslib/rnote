@@ -18,7 +18,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
     MouseButton, MouseDownEvent, PromptLevel, ScrollStrategy, Subscription,
-    UniformListScrollHandle, Window, WindowControlArea, div, px, uniform_list,
+    UniformListScrollHandle, Window, div, px, uniform_list,
 };
 
 use crate::actions::{
@@ -29,6 +29,7 @@ use crate::commands::TREE;
 use crate::context_menu::{Items, open_menu};
 use crate::drawn::{GROUP, Painter, Part, Words};
 use crate::dress::{Dress, hint};
+use crate::frame;
 use crate::smoke;
 use crate::style::{
     AGENT_DOT, BADGE, BADGE_GAP, BADGES_W, FOOT_H, HEADER_H, MEDIUM, RECENT_GAP, RECENT_PAD_Y,
@@ -1212,6 +1213,7 @@ impl Render for Sidebar {
                 d.w(px(SIDEBAR_W))
                     .flex_none()
                     .bg(fill(p.sidebar))
+                    .map(|d| frame::round_page(d, cx))
                     .text_color(fill(p.text))
                     .child(
                         h_flex()
@@ -1220,13 +1222,12 @@ impl Render for Sidebar {
                             .flex_none()
                             .items_center()
                             .gap(px(6.0))
-                            .pl(px(toggle_x()))
+                            .pl(px(toggle_x(frame::room(window, cx).left)))
                             .pr(px(10.0))
-                            .window_control_area(WindowControlArea::Drag)
+                            .map(|d| frame::drag_row(d, window))
                             .child(crate::workspace::sidebar_button(p))
                             .child(
-                                h_flex()
-                                    .id("vault")
+                                frame::takes_press(h_flex().id("vault"))
                                     .flex_1()
                                     .min_w_0()
                                     .items_center()

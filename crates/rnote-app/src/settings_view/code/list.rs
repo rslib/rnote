@@ -194,7 +194,8 @@ impl SettingsView {
                 let right = pane.right() - size.width - px(EDGE);
                 let x = (cursor.left() - letter * typed).min(right).max(left);
                 let under = cursor.bottom() + px(GAP);
-                let has_room = under + size.height + px(EDGE) <= window.viewport_size().height;
+                let has_room =
+                    under + size.height + px(EDGE) <= crate::frame::inside(window).bottom();
                 let y = match has_room {
                     true => under,
                     false => cursor.top() - size.height - px(GAP),

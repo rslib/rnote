@@ -15,6 +15,7 @@ pub use rnote_client::script::theme::{Color, Mode};
 use serde_json::Value;
 
 use crate::fonts;
+use crate::frame;
 use crate::style::COLUMN_BODY;
 
 macro_rules! palette {
@@ -347,6 +348,15 @@ impl Themes {
         )
     }
 
+    /// True when functions of a skin draw parts of the front window.
+    fn draws_front(&self) -> bool {
+        let Front::Vault(root) = &self.front else {
+            return false;
+        };
+        let draws = self.draws.get(root).filter(|_| !self.skin_off);
+        draws.is_some_and(|draws| !draws.sources.is_empty())
+    }
+
     fn in_use<'a>(&self, values: &'a ThemeValues) -> &'a ThemeValues {
         if self.skin_off {
             values.without_skin()
@@ -497,6 +507,13 @@ fn show_in(dark_window: bool, cx: &mut App) {
     if cx.try_global::<Look>() != Some(&look) {
         cx.set_global(look);
         sync_components(cx);
+    }
+    // A skin draws up to the corners.
+    let is_round = cfg!(target_os = "linux") && !cx.global::<Themes>().draws_front();
+    let radius = gpui_kit::px(if is_round { frame::CORNER } else { 0. });
+    if gpui_kit::component::Theme::global(cx).window_radius != radius {
+        gpui_kit::component::Theme::update(cx, |t| t.window_radius = radius);
+        cx.refresh_windows();
     }
 }
 

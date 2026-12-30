@@ -34,6 +34,7 @@ use serde_json::Value;
 use crate::actions;
 use crate::commands::{self, When};
 use crate::dress::wear;
+use crate::frame;
 use crate::paths::Paths;
 use crate::sidebar::recent;
 use crate::style::HEADER_H;
@@ -185,7 +186,6 @@ impl Drawn {
     }
 
     /// The last tree of a part that is once in the window.
-    #[cfg(target_os = "macos")]
     pub fn last(&self, part: Part, cx: &App) -> Option<&SkinNode> {
         let entry = self.trees.get(&(part, String::new()))?;
         entry.tree.as_deref().filter(|_| self.draws(part, cx))
@@ -883,9 +883,12 @@ fn height_around_body(node: &SkinNode) -> Option<f32> {
 
 /// The mouse moves the window by `el`.
 fn mover(el: Div) -> Div {
+    if !cfg!(target_os = "macos") {
+        return frame::moves(el);
+    }
     let press = |event: &MouseDownEvent, window: &mut Window, _: &mut App| {
         // AppKit does this itself at the top of the window.
-        let is_native = cfg!(target_os = "macos") && event.position.y < px(HEADER_H);
+        let is_native = event.position.y < px(HEADER_H);
         if window.default_prevented() || is_native {
             return;
         }

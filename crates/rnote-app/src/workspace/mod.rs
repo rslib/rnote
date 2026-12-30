@@ -39,8 +39,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, AsyncWindowContext, Bounds, ClickEvent, Context, DismissEvent, Entity,
     EntityId, Focusable, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
-    PlatformInput, Point, SharedString, Subscription, Task, WeakEntity, Window, WindowControlArea,
-    anchored, canvas, deferred, div, px,
+    PlatformInput, Point, SharedString, Subscription, Task, WeakEntity, Window, anchored, canvas,
+    deferred, div, px,
 };
 
 use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
@@ -55,6 +55,7 @@ use crate::editor::highlights::Highlights;
 use crate::editor::papers::PaperItem;
 use crate::editor::{EditorEvent, EditorStyle, EditorView, NoteChoice, PeekNote};
 use crate::ext_surface::is_ext_pane_tab;
+use crate::frame::{self, Room};
 use crate::graph_view::{GraphView, GraphViewEvent, is_graph_tab};
 use crate::history_view::{self, DiffKind, DiffLine};
 use crate::note_tabs::{self, NoteTab};
@@ -120,9 +121,10 @@ struct PaneView {
     body: Option<NoteBody>,
     focused: bool,
     width: f32,
-    /// The pane touches the window top and its left edge.
+    /// The pane touches the window top and its left and right edges.
     top: bool,
     left: bool,
+    right: bool,
     /// The tab the split started with, until the user keeps it.
     preview: Option<String>,
 }
@@ -135,6 +137,8 @@ struct Frame {
     /// window buttons and shows the sidebar button.
     lights: bool,
     split: bool,
+    /// The room for the window buttons that rnote draws.
+    room: Room,
 }
 
 /// How a skin places the workspace in its window.
@@ -200,8 +204,7 @@ impl RenderOnce for ChromeButton {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let (p, click) = (self.p, self.click);
         let dress = Dress::new(SkinPart::Button, cx);
-        let button = div()
-            .id(self.id)
+        let button = frame::takes_press(div().id(self.id))
             .flex_none()
             .self_center()
             .size(px(TOGGLE_HIT))
@@ -773,7 +776,7 @@ impl Workspace {
         let Some(key) = self.drag_out.take() else {
             return;
         };
-        let inside = Bounds::new(Point::default(), window.viewport_size()).contains(&at);
+        let inside = frame::inside(window).contains(&at);
         if inside || !cx.has_active_drag() {
             return;
         }
@@ -2754,8 +2757,7 @@ impl Workspace {
                 } else {
                     tint(p.text, TAB_LINE_UNFOCUSED)
                 };
-                let tab = div()
-                    .id(("tab", id as usize * 1000 + i))
+                let tab = frame::takes_press(div().id(("tab", id as usize * 1000 + i)))
                     .group(group_name.clone())
                     .flex()
                     .flex_shrink(1.0)
@@ -3167,6 +3169,7 @@ impl Workspace {
                     width: avail * r.w,
                     top: r.y <= 1e-4,
                     left: r.x <= 1e-4,
+                    right: r.x + r.w >= 1.0 - 1e-4,
                     preview: pane.preview.clone(),
                 }
             })
@@ -3176,9 +3179,15 @@ impl Workspace {
 
     /// The one strip of chrome above a page: the pane's tabs and, in a split, the focus
     /// dot. The strips along the window top move the window.
-    fn strip(&self, v: Option<&PaneView>, f: &Frame, cx: &mut Context<Self>) -> AnyElement {
+    fn strip(
+        &self,
+        v: Option<&PaneView>,
+        f: &Frame,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = f.p;
-        let (top, left) = v.map_or((true, true), |v| (v.top, v.left));
+        let (top, left, right) = v.map_or((true, true, true), |v| (v.top, v.left, v.right));
         let lights = f.lights && top && left;
         let tabs = v.map(|v| self.tabs(v, p, !f.split, cx)).unwrap_or_default();
         let dot = f.split && v.is_some_and(|v| v.focused);
@@ -3191,9 +3200,12 @@ impl Workspace {
             .items_stretch()
             .px(px(TAB_PAD))
             .gap(px(TAB_GAP))
-            .when(top, |d| d.window_control_area(WindowControlArea::Drag))
+            .when(top, |d| frame::drag_row(d, window))
+            .when(top && right && f.room.right > 0., |d| {
+                d.pr(px(f.room.right))
+            })
             .when(lights, |d| {
-                d.pl(px(toggle_x())).child(
+                d.pl(px(toggle_x(f.room.left))).child(
                     h_flex()
                         .flex_none()
                         .gap(px(BUTTON_GAP))
@@ -3204,6 +3216,7 @@ impl Workspace {
             .child(
                 h_flex()
                     .id(("strip-tabs", key))
+                    .debug_selector(move || format!("strip-tabs-{key}"))
                     .flex_1()
                     .min_w_0()
                     .overflow_x_scroll()
@@ -3216,8 +3229,7 @@ impl Workspace {
                 v.is_some_and(|v| self.secret_open(v) || self.opens_alone(v, cx)),
                 |d| {
                     d.child(
-                        div()
-                            .id(("lock", key))
+                        frame::takes_press(div().id(("lock", key)))
                             .debug_selector(|| "lock-now".into())
                             .flex()
                             .items_center()
@@ -3304,6 +3316,7 @@ impl Workspace {
             .flex_col()
             .size_full()
             .bg(fill(c.page))
+            .map(|d| frame::round_page(d, cx))
             .child(body)
             .into_any_element()
     }
@@ -3475,7 +3488,10 @@ impl Workspace {
             };
             let quick_add = self.quick_add_input(window, cx);
             let look = cx.global::<Look>();
-            crate::tasks_view::render(kind, &tasks, &today, look, page, actions, &quick_add)
+            let ground = div().size_full().bg(fill(p.page));
+            let list =
+                crate::tasks_view::render(kind, &tasks, &today, look, page, actions, &quick_add);
+            frame::round_page(ground, cx).child(list).into_any_element()
         } else if let Some(note) = v.tabs.get(v.active).and_then(|t| NoteTab::History.note(t)) {
             self.history_page(v, note, f, window, cx)
         } else if let Some(note) = v.tabs.get(v.active).and_then(|t| NoteTab::Pages.note(t)) {
@@ -3658,7 +3674,7 @@ impl Workspace {
         });
         let has_lines = self.lines_in == Some(id);
         let notice = if has_lines { self.notice(cx) } else { None };
-        let strip = f.split.then(|| self.strip(Some(v), f, cx));
+        let strip = f.split.then(|| self.strip(Some(v), f, window, cx));
         let problems = v.tabs.get(v.active).filter(|_| editable).and_then(|path| {
             let ed = self.eds.open.get(&(id, path.clone()))?;
             self.problem_strip(ed.view.entity_id(), p, page.text_x)
@@ -3690,6 +3706,7 @@ impl Workspace {
             .size_full()
             .overflow_hidden()
             .when(!self.is_clear(cx), |d| d.bg(fill(p.page)))
+            .map(|d| frame::round_page(d, cx))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| this.focus_pane(id, cx)),
@@ -3838,8 +3855,9 @@ impl Render for Workspace {
             all.next_frame(p);
         }
         let style = EditorStyle::new(look);
-        let window_w = (window.viewport_size().width.as_f32() - self.left_inset).max(0.0);
-        let view_h = window.viewport_size().height;
+        let inside = frame::inside(window);
+        let window_w = (inside.size.width.as_f32() - self.left_inset).max(0.0);
+        let view_h = inside.size.height;
         let is_skinned = self.layout_of_skin.is_some();
         let docked = is_skinned || sidebar_beside(window_w, self.sidebar_hidden);
         let is_clear = self.is_clear(cx);
@@ -3890,16 +3908,21 @@ impl Render for Workspace {
             Node::Pane(id) => panes.iter().find(|v| v.id == *id),
             Node::Split { .. } => None,
         };
+        let mut room = frame::room(window, cx);
+        if self.right_inset > 0. {
+            room.right = 0.;
+        }
         let f = Frame {
             p,
             style,
             lights: !docked,
             split: lone.is_none(),
+            room,
         };
         let is_placed = self.layout_of_skin.is_some_and(|skin| skin.has_tabs);
         let header = lone
             .filter(|_| !is_placed)
-            .map(|v| self.strip(Some(v), &f, cx));
+            .map(|v| self.strip(Some(v), &f, window, cx));
         // The cards of the page must know what is over them.
         let questions = match is_skinned {
             true => Vec::new(),
@@ -3955,6 +3978,7 @@ impl Render for Workspace {
             .min_w_0()
             .h_full()
             .when(!is_skinned, |d| d.bg(fill(p.page)))
+            .map(|d| frame::round_page(d, cx))
             .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| {
                 this.drag_out = None;
             }))

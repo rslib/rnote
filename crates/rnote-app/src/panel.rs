@@ -8,8 +8,8 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, ClipboardItem, ContentMask, Context, CursorStyle, Entity,
-    EntityId, EventEmitter, FocusHandle, Focusable, SharedString, Subscription, Window,
-    WindowControlArea, canvas, div, point, px, transparent_black,
+    EntityId, EventEmitter, FocusHandle, Focusable, SharedString, Subscription, Window, canvas,
+    div, point, px, transparent_black,
 };
 use rnote_client::proto::Op;
 use rnote_client::script::{PanelSide, PanelSpec};
@@ -18,6 +18,7 @@ use serde::Deserialize;
 
 use crate::actions::OpenGraph;
 use crate::engine::EngineError;
+use crate::frame;
 use crate::graph_view::{LOCAL_RADIUS, dot, label, local_graph, paint_edge};
 use crate::pdf_view::{PdfView, swatch};
 use crate::style::{HEADER_H, MEDIUM, UI_LINE, UNDERLINE};
@@ -495,8 +496,7 @@ impl RightPanel {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active = shown == Some(tab);
-        div()
-            .id(label)
+        frame::takes_press(div().id(label))
             .debug_selector(move || format!("panel-tab-{label}"))
             .h_full()
             .flex()
@@ -522,8 +522,7 @@ impl RightPanel {
     ) -> impl IntoElement + use<> {
         let id = spec.id.clone();
         let name = spec.id.clone();
-        div()
-            .id(SharedString::from(format!("panel-ext-{name}")))
+        frame::takes_press(div().id(SharedString::from(format!("panel-ext-{name}"))))
             .debug_selector(move || format!("panel-ext-{name}"))
             .h_full()
             .flex()
@@ -1180,7 +1179,7 @@ fn panel_row(
 }
 
 impl Render for RightPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.global::<Look>().skin();
         self.watch_editor(cx);
         let path = self.active_path(cx);
@@ -1220,9 +1219,11 @@ impl Render for RightPanel {
             .collect();
         v_flex()
             .id("right-panel")
+            .debug_selector(|| "right-panel".into())
             .track_focus(&self.focus)
             .h_full()
             .bg(fill(p.page))
+            .map(|d| frame::round_page(d, cx))
             .map(|d| match self.is_placed {
                 true => d.w_full(),
                 false => d.w(px(PANEL_W)).flex_none().border_l_1(),
@@ -1245,7 +1246,8 @@ impl Render for RightPanel {
                     .border_b_1()
                     .border_color(fill(p.line))
                     .when(!self.is_placed, |d| {
-                        d.window_control_area(WindowControlArea::Drag)
+                        let room = frame::room(window, cx).right;
+                        frame::drag_row(d.pr(px(room.max(PAD_X))), window)
                     })
                     .child(self.tab_button("Outline", PanelTab::Outline, mark, p, cx))
                     .children(

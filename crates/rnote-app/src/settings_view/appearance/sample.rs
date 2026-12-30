@@ -228,7 +228,7 @@ impl Render for Sample {
             self.draws += 1;
         }
         let p = self.look.palette;
-        let has_side = window.viewport_size().width.as_f32() >= NO_SIDE;
+        let has_side = crate::frame::inside(window).size.width.as_f32() >= NO_SIDE;
         // The line around it is of the window, so the sample has its edge in any theme.
         let q = cx.global::<Look>().skin();
         h_flex()
