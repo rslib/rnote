@@ -22,7 +22,15 @@ fn open_high(calls: &str, global: &str, cx: &mut TestAppContext) -> (Dir, Entity
 
 /// Unlike in the shared `click`, no answer of a script moves the page between press and release.
 fn click(w: WindowHandle<Shell>, what: &'static str, cx: &mut TestAppContext) {
+    if let Some(view) = pane(w, cx) {
+        view.update(cx, |v, cx| {
+            v.scroll.set_offset(Default::default());
+            cx.notify();
+        });
+    }
     draw(w, cx);
+    // The rows at the end of the panel say what was saved and what is wrong.
+    super::super::scroll_above(w, what, 200., cx);
     let mut vcx = VisualTestContext::from_window(w.into(), cx);
     let at = vcx.debug_bounds(what).expect(what).center();
     vcx.update(|window, cx| {
@@ -54,6 +62,9 @@ fn click_until(
     has: bool,
     cx: &mut TestAppContext,
 ) {
+    wait(d, cx, "the scripts", |cx| {
+        view.read_with(cx, |v, _| v.knows_vault_facts())
+    });
     click(d.w, what, cx);
     wait(d, cx, text, |cx| {
         view.read_with(cx, |v, _| v.edits.is_empty() && v.writes % 2 == 0)

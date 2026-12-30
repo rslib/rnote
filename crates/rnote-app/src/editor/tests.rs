@@ -4700,9 +4700,40 @@ fn author_letters_maps_agents_to_one_capital() {
     assert_eq!(author_letters("agent:9"), "A");
 }
 
+/// An editor with room at its left for the margin, and a panel over all of it.
+struct Margined {
+    editor: Entity<EditorView>,
+    is_covered: bool,
+}
+
+impl Render for Margined {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let cover = self.is_covered.then(|| {
+            let cover = div().absolute().inset_0();
+            cover.occlude()
+        });
+        div()
+            .relative()
+            .size_full()
+            .pl(px(40.0))
+            .child(self.editor.clone())
+            .children(cover)
+    }
+}
+
 #[gpui_kit::test]
 fn clicking_a_change_badge_emits_its_change_id(cx: &mut TestAppContext) {
-    let (view, cx) = open(cx, MARGIN_TEXT);
+    let (host, cx) = cx.add_window_view(|window, cx| {
+        crate::actions::bind_keys(cx);
+        let style = EditorStyle::sample();
+        let editor =
+            cx.new(|cx| EditorView::new(MARGIN_TEXT, "h0".into(), style, px(WIDTH), window, cx));
+        Margined {
+            editor,
+            is_covered: false,
+        }
+    });
+    let view = cx.update(|_, cx| host.read(cx).editor.clone());
     let log = events(&view, cx);
     set_marks(
         &view,
@@ -4716,20 +4747,24 @@ fn clicking_a_change_badge_emits_its_change_id(cx: &mut TestAppContext) {
     assert_eq!(badges.len(), 1, "only a change mark has a badge");
     let (b, id) = badges[0];
     assert_eq!(id, 7);
-    press(
-        cx,
-        point(
-            b.origin.x + b.size.width / 2.0,
-            b.origin.y + b.size.height / 2.0,
-        ),
-        Modifiers::default(),
-        1,
-    );
+    press(cx, b.center(), Modifiers::default(), 1);
+    let clicked = [EditorEvent::ClickMarginMark { change_id: 7 }];
+    assert_eq!(*log.borrow(), clicked);
+    assert_eq!(head(&view, cx), 0, "the click did not move the caret");
+
+    cx.update(|_, cx| {
+        host.update(cx, |host, cx| {
+            host.is_covered = true;
+            cx.notify();
+        })
+    });
+    draw(cx);
+    press(cx, b.center(), Modifiers::default(), 1);
     assert_eq!(
         *log.borrow(),
-        [EditorEvent::ClickMarginMark { change_id: 7 }]
+        clicked,
+        "a panel over the note takes the click"
     );
-    assert_eq!(head(&view, cx), 0, "the click did not move the caret");
 }
 
 #[gpui_kit::test]

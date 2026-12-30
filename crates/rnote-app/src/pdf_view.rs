@@ -216,6 +216,10 @@ pub struct PdfView {
     page_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     drag: Option<Drag>,
     popup: Option<Popup>,
+    /// The settings are over the page, so the popover waits.
+    is_covered: bool,
+    /// The comment field had the keyboard when they came.
+    had_keyboard: bool,
     find: Option<FindBar>,
     search_hits: Vec<SearchHit>,
     search_active: usize,
@@ -317,6 +321,8 @@ impl PdfView {
             page_bounds: Rc::default(),
             drag: None,
             popup: None,
+            is_covered: false,
+            had_keyboard: false,
             find: None,
             search_hits: Vec::new(),
             search_active: 0,
@@ -803,7 +809,7 @@ impl PdfView {
         cx.notify();
     }
 
-    fn comment_focused(&self, window: &Window, cx: &App) -> bool {
+    pub(crate) fn comment_focused(&self, window: &Window, cx: &App) -> bool {
         self.popup
             .as_ref()
             .and_then(|p| p.input.as_ref())
@@ -942,6 +948,59 @@ impl PdfView {
     fn close_popup(&mut self, cx: &mut Context<Self>) {
         self.commit_comment(cx);
         self.popup = None;
+        cx.notify();
+    }
+
+    pub(crate) fn cover(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.is_covered = true;
+        self.had_keyboard = self.comment_focused(window, cx);
+        if self.popup.is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Returns what takes the keyboard when the field that had it is gone.
+    pub(crate) fn uncover(&mut self, cx: &mut Context<Self>) -> Option<FocusHandle> {
+        self.is_covered = false;
+        if self.popup.is_some() {
+            cx.notify();
+            return None;
+        }
+        std::mem::take(&mut self.had_keyboard).then(|| self.focus.clone())
+    }
+
+    /// Shows the popover of the first highlight, or of a new area, with a typed comment, and
+    /// gives it the keyboard.
+    #[cfg(test)]
+    pub(crate) fn type_comment(
+        &mut self,
+        is_new: bool,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = match is_new {
+            true => PopupTarget::New(Selection {
+                page: 1,
+                kind: HighlightKind::Area,
+                quote: String::new(),
+                rects: vec![[0.2, 0.3, 0.4, 0.2]],
+            }),
+            false => PopupTarget::Saved {
+                idx: 0,
+                id: self.highlights[0].id.clone(),
+            },
+        };
+        self.popup = Some(Popup {
+            target,
+            input: None,
+        });
+        self.ensure_comment_input(window, cx);
+        let input = self.popup.as_ref().and_then(|p| p.input.as_ref()).unwrap();
+        input.state.update(cx, |input, cx| {
+            input.replace_all(text.to_string(), window, cx);
+            input.focus(window, cx);
+        });
         cx.notify();
     }
 
@@ -1478,7 +1537,7 @@ impl PdfView {
         p: Skin,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let popup = self.popup.as_ref()?;
+        let popup = self.popup.as_ref().filter(|_| !self.is_covered)?;
         let (rects, quote, saved) = match &popup.target {
             PopupTarget::New(s) if s.page == page => (&s.rects, None, None),
             PopupTarget::New(_) => return None,
@@ -1560,6 +1619,7 @@ impl PdfView {
         });
         let card = v_flex()
             .id("pdf-popup")
+            .debug_selector(|| "pdf-popup".into())
             .absolute()
             .left(px((left * w).min(w - POPUP_W).max(0.0)))
             // Above the selection in the lower part of the page, else below it.

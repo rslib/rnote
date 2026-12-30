@@ -182,7 +182,7 @@ fn leaving_the_page_the_scope_or_the_pane_saves(cx: &mut TestAppContext) {
     for (word, leave) in [
         ("One", "nav-Notes"),
         ("Two", "settings-All vaults"),
-        ("Three", "nav-Back to notes"),
+        ("Three", "settings-close"),
     ] {
         caret_after(&d, &view, "(function* () {\n", cx);
         typed(d.w, &format!("  // {word}\n"), cx);

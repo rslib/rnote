@@ -378,8 +378,8 @@ fn samples(part: DrawnPart) -> Vec<Value> {
             }),
         ],
         DrawnPart::Settings => vec![
-            json!({ "vault": "Notes", "title": "Appearance", "isNarrow": false, "isWide": true }),
-            json!({ "vault": "Notes", "title": "Appearance", "isNarrow": true, "isWide": false }),
+            json!({ "vault": "Notes", "title": "Appearance", "isNarrow": false, "isWide": true, "isPanel": true }),
+            json!({ "vault": "Notes", "title": "Appearance", "isNarrow": true, "isWide": false, "isPanel": false }),
         ],
         DrawnPart::SettingsPage => vec![
             json!({ "title": "General", "index": 0, "isOpen": false }),

@@ -109,7 +109,7 @@ fn look(d: &Dir, id: u64, cx: &mut TestAppContext) -> Entity<SettingsView> {
         keys(d.w, "escape", cx);
     }
     settle(d, cx);
-    click(d.w, "offer-look", cx);
+    click(d.w, "strip-look", cx);
     let view = pane(d.w, cx).expect("Look opens the settings");
     wait(d, cx, "the look", |cx| {
         view.read_with(cx, |v, _| v.settled && !v.reading)
@@ -138,7 +138,7 @@ fn a_look_is_only_in_the_sample_and_keep_is_one_write(cx: &mut TestAppContext) {
     let both = json!({ "theme.light.page": WARM, "theme.textSize": 20 });
     send(&d, &[offer(7, "claude", both)], cx);
     assert!(shows(d.w, "offer-strip", cx));
-    click(d.w, "offer-look", cx);
+    click(d.w, "strip-look", cx);
     assert!(pane(d.w, cx).is_none(), "a click just after it came");
 
     let view = look(&d, 7, cx);
@@ -345,7 +345,7 @@ fn leaving_ends_the_look_and_not_the_suggestion(cx: &mut TestAppContext) {
     }
     settle(&d, cx);
     click(d.w, "offer-look", cx);
-    click(d.w, "nav-Back to notes", cx);
+    click(d.w, "settings-close", cx);
     assert!(pane(d.w, cx).is_none());
     assert!(shows(d.w, "offer-strip", cx));
 
@@ -376,8 +376,8 @@ fn an_answer_shows_in_each_window(cx: &mut TestAppContext) {
     assert!(shows(other, "offer-strip", cx));
     settle(&d, cx);
     draw(other, cx);
-    click(other, "offer-discard", cx);
-    click(other, "offer-discard", cx);
+    click(other, "strip-discard", cx);
+    click(other, "strip-discard", cx);
     assert_eq!(
         looks(&view, cx),
         Some(("Theme 2".into(), false)),
@@ -418,7 +418,7 @@ fn after_a_discard_the_notes_are_quiet_for_that_agent(cx: &mut TestAppContext) {
     keys(d.w, "escape", cx);
     send(&d, &[warm(1)], cx);
     settle(&d, cx);
-    click(d.w, "offer-discard", cx);
+    click(d.w, "strip-discard", cx);
     send(&d, &[warm(2)], cx);
     assert!(!shows(d.w, "offer-strip", cx));
     send(
@@ -488,7 +488,7 @@ fn a_flood_of_one_agent_does_not_stop_a_discard(cx: &mut TestAppContext) {
     send(&d, &[], cx);
     cx.executor().advance_clock(QUIET);
     flood(5..9, cx);
-    click(d.w, "offer-discard", cx);
+    click(d.w, "strip-discard", cx);
     answered(&d, &answers, &[(4, "discarded"), (8, "discarded")], cx);
 }
 
@@ -584,14 +584,14 @@ fn a_line_that_comes_under_the_pointer_takes_no_second_click(cx: &mut TestAppCon
     settle(&d, cx);
     let ws = workspace(&d, cx);
     ws.update(cx, |w, cx| w.split(Axis::Row, cx));
-    click(d.w, "offer-discard", cx);
+    click(d.w, "strip-discard", cx);
     assert!(
         answers.lock().unwrap().is_empty(),
         "it came to another pane"
     );
     settle(&d, cx);
     ws.update(cx, |w, cx| w.set_notice("A line over it.".into(), cx));
-    click(d.w, "offer-discard", cx);
+    click(d.w, "strip-discard", cx);
     assert!(answers.lock().unwrap().is_empty(), "it moved");
     settle(&d, cx);
     let run = rnote_client::script::CommandAsk {
@@ -601,11 +601,11 @@ fn a_line_that_comes_under_the_pointer_takes_no_second_click(cx: &mut TestAppCon
         by_user: false,
     };
     ws.update(cx, |w, cx| w.take_command(Some(run), cx));
-    click(d.w, "offer-discard", cx);
+    click(d.w, "strip-discard", cx);
     let none = answers.lock().unwrap().is_empty();
     assert!(none, "a command asks over it");
     settle(&d, cx);
-    click(d.w, "offer-discard", cx);
+    click(d.w, "strip-discard", cx);
     answered(&d, &answers, &[(1, "discarded")], cx);
 }
 
@@ -617,7 +617,7 @@ fn a_double_click_answers_no_change_of_a_note(cx: &mut TestAppContext) {
     ask(&d, 9, "Other.md", cx);
     send(&d, &[warm(1)], cx);
     settle(&d, cx);
-    click(d.w, "offer-discard", cx);
+    click(d.w, "strip-discard", cx);
     assert!(!shows(d.w, "offer-strip", cx));
     click(d.w, "Dismiss-true", cx);
     answered(&d, &answers, &[(1, "discarded")], cx);
@@ -675,7 +675,7 @@ fn a_discard_of_an_agent_without_a_key_quiets_all_of_them(cx: &mut TestAppContex
     };
     send(&d, &[keyless(1, "a1")], cx);
     settle(&d, cx);
-    click(d.w, "offer-discard", cx);
+    click(d.w, "strip-discard", cx);
     send(&d, &[keyless(2, "a2")], cx);
     assert!(!shows(d.w, "offer-strip", cx));
     send(&d, &[keyless(2, "a2"), warm(3)], cx);

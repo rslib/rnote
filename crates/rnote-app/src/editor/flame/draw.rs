@@ -60,6 +60,12 @@ pub(super) struct Tip {
 }
 
 impl FlamePlot {
+    pub(in crate::editor) fn forget_hover(&mut self, cx: &mut Context<Self>) {
+        if self.hover.take().is_some() {
+            cx.notify();
+        }
+    }
+
     /// What the plot shows in `width` and `height` px.
     fn scene(&mut self, width: f32, height: f32, p: Skin) -> FlameScene {
         if self.size != [width, height] {

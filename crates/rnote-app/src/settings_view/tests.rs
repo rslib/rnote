@@ -12,7 +12,7 @@ use rnote_client::script::settings::{
 use rnote_client::trust::CodeTrust;
 
 use super::rows::{Control, Item, Row};
-use super::{LastPage, Page, READ_EVERY, SettingsView};
+use super::{LastPage, Menu, Page, READ_EVERY, SettingsView};
 use crate::shell::Shell;
 use crate::workspace::in_process;
 use crate::workspace::windows::{draw, setup, type_in};
@@ -98,8 +98,44 @@ fn keys(w: WindowHandle<Shell>, keys: &'static str, cx: &mut TestAppContext) {
 
 fn click(w: WindowHandle<Shell>, what: &'static str, cx: &mut TestAppContext) {
     draw(w, cx);
+    scroll_into_panel(w, what, cx);
     let mut vcx = VisualTestContext::from_window(w.into(), cx);
     let at = vcx.debug_bounds(what).expect(what).center();
+    vcx.simulate_click(at, Modifiers::none());
+    draw(w, cx);
+}
+
+/// Scrolls the page when `what` is under the end of the panel.
+fn scroll_into_panel(w: WindowHandle<Shell>, what: &'static str, cx: &mut TestAppContext) {
+    scroll_above(w, what, 0., cx);
+}
+
+/// Scrolls the page when `what` is less than `room` over the end of the panel.
+fn scroll_above(w: WindowHandle<Shell>, what: &'static str, room: f32, cx: &mut TestAppContext) {
+    let mut vcx = VisualTestContext::from_window(w.into(), cx);
+    let at = vcx.debug_bounds(what).expect(what).center().y;
+    let end = vcx
+        .debug_bounds("settings")
+        .map(|panel| panel.bottom() - px(room));
+    let Some((view, end)) = pane(w, cx).zip(end).filter(|(_, end)| at > *end) else {
+        return;
+    };
+    view.update(cx, |v, cx| {
+        let mut offset = v.scroll.offset();
+        // Not higher, as the sample at the top of a page covers what scrolls under it.
+        offset.y -= at - end + px(200. - room);
+        v.scroll.set_offset(offset);
+        cx.notify();
+    });
+    draw(w, cx);
+}
+
+/// Clicks beside the panel, under the row that moves the window.
+fn click_outside(w: WindowHandle<Shell>, cx: &mut TestAppContext) {
+    draw(w, cx);
+    let mut vcx = VisualTestContext::from_window(w.into(), cx);
+    let panel = vcx.debug_bounds("settings").expect("the panel");
+    let at = panel.origin + gpui_kit::point(px(-10.), px(100.));
     vcx.simulate_click(at, Modifiers::none());
     draw(w, cx);
 }
@@ -231,11 +267,12 @@ fn closing_the_settings_gives_back_the_note_and_the_caret(cx: &mut TestAppContex
     let focus =
         |cx: &mut TestAppContext| d.w.update(cx, |_, window, cx| window.focused(cx)).unwrap();
     let before = focus(cx);
-    for close in ["escape", "secondary-,", "click"] {
+    for close in ["escape", "secondary-,", "cross", "outside"] {
         open_pane(d.w, cx);
         assert_ne!(focus(cx), before);
         match close {
-            "click" => click(d.w, "nav-Back to notes", cx),
+            "cross" => click(d.w, "settings-close", cx),
+            "outside" => click_outside(d.w, cx),
             key => keys(d.w, key, cx),
         }
         assert!(pane(d.w, cx).is_none(), "{close}");
@@ -244,6 +281,46 @@ fn closing_the_settings_gives_back_the_note_and_the_caret(cx: &mut TestAppContex
     type_in(&d.ws, "X", cx);
     let text = d.ws.read_with(cx, |w, cx| w.active_note_text(cx));
     assert_eq!(text.as_deref(), Some("alXpha"));
+}
+
+#[gpui_kit::test]
+fn a_click_outside_closes_an_open_list_first(cx: &mut TestAppContext) {
+    let (d, view) = open("", "", cx);
+    view.update(cx, |v, cx| {
+        v.menu = Some(Menu { item: 0, at: 0 });
+        cx.notify();
+    });
+    click_outside(d.w, cx);
+    assert!(view.read_with(cx, |v, _| v.menu.is_none()));
+    assert!(pane(d.w, cx).is_some());
+    click_outside(d.w, cx);
+    assert!(pane(d.w, cx).is_none());
+}
+
+#[gpui_kit::test]
+fn the_settings_are_a_panel_and_fill_a_small_window(cx: &mut TestAppContext) {
+    let (d, _) = open("", "", cx);
+    for (width, height, fills) in [
+        (1280., 820., false),
+        (700., 820., true),
+        (1280., 480., true),
+    ] {
+        let room = gpui_kit::size(px(width), px(height));
+        cx.simulate_window_resize(d.w.into(), room);
+        draw(d.w, cx);
+        let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+        let area = vcx.debug_bounds("settings").unwrap();
+        assert_eq!(area.size == room, fills, "{width} {height}");
+        assert_eq!(shows(d.w, "settings-close", cx), !fills);
+        assert_eq!(shows(d.w, "nav-Back to notes", cx), fills);
+        assert_eq!(
+            shows(d.w, "tab-0-A.md", cx),
+            !fills,
+            "the note is behind it"
+        );
+    }
+    click(d.w, "nav-Back to notes", cx);
+    assert!(pane(d.w, cx).is_none());
 }
 
 #[gpui_kit::test]
@@ -366,10 +443,121 @@ fn a_click_that_refuses_a_text_does_not_hide_why(cx: &mut TestAppContext) {
         assert!(refused && said.contains(why), "{to}: {said}");
     }
     input(d.w, &view, TEMPLATES, "../out", cx);
-    click(d.w, "nav-Back to notes", cx);
+    view.update(cx, |v, _| v.toast = None);
+    click_outside(d.w, cx);
+    let (said, refused) = toast(&view, cx).expect("why it stays");
+    assert!(refused && said.contains(why), "{said}");
+    assert!(pane(d.w, cx).is_some(), "the text is still there");
+    click_outside(d.w, cx);
     assert!(pane(d.w, cx).is_none());
-    let said = d.ws.read_with(cx, |w, cx| w.notice(cx)).unwrap().0;
+
+    let view = open_pane(d.w, cx);
+    click(d.w, "nav-Notes", cx);
+    input(d.w, &view, DAILY_DIR, "../out", cx);
+    d.w.update(cx, |s, window, cx| s.show_notes(window, cx))
+        .unwrap();
+    draw(d.w, cx);
+    assert!(pane(d.w, cx).is_none());
+    let (said, _) = d.ws.read_with(cx, |w, cx| w.notice(cx)).unwrap();
     assert!(said.contains(why), "{said}");
+}
+
+#[gpui_kit::test]
+fn a_note_that_opens_behind_the_settings_waits_for_the_keyboard(cx: &mut TestAppContext) {
+    let (d, view) = open("", "", cx);
+    let has_keyboard = |cx: &mut TestAppContext| {
+        let has = d.w.update(cx, |_, window, cx| {
+            view.focus_handle(cx).contains_focused(window, cx)
+        });
+        has.unwrap()
+    };
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    draw(d.w, cx);
+    assert!(has_keyboard(cx));
+    keys(d.w, "escape", cx);
+    assert!(pane(d.w, cx).is_none(), "the settings still take the keys");
+    draw(d.w, cx);
+    let in_note = d.w.update(cx, |_, window, cx| {
+        let ed = d.ws.read(cx).focused_editor();
+        ed.is_some_and(|ed| ed.focus_handle(cx).is_focused(window))
+    });
+    assert!(in_note.unwrap(), "then the note takes it");
+}
+
+#[gpui_kit::test]
+fn a_click_on_the_top_row_closes_and_a_second_press_does_not(cx: &mut TestAppContext) {
+    let (d, view) = open("", "", cx);
+    let press = |count: usize, cx: &mut TestAppContext| {
+        let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+        vcx.simulate_event(gpui_kit::MouseDownEvent {
+            position: gpui_kit::point(px(10.), px(300.)),
+            button: gpui_kit::MouseButton::Left,
+            click_count: count,
+            ..Default::default()
+        });
+        draw(d.w, cx);
+    };
+    input(d.w, &view, DAILY_DIR, "../out", cx);
+    press(1, cx);
+    press(2, cx);
+    let top = gpui_kit::point(px(600.), px(10.));
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    vcx.simulate_event(gpui_kit::MouseDownEvent {
+        position: top,
+        button: gpui_kit::MouseButton::Left,
+        click_count: 2,
+        ..Default::default()
+    });
+    vcx.simulate_event(gpui_kit::MouseUpEvent {
+        position: top,
+        button: gpui_kit::MouseButton::Left,
+        click_count: 2,
+        ..Default::default()
+    });
+    draw(d.w, cx);
+    assert!(
+        pane(d.w, cx).is_some(),
+        "why the text was refused still shows"
+    );
+    input(d.w, &view, DAILY_DIR, "daily", cx);
+    let tiling = gpui_kit::Tiling::tiled();
+    cx.simulate_window_decorations_change(d.w.into(), gpui_kit::Decorations::Client { tiling });
+    draw(d.w, cx);
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    let left = gpui_kit::MouseButton::Left;
+    vcx.simulate_mouse_down(top, left, Modifiers::none());
+    let to = top + gpui_kit::point(px(30.), px(0.));
+    vcx.simulate_mouse_move(to, left, Modifiers::none());
+    vcx.simulate_mouse_up(top, left, Modifiers::none());
+    draw(d.w, cx);
+    assert!(pane(d.w, cx).is_some(), "a drag moves the window");
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    vcx.simulate_click(top, Modifiers::none());
+    draw(d.w, cx);
+    assert!(pane(d.w, cx).is_none());
+}
+
+#[gpui_kit::test]
+fn a_smaller_window_keeps_what_is_typed_in_the_settings(cx: &mut TestAppContext) {
+    let (d, view) = open("", "", cx);
+    input(d.w, &view, DAILY_DIR, "Typed", cx);
+    for width in [700., 1200.] {
+        cx.simulate_window_resize(d.w.into(), size(px(width), px(700.)));
+        draw(d.w, cx);
+        assert_eq!(says(&view, DAILY_DIR, cx), "Typed", "{width}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_click_beside_the_finder_keeps_the_settings(cx: &mut TestAppContext) {
+    let (d, _) = open("", "", cx);
+    keys(d.w, "secondary-k", cx);
+    assert!(shows(d.w, "under-finder", cx));
+    click_outside(d.w, cx);
+    assert!(!shows(d.w, "under-finder", cx) && pane(d.w, cx).is_some());
+    click_outside(d.w, cx);
+    assert!(pane(d.w, cx).is_none());
 }
 
 #[gpui_kit::test]

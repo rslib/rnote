@@ -518,7 +518,7 @@ impl Workspace {
             e.part_room = Some((at, 80));
             cx.notify();
         });
-        window.focus(&view.focus_handle(cx), cx);
+        self.focus_uncovered(view.focus_handle(cx), window, cx);
         self.secrets.part = Some(Live {
             key,
             spot,

@@ -1238,8 +1238,10 @@ declare module "rnote/skin" {
     title: string;
     /** `true` when there is little room beside the list of the pages. */
     isNarrow: boolean;
-    /** The window is at least 1200 px wide. */
+    /** The settings are at least 1200 px wide. */
     isWide: boolean;
+    /** The settings lie over the note, so they need no window buttons. In a small window they fill it. */
+    isPanel: boolean;
     /** The list of the pages, or tabs with `flow: "row"`. `ui.settingsPage` draws each one. */
     pages: (style?: BoxStyle & { flow?: "row" | "col" }) => Drawing;
     /** The rows of the page. The settings must have it. */

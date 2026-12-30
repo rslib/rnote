@@ -335,6 +335,44 @@ fn secret_page_pictures() {
 }
 
 #[gpui_kit::test]
+fn a_part_that_opens_behind_the_settings_waits_for_the_keyboard(cx: &mut gpui_kit::TestAppContext) {
+    use crate::workspace::windows::draw;
+    use crate::workspace::wiring_tests::{dir_vault, wait};
+    let sealed = seal("hidden", &"main".into()).unwrap();
+    let text = format!("a\n\n{}\n", super::super::make::fence(&sealed, ""));
+    let d = dir_vault(&[("A.md", &text)], cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    d.w.update(cx, |shell, window, cx| {
+        d.ws.update(cx, |w, cx| {
+            w.ask_part(w.focused_editor().unwrap(), 3, window, cx);
+            let ask = w.secrets.part_prompt.as_ref().unwrap();
+            let input = ask.prompt.input.clone();
+            input.update(cx, |i, cx| i.replace_all("main", window, cx));
+            w.unlock_part(window, cx);
+            assert!(w.secrets.part.is_none());
+        });
+        shell.toggle_settings(window, cx);
+    })
+    .unwrap();
+    wait(&d, cx, "the part", |cx| {
+        d.ws.read_with(cx, |w, _| w.secrets.part.is_some())
+    });
+    for has_keyboard in [false, true] {
+        draw(d.w, cx);
+        d.w.update(cx, |shell, window, cx| {
+            let part = d.ws.read(cx).secrets.part.as_ref().unwrap();
+            let part = part.note.view.focus_handle(cx);
+            assert_eq!(part.is_focused(window), has_keyboard);
+            if !has_keyboard {
+                shell.toggle_settings(window, cx);
+            }
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn switching_back_from_a_suggestion_hides_the_main_password(cx: &mut gpui_kit::TestAppContext) {
     use crate::workspace::windows::draw;
     use crate::workspace::wiring_tests::{dir_vault, press};

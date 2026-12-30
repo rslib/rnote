@@ -93,7 +93,7 @@ A box can also be a [button](skin-buttons.md).
 | `ui.note` | `title`, `path`, `index`, `count`, `isSecret` | `body`, `scroll` |
 | `ui.file` | `title`, `path`, `index`, `depth`, `isOpen`, `isFocused` | None |
 | `ui.tab` | `title`, `path`, `index`, `isOpen`, `isPreview`, `isSecret` | `close` |
-| `ui.settings` | `vault`, `title`, `isNarrow`, `isWide` | `pages`, `page`, `search`, `scopes`, `back` |
+| `ui.settings` | `vault`, `title`, `isNarrow`, `isWide`, `isPanel` | `pages`, `page`, `search`, `scopes`, `back` |
 | `ui.settingsPage` | `title`, `index`, `isOpen` | None |
 | `ui.popup` | `kind` | `body`, `close` |
 
@@ -134,6 +134,7 @@ yield* ui.tab((tab, before) => row({ pad: [0, 12], border: "#line" }, before()))
 | The window is too narrow for the sidebar | `hasSidebar` is `false`, and `toggle-sidebar` shows the one of rnote over the skin |
 | A picture is over 16 MB, over 16,384 px or outside the folder of the skin | A notice says so |
 | A label has more than 2,000 letters | The rest does not show |
+| `isPanel` is `true` in `ui.settings` | The settings lie over the note, so leave out the window buttons and give the box a `border`. Escape and a click beside the box close them |
 
 A question for an approval is above the skin, so no skin can hide it.
 While you make a new password, rnote draws the window and the note itself.

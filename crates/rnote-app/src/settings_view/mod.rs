@@ -1,4 +1,4 @@
-//! The settings: a pane over the whole window that shows what `config.ts` sets and changes it.
+//! The settings: a panel over the note, or over all of a small window, that shows what `config.ts` sets and changes it.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -7,8 +7,8 @@ use std::time::Duration;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, Global,
-    KeyDownEvent, ScrollHandle, Subscription, Task, Window,
+    App, Bounds, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, Global,
+    KeyDownEvent, Pixels, ScrollHandle, Subscription, Task, Window,
 };
 use rnote_client::release::Channel;
 use rnote_client::script::ConfigScope;
@@ -31,7 +31,7 @@ pub(crate) use tests::OwnDir;
 mod appearance;
 mod code;
 mod draw;
-pub(crate) use draw::{Tones, boxed, news, segment, segments};
+pub(crate) use draw::{Tones, boxed, fills, news, segment, segments};
 mod files;
 mod remember;
 mod rows;
@@ -97,6 +97,8 @@ struct Open {
 
 pub struct SettingsView {
     open: Option<Open>,
+    /// Where the settings are in the window.
+    area: Bounds<Pixels>,
     /// The folder of the user's own `config.ts`.
     own_dir: Option<PathBuf>,
     page: Page,
@@ -275,6 +277,7 @@ impl SettingsView {
             items: Vec::new(),
             handles: Vec::new(),
             menu: None,
+            area: Bounds::default(),
             toast: None,
             closed: false,
             failed: false,

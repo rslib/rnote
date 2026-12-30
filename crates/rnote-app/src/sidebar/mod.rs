@@ -132,6 +132,10 @@ impl Sidebar {
         }
     }
 
+    pub fn bare(&self) -> Option<Bare> {
+        self.bare
+    }
+
     pub fn set_bare(&mut self, bare: Option<Bare>) {
         self.bare = bare;
     }

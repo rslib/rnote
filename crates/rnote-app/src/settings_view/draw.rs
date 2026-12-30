@@ -7,9 +7,9 @@ use gpui_kit::component::input::{Input, InputState, Search, Undo};
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, Hsla, MouseButton,
-    SharedString, Stateful, Styled, Window, anchored, deferred, div, px, relative,
-    transparent_black,
+    AnyElement, App, Bounds, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
+    Hsla, MouseButton, MouseDownEvent, Pixels, SharedString, Stateful, Styled, Window, anchored,
+    deferred, div, px, relative, size, transparent_black,
 };
 use rnote_client::script::ConfigScope;
 use rnote_client::script::settings::Page;
@@ -21,7 +21,7 @@ use super::{SettingsEvent, SettingsView};
 use crate::drawn::{Drawn, GROUP, Painter, Paper, Part, shadow};
 use crate::dress::{Dress, MOST_SLICE_ROUND};
 use crate::frame;
-use crate::style::{LIGHTS_END, MEDIUM};
+use crate::style::{HEADER_H, LIGHTS_END, MEDIUM};
 use crate::theme::{Color, Look, Skin, fill, line_of, tint, window_font};
 use crate::updates;
 use crate::workspace::bare;
@@ -33,8 +33,40 @@ const NARROW: f32 = 700.0;
 /// A skin hears of a narrow window earlier, as its list shows the names of the pages.
 const NARROW_SKIN: f32 = 1000.0;
 const BAR_H: f32 = 44.0;
+/// A window of at least this size shows the settings in a panel over the note.
+const PANEL_FROM: (f32, f32) = (820.0, 520.0);
+/// What stays free around the panel, both sides together.
+const PANEL_FREE: (f32, f32) = (96.0, 80.0);
+const PANEL_MOST: (f32, f32) = (1040.0, 760.0);
+/// A skin has pictures beside its pages.
+const PANEL_MOST_SKIN: (f32, f32) = (1200.0, 800.0);
+const PANEL_CORNER: f32 = 12.0;
 const COLUMN_W: f32 = 640.0;
 const FIELD_W: f32 = 168.0;
+/// True when the settings take all of a window that is too small for the panel.
+pub(crate) fn fills(window: &Window) -> bool {
+    let room = frame::inside(window).size;
+    room.width < px(PANEL_FROM.0) || room.height < px(PANEL_FROM.1)
+}
+
+/// The place of the panel in the window, or all of a small window.
+fn area(window: &Window, has_skin: bool) -> Bounds<Pixels> {
+    let room = frame::inside(window);
+    if fills(window) {
+        return room;
+    }
+    let most = if has_skin {
+        PANEL_MOST_SKIN
+    } else {
+        PANEL_MOST
+    };
+    let size = size(
+        (room.size.width - px(PANEL_FREE.0)).min(px(most.0)),
+        (room.size.height - px(PANEL_FREE.1)).min(px(most.1)),
+    );
+    Bounds::centered_at(room.center(), size)
+}
+
 /// The group of a row, so Reset shows under the pointer.
 const ROW: &str = "settings-row";
 
@@ -431,6 +463,7 @@ impl SettingsView {
     fn nav(
         &self,
         narrow: bool,
+        fills: bool,
         p: Skin,
         tones: &Cards,
         window: &Window,
@@ -467,10 +500,15 @@ impl SettingsView {
             .h_full()
             .w(px(if narrow { NAV_ICONS_W } else { NAV_W }))
             .bg(fill(p.sidebar))
-            .map(|d| frame::round(d, frame::LEFT, window, cx))
+            .map(|d| match fills {
+                true => frame::round(d, frame::LEFT, window, cx),
+                false => d.rounded_l(px(PANEL_CORNER - 1.)).pt(px(10.)),
+            })
             .px(px(8.))
             .pb(px(10.))
-            .child(frame::drag_row(div().h(px(BAR_H)).flex_none(), window))
+            .when(fills, |d| {
+                d.child(frame::drag_row(div().h(px(BAR_H)).flex_none(), window))
+            })
             .when(!narrow, |d| {
                 d.child(self.search_field(None, p, tones, cx).w_full().mb(px(10.)))
             })
@@ -478,7 +516,7 @@ impl SettingsView {
             .children(rows)
             .children(pages)
             .child(div().flex_1())
-            .child(back)
+            .when(fills, |d| d.child(back))
     }
 
     /// `own` is what the skin says about this field alone.
@@ -546,12 +584,17 @@ impl SettingsView {
     }
 
     /// The settings as a skin draws them.
-    fn tree(&self, width: f32, cx: &mut Context<Self>) -> Option<Rc<SkinNode>> {
+    fn tree(&self, width: f32, fills: bool, cx: &mut Context<Self>) -> Option<Rc<SkinNode>> {
         let drawn = self.drawn(cx).filter(|_| !self.is_asking())?;
+        // The notes read `drawn`, so an update draws them again.
+        if !drawn.read(cx).draws(Part::Settings, cx) {
+            return None;
+        }
         let vault = self.open.as_ref()?.vault.read(cx).title();
         let data = serde_json::json!({
             "vault": vault, "title": self.heading(),
             "isNarrow": width < NARROW_SKIN, "isWide": width >= crate::shell::WIDE,
+            "isPanel": !fills,
         });
         drawn.update(cx, |d, cx| d.tree(Part::Settings, "", data, cx))
     }
@@ -690,6 +733,7 @@ impl SettingsView {
     fn bar(
         &self,
         narrow: bool,
+        fills: bool,
         p: Skin,
         tones: &Cards,
         window: &Window,
@@ -700,21 +744,42 @@ impl SettingsView {
         let finds = narrow && (searching || self.search.focus_handle(cx).is_focused(window));
         let scopes = self.scopes(p, tones, cx).map(frame::takes_press);
         let room = frame::room(window, cx);
+        let close = (!fills).then(|| {
+            let close = div()
+                .id("settings-close")
+                .debug_selector(|| "settings-close".into())
+                .tab_stop(true)
+                .focusable()
+                .flex_none()
+                .size(px(26.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(p.sizes.corner(6.)))
+                .border_1()
+                .border_color(tint(p.line, 0.))
+                .text_color(fill(p.muted))
+                .hover(|d| d.bg(fill(tones.on)).text_color(fill(p.text)))
+                .focus_visible(|d| d.border_color(fill(p.text)))
+                .tooltip(|window, cx| crate::dress::hint("Close settings", window, cx))
+                .child(Icon::new(IconName::Close).size(px(14.)));
+            press(close, cx, |_, _, cx| cx.emit(SettingsEvent::Close))
+        });
         h_flex()
             .flex_none()
             .h(px(BAR_H))
             .w_full()
             .items_center()
             .gap(px(12.))
-            .pr(px(room.right.max(20.)))
-            .pl(px(if narrow {
+            .pr(px(if fills { room.right.max(20.) } else { 10. }))
+            .pl(px(if narrow && fills {
                 (LIGHTS_END.max(room.left) + 16. - NAV_ICONS_W).max(20.)
             } else {
                 20.
             }))
             .border_b_1()
             .border_color(fill(p.line))
-            .map(|d| frame::drag_row(d, window))
+            .when(fills, |d| frame::drag_row(d, window))
             .child(if finds {
                 let field = self
                     .search_field(None, p, tones, cx)
@@ -727,6 +792,7 @@ impl SettingsView {
             })
             .child(div().flex_1())
             .children(scopes)
+            .children(close)
     }
 
     fn row(
@@ -1118,6 +1184,16 @@ impl SettingsView {
             .into_any_element()
     }
 
+    fn has_list(&self) -> bool {
+        self.menu.is_some() || self.look.has_popup()
+    }
+
+    fn close_lists(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.close_popup(window, cx);
+        cx.notify();
+    }
+
     fn width(&self) -> f32 {
         match self.page == Page::Appearance && self.query.is_empty() {
             true => PAGE_W,
@@ -1236,10 +1312,17 @@ impl Render for SettingsView {
             self.draws += 1;
         }
         let look = cx.global::<Look>();
-        let (p, tones) = (look.skin(), Tones::new(look.skin(), look.is_dark()));
-        let width = frame::inside(window).size.width.as_f32();
+        let (p, is_dark) = (look.skin(), look.is_dark());
+        let tones = Tones::new(p, is_dark);
+        let fills = fills(window);
+        let draws = |this: &Self, cx: &App| {
+            let drawn = this.drawn(cx).filter(|_| !this.is_asking());
+            drawn.is_some_and(|drawn| drawn.read(cx).draws(Part::Settings, cx))
+        };
+        self.area = area(window, draws(self, cx));
+        let width = self.area.size.width.as_f32();
         let narrow = width < NARROW;
-        let tree = self.tree(width, cx);
+        let tree = self.tree(width, fills, cx);
         // `before` is the settings of rnote, with their own ground.
         let has_all = tree.as_ref().is_some_and(|tree| tree.has_piece("before"));
         let is_drawn = tree.is_some() && !has_all;
@@ -1324,15 +1407,10 @@ impl Render for SettingsView {
                 })
         });
         // Under the open list, so a click beside it only closes it.
-        let has_list = self.menu.is_some() || self.look.has_popup();
-        let cover = has_list.then(|| {
+        let cover = self.has_list().then(|| {
             let cover = div().absolute().inset_0().occlude().on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.menu = None;
-                    this.close_popup(window, cx);
-                    cx.notify();
-                }),
+                cx.listener(|this, _, window, cx| this.close_lists(window, cx)),
             );
             deferred(cover)
         });
@@ -1360,8 +1438,8 @@ impl Render for SettingsView {
         let page = match is_drawn {
             true => page,
             false => {
-                let nav = self.nav(narrow, p, &cards, window, cx);
-                let bar = self.bar(narrow, p, &cards, window, cx);
+                let nav = self.nav(narrow, fills, p, &cards, window, cx);
+                let bar = self.bar(narrow, fills, p, &cards, window, cx);
                 let page = v_flex()
                     .flex_1()
                     .min_w_0()
@@ -1373,16 +1451,20 @@ impl Render for SettingsView {
             }
         };
         let is_skinned = tree.is_some();
+        // A skin that says nothing about its corners has square ones, as in the window.
+        let corners = tree.as_ref().map_or([PANEL_CORNER; 4], |tree| {
+            tree.style.look.round.unwrap_or_default()
+        });
         let drawn = match tree {
             Some(tree) => self.skinned(&tree, page.into_any_element(), p, &cards, cx),
             None => Some(page),
         };
-        let strip = is_skinned.then(|| {
+        let strip = (is_skinned && fills).then(|| {
             let strip = div().absolute().top_0().left_0().w_full().h(px(BAR_H));
             frame::drag_row(strip, window)
         });
         let rooms = div().size_full().relative().children(strip).children(drawn);
-        div()
+        let panel = div()
             .key_context("Settings")
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::on_key))
@@ -1397,13 +1479,72 @@ impl Render for SettingsView {
             })
             .debug_selector(|| "settings".into())
             .relative()
-            .size_full()
             .flex()
-            .bg(fill(p.page))
-            .map(|d| frame::round_page(d, cx))
+            .map(|d| match fills {
+                true => frame::round_page(d.size_full().bg(fill(p.page)), cx),
+                false => {
+                    let [top_left, top_right, bottom_right, bottom_left] = corners.map(px);
+                    d.w(self.area.size.width)
+                        .h(self.area.size.height)
+                        .occlude()
+                        .rounded_tl(top_left)
+                        .rounded_tr(top_right)
+                        .rounded_br(bottom_right)
+                        .rounded_bl(bottom_left)
+                        .shadow_2xl()
+                        .bg(fill(p.page))
+                        .when(!is_skinned, |d| d.border_1().border_color(fill(p.line)))
+                }
+            })
             .text_color(fill(p.text))
             .child(rooms)
             .children(toast)
-            .children(cover)
+            .children(cover);
+        if fills {
+            return panel.into_any_element();
+        }
+        // The colors of the note behind have to look right while someone changes them.
+        let shade = match self.page == Page::Appearance && self.query.is_empty() {
+            true => 0.,
+            false if is_dark => 0.5,
+            false => 0.28,
+        };
+        let leave = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            if this.has_list() {
+                return this.close_lists(window, cx);
+            }
+            cx.emit(SettingsEvent::Close);
+        };
+        // A drag of it moves the window, so it waits for the end of the click.
+        let strip = div().absolute().top_0().left_0().w_full().h(px(HEADER_H));
+        let strip = strip.id("settings-top").occlude();
+        let strip = strip.on_click(cx.listener(move |this, click: &ClickEvent, window, cx| {
+            if click.click_count() == 1 && !frame::has_moved(cx) {
+                leave(this, window, cx);
+            }
+        }));
+        div()
+            .id("settings-behind")
+            .debug_selector(|| "settings-behind".into())
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(tint(Color(0), shade))
+            .map(|d| frame::round(d, frame::ALL, window, cx))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, press: &MouseDownEvent, window, cx| {
+                    // The second press of a double click must not hide why a text was refused.
+                    if press.click_count == 1 {
+                        leave(this, window, cx);
+                    }
+                }),
+            )
+            .child(frame::drag_row(strip, window))
+            .child(panel)
+            .into_any_element()
     }
 }

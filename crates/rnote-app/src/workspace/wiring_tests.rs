@@ -1668,6 +1668,44 @@ fn until_pdf_opens(d: &Dir, view: &Entity<crate::pdf_view::PdfView>, cx: &mut Te
 }
 
 #[gpui_kit::test]
+fn a_comment_on_a_new_highlight_waits_behind_the_settings(cx: &mut TestAppContext) {
+    let d = noted_pdf_vault(cx);
+    fake_engine(&d, None, cx);
+    d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+    draw(d.w, cx);
+    let view = pdf_view(&d, cx);
+    until_pdf_opens(&d, &view, cx);
+    d.w.update(cx, |_, window, cx| {
+        view.update(cx, |v, cx| v.type_comment(true, "why", window, cx))
+    })
+    .unwrap();
+    draw(d.w, cx);
+    let vcx = &mut VisualTestContext::from_window(d.w.into(), cx);
+    assert!(vcx.debug_bounds("pdf-popup").is_some());
+    for shown in [false, true] {
+        d.w.update(vcx, |s, window, cx| s.toggle_settings(window, cx))
+            .unwrap();
+        draw(d.w, vcx);
+        assert_eq!(vcx.debug_bounds("pdf-popup").is_some(), shown);
+    }
+    let field = d.w.update(vcx, |_, window, cx| {
+        view.read(cx).comment_focused(window, cx)
+    });
+    assert!(field.unwrap());
+    keys("secondary-right ! enter", vcx);
+    assert_eq!(comments(&view, vcx), ["on disk", "why!"]);
+
+    d.w.update(vcx, |shell, window, cx| {
+        view.update(cx, |v, cx| v.type_comment(false, "gone", window, cx));
+        shell.toggle_settings(window, cx);
+        view.update(cx, |v, cx| v.set_highlights(Vec::new(), cx));
+        shell.toggle_settings(window, cx);
+        assert!(view.focus_handle(cx).is_focused(window));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn a_pdf_search_hit_opens_the_pdf_at_its_page(cx: &mut TestAppContext) {
     let d = pdf_vault(cx);
     d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
@@ -2446,6 +2484,7 @@ fn random_pdf_edits_and_splits_keep_all_saved_highlights(cx: &mut TestAppContext
                             d.vault.update(cx, |v, cx| {
                                 v.took_save(DOC_SIDE, new);
                                 cx.emit(VaultEvent::Changed(vec![DOC_SIDE.into()]));
+                                cx.notify();
                             });
                         }
                         _ => expected.push(highlight(&queued, 1, &queued)),

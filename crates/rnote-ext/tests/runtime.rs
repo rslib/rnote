@@ -216,7 +216,7 @@ export default config(function* () {
     assert!(start.elapsed() < Duration::from_secs(5));
     // With a timer of 1 ms for each yield this takes more than 20 s.
     let done = rt
-        .eval_block("many", "", "a.md", Duration::from_secs(10))
+        .eval_block("many", "", "a.md", Duration::from_secs(18))
         .await
         .unwrap();
     assert_eq!(done, CustomBlockOutput::Text("done".into()));

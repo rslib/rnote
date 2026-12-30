@@ -30,7 +30,7 @@ use crate::fonts::tabular;
 use crate::frame;
 use crate::graph_view::GRAPH_PATH;
 use crate::panel::{PANEL_W, RightPanel, RightPanelEvent};
-use crate::settings_view::{SettingsEvent, SettingsView, kept_texts, vault_of};
+use crate::settings_view::{self, SettingsEvent, SettingsView, kept_texts, vault_of};
 use crate::sidebar::{Bare, Sidebar};
 use crate::smoke;
 use crate::state::{Saved, SavedWindow};
@@ -80,7 +80,7 @@ pub struct Shell {
     open: Option<Open>,
     /// The Cmd+K box while it is open, and where the keyboard was before it.
     finder: Option<(Entity<Finder>, Subscription, Option<FocusHandle>)>,
-    /// The settings while they show in place of the notes, and where the keyboard was.
+    /// The settings while they show over the notes, and where the keyboard was.
     settings: Option<(Entity<SettingsView>, Subscription, Option<FocusHandle>)>,
     /// Settings that closed, until their last write is done.
     leaving: Vec<(Entity<SettingsView>, Subscription)>,
@@ -1776,14 +1776,15 @@ impl Shell {
 
     /// Hides the window buttons while a skin draws its own.
     fn sync_lights(&mut self, skin: Option<&SkinNode>, window: &Window, cx: &App) {
-        let front = match &self.settings {
+        let page = (self.settings.as_ref()).filter(|_| settings_view::fills(window));
+        let front = match page {
             Some((settings, ..)) => settings.read(cx).front(cx),
             None => skin,
         };
         let asks = |o: &Open| o.workspace.read(cx).drawn.read(cx).has_question;
         // The sidebar of rnote lies over the skin in a narrow window.
         let has_files = skin.is_some_and(|tree| tree.has_piece("files"));
-        let is_over = self.overlay && self.settings.is_none() && !has_files;
+        let is_over = self.overlay && page.is_none() && !has_files;
         let is_covered = self.flame().is_some() || is_over || self.open.as_ref().is_some_and(asks);
         let has_own = front.is_some_and(|tree| tree.has_command("close-window"));
         let hides = has_own && !is_covered && !window.is_fullscreen();
@@ -1930,17 +1931,14 @@ impl Shell {
         }
     }
 
-    /// Shows the settings in place of the notes, or the notes again.
+    /// Shows the settings over the notes, or closes them.
     pub(crate) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_finder(window, cx);
         self.close_flame(window, cx);
         if self.settings.is_some() {
             return self.leave_settings(window, cx);
         }
-        self.with_workspace(cx, |w, cx| {
-            w.drop_peek(cx);
-            w.close_menu(window, cx);
-        });
+        self.with_workspace(cx, |w, cx| w.cover(window, cx));
         let before = window.focused(cx);
         let open = self.open.as_ref();
         let open = open.map(|o| (o.vault.clone(), o.workspace.clone()));
@@ -1999,7 +1997,9 @@ impl Shell {
         };
         view.update(cx, |view, cx| view.leave(window, cx));
         self.leaving.push((view, events));
-        match before {
+        let mut later = None;
+        self.with_workspace(cx, |w, cx| later = w.uncover(cx));
+        match later.or(before) {
             Some(before) => window.focus(&before, cx),
             None => self.restore_focus(window, cx),
         }
@@ -2232,9 +2232,15 @@ impl Shell {
         let layout = tree.as_ref().map(|_| SkinLayout {
             has_tabs: has("tabs"),
         });
-        o.sidebar.update(cx, |s, _| s.set_bare(bare));
-        o.right_panel.update(cx, |p, _| p.is_placed = has("panel"));
-        o.workspace.update(cx, |w, _| w.set_skin_layout(layout));
+        if o.sidebar.read(cx).bare() != bare {
+            o.sidebar.update(cx, |s, _| s.set_bare(bare));
+        }
+        if o.right_panel.read(cx).is_placed != has("panel") {
+            o.right_panel.update(cx, |p, _| p.is_placed = has("panel"));
+        }
+        if o.workspace.read(cx).skin_layout() != layout {
+            o.workspace.update(cx, |w, _| w.set_skin_layout(layout));
+        }
         tree
     }
 
@@ -2377,7 +2383,7 @@ impl Render for Shell {
         let look = cx.global::<Look>();
         let p = look.skin();
         let settings = self.settings.as_ref().map(|s| s.0.clone());
-        let notes = settings.is_none();
+        let notes = settings.is_none() || !settings_view::fills(window);
         let rail = self.vault_rail(p, window, cx).filter(|_| notes);
         let rail_w = if rail.is_some() { VAULT_RAIL_W } else { 0.0 };
         let avail_w = frame::inside(window).size.width.as_f32() - rail_w;
@@ -2399,22 +2405,22 @@ impl Render for Shell {
         if let Some(o) = self.open.as_ref().filter(|_| notes) {
             let below = drawer.as_ref().map_or(0.0, |_| DRAWER_H)
                 + status.as_ref().map_or(0.0, |_| STATUS_H);
-            o.workspace.update(cx, |w, cx| {
-                w.set_left_inset(rail_w, cx);
-                w.set_bottom_inset(below, cx);
-            });
             let inset = if panel_beside { PANEL_W } else { 0.0 };
             let sidebar_open = docked || self.overlay;
             let right_panel_open = self.right_panel_open;
-            if !right_panel_open {
+            if !right_panel_open && o.right_panel.read(cx).has_note() {
                 o.right_panel.update(cx, |p, _| p.forget_note());
             }
-            o.workspace.update(cx, |w, cx| {
-                w.set_panel_state(sidebar_open, right_panel_open);
-                if w.right_inset() != inset {
+            // An update draws all that reads the workspace again, also when nothing changes.
+            let insets = [rail_w, inset, below];
+            if !(o.workspace.read(cx)).is_placed(insets, sidebar_open, right_panel_open) {
+                o.workspace.update(cx, |w, cx| {
+                    w.set_left_inset(rail_w, cx);
+                    w.set_bottom_inset(below, cx);
                     w.set_right_inset(inset, cx);
-                }
-            });
+                    w.set_panel_state(sidebar_open, right_panel_open);
+                });
+            }
         }
         if !self.marked {
             self.marked = true;
@@ -2503,7 +2509,7 @@ impl Render for Shell {
         };
         let mut overlay = None;
         let row = match &self.open {
-            _ if !notes => row.children(settings),
+            _ if !notes => row.children(settings.clone()),
             Some(o) if skin.is_some() => {
                 let main = main(o);
                 let has_files = skin.as_ref().is_some_and(|tree| tree.has_piece("files"));
@@ -2571,7 +2577,12 @@ impl Render for Shell {
             let cover = cover.bg(fill(p.page)).child(flame.clone());
             frame::round(cover, frame::ALL, window, cx)
         });
-        let root = root.children(flame);
+        let root = root.children(flame).children(settings.filter(|_| notes));
+        // A click beside the finder closes only that.
+        let under = div().absolute().inset_0().occlude();
+        let under = under.debug_selector(|| "under-finder".into());
+        let under = (self.settings.is_some() && self.finder.is_some()).then_some(under);
+        let root = root.children(under);
         root.when_some(self.finder.as_ref(), |d, (f, _, _)| d.child(f.clone()))
             .child(frame::follow())
             .when(!self.hides_lights, |d| {

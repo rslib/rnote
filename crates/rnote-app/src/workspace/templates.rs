@@ -401,7 +401,7 @@ impl Workspace {
                         e.go_to_byte(start + rel, cx);
                     }
                 });
-                window.focus(&view.focus_handle(cx), cx);
+                self.focus_uncovered(view.focus_handle(cx), window, cx);
             }
             TemplateTarget::New(path) => self.create_from(path, rendered, cx),
             // The name of the start can be taken by now.

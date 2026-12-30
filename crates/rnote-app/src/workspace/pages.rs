@@ -28,6 +28,14 @@ pub(super) struct PagesTabs {
     printer: Weak<Printer>,
 }
 
+impl Workspace {
+    pub(super) fn close_pages_cards(&mut self, cx: &mut Context<Self>) {
+        for entry in self.pages.views.values() {
+            entry.view.update(cx, |view, cx| view.close_setup(cx));
+        }
+    }
+}
+
 impl PagesTabs {
     pub(super) fn sweep(&mut self, open: &HashSet<EdKey>, cx: &mut Context<Workspace>) {
         self.drop_where(|key| !open.contains(key), cx);

@@ -389,6 +389,20 @@ impl Drawn {
         self.draw();
     }
 
+    fn scroll(&mut self, x: f32, y: f32, down: f32) {
+        let wheel = gpui_kit::ScrollEvent {
+            position: point(px(x), px(y)),
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-down))),
+            ..Default::default()
+        };
+        self.cx
+            .update_window(self.w.into(), |_, window, cx| {
+                window.dispatch_event(PlatformInput::Scroll(wheel), cx);
+            })
+            .unwrap();
+        self.draw();
+    }
+
     /// A click with no frame after it but those that the window asks for.
     fn click_only(&mut self, x: f32, y: f32) {
         let position = point(px(x), px(y));
@@ -946,7 +960,7 @@ fn a_skin_shows_the_agents_and_the_checkboxes_as_they_change() {
         .clone()
         .update(&mut it.cx, |w, cx| w.open_note("Supplies.md", cx));
     open_settings(&mut it);
-    it.click(20., 20.);
+    it.click(PANEL.0 + 20., PANEL.1 + 20.);
     it.until_drawn();
     assert_eq!(it.current().as_deref(), Some("Crew.md"));
     let is_shut = |shell: &mut Shell, _: &mut Window, _: &mut gpui_kit::Context<Shell>| {
@@ -1018,24 +1032,28 @@ fn the_sidebar_over_a_skin_brings_the_buttons_of_the_window_back() {
          w.hasSidebar && w.files({ height: 100 }), w.note({ grow: true }))); \
          yield* ui.settings((s) => col({ align: 'stretch' }, \
          box({ width: 40, height: 40, press: 'close-window' }), s.page));";
-    let mut it = Drawn::new(&own(parts), "", (900., 620.));
-    it.until_drawn();
-    let hides = |it: &Drawn| it.w.read_with(&it.cx, |s, _| s.hides_lights()).unwrap();
-    assert!(hides(&it));
-    for is_over in [true, false] {
-        it.w.update(&mut it.cx, |shell, window, cx| {
-            shell.toggle_sidebar(window, cx);
-        })
-        .unwrap();
+    // The settings are a panel over the skin, or all of a small window.
+    for (width, is_page) in [(900., false), (800., true)] {
+        let mut it = Drawn::new(&own(parts), "", (width, 620.));
         it.until_drawn();
-        assert_eq!(hides(&it), !is_over);
-        open_settings(&mut it);
-        assert!(hides(&it), "the settings have their own");
-        it.w.update(&mut it.cx, |shell, window, cx| {
-            shell.toggle_settings(window, cx);
-        })
-        .unwrap();
-        it.until_drawn();
+        let hides = |it: &Drawn| it.w.read_with(&it.cx, |s, _| s.hides_lights()).unwrap();
+        assert!(hides(&it));
+        for is_over in [true, false] {
+            it.w.update(&mut it.cx, |shell, window, cx| {
+                shell.toggle_sidebar(window, cx);
+            })
+            .unwrap();
+            it.until_drawn();
+            assert_eq!(hides(&it), !is_over);
+            open_settings(&mut it);
+            assert_eq!(hides(&it), is_page || !is_over);
+            it.w.update(&mut it.cx, |shell, window, cx| {
+                shell.toggle_settings(window, cx);
+            })
+            .unwrap();
+            it.until_drawn();
+            assert_eq!(hides(&it), !is_over);
+        }
     }
 }
 
@@ -1282,19 +1300,22 @@ fn open_settings(it: &mut Drawn) -> Entity<crate::settings_view::SettingsView> {
     view
 }
 
+/// The corner of the settings in a window of 1200 by 700.
+const PANEL: (f32, f32) = (48., 40.);
+
 #[test]
 fn a_skin_draws_the_settings_and_the_pages_work() {
     let mut it = Drawn::new(&own(SETTINGS), "", (1200., 700.));
     it.until_drawn();
     let view = open_settings(&mut it);
     it.shot("settings-parts");
-    assert!(is_red(&mut it, 1100, 100));
+    assert!(is_red(&mut it, 1100, 140));
     let page = |it: &Drawn| view.read_with(&it.cx, |view, _| view.page());
     for (i, one) in Page::ALL.into_iter().enumerate().skip(1) {
-        it.click(60., 40. + 40. * (i as f32 + 0.5));
+        it.click(PANEL.0 + 60., PANEL.1 + 40. + 40. * (i as f32 + 0.5));
         assert_eq!(page(&it), one);
     }
-    it.click(150., 20.);
+    it.click(PANEL.0 + 150., PANEL.1 + 20.);
     let is_open =
         it.w.update(&mut it.cx, |shell, _, _| shell.settings().is_some());
     assert!(!is_open.unwrap());
@@ -1364,9 +1385,9 @@ fn a_frame_around_the_settings_keeps_all_of_them() {
     it.until_drawn();
     let view = open_settings(&mut it);
     it.shot("settings-frame");
-    assert!(is_red(&mut it, 10, 300) && !is_red(&mut it, 1100, 300));
+    assert!(is_red(&mut it, 58, 300) && !is_red(&mut it, 1100, 300));
     // The second page in the list of rnote.
-    it.click(100., 20. + 44. + 28. + 10. + 45.);
+    it.click(PANEL.0 + 100., PANEL.1 + 20. + 10. + 28. + 10. + 45.);
     let page = view.read_with(&it.cx, |view, _| view.page());
     assert_eq!(page, Page::ALL[1]);
 }
@@ -1403,18 +1424,8 @@ fn the_pages_of_the_settings_scroll_in_a_low_window() {
     let mut it = Drawn::new(&own(parts), "", (1200., 440.));
     it.until_drawn();
     let view = open_settings(&mut it);
-    let wheel = gpui_kit::ScrollEvent {
-        position: point(px(60.), px(200.)),
-        delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-5000.))),
-        ..Default::default()
-    };
     it.click(1100., 430.);
-    it.cx
-        .update_window(it.w.into(), |_, window, cx| {
-            window.dispatch_event(PlatformInput::Scroll(wheel), cx);
-        })
-        .unwrap();
-    it.draw();
+    it.scroll(60., 200., 5000.);
     it.click(60., 380.);
     let page = view.read_with(&it.cx, |view, _| view.page());
     assert_eq!(Some(&page), Page::ALL.last());
@@ -1430,10 +1441,10 @@ fn the_pages_of_the_settings_are_tabs_in_a_row() {
     it.until_drawn();
     let view = open_settings(&mut it);
     for (i, one) in Page::ALL.into_iter().enumerate().rev() {
-        it.click(100. * i as f32 + 50., 20.);
+        it.click(PANEL.0 + 100. * i as f32 + 50., PANEL.1 + 20.);
         it.until_drawn();
         assert_eq!(view.read_with(&it.cx, |view, _| view.page()), one);
-        assert!(is_red(&mut it, 100 * i as u32 + 50, 20));
+        assert!(is_red(&mut it, 48 + 100 * i as u32 + 50, 60));
     }
 }
 
@@ -1468,9 +1479,13 @@ fn the_controls_of_the_settings_wear_a_skin() {
         .unwrap();
         it.until_drawn();
         it.shot(&format!("settings-controls-{}", page.title()));
-        for color in colors {
-            assert!(spot(&mut it, color).is_some(), "{page:?} {color:?}");
+        // The page is longer than the panel.
+        let mut left = colors;
+        for _ in 0..6 {
+            left.retain(|color| spot(&mut it, *color).is_none());
+            it.scroll(700., 900., 300.);
         }
+        assert!(left.is_empty(), "{page:?} {left:?}");
     }
 }
 
@@ -1484,6 +1499,8 @@ fn a_slider_with_a_wide_knob_goes_to_its_end() {
     let mut it = Drawn::new(&own(parts), "", (1200., 1700.));
     it.until_drawn();
     open_settings(&mut it);
+    // It is under the end of the panel.
+    it.scroll(700., 900., 900.);
     let (_, y) = spot(&mut it, LINE).expect("the first slider");
     // The right end of `color` at the height of the first line.
     let end = |it: &mut Drawn, color: [u8; 3]| {
@@ -1514,18 +1531,20 @@ fn the_controls_stay_readable_when_a_skin_says_little() {
     it.shot("settings-little");
     // The words of the button that is on, at 18 % over its ground.
     assert!(spot(&mut it, [255, 46, 46]).is_some(), "the one that is on");
+    it.scroll(700., 700., 300.);
     assert!(spot(&mut it, WORDS).is_some(), "the color codes");
 
     let words = |it: &mut Drawn| {
         let image = it.cx.capture_screenshot(it.w.into()).unwrap();
         image.pixels().filter(|px| px.0[..3] == WORDS).count()
     };
+    it.scroll(700., 700., 600.);
     let image = it.cx.capture_screenshot(it.w.into()).unwrap();
     let mut points = image.enumerate_pixels();
     // The fonts are under the colors, and each is a list to choose from.
     let (x, y, _) = points
-        .find(|(x, y, px)| *x > 600 && *y > 2000 && px.0[..3] == [0, 0, 128])
-        .expect("the text font");
+        .find(|(x, y, px)| *x > 600 && *y > 1060 && px.0[..3] == [0, 0, 128])
+        .expect("the heading font");
     let before = words(&mut it);
     it.click(x as f32 / 2. + 10., y as f32 / 2. + 10.);
     assert!(view.read_with(&it.cx, |view, _| view.has_popup()));
