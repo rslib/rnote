@@ -28,22 +28,21 @@ export const nightly = (process.env.DOCS_VERSION ?? 'nightly') === 'nightly';
 
 <Code lang="sh" meta="commands" code={`curl -fsSL https://rslib.github.io/rnote/install.sh | sh${nightly ? ' -s -- --nightly' : ''}`} />
 
-It runs on a Mac with Apple silicon and on Linux, and needs no `sudo`.
+rnote runs on Macs with Apple silicon and on Linux, and you don't need `sudo` to install it.
 
 <CardGrid>
   <Card title="Your files stay yours" icon="document">
-    A vault is a folder of `.md` files.
-    Open it with any other editor, or keep it in Git.
+    A vault is a folder of `.md` files that you can open in any other editor or keep in Git.
   </Card>
   <Card title="You set the limits" icon="approve-check-circle">
-    [Rules](./rules/) say what an agent may see and change.
-    You can roll back most of what it did.
+    Use [rules](./rules/) to control what agents can see and change.
+    You can roll back most of their changes.
   </Card>
   <Card title="Draw in a note" icon="pencil">
-    [Plots](./canvas/), [whiteboards](./boards/) and [live tables](./tables/) sit between your lines.
+    Put [plots](./canvas/), [whiteboards](./boards/) and [live tables](./tables/) directly in your notes.
   </Card>
   <Card title="Change the app itself" icon="setting">
-    A [TypeScript file](./config/) sets the keys and the rules.
-    [Skins](./skins/) can redraw the whole window.
+    Set your keys and rules in a [TypeScript file](./config/).
+    With [skins](./skins/), you can redraw the entire window.
   </Card>
 </CardGrid>

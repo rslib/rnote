@@ -4,8 +4,8 @@ page-type: howto
 
 # Put your own buttons in a skin
 
-A [skin that draws the window](draw-skins.md) can have buttons, boxes that fold, a title bar and a clock.
-You draw the button, and rnote runs the command.
+A [skin that draws the window](draw-skins.md) can include buttons, collapsible boxes, a title bar and a clock.
+You draw the buttons, and rnote handles the commands.
 
 ```ts
 // .rnote/skins/bar.ts
@@ -35,39 +35,39 @@ export const bar = skin("Bar", {
 });
 ```
 
-The folder `examples/skins/xp` of rnote has a full skin with these parts.
+You can find a complete skin using these parts in rnote's `examples/skins/xp`.
 
 ## Before you begin
 
 - A skin with a function for `ui.window`, `ui.note` or `ui.settings`.
-  The other parts have clicks of their own, so a box in them has none.
+  Other parts handle their own clicks, so boxes inside them can't handle clicks.
 
 ## Steps
 
-1. Give a box `press` with the name of a [command](#commands).
-2. Give it a look for each state that you want.
-3. Give the title bar `movesWindow: true`, so the mouse moves the window by it.
+1. Set `press` on a box to the name of a [command](#commands).
+2. Set the style for each state you want to customize.
+3. Give the title bar `movesWindow: true` so you can drag the window by it.
 
 | Name | What it is |
 |---|---|
-| `press` | A command, `ext:` and the name of your own command, a switch, or `{ open: "Sea/Crew.md" }` for a file |
-| `hover` | The look while the mouse is over the box |
-| `pressed` | The look while the mouse button is down |
-| `disabled` | The look while the command cannot run, such as `go-back` with nothing before |
-| `movesWindow` | `true` moves the window, and two clicks zoom it |
+| `press` | A command, `ext:` followed by your own command name, a switch or `{ open: "Sea/Crew.md" }` to open a file |
+| `hover` | Style while the mouse is over the box |
+| `pressed` | Style while the mouse button is down |
+| `disabled` | Style when the command can't run, such as `go-back` with no history to go back to |
+| `movesWindow` | `true` lets you drag the window, and double-clicking zooms it |
 
-A click never takes the keyboard from the note, so `bold` changes the text that you selected.
-The commands for words run only while the note has the keyboard.
+Clicking a button never takes keyboard focus away from the note, so `bold` applies to your selected text.
+Text editing commands run only when the note has keyboard focus.
 
 ## Other ways to do it
 
-`toggle(name)` gives a switch, which opens and closes a part of your drawing.
-It is on at first, or off with `toggle(name, { on: false })`.
-Read it with `isOn` and put it in `press`.
-The window, the note and the settings share the switches of one window.
+`toggle(name)` creates a switch that opens or closes part of your drawing.
+It starts on unless you use `toggle(name, { on: false })`.
+Read its value with `isOn` and pass the switch to `press`.
+The window, note and settings share the switches within each window.
 
-`fade(colors)` goes from the top to the bottom, or to the right with `{ to: "right" }`.
-Each color can have a place, such as `["#3a93ff", 0.1]`.
+`fade(colors)` draws a gradient from top to bottom, or to the right with `{ to: "right" }`.
+You can specify a position for each color, such as `["#3a93ff", 0.1]`.
 
 ## Commands
 
@@ -81,26 +81,26 @@ Each color can have a place, such as `["#3a93ff", 0.1]`.
 | Words | `bold`, `italic`, `strikethrough`, `highlight` |
 | Scripts | `reload-extensions` |
 
-These are the most used ones, and `Command` in the types of `rnote/skin` has them all.
-`keys()` in the [config](config.md#keys) takes the same names.
+These are the most common commands, and you can find the full list in the `Command` type of `rnote/skin`.
+`keys()` in your [config](config.md#keys) accepts the same names.
 
 ## Edge cases
 
 | Case | What happens |
 |---|---|
-| `open` has a path that is not in the vault | The box is `disabled` |
-| The drawing has a box for `close-window` | The buttons of the Mac or of rnote on Linux go away |
-| The drawing has no box for it | Those buttons lie over the drawing, at the left on a Mac and mostly at the right on Linux |
-| The window is full screen, it asks a question or the sidebar of rnote lies over the drawing | Those buttons are back |
-| A box with `press` holds another one, a part of rnote or `movesWindow` | A notice says so |
-| A fade has more than 2 colors | It works in `fill` of a box, not in a style or a state |
-| The drawing has `files` and no box for `toggle-sidebar` | The user needs Cmd+Shift+S, or the View menu on a Mac, to hide the list |
-| A switch closed the box with `files` | rnote does not put its own sidebar there |
-| You save a change of the skin | Each switch starts again as the skin says |
+| `open` points to a path outside the vault | The box is `disabled` |
+| The drawing includes a button for `close-window` | The Mac window buttons or rnote's Linux window buttons disappear |
+| The drawing has no such button | The window buttons appear over the drawing, on the left on a Mac and usually on the right on Linux |
+| The window is in full screen, shows a prompt or rnote's sidebar overlays the drawing | The window buttons reappear |
+| A box with `press` contains another such box, an rnote component or `movesWindow` | rnote shows a notice |
+| A fade has more than 2 colors | It works only in a box's `fill`, not in a style or state |
+| The drawing includes `files` but no button for `toggle-sidebar` | You need Cmd+Shift+S or the View menu on a Mac to hide the file list |
+| A switch hides the box containing `files` | rnote doesn't show its own sidebar in its place |
+| You save a change to the skin | Each switch resets to its initial value from the skin |
 
 ## What's next
 
-- [Draw parts of the window](draw-skins.md) has the boxes and the parts of rnote.
-- [Show your agents in a skin](skin-agents.md) opens the note that an agent used last.
-- [Skins](skins.md#style) lists the names of a look.
-- [Commands](commands.md) shows how a script runs a program.
+- [Draw parts of the window](draw-skins.md) covers the boxes and rnote's components.
+- [Show your agents in a skin](skin-agents.md) lets you open the note an agent last used.
+- [Skins](skins.md#style) lists the style properties.
+- [Commands](commands.md) shows how to run a program from a script.

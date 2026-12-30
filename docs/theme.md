@@ -4,8 +4,8 @@ page-type: reference
 
 # Theme colors, fonts and sizes
 
-`theme()` sets the colors, the fonts and the sizes of the app.
-A [skin](skins.md) changes the look of single parts, such as the file rows.
+Use `theme()` to set the app's colors, fonts and sizes.
+A [skin](skins.md) changes how individual parts look, such as the file rows.
 
 ```ts
 yield* theme({
@@ -21,40 +21,39 @@ yield* theme({
 
 | Name | What it is |
 |---|---|
-| `mode` | Light, dark or as the system. |
-| `base` | The built-in theme that the colors start from. |
-| `light` | Colors for the light mode. |
-| `dark` | Colors for the dark mode. |
-| `textFont` | The font of notes. |
-| `headingFont` | The font of titles and headings. |
-| `codeFont` | The font of code. |
-| `windowFont` | The font of the sidebar, tabs and menus. |
+| `mode` | Light, dark or follows the system. |
+| `base` | The built-in theme to start with. |
+| `light` | Colors for light mode. |
+| `dark` | Colors for dark mode. |
+| `textFont` | Font for notes. |
+| `headingFont` | Font for titles and headings. |
+| `codeFont` | Font for code. |
+| `windowFont` | Font for the sidebar, tabs and menus. |
 
 `mode` is `system`, `light` or `dark`.
 `base` is `rnote`, `Paper`, `Forest`, `Ocean` or `High contrast`.
-A font is the name of a font on this device, or `System` for the font of the system.
-On a Mac, `Georgia`, `Baskerville`, `Helvetica Neue` and `Menlo` are always there.
+Use a font name from your device, or `System` for the system font.
+On a Mac, `Georgia`, `Baskerville`, `Helvetica Neue` and `Menlo` are always available.
 
 ## Sizes
 
 | Size | What it is | Limits | Default |
 |---|---|---|---|
-| `textSize` | The text size of notes, in px. Headings and the line width grow with it. | 14 to 22 | 17 |
-| `lineHeight` | The space of a line, as a factor of the text size. | 1.3 to 2 | 1.6 |
-| `titleSize` | The size of the title, in px. | 24 to 44 | 32 |
-| `lineWidth` | The longest line at a text size of 17, in px, or `full` for the whole pane. | 520 to 900 | 660 |
-| `uiSize` | The text size of the sidebar, tabs and menus, in px. | 12 to 16 | 13 |
-| `rowHeight` | The height of a sidebar row, in px. It grows when the text needs it. | 24 to 36 | 28 |
-| `radius` | How round corners are, in px. | 0 to 12 | 6 |
+| `textSize` | Note text size in px. Headings and line width scale with it. | 14 to 22 | 17 |
+| `lineHeight` | Line height as a multiple of the text size. | 1.3 to 2 | 1.6 |
+| `titleSize` | Title size in px. | 24 to 44 | 32 |
+| `lineWidth` | Maximum line width in px at a text size of 17, or `full` to fill the pane. | 520 to 900 | 660 |
+| `uiSize` | Text size in px for the sidebar, tabs and menus. | 12 to 16 | 13 |
+| `rowHeight` | Sidebar row height in px. It grows to fit the text if needed. | 24 to 36 | 28 |
+| `radius` | Corner radius in px. | 0 to 12 | 6 |
 
 ## The width of the words
 
-The words of a note are in the middle of their pane, and `lineWidth` says how wide they get.
-**Text width** on the [Appearance page](settings.md#the-appearance-page) is the same setting, with **Full** at its end.
-A skin can bring a `lineWidth` too, and yours wins.
+The text of a note is centered in its pane, with its width set by `lineWidth`.
+You can change the same setting through **Text width** on the [Appearance page](settings.md#the-appearance-page), with **Full** at the end.
+A skin can also set `lineWidth`, but your setting takes precedence.
 
-One note can have all the room, such as a note with a wide table.
-Put `width: full` in its front matter.
+If you want one note to use the full width, such as one with a wide table, add `width: full` to its front matter.
 
 ```yaml
 ---
@@ -62,30 +61,30 @@ width: full
 ---
 ```
 
-Another value of `width` changes nothing, so it stays yours.
-Tables and plots are as wide as the words.
+Other values of `width` have no effect, so the property stays yours to use.
+Tables and plots follow the text width.
 
 ## Colors
 
-A color is `#RRGGBB`.
-`page`, `text` and `accent` are the main ones.
-Until you set them, the others come from the main ones, except `error`, `agent`, the callouts and the colors of code, which have a fixed light and dark value.
+Colors use `#RRGGBB`.
+The main colors are `page`, `text` and `accent`.
+Until you set the other colors, rnote derives them from these three, except for `error`, `agent`, callouts and code colors, which have fixed light and dark values.
 `highlight` is a fixed yellow over the page.
 
 | Color | What it is |
 |---|---|
 | `page` | The note and its tabs. |
-| `sidebar` | The list of notes. The default is `page`. |
-| `text` | Words, icons and buttons. |
+| `sidebar` | The note list, defaults to `page`. |
+| `text` | Text, icons and buttons. |
 | `accent` | The caret, switches and marks. |
 | `muted` | Dates, paths and hints. |
-| `line` | Lines between the parts. |
+| `line` | Lines separating parts of the app. |
 | `popup` | Menus, banners and code. |
-| `error` | Errors and late tasks. |
+| `error` | Errors and overdue tasks. |
 | `agent` | Agents, their badges and changes. |
-| `link` | The line under a link. |
+| `link` | Link underlines. |
 | `selection` | Selected text. |
-| `highlight` | Found text and PDF marks. |
+| `highlight` | Search matches and PDF highlights. |
 | `note` | Note callouts. |
 | `tip` | Tip callouts. |
 | `important` | Important callouts. |
@@ -99,7 +98,7 @@ Until you set them, the others come from the main ones, except `error`, `agent`,
 
 ## Which value wins
 
-The last call that sets a name wins, and a vault wins over your own `config.ts`.
-A `base` in a vault also drops the colors of your own `config.ts`.
-A wrong name or value is left out, and a notice says where it is.
-The app has one theme at a time, which is the one of the vault in the front window.
+The last call that sets a value wins, and vault settings take precedence over your own `config.ts`.
+Setting `base` in a vault also drops the colors from your own `config.ts`.
+rnote skips invalid names or values and shows a notice with their location.
+The app uses only one theme at a time, from the vault in the front window.

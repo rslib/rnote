@@ -4,8 +4,8 @@ page-type: howto
 
 # Compare two profiles in a flamegraph
 
-After you change a program, see which functions got faster and which got slower.
-Give the rows of the new run to `flamegraph` and the rows of the old one to `before`.
+When you change a program, you can compare two profiles to see which functions got faster or slower.
+Pass the rows from the new run to `flamegraph` and those from the old run to `before`.
 
 ```canvas
 const before = [
@@ -21,48 +21,47 @@ const after = [
 canvas.plot(flamegraph(after, { path: "stack", value: "ms", before }));
 ```
 
-Both lists need the same columns.
-A box is red when it has more now, blue when it has less and gray when it is about the same.
-The stronger the color, the more of the whole run it is.
+Both lists must have the same columns.
+A box is red if its value increased, blue if it decreased and gray if it stayed about the same.
+The larger its share of the run, the stronger its color.
 
 ## See what changed
 
-Point at a box for its two values and the difference.
-The zoom, the search and the full screen work as in [a flamegraph of one run](flamegraph.md#move-in-the-graph).
+Hover over a box to see both values and their difference.
+Zoom, search and full screen work the same way as in [a flamegraph of one run](flamegraph.md#move-in-the-graph).
 
 | Do this | To |
 |---|---|
-| Click **Before** or **After** | Get the widths of that run |
-| Press `b` | Go from one run to the other |
-| Click `1 gone` or `2 new` | See the branches that only the other run has |
+| Click **Before** or **After** | Show the widths from that run |
+| Press `b` | Switch between runs |
+| Click `1 gone` or `2 new` | See branches that exist only in the other run |
 
 ## Find the largest change
 
-Press `f` for the full screen and pick **Functions**.
-The function with the largest change is first.
-Pick one to see which of its callers and calls changed with it.
+Press `f` to enter full screen and choose **Functions**.
+The function with the largest change appears first, and you can select a function to see which of its callers and calls changed with it.
 
 | Switch | Shows |
 |---|---|
-| **Own** | The time of a function without its calls |
-| **Total** | The time with its calls |
-| **Amount** | The values as you gave them |
-| **Share** | Each value as a part of its own run |
+| **Own** | Time spent in a function, excluding its calls |
+| **Total** | Time spent in a function, including its calls |
+| **Amount** | The original values you provided |
+| **Share** | Each value relative to its own run |
 
-Use **Share** when the two runs did not do the same amount of work.
-With **Amount**, a run that did twice the work makes each box red.
+Use **Share** when the two runs did different amounts of work.
+With **Amount**, doubling the amount of work makes every box red.
 
 ## Edge cases
 
 | Case | What happens |
 |---|---|
-| A value changed by less than 2%, or by less than 0.08% of the run | It counts as the same |
-| Only one run has the box | It is always new or gone |
-| A value is 10 times the old one or more | The box says `12x` and not a percentage |
-| A column of `tip` | It shows the values of the run that you see |
-| `fill` or `color` is there too | The block shows an error, because the colors are for the change |
-| The two runs have more than 200,000 rows together | The block asks you to group or filter the rows |
-| The note becomes a PDF | It has the widths of the new run |
+| A value changed by less than 2% or by less than 0.08% of the run | It counts as unchanged |
+| The box exists in only one run | It's always new or gone |
+| A value is at least 10 times the old value | The box shows `12x` rather than a percentage |
+| You provide a `tip` column | It shows the values from the run you're viewing |
+| You also specify `fill` or `color` | The block shows an error because the colors represent changes |
+| Both runs have more than 200,000 rows combined | The block asks you to group or filter the rows |
+| You export the note to PDF | The PDF uses the widths from the new run |
 
 ## What's next
 

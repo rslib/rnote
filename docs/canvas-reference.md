@@ -4,90 +4,90 @@ page-type: reference
 
 # Marks and settings of a canvas block
 
-The names that a [`canvas` fence](canvas.md) can use.
-The exact types are in `.rnote/rnote.d.ts`, which rnote writes in a vault with scripts.
+These are the names you can use in a [`canvas` fence](canvas.md).
+For the exact types, see `.rnote/rnote.d.ts`, which rnote writes in vaults with scripts.
 
 ## Names with no import
 
 | Name | Is |
 |---|---|
 | `canvas.plot(marks, settings?)` | Draws the marks |
-| `canvas.plot(state, draw, settings?)` | Draws what `draw` returns, and again when the state changes |
+| `canvas.plot(state, draw, settings?)` | Draws what `draw` returns, and draws it again when the state changes |
 | `bar`, `line`, `dot`, `text`, `rule`, `rect` | The marks |
-| `shape`, `gradient` | What a `draw` generator yields, and a color that changes |
+| `shape`, `gradient` | Shapes to yield from a `draw` generator and a way to blend colors |
 | `partition`, `sunburst` | Trees |
 | `flamegraph(rows, options)` | A tree of time that [fills its plot](flamegraph.md) |
-| `state` | Values that draw the plot again |
-| `Vault`, `Effect`, `Stream`, `SubscriptionRef` | The notes, and the parts of Effect 4 |
+| `state` | Values that trigger a redraw |
+| `Vault`, `Effect`, `Stream`, `SubscriptionRef` | Access to notes and parts of Effect 4 |
 
-Import other services from `rnote`, and your own files from `lib/`.
+Import other services from `rnote` and your own files from `lib/`.
 
 ## Marks
 
 | Mark | Draws | Position |
 |---|---|---|
 | `bar` | A bar for each row | `x`, `y` and `place: "stack"` or `"group"` |
-| `line` | A line through the rows, one for each color | `x`, `y` |
+| `line` | A line through the rows for each color | `x`, `y` |
 | `dot` | A dot | `x`, `y` and the radius `r` |
 | `text` | Text | `x`, `y` and `text` |
 | `rule` | A thin straight line | `x`, `y1`, `y2` or `y`, `x1`, `x2` |
 | `rect` | A box | `x`, `y` as names, or `x1`, `x2`, `y1`, `y2` |
 
-A list of marks is a mark too, and `null` and `false` draw nothing.
+A list of marks is itself a mark, and `null` and `false` draw nothing.
 
 ## Options of each mark
 
-An option is the name of a column or a function of the row.
+An option takes a column name or a function of the row.
 
 | Option | Sets |
 |---|---|
-| `fill`, `stroke` | The color, from a column or as a color such as `"#1b6ca8"`. A function can return either |
+| `fill`, `stroke` | A column name or a color such as `"#1b6ca8"`. A function can return either |
 | `opacity` | A number from 0 to 1 |
 | `text` | The label on the mark |
-| `tip` | The text while you point at it, else the columns of the plot |
-| `onClick` | A function that gets the row, and can be a generator |
-| `draw` | A generator that [gives its own shapes](#shapes-of-your-own) |
+| `tip` | The text on hover, defaults to the plot's columns |
+| `onClick` | A function that receives the row and can be a generator |
+| `draw` | A generator that [yields its own shapes](#shapes-of-your-own) |
 
-Text in a color column takes a color for each name, and a number takes a shade.
-`#text`, `#muted`, `#line` and `#page` are the colors of the theme.
+A color column with text gets a color per name, while numbers map to shades.
+`#text`, `#muted`, `#line` and `#page` use the theme colors.
 
-`fill` of a `bar`, `rect` or `dot` also takes `gradient(from, to, angle?)`.
-`from` is a column or a color, and `to` is a color.
-An `angle` of 180 goes down, which is the default, and one of 90 goes right.
+The `fill` of a `bar`, `rect` or `dot` also accepts `gradient(from, to, angle?)`.
+`from` takes a column or a color, and `to` takes a color.
+An `angle` of 180 goes downward by default, while 90 goes to the right.
 
 ## Shapes of your own
 
-`draw` runs once for each row that the plot shows, and gets `(where, row, plot)`.
+`draw` runs once per row shown in the plot and receives `(where, row, plot)`.
 
-- `where` is the place that rnote gives to the row, with its color in `where.color`.
-- `row` is your row. A `line` runs once for each part with no gap, and gets a list of rows.
-- `plot` is the part of the plot with the marks, as `{ x, y, width, height }`.
+- `where` is the space rnote assigns to the row, with its color in `where.color`.
+- `row` is your row, except that a `line` runs once per uninterrupted segment and receives a list of rows.
+- `plot` is the area containing the marks, as `{ x, y, width, height }`.
 
-All places are in pixels from the top left.
+All positions are in pixels from the top left.
 
 | Mark | `where` |
 |---|---|
 | `bar`, `rect`, `text` | `{ x, y, width, height }` |
-| `dot` | `{ x, y, r }` with the middle and the radius |
+| `dot` | `{ x, y, r }` with the center and radius |
 | `line`, `rule` | `{ points }`, a list of `{ x, y }` |
-| `bar` and `rect` with `polar` | `{ x, y, r, inner, from, to }`, a part of a ring |
+| `bar` and `rect` with `polar` | `{ x, y, r, inner, from, to }`, a section of a ring |
 
-`from` and `to` are turns from the top, so 0.25 is a quarter to the right.
+`from` and `to` are turns from the top, so 0.25 is a quarter turn to the right.
 
-`shape(where, look?)` takes any of these places.
-Points are a line, or an area when they have a `fill`.
-With no `fill` and no `stroke`, the shape looks as the mark does with no `draw`.
-A shape of a `text` gets the color of the lines, so you can read the text on it.
+`shape(where, look?)` accepts any of these geometries.
+Points form a line, or an area if you give them a `fill`.
+Without `fill` or `stroke`, the shape uses the mark's appearance without `draw`.
+A `text` shape uses the line color so you can read the text over it.
 
 | Look | Sets |
 |---|---|
 | `fill` | A color or a `gradient` of two colors |
-| `stroke`, `width` | The color and the width of the edge |
-| `opacity` | A number from 0 to 1, else the one of the mark |
-| `round` | The radius of the corners of a box |
+| `stroke`, `width` | Border color and width |
+| `opacity` | A number from 0 to 1, defaults to the mark's opacity |
+| `round` | Corner radius of a box |
 
-`draw` gives its shapes at once and has no waits, so load data before `canvas.plot`.
-The text of a mark stays on top of its shapes.
+`draw` yields shapes synchronously and cannot wait, so load your data before `canvas.plot`.
+The mark's text stays above its shapes.
 
 ```canvas
 const days = [{ day: 1, rain: 3 }, { day: 2, rain: 8 }, { day: 3, rain: 5 }];
@@ -111,11 +111,11 @@ canvas.plot(
 |---|---|
 | `x`, `y` | An axis: `label`, `domain`, `scale` and `show` |
 | `color` | `domain`, `range` and `legend` |
-| `polar` | Bends `x` around a circle |
-| `width`, `height` | The size in pixels |
+| `polar` | Wraps `x` around a circle |
+| `width`, `height` | Size in pixels |
 
 A `scale` is `"linear"`, `"log"`, `"time"` or `"band"`.
-`draw` can return `{ marks, ...settings }` when a setting changes with the state.
+If a setting depends on the state, `draw` can return `{ marks, ...settings }`.
 
 ```canvas
 const s = state({ to: 10 });
@@ -133,23 +133,22 @@ canvas.plot(s, (now) => ({
 
 ## State
 
-`state` takes an object, and you set its fields.
-Each block has its own, and `save` works only in [the config](config.md#timers-and-shared-values).
-Set a list to a new list, because a change inside a list is refused.
-`state.ref(s)` gives the `SubscriptionRef` behind it, for code that uses streams.
-`canvas.plot` also takes a `SubscriptionRef` of your own.
+Pass an object to `state` and update its fields directly.
+Each block has its own state, and `save` works only in [the config](config.md#timers-and-shared-values).
+Replace a list with a new one because changes inside a list aren't allowed.
+If you use streams, `state.ref(s)` gives you the underlying `SubscriptionRef`.
+`canvas.plot` also accepts your own `SubscriptionRef`.
 
 ## Trees
 
-`partition(rows, { path, value, view? })` turns stacks into boxes for `rect`.
-Each box has these fields.
+`partition(rows, { path, value, view? })` turns stacks into boxes for `rect`, with these fields:
 
 | Field | Holds |
 |---|---|
-| `id`, `name` | The path of the box, and its last part |
+| `id`, `name` | The box's path and its last component |
 | `depth` | 0 for the root |
 | `value` | The sum of its rows |
-| `x1`, `x2` | Its part of the width, from 0 to 1 |
+| `x1`, `x2` | Its share of the width, from 0 to 1 |
 | `y1`, `y2` | Its row |
 
 ```canvas
@@ -163,8 +162,7 @@ canvas.plot(rect(partition(rows, { path: "stack", value: "n" }), { fill: "name",
 
 ## Rows of a view
 
-The function that a `view:` line names gets one object for each row of the query.
-It has the `path` of the note and each column of the `columns:` line.
+The function named by a `view:` line receives one object per query row, containing the note's `path` and each column from the `columns:` line.
 
 | Cell | Becomes |
 |---|---|
@@ -178,12 +176,12 @@ It has the `path` of the note and each column of the `columns:` line.
 
 | What | Most |
 |---|---|
-| Marks in one plot | 20,000 |
-| Shapes that `draw` gives in one plot | 20,000 |
-| Data in one plot | 4 MB |
-| One turn of running script, without the time it waits | 2 s |
-| Memory of all blocks together | 32 MB |
-| Blocks that stay ready while out of view | 32, and then the one not seen for the longest time stops |
+| Marks per plot | 20,000 |
+| Shapes yielded by `draw` per plot | 20,000 |
+| Data per plot | 4 MB |
+| One turn of script execution, excluding time spent waiting | 2 s |
+| Total memory across all blocks | 32 MB |
+| Blocks kept ready while out of view | 32, after which the least recently viewed block stops |
 
-A block out of view does not draw until you scroll to it.
-A stop or an edit ends a turn at once, so a turn that it cuts can skip its cleanup code.
+A block outside the view doesn't draw until you scroll to it.
+Stopping or editing a block ends its current turn immediately, so that turn may skip its cleanup code.

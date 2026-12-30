@@ -4,96 +4,95 @@ page-type: reference
 
 # Settings
 
-Cmd+, shows the settings over the notes.
-Escape, Cmd+, again, the cross or a click beside them closes them.
-A skin that draws the settings can leave the cross out.
-In a window less than 820 px wide or 520 px high they fill the window, and **Back to notes** closes them.
-On the Appearance page the note behind stays bright, so you see how it looks after each change.
+Press Cmd+, to open the settings over your notes.
+You can close them with Escape, Cmd+, the close button or a click outside.
+A skin that draws the settings can omit the close button.
+If the window is less than 820 px wide or 520 px high, the settings fill the window and you close them with **Back to notes**.
+On the Appearance page, the note behind the settings stays bright so you can see each change.
 
-A change in the settings changes the text of `config.ts`, and the line at the bottom names the line of the file.
-You can edit the same file by hand, and the settings follow.
+When you change a setting, rnote updates `config.ts` and shows the affected line number at the bottom.
+You can also edit the file directly and the settings will update.
 
-- **This vault** changes `.rnote/config.ts` of the open vault.
-- **All vaults** changes `~/.config/rnote/config.ts`.
-  A vault starts from these values.
+- **This vault** updates `.rnote/config.ts` in the open vault.
+- **All vaults** updates `~/.config/rnote/config.ts`.
+  Each vault inherits these values.
 
-A dot marks a value that the file changes, and **Reset** takes it out.
-"Set by code" means that a script makes the value, such as with a function, a variable or an extension.
-The settings do not change such a value, and a click goes to its line on the **Configuration** page.
+A dot marks a value set in the file, and **Reset** removes it.
+"Set by code" means the value comes from a script, such as a function, a variable or an extension.
+You can't change it through the settings, but clicking it takes you to its line on the **Configuration** page.
 
 | Key in the settings | Action |
 |---|---|
 | `/` outside a text field, or Cmd+F | Search all pages |
-| Up and Down | Go to the row above or below |
-| Tab and Shift+Tab | Go to the next or the last control |
-| Space or Return | Use the control, or save the text of a field |
-| Left and Right | Move a slider or a color |
-| Cmd+Z | Undo the last change on the Appearance or the Keyboard page |
+| Up and Down | Go to the previous or next row |
+| Tab and Shift+Tab | Go to the next or previous control |
+| Space or Return | Activate the control or save the text in a field |
+| Left and Right | Adjust a slider or color |
+| Cmd+Z | Undo the last change on the Appearance or Keyboard page |
 | Escape | Close an open list, clear the search, then close the settings |
 
 ## The Appearance page
 
-The **Appearance** page writes the skin and the call of [`theme()`](theme.md) for you.
+The **Appearance** page writes your skin settings and the [`theme()`](theme.md) call for you.
 
-- A click on a [skin](skins.md#pick-a-skin) turns it on, and its options are below the cards.
-  **Open skins folder** shows the folder for your own skins.
-- "Set by the skin" marks a value that the skin gives, and a click shows its line in the config.
-- The sample at the top shows a value while you move it.
-  The file changes when you let go.
-- A click on a part of the sample goes to its color.
-- A built-in theme takes the place of the colors in the file, and **Undo** brings them back.
-- "Hard to read" marks a color that is too close to the page, and **Fix** moves it away.
+- Click a [skin](skins.md#pick-a-skin) to activate it and see its options below the cards.
+  **Open skins folder** opens the folder for your own skins.
+- "Set by the skin" marks a value provided by the skin, and clicking it takes you to its line in the config.
+- You can preview a value at the top while adjusting it, and the file updates when you let go.
+- Click a part of the preview to go to its color.
+- Choosing a built-in theme replaces the colors in the file, and **Undo** restores them.
+- "Hard to read" means a color is too close to the page color, and **Fix** adjusts it.
 - **Copy theme** copies the call, and **Paste theme** reads one from the clipboard.
-  Paste takes only plain values and never runs the text.
+  Paste accepts only plain values and never executes the text.
 
 ## The Keyboard page
 
-The **Keyboard** page lists each command with its keys.
-The field at the top finds a command by its name, or by its keys when you press them there.
+The **Keyboard** page lists each command and its shortcuts.
+You can search by command name or press its shortcut in the search field.
 
-- A click on a key asks for the new one, and **Add a key** gives one to a command with none.
-  A command can have more than one, and the **+** in its row adds it.
-- When another command has the key, you choose who gets it, or the two commands swap their keys.
-- **Remove** takes a key away, and **Back to normal** brings the usual ones back.
-- A crossed-out key does nothing, and the row says which command has it.
-- A few gray keys stay as they are, such as those of the system.
+- Click a shortcut to change it, or use **Add a key** for a command without one.
+  A command can have multiple shortcuts, which you can add with the **+** in its row.
+- If another command already uses the shortcut, choose which command gets it or swap their shortcuts.
+- **Remove** removes a shortcut, and **Back to normal** restores the defaults.
+- Crossed-out shortcuts are inactive, and the row shows which command uses them.
+- Some shortcuts are gray and can't be changed, such as system shortcuts.
 
 ## The About page
 
-The **About** page looks for a [newer version](install.md#get-a-newer-version) and installs the [command line tools](install.md#get-the-command-line-tools).
-Its switches are for this computer, so they are not in `config.ts`.
+The **About** page checks for a [newer version](install.md#get-a-newer-version) and installs the [command line tools](install.md#get-the-command-line-tools).
+These settings apply to your computer, so they aren't stored in `config.ts`.
 
 ## The Configuration page
 
-The **Configuration** page of the settings is an editor for `config.ts`.
-A list shows what can come next while you type, and an item that needs an `import` adds it.
+You can edit `config.ts` directly on the **Configuration** page.
+You get suggestions as you type, and selecting one adds its `import` if needed.
 
 | Key in the editor | Action |
 |---|---|
 | Cmd+S | Save |
-| Ctrl+Space | Open the list |
-| Up and Down | Go through the list |
-| Return or Tab | Take the item of the list |
-| Tab and Shift+Tab | Move the lines right or left when no list is open |
-| Cmd+/ | Make the lines a comment, or code again |
+| Ctrl+Space | Open the suggestions |
+| Up and Down | Move through the suggestions |
+| Return or Tab | Accept a suggestion |
+| Tab and Shift+Tab | Indent or unindent lines when the list is closed |
+| Cmd+/ | Toggle line comments |
 | Cmd+F | Find in the text |
 | Cmd+Z and Cmd+Shift+Z | Undo and redo |
-| Escape | Close the list, then leave the text |
+| Escape | Close the list, then leave the editor |
 
-The text also saves when you go to another page or close the settings.
-A text that does not compile is not saved: the page marks the line, says why and keeps your text.
-When the file changes while you type, **Take the new text** and **Keep mine** ask which one stays.
-**Open in your editor** opens the file in the editor of your system.
+Your text also saves when you switch pages or close the settings.
+If it doesn't compile, rnote won't save it but keeps your text and shows the error on the affected line.
+If the file changes while you're typing, choose **Take the new text** or **Keep mine**.
+**Open in your editor** opens the file in your system's editor.
 
 ## A theme from an agent
 
 An agent can [suggest a theme](mcp-tools.md#settings-tools) for the open vault.
-A line over the note says so, and nothing changes yet.
+You'll see a banner above the note, but your theme hasn't changed yet.
 
-- **Look** opens the Appearance page and shows the theme in the sample only.
-- **Hold to compare** shows the theme of now in the sample while you press it, also with Space or Return.
-- **Keep** writes the changes in `.rnote/config.ts` of the vault, and **Undo** takes them back.
+- **Look** opens the Appearance page and previews the theme in the sample only.
+- **Hold to compare** shows your current theme in the sample while you hold it down, including with Space or Return.
+- **Keep** saves the changes to the vault's `.rnote/config.ts`, and **Undo** reverts them.
 - **Discard** drops the suggestion.
-  The line stays away for 10 minutes for that agent, but the page still shows its next one.
-  A discard of an agent with no key does this for all agents with no key.
-- Escape, another page or a change of your own ends the look, and the suggestion stays on the page.
+  This hides the banner for that agent for 10 minutes, but its next suggestion still appears on the page.
+  Discarding a suggestion from an agent without a key does this for all agents without keys.
+- Pressing Escape, switching pages or making your own change ends the preview, but the suggestion stays on the page.

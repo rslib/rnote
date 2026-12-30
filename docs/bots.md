@@ -4,8 +4,8 @@ page-type: howto
 
 # Let a bot answer and change your rules
 
-A bot is a program that you run, such as an AI agent with a prompt or a script behind a webhook.
-It can answer the questions of your rules in your place, and it can change what the rules say.
+A bot is a program you run, such as an AI agent with a prompt or a script behind a webhook.
+It can answer approval requests from your rules on your behalf and change what the rules allow.
 
 ```ts
 import { ask, config, guard } from "rnote";
@@ -19,48 +19,48 @@ export default config(function* () {
 
 ## Before you begin
 
-- A config that you allowed, as [Set rules for the agents](rules.md) shows.
-- A program that speaks [MCP](mcp.md), the protocol of AI tools, such as Claude Code.
+- A config you've approved, as shown in [Set rules for the agents](rules.md).
+- A program such as Claude Code that supports [MCP](mcp.md), the protocol for AI tools.
 
 ## Steps
 
-1. Pick a name for the bot and make its key.
-   The key is a secret that proves the name, and rnote shows it once.
+1. Choose a name for the bot and generate its key.
+   The key is a secret that verifies the bot's name, and rnote shows it only once.
 
    ```bash
    rnote bots add review-bot
    ```
 
-2. Give the bot the name and the key.
-   With Claude Code as the bot:
+2. Give the bot its name and key.
+   For Claude Code:
 
    ```bash
    claude mcp add rnote-review -e RNOTE_KEY=<key> -- ~/.cargo/bin/rnote-mcp --agent review-bot --vault ~/Notes
    ```
 
-3. Add the rule at the top of this page to `.rnote/config.ts`.
-4. Tell the bot to call `reviews_list`, look at each change and answer it with `review_answer`.
-   Let it do so on a timer or when its webhook comes in, because rnote does not start or wake a bot.
+3. Add the rule above to `.rnote/config.ts`.
+4. Have the bot call `reviews_list`, review each change and respond with `review_answer`.
+   Run it on a timer or when its webhook comes in, because rnote doesn't start or wake bots.
 5. Ask another agent to edit a note in `Finance/`.
-   The change waits until the bot or you answer it.
+   The change waits until either the bot or you answer.
 
-No answer means no, so nothing is written while the bot is off.
-The history shows the agent that asked and the bot that accepted.
+Without an answer, nothing is approved, so nothing is written while the bot is off.
+The history records which agent requested the change and which bot accepted it.
 
 ## What a bot cannot answer
 
-These changes wait for you alone.
+Only you can approve these changes.
 
-- A change that the bot itself asks for.
-- A change with a second question that is for you or for another bot.
-- A rename or a move to Trash, unless an `allow` covers it.
-  With `yield* allow("path:Finance/", "delete");` in the config and `allow` in its import, the bot can approve a move to Trash there.
-- A change that waits because you type at that place.
+- A change requested by the bot itself.
+- A change with a second question directed at you or another bot.
+- A rename or move to Trash, unless an `allow` covers it.
+  Add `yield* allow("path:Finance/", "delete");` to your config and `allow` to its import to let the bot approve moves to Trash there.
+- A change that's waiting because you're typing in the affected area.
 
 ## Let a bot change the rules
 
-Keep what changes in a note, and let the rules read it.
-Here only `boss-bot` may edit `Closed.md`, which lists one closed folder on each line, such as `- Finance/`.
+You can keep the parts of your policy that change in a note and have the rules read it.
+Here, only `boss-bot` can edit `Closed.md`, which lists one closed folder per line, such as `- Finance/`.
 
 ```ts
 import { config, deny, guard, Vault } from "rnote";
@@ -83,21 +83,21 @@ export default config(function* () {
 });
 ```
 
-Make the key of `boss-bot` before you use the name in a rule, because any agent can use a name that has no key.
-The list is a normal note, so you can edit it, see its history and roll it back.
-When the note is gone, the rule fails and every change is refused.
+Generate a key for `boss-bot` before using its name in a rule, because any agent can use a name without a key.
+Since the list is a normal note, you can edit it, view its history and roll it back.
+If the note is missing, the rule fails and rnote refuses every change.
 
 ## Edge cases
 
 | Case | What happens |
 |---|---|
-| The note changes before the bot answers | The bot gets a conflict, and the change is in `reviews_list` again as it is now. |
-| Someone else changes the same lines first | The change no longer fits, and each yes is a conflict. The bot says no, and the agent asks again. |
-| You lose a key | `rnote bots add` with the same name makes a new key and ends the old one. |
-| A bot must stop | `rnote bots remove` ends its key. The name stays blocked, so no other agent takes it. |
-| A program runs as your user, with a shell | The key does not stop it. It can edit your files or act as the app. Run it as another user or in a sandbox. |
+| The note changes before the bot answers | The bot gets a conflict, and `reviews_list` shows the updated request again. |
+| Someone else edits the same lines first | The change no longer applies, and every approval returns a conflict. The bot denies it, and the agent asks again. |
+| You lose a key | `rnote bots add` with the same name generates a new key and revokes the old one. |
+| You need to stop a bot | `rnote bots remove` revokes its key. The name stays blocked so no other agent can take it. |
+| A program runs under your account with shell access | The key can't stop it from editing your files or impersonating the app. Run it as another user or in a sandbox. |
 
 ## What's next
 
-- [Set rules for the agents in a vault](rules.md) shows each kind of rule.
-- [Tools for agents](mcp-tools.md#review-tools) lists the tools of a bot.
+- [Set rules for the agents in a vault](rules.md) covers each kind of rule.
+- [Tools for agents](mcp-tools.md#review-tools) lists the tools a bot uses.
