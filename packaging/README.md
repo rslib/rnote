@@ -16,6 +16,8 @@ GitHub builds a dmg, an AppImage and a `.tar.gz`, and starts each one before it 
 3. Wait for the `release` workflow, which takes about 25 minutes, and read the notes that GitHub wrote.
 
 The workflow stops when the tag is not the version in `Cargo.toml`, or when its commit is not on `trunk`.
+Then delete the tag with `git push --delete origin v0.2.0` and `git tag -d v0.2.0`.
+A wrong tag that stays with a higher number keeps later releases from the Stable channel.
 A version with a dash, such as `v1.0.0-beta.1`, becomes a prerelease, which the Stable channel does not offer.
 
 ## Nightly
