@@ -115,34 +115,20 @@ pub(crate) struct Tones {
     pub card: Color,
     /// The knob of a switch that is on.
     knob: Color,
-    /// A skin drew what is behind the boxes, so they have a line and no ground.
-    is_open: bool,
 }
 
 impl Tones {
-    /// The same over what a skin drew.
-    fn on_skin(self) -> Self {
-        Self {
-            is_open: true,
-            ..self
-        }
-    }
-
     /// The box of a field or of buttons that belong together.
     fn field<E: Styled>(self, el: E, p: Skin) -> E {
-        match self.is_open {
-            true => el.border_1().border_color(fill(p.line)),
-            false => el.bg(fill(self.on)),
-        }
+        el.border_1().border_color(fill(p.line))
     }
 
     pub fn new(p: Skin, dark: bool) -> Self {
         let white = Color(0xFF_FFFF);
         Self {
-            on: p.text.over(p.page, 9),
+            on: p.text.over(p.page, 6),
             card: if dark { p.text.over(p.page, 3) } else { p.page },
             knob: if is_light(p.accent) { p.page } else { white },
-            is_open: false,
         }
     }
 }
@@ -500,6 +486,8 @@ impl SettingsView {
             .h_full()
             .w(px(if narrow { NAV_ICONS_W } else { NAV_W }))
             .bg(fill(p.sidebar))
+            .border_r_1()
+            .border_color(fill(p.line))
             .map(|d| match fills {
                 true => frame::round(d, frame::LEFT, window, cx),
                 false => d.rounded_l(px(PANEL_CORNER - 1.)).pt(px(10.)),
@@ -775,7 +763,7 @@ impl SettingsView {
             .pl(px(if narrow && fills {
                 (LIGHTS_END.max(room.left) + 16. - NAV_ICONS_W).max(20.)
             } else {
-                20.
+                self.column_x(narrow)
             }))
             .border_b_1()
             .border_color(fill(p.line))
@@ -1194,6 +1182,13 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// The left edge of the rows, from the left edge of the page.
+    fn column_x(&self, narrow: bool) -> f32 {
+        let nav = if narrow { NAV_ICONS_W } else { NAV_W };
+        let page = self.area.size.width.as_f32() - nav;
+        ((page - self.width()) / 2.).max(20.)
+    }
+
     fn width(&self) -> f32 {
         match self.page == Page::Appearance && self.query.is_empty() {
             true => PAGE_W,
@@ -1254,6 +1249,7 @@ pub(crate) fn segments(p: Skin, tones: Tones) -> Div {
     h_flex()
         .flex_none()
         .p(px(2.))
+        .gap(px(2.))
         .rounded(px(p.sizes.corner(7.)))
         .map(|d| tones.field(d, p))
 }
@@ -1326,7 +1322,6 @@ impl Render for SettingsView {
         // `before` is the settings of rnote, with their own ground.
         let has_all = tree.as_ref().is_some_and(|tree| tree.has_piece("before"));
         let is_drawn = tree.is_some() && !has_all;
-        let tones = if is_drawn { tones.on_skin() } else { tones };
         let is_asking = self.is_asking();
         self.look.is_plain.set(is_asking);
         let dress = |part| match is_asking {

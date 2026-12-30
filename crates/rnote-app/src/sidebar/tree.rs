@@ -149,6 +149,22 @@ pub fn rows(paths: &Paths, open: &BTreeSet<String>, hidden: &str) -> Vec<Row> {
     out
 }
 
+/// For each row the levels whose line goes on under it, as bits: a later row of the same
+/// folder follows. Levels past 63 have no line.
+pub fn lines(rows: &[Row]) -> Vec<u64> {
+    let mut below = 0_u64;
+    let mut out: Vec<_> = (rows.iter().rev())
+        .map(|row| {
+            let at = 1_u64.checked_shl(row.depth as u32).unwrap_or(0);
+            let on = below & at.wrapping_shl(1).wrapping_sub(1);
+            below = on | at;
+            on
+        })
+        .collect();
+    out.reverse();
+    out
+}
+
 /// The folder `path` and each folder above it, outermost first: `A/B` gives `A`, `A/B`.
 pub fn folders_to(path: &str) -> impl Iterator<Item = &str> {
     path.match_indices('/')
@@ -247,6 +263,15 @@ mod tests {
         let mut v = v.to_vec();
         v.sort_unstable();
         v.iter().collect()
+    }
+
+    #[test]
+    fn a_line_goes_on_to_the_last_row_of_its_folder() {
+        let paths = ["A/B/c.md", "A/B/d.md", "A/e.md", "f.md"];
+        let open = ["A", "A/B"].map(String::from).into();
+        let rows = rows(&paths.into_iter().collect(), &open, "");
+        // A, B, c, d, e, f
+        assert_eq!(lines(&rows), [0b1, 0b11, 0b111, 0b11, 0b1, 0]);
     }
 
     fn names(rows: &[Row]) -> Vec<String> {

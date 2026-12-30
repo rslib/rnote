@@ -36,7 +36,7 @@ use crate::sidebar::{Bare, Sidebar};
 use crate::smoke;
 use crate::state::{Saved, SavedWindow};
 use crate::style::{
-    BANNER_H, HEADER_H, LIGHTS_END, MEDIUM, SIDEBAR_W, TAB_PAD, TRAFFIC_LIGHTS, UNDERLINE,
+    BANNER_H, HEADER_H, MEDIUM, ROW_INSET, SIDEBAR_W, TAB_PAD, TRAFFIC_LIGHTS, UNDERLINE,
     sidebar_docked,
 };
 use crate::theme::{self, Color, Look, Skin, fill, tint, window_font};
@@ -55,15 +55,14 @@ use run::templates;
 const DRAWER_H: f32 = 220.0;
 const STATUS_H: f32 = 24.0;
 const VAULT_RAIL_W: f32 = 36.0;
-const TRAFFIC_TOP: f32 = HEADER_H;
 /// Under this width a skin hears that the window is narrow.
 const NARROW: f32 = 900.0;
 pub const WIDE: f32 = 1200.0;
 const RAIL_BTN: f32 = 26.0;
 const RAIL_PAD_B: f32 = 8.0;
 const RAIL_GAP: f32 = 6.0;
-const RAIL_BAR_W: f32 = 2.0;
-const RAIL_BAR_INSET: f32 = 5.0;
+/// The corner of the content beside the vault bar. It ends before the boxes of the sidebar.
+const RAIL_ROUND: f32 = ROW_INSET + 1.0;
 
 /// The most agents that a skin gets.
 const MAX_PARTY: usize = 8;
@@ -1320,7 +1319,13 @@ impl Shell {
         }
     }
 
-    fn vault_rail(&self, p: Skin, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn vault_rail(
+        &self,
+        is_skinned: bool,
+        p: Skin,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if !self.vault_rail_visible(cx) {
             return None;
         }
@@ -1356,36 +1361,17 @@ impl Shell {
                         }),
                     )
                     .when(is_active, |d| {
-                        d.bg(fill(p.page))
-                            .border_1()
-                            .border_color(fill(p.line))
-                            .text_color(fill(p.text))
-                            .font_weight(FontWeight::SEMIBOLD)
+                        d.bg(tint(p.text, 0.06)).font_weight(FontWeight::SEMIBOLD)
                     })
                     .when(!is_active, |d| {
                         d.text_color(fill(p.muted))
-                            .hover(move |s| s.bg(fill(p.page)).text_color(fill(p.text)))
+                            .hover(move |s| s.bg(tint(p.text, 0.04)).text_color(fill(p.text)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_vault(raw.clone(), None, window, cx);
                             }))
                     })
                     .child(label);
-                h_flex()
-                    .relative()
-                    .w_full()
-                    .justify_center()
-                    .when(is_active, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top(px(RAIL_BAR_INSET))
-                                .bottom(px(RAIL_BAR_INSET))
-                                .w(px(RAIL_BAR_W))
-                                .bg(fill(p.text)),
-                        )
-                    })
-                    .child(btn)
+                h_flex().w_full().justify_center().child(btn)
             });
         let add = div()
             .id("vault-rail-add")
@@ -1398,45 +1384,38 @@ impl Shell {
             .rounded(px(p.sizes.radius))
             .cursor_pointer()
             .text_color(fill(p.muted))
-            .hover(move |s| s.bg(fill(p.page)).text_color(fill(p.text)))
+            .hover(move |s| s.bg(tint(p.text, 0.04)).text_color(fill(p.text)))
             .tooltip(|window, cx| hint("Open vault", window, cx))
             .on_click(|_, window, cx| {
                 window.dispatch_action(Box::new(OpenVault), cx);
             })
             .child("+");
-        // The buttons of the window are wider than the bar, so the bar starts under them.
-        let is_wider = LIGHTS_END.max(frame::room(window, cx).left) > VAULT_RAIL_W;
-        let is_under = is_wider && !self.hides_lights && !window.is_fullscreen();
-        let top = match is_under {
-            false => p.popup,
-            true if self.open.is_some() && self.shows_sidebar(window, cx) => p.sidebar,
-            true => p.page,
-        };
         let line = |d: Div| d.border_r_1().border_color(fill(p.line));
+        // A skin has no line under its header, so there the bar has one from the top.
         Some(
             v_flex()
                 .debug_selector(|| "vault-rail".into())
+                .relative()
                 .w(px(VAULT_RAIL_W))
                 .h_full()
                 .flex_none()
-                .bg(fill(p.popup))
+                .bg(fill(p.page))
                 .map(|d| frame::round(d, self.at_left(cx), window, cx))
                 .child(frame::drag_row(
                     div()
                         .w_full()
                         .flex_none()
-                        .h(px(TRAFFIC_TOP))
-                        .bg(fill(top))
-                        .map(|d| frame::round(d, [true, false, false, false], window, cx))
-                        .when(!is_under, line),
+                        .h(px(HEADER_H))
+                        .when(is_skinned, line),
                     window,
                 ))
                 .child(
-                    line(v_flex())
+                    v_flex()
                         .w_full()
                         .flex_1()
                         .min_h_0()
-                        .when(is_under, |d| d.border_t_1().pt(px(RAIL_GAP)))
+                        .when(is_skinned, line)
+                        .pt(px(RAIL_GAP))
                         .pb(px(RAIL_PAD_B))
                         .items_center()
                         .gap(px(RAIL_GAP))
@@ -1455,6 +1434,35 @@ impl Shell {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// The line around the content, from the vault bar round to the line under the header.
+    fn rail_corner(p: Skin, ground: Color) -> Div {
+        let side = || div().absolute().left(px(VAULT_RAIL_W - 1.0));
+        side()
+            .top(px(HEADER_H - 1.0))
+            .bottom_0()
+            .w(px(RAIL_ROUND))
+            .child(
+                div().size(px(RAIL_ROUND)).bg(fill(p.page)).child(
+                    div()
+                        .size_full()
+                        .bg(fill(ground))
+                        .border_t_1()
+                        .border_l_1()
+                        .border_color(fill(p.line))
+                        .rounded_tl(px(RAIL_ROUND)),
+                ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(RAIL_ROUND))
+                    .bottom_0()
+                    .left_0()
+                    .w(px(1.0))
+                    .bg(fill(p.line)),
+            )
     }
 
     fn sync_panel_state(&self, window: &Window, cx: &mut Context<Self>) {
@@ -2456,7 +2464,9 @@ impl Render for Shell {
         self.sync_skin(window, cx);
         let skin = self.window_skin(docked, notes, avail_w, cx);
         self.sync_lights(skin.as_deref(), window, cx);
-        let rail = self.vault_rail(p, window, cx).filter(|_| notes);
+        let rail = self
+            .vault_rail(skin.is_some(), p, window, cx)
+            .filter(|_| notes);
         let places = |name| skin.as_ref().is_some_and(|tree| tree.has_piece(name));
         let room = avail_w - if docked { SIDEBAR_W } else { 0.0 };
         let own_panel = self.right_panel_open && !places("panel");
@@ -2570,6 +2580,7 @@ impl Render for Shell {
                 }])
                 .child(o.sidebar.clone())
         };
+        let is_skinned = skin.is_some();
         let mut overlay = None;
         let row = match &self.open {
             _ if !notes => row.children(settings.clone()),
@@ -2603,6 +2614,8 @@ impl Render for Shell {
                             .h(px(HEADER_H))
                             .w_full()
                             .flex_none()
+                            .border_b_1()
+                            .border_color(fill(p.line))
                             .map(|d| frame::drag_row(d, window)),
                     )
                     .child(crate::note_view::welcome(p, cx)),
@@ -2612,6 +2625,12 @@ impl Render for Shell {
             Some(o) if notes && panel_beside => row.child(o.right_panel.clone()),
             _ => row,
         };
+        let ground = match docked && self.open.is_some() {
+            true => p.sidebar,
+            false => p.page,
+        };
+        let corner = (rail_w > 0. && !is_skinned).then(|| Self::rail_corner(p, ground));
+        let row = row.relative().children(corner);
         let root = root.child(row).children(status).children(overlay);
         let root = match &self.open {
             Some(o) if notes && panel_over => root.child(

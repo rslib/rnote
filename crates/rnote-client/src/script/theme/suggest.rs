@@ -214,7 +214,7 @@ fn without_idle(
 /// also one that keeps a color as it is while the others move.
 fn steps(before: &ThemeValues, after: &ThemeValues, changes: &[Change]) -> Vec<Step> {
     let is_step = |part: &Part| {
-        let is_main = matches!(part, Part::Color { name, .. } if name.is_main());
+        let is_main = matches!(part, Part::Color { name, .. } if MAIN.contains(name));
         let differs = before.shown(*part) != after.shown(*part)
             && (is_main || before.get(*part) != after.get(*part));
         differs || changes.iter().any(|(path, _)| *path == part.path())

@@ -33,9 +33,9 @@ use crate::frame;
 use crate::smoke;
 use crate::style::{
     AGENT_DOT, BADGE, BADGE_GAP, BADGES_W, FOOT_H, HEADER_H, MEDIUM, RECENT_GAP, RECENT_PAD_Y,
-    ROW_INSET, ROW_PAD_RIGHT, SIDEBAR_PAD_X, SIDEBAR_TAB_GAP, SIDEBAR_TAB_UNDER, SIDEBAR_W,
-    TOGGLE_HIT, TOGGLE_ICON, TRIANGLE_PX, TRIANGLE_SLOT, UNDERLINE, home_short, toggle_x,
-    tree_guide_x, tree_slot_x, tree_text_x,
+    ROW_INSET, ROW_PAD, SIDEBAR_PAD_X, SIDEBAR_TAB_GAP, SIDEBAR_TAB_UNDER, SIDEBAR_W, TOGGLE_HIT,
+    TOGGLE_ICON, TREE_ICON, TREE_ICON_GAP, TREE_LINE_ROUND, TREE_LINE_W, TRIANGLE_PX, UNDERLINE,
+    home_short, toggle_x, tree_icon_x, tree_line_x,
 };
 use crate::theme::{Look, Skin, fill, tint};
 use crate::vault::{Vault, VaultEvent, followed};
@@ -45,6 +45,8 @@ use rnote_client::script::PanelSide;
 use rnote_client::script::theme::{NodeStyle, PartState, SkinNode, SkinPart};
 use tree::{Row, RowKind};
 
+/// The fill of the open row, as text at this strength.
+const ROW_FILL: f32 = 0.06;
 const EXT_SECTION_H: f32 = 240.0;
 /// The engine keeps no copy of a larger file that goes to the Trash.
 const LARGE_FILE: u64 = 10 * 1024 * 1024;
@@ -78,6 +80,8 @@ pub struct Sidebar {
     workspace: Entity<Workspace>,
     focus: FocusHandle,
     rows: Vec<Row>,
+    /// The lines of each row, from `tree::lines`.
+    lines: Vec<u64>,
     rev: Option<u64>,
     selected: Option<String>,
     renaming: Option<Renaming>,
@@ -120,6 +124,7 @@ impl Sidebar {
             workspace,
             focus: cx.focus_handle(),
             rows: Vec::new(),
+            lines: Vec::new(),
             rev: None,
             selected: None,
             renaming: None,
@@ -193,6 +198,7 @@ impl Sidebar {
             self.rev = Some(v.tree_rev);
             let hidden = &v.config.attachments_dir;
             self.rows = tree::rows(&v.files, &v.state.open_folders, hidden);
+            self.lines = tree::lines(&self.rows);
         }
     }
 
@@ -514,16 +520,22 @@ impl Sidebar {
         let peek = peeker(&self.vault);
         let selected = focused && self.selected.as_deref() == Some(row.path.as_str());
         let folder = matches!(row.kind, RowKind::Folder { .. });
-        // The row starts `ROW_INSET` in from the sidebar edge, so its fill has room round it.
-        let text_x = tree_text_x(row.depth, folder) - ROW_INSET;
-        let guides = (1..=row.depth).map(|level| {
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(px(tree_guide_x(level) - ROW_INSET))
-                .w(px(1.0))
-                .bg(fill(p.line))
+        let x = tree_icon_x(row.depth);
+        let text_x = x + TREE_ICON + TREE_ICON_GAP;
+        let lines = self.lines.get(ix).copied().unwrap_or_default();
+        let guides = (1..=row.depth).flat_map(move |level| {
+            let at = || div().absolute().top_0().left(px(tree_line_x(level)));
+            let turn = (level == row.depth).then(|| {
+                at().h(px(row_h / 2.0))
+                    .w(px(TREE_LINE_W))
+                    .border_l_1()
+                    .border_b_1()
+                    .border_color(fill(p.line))
+                    .rounded_bl(px(TREE_LINE_ROUND))
+            });
+            let goes_on = level < 64 && lines >> level & 1 == 1;
+            let down = goes_on.then(|| at().bottom_0().w(px(1.0)).bg(fill(p.line)));
+            turn.into_iter().chain(down)
         });
         if let Some(r) = self.renaming.as_ref().filter(|r| r.path == row.path) {
             return h_flex()
@@ -557,24 +569,6 @@ impl Sidebar {
         let inset = if self.bare.is_some() { 0.0 } else { ROW_INSET };
         let own = Words::default()
             .children(guides)
-            .when(folder, |d| {
-                d.child(
-                    div()
-                        .w(px(TRIANGLE_SLOT))
-                        .flex_none()
-                        .flex()
-                        .justify_center()
-                        .child(
-                            dress
-                                .quiet(Icon::new(if menu_open {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronRight
-                                }))
-                                .size(px(TRIANGLE_PX)),
-                        ),
-                )
-            })
             .child(
                 Icon::new(if folder {
                     if menu_open {
@@ -585,7 +579,7 @@ impl Sidebar {
                 } else {
                     file_icon(&row.path)
                 })
-                .size(px(13.0))
+                .size(px(TREE_ICON))
                 .flex_none()
                 .when(!is_open, |d| dress.quiet(d)),
             )
@@ -611,10 +605,6 @@ impl Sidebar {
                     )
                 },
             );
-        let x = match folder {
-            true => tree_slot_x(row.depth) - ROW_INSET,
-            false => text_x,
-        };
         let row_el = h_flex()
             .id(("row", ix))
             .relative()
@@ -631,7 +621,7 @@ impl Sidebar {
             .plain(row_el, p.text)
             .when(is_open, |d| match is_drawn {
                 true => dress.again(d, PartState::Selected),
-                false => dress.state(d, PartState::Selected, 0.06, None),
+                false => dress.state(d, PartState::Selected, ROW_FILL, None),
             })
             .when(selected, |d| dress.state(d, PartState::Focus, 0.10, open))
             .hover(|d| {
@@ -705,7 +695,7 @@ impl Sidebar {
 
 /// `el` with the room of a row whose things start at `x`.
 fn placed<E: Styled>(el: E, x: f32) -> E {
-    el.pl(px(x)).pr(px(ROW_PAD_RIGHT - ROW_INSET)).gap(px(4.0))
+    el.pl(px(x)).pr(px(ROW_PAD)).gap(px(TREE_ICON_GAP))
 }
 
 /// A small round dot in an agent's ink.
@@ -729,27 +719,14 @@ impl Sidebar {
             h_flex()
                 .id(("tasks-nav", kind as usize))
                 .h(px(p.sizes.row_height))
-                .px(px(SIDEBAR_PAD_X))
+                .mx(px(ROW_INSET))
+                .px(px(ROW_PAD))
+                .rounded(px(p.sizes.radius))
                 .items_center()
                 .justify_between()
                 .cursor_pointer()
-                .relative()
-                .when(active, |d| {
-                    d.font_weight(MEDIUM).text_color(fill(p.text)).child(
-                        div()
-                            .absolute()
-                            .left(px(6.0))
-                            .top(px(6.0))
-                            .bottom(px(6.0))
-                            .w(px(2.0))
-                            .rounded(px(1.0))
-                            .bg(fill(p.accent)),
-                    )
-                })
-                .when(!active, |d| {
-                    d.text_color(fill(p.muted))
-                        .hover(|h| h.text_color(fill(p.text)))
-                })
+                .when(active, |d| d.font_weight(MEDIUM).bg(tint(p.text, ROW_FILL)))
+                .when(!active, |d| d.hover(|d| d.bg(tint(p.text, 0.04))))
                 .child(kind.sidebar_label())
                 .when_some(count, |d, n| {
                     d.child(
@@ -1231,6 +1208,8 @@ impl Render for Sidebar {
                             .h(px(HEADER_H))
                             .w_full()
                             .flex_none()
+                            .border_b_1()
+                            .border_color(fill(p.line))
                             .items_center()
                             .gap(px(6.0))
                             .pl(px(toggle_x(frame::room(window, cx).left)))
@@ -1267,30 +1246,30 @@ impl Render for Sidebar {
                         v_flex()
                             .flex_1()
                             .min_h_0()
-                            .pt(px(2.0))
+                            .border_r_1()
+                            .border_color(fill(p.line))
                             .child(
                                 div()
                                     .flex_none()
-                                    .px(px(SIDEBAR_PAD_X))
-                                    .pt(px(4.0))
-                                    .pb(px(8.0))
+                                    .px(px(ROW_INSET))
+                                    .pt(px(8.0))
                                     .child(crate::workspace::search_field(p, cx)),
                             )
                             .child(
                                 self.view_tabs(p, cx)
                                     .px(px(SIDEBAR_PAD_X))
-                                    .pt(px(8.0))
+                                    .pt(px(12.0))
                                     .pb(px(8.0)),
                             )
-                            .child(list),
+                            .child(list)
+                            .children(self.ext_sections(p, cx))
+                            .child(foot(
+                                status,
+                                &agents,
+                                crate::updates::newer(cx).is_some(),
+                                p,
+                            )),
                     )
-                    .children(self.ext_sections(p, cx))
-                    .child(foot(
-                        status,
-                        &agents,
-                        crate::updates::newer(cx).is_some(),
-                        p,
-                    ))
             })
     }
 }

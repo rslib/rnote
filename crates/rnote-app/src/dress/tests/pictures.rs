@@ -1096,7 +1096,7 @@ fn the_menus_of_rnote() {
 
 #[test]
 fn the_vaults_of_rnote() {
-    let mut it = Drawn::new(&own(""), "", (1000., 620.));
+    let mut it = Drawn::new(&own(""), "", (1160., 660.));
     let mut vaults = vec![it.vault.read_with(&it.cx, |v, _| v.path.clone())];
     for name in ["Paper drafts", "Personal"] {
         let folder = crate::test_dir().canonicalize().unwrap().join(name);
@@ -1106,6 +1106,21 @@ fn the_vaults_of_rnote() {
     it.cx.update(|cx| {
         cx.global_mut::<Saved>().app.recent = vaults;
         cx.refresh_windows();
+    });
+    it.vault.update(&mut it.cx, |v, cx| {
+        let more = [
+            "Logs/2026/June.md",
+            "Logs/2026/May.md",
+            "Logs/Repairs.md",
+            "Ports/Oban.md",
+        ];
+        let mut files = [&FILES[..], &more].concat();
+        files.sort_unstable();
+        v.files = Arc::new(files.into_iter().collect());
+        let open = ["Logs", "Logs/2026", "Ports"].map(String::from);
+        v.state.open_folders.extend(open);
+        v.tree_rev += 1;
+        cx.notify();
     });
     it.draw();
     it.shot("vaults");
@@ -1123,6 +1138,17 @@ fn the_vaults_of_rnote() {
     it.w.update(&mut it.cx, toggle).unwrap();
     it.draw();
     it.shot("vaults-dark-sidebar");
+    let settings = |shell: &mut Shell, window: &mut Window, cx: &mut gpui_kit::Context<Shell>| {
+        shell.toggle_settings(window, cx);
+    };
+    it.w.update(&mut it.cx, settings).unwrap();
+    it.draw();
+    it.shot("vaults-dark-settings");
+    let light = gpui_kit::WindowAppearance::Light;
+    it.cx
+        .update(|cx| crate::theme::window_appearance_changed(light, cx));
+    it.draw();
+    it.shot("vaults-settings");
 }
 
 #[test]

@@ -50,13 +50,13 @@ fn the_default_colors_are_those_of_the_drawing() {
     };
     assert_eq!(
         hex(false),
-        "#ffffff #f5f5f6 #2f3031 #d64545 #696a6b #eaeaea #f7f7f7 #c93838 #6943c9 #b6b7b7 \
+        "#ffffff #ffffff #2f3031 #d64545 #696a6b #eaeaea #f7f7f7 #c93838 #6943c9 #b6b7b7 \
          #f8dede #f9e7ae #4a6fa5 #2e7d5b #7b4b94 #99601b #b83c3c #7b4b94 #3a714e #6e7279 \
          #a45c27 #2f6c8f"
     );
     assert_eq!(
         hex(true),
-        "#1e1e20 #171718 #dddddd #f0716b #a8a8a8 #353537 #29292b #f0716b #a98bf0 #747475 \
+        "#1e1e20 #1e1e20 #dddddd #f0716b #a8a8a8 #353537 #29292b #f0716b #a98bf0 #747475 \
          #5d3737 #5b4826 #8faedd #7fc49e #b99bd6 #e0b063 #e8837c #c39bd8 #8fc3a0 #9a9ea6 \
          #e0a070 #7fb5d6"
     );
