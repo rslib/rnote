@@ -114,7 +114,9 @@ jobs:
           notes="The newest trunk, built each night when the code changed. It can have faults that a release has not.
           Commit: $GITHUB_SHA"
           if [ "$(gh release view nightly --json isDraft --jq .isDraft)" = false ]; then
-            gh release delete-asset nightly SHA256SUMS --yes || true
+            if gh release view nightly --json assets --jq '.assets[].name' | grep -x SHA256SUMS; then
+              gh release delete-asset nightly SHA256SUMS --yes
+            fi
             gh release upload nightly --clobber rnote-*
             gh release edit nightly --prerelease --title "$STAMP" --notes "$notes"
           else
