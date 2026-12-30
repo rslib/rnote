@@ -62,6 +62,7 @@ You can drop an item in these places:
 | Another note that's open beside this one | It moves to that note |
 | A note in the file list | It goes to the end of the last list in that note |
 | A folder in the file list | It becomes a note in that folder, and a link stays in its place |
+| The empty part of the file list | The same, but the note goes to the top folder |
 
 Hold an item over a closed folder for a moment to open the folder.
 An item that's only a link moves the linked note to the folder.

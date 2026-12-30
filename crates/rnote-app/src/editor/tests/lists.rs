@@ -796,6 +796,13 @@ fn a_dragged_item_goes_to_another_list_or_to_the_text(cx: &mut TestAppContext) {
             "one\nmore\n\n1. b\n2. a\n3. c",
         ),
         (
+            "one\nmore\n1. a\n\n2. b\n3. c",
+            4,
+            0,
+            false,
+            "one\nmore\n1. b\n2. a\n\n3. c",
+        ),
+        (
             "one\nmore\n1. a\n2. b",
             3,
             0,

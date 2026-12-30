@@ -177,6 +177,42 @@ fn an_item_goes_to_the_note_beside_and_never_twice(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_folder_opens_again_after_a_drag_that_ended_with_escape(cx: &mut TestAppContext) {
+    let notes = [("A.md", "- a\n- b\n"), ("In/c.md", "c")];
+    let (d, view) = open_vault(&notes, cx);
+    let vcx = &mut VisualTestContext::from_window(d.w.into(), cx);
+    let to = row("In", vcx);
+    let step = |at: Point<Pixels>, vcx: &mut VisualTestContext| {
+        vcx.simulate_mouse_move(at, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    for wait in [300, 700] {
+        let from = dot(&view, 0, vcx);
+        vcx.simulate_mouse_move(from, None, Modifiers::default());
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        step(from + point(px(4.0), px(4.0)), vcx);
+        // Only one move over the folder, so it opens because of this drag.
+        vcx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        assert!(vcx.update(|_, cx| cx.has_active_drag()));
+        vcx.executor().advance_clock(Duration::from_millis(wait));
+        vcx.run_until_parked();
+        let is_open = d
+            .vault
+            .read_with(vcx, |v, _| v.state.open_folders.contains("In"));
+        assert_eq!(is_open, wait == 700);
+        vcx.simulate_keystrokes("escape");
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(!vcx.update(|_, cx| cx.has_active_drag()));
+        vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        vcx.executor().advance_clock(Duration::from_millis(700));
+        vcx.run_until_parked();
+    }
+    assert_eq!(text(&view, vcx), "- a\n- b\n");
+}
+
+#[gpui_kit::test]
 fn a_closed_folder_opens_under_a_dragged_note(cx: &mut TestAppContext) {
     let notes = [("A.md", "a"), ("In/c.md", "c"), ("b.md", "b")];
     let (d, _) = open_vault(&notes, cx);

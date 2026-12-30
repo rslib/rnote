@@ -1133,6 +1133,9 @@ impl Sidebar {
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_rows(cx);
+        if !cx.has_active_drag() {
+            self.drops = drops::Drops::default();
+        }
         let look = cx.global::<Look>();
         let p = look.skin();
         let dress = Dress::new(SkinPart::File, cx);
