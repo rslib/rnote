@@ -321,10 +321,7 @@ impl EditorView {
             let holds = self
                 .hidden_at(end)
                 .is_some_and(|r| start < r.start && s.end() == end_of(r.end - 1));
-            for ix in [Some(start), Some(end).filter(|_| !holds)]
-                .into_iter()
-                .flatten()
-            {
+            for ix in [Some(start), (!holds).then_some(end)].into_iter().flatten() {
                 self.ensure_folds();
                 if self.is_hidden(ix) {
                     self.reveal_line(ix);
