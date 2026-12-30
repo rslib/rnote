@@ -1,6 +1,7 @@
 use std::time::Instant;
 
 use super::*;
+use crate::editor::markdown_edit::{is_list_line, parse_line_prefix};
 
 const UP: &str = if cfg!(target_os = "macos") {
     "ctrl-cmd-up"
@@ -36,6 +37,11 @@ fn after(old: &str, keys: &str, cx: &mut TestAppContext) -> String {
 fn the_keys_of_a_list_take_all_under_an_item(cx: &mut TestAppContext) {
     for (old, keys, new) in [
         ("- a\n- b|\n  - c", "tab", "- a\n  - b|\n    - c"),
+        (
+            "- a\n|- b\n\n  text\n- c|",
+            "tab",
+            "- a\n  |- b\n\n    text\n  - c|",
+        ),
         ("- a\n  - |b\n    - c", "shift-tab", "- a\n- |b\n  - c"),
         ("1. a\n2. b|\n3. c", "tab", "1. a\n   1. b|\n2. c"),
         ("- a|\n- b", "tab", "- a|\n- b"),
@@ -50,6 +56,8 @@ fn the_keys_of_a_list_take_all_under_an_item(cx: &mut TestAppContext) {
         ("plain|\n- a", DOWN, "plain|\n- a"),
         ("- a\r\n- b|\r\n", UP, "- b|\r\n- a\r\n"),
         ("- a\r\n- b|", UP, "- b|\r\n- a"),
+        ("|- a\r\n|- b\r\n", DOWN, "- b\r\n|- a\r\n|"),
+        ("|- a\n|- b", DOWN, "- b\n|- a|"),
     ] {
         assert_eq!(after(old, keys, cx), new, "{old:?} {keys}");
         let back = after(old, &format!("{keys} secondary-z"), cx);
@@ -78,7 +86,11 @@ fn enter_keeps_the_items_under_the_right_one(cx: &mut TestAppContext) {
             "- [x] a|\n  - [x] b",
             "- [x] a\n  - [ ] |\n  - [x] b",
         ),
-        ("flat numbers stay", "1. a|\n1. b", "1. a\n2. |\n1. b"),
+        (
+            "flat numbers stay",
+            "1. a|\n1. b\n1. c",
+            "1. a\n1. |\n1. b\n1. c",
+        ),
         ("one level up", "- a\n  - b\n  - |", "- a\n  - b\n- |"),
         ("out of the list", "- a\n- |", "- a\n|"),
         (
@@ -95,17 +107,103 @@ fn enter_keeps_the_items_under_the_right_one(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn no_key_loses_text_in_a_random_list(cx: &mut TestAppContext) {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+
+    /// The text of each line with no indent and no mark, and what the caret is in front of.
+    fn words(note: &str) -> Vec<&str> {
+        let words = note.lines().map(|line| {
+            let line = line.trim_start();
+            &line[parse_line_prefix(line).map_or(0, |p| p.len)..]
+        });
+        words.filter(|word| !word.is_empty()).collect()
+    }
+    let mut rng = StdRng::seed_from_u64(7);
+    let (view, cx) = open(cx, "");
+    let mut changed = 0;
+    for round in 0..1500 {
+        let end = if rng.random_bool(0.2) { "\r\n" } else { "\n" };
+        let mut lines = Vec::new();
+        for n in 0..rng.random_range(1..14) {
+            let indent = match rng.random_range(0..6) {
+                0 => "\t".repeat(rng.random_range(0..3)),
+                _ => " ".repeat(rng.random_range(0..8)),
+            };
+            let mark = ["- ", "- ", "1. ", "9. ", "10. ", "- [ ] ", ""][rng.random_range(0..7)];
+            let word = ["w\u{e9}", "w\u{1f600}x", "w"][rng.random_range(0..3)];
+            lines.push(format!("{indent}{mark}{word}<{n}>"));
+            if rng.random_bool(0.1) {
+                lines.push(String::new());
+            }
+        }
+        let mut note = lines.join(end);
+        if rng.random_bool(0.5) {
+            note.push_str(end);
+        }
+        view.update(cx, |v, cx| v.set_text(&note, cx));
+        let caret = note.char_indices().map(|(i, _)| i);
+        let caret = caret.filter(|&i| !note[i..].starts_with('\n'));
+        let caret: Vec<usize> = caret.collect();
+        let caret = caret[rng.random_range(0..caret.len())];
+        select(&view, caret, caret, cx);
+        let rest = |note: &str, at: usize| note[at..].lines().next().unwrap_or("").to_string();
+        let key = ["tab", "shift-tab", UP, DOWN][rng.random_range(0..4)];
+        let is_item = {
+            let start = note[..caret].rfind('\n').map_or(0, |i| i + 1);
+            is_list_line(note[start..].lines().next().unwrap_or(""))
+        };
+        if key == "tab" && !is_item {
+            continue;
+        }
+        cx.simulate_keystrokes(key);
+        let new = text(&view, cx);
+        let (mut old_words, mut new_words) = (words(&note), words(&new));
+        if key.ends_with("tab") {
+            assert_eq!(new_words, old_words, "{round} {key}: {note:?}");
+        }
+        old_words.sort_unstable();
+        new_words.sort_unstable();
+        assert_eq!(new_words, old_words, "{round} {key}: {note:?}");
+        let at = head(&view, cx);
+        if rest(&note, caret).contains('w') && !rest(&note, caret).starts_with([' ', '\t']) {
+            let after = |rest: String| rest.split_once('w').map(|(_, word)| word.to_string());
+            assert_eq!(
+                after(rest(&new, at)),
+                after(rest(&note, caret)),
+                "{round} {key}: {note:?}"
+            );
+        }
+        if new != note {
+            changed += 1;
+            cx.simulate_keystrokes("secondary-z");
+            assert_eq!(text(&view, cx), note, "{round} {key}");
+        }
+    }
+    assert!(changed > 300, "{changed} of 1500");
+}
+
+#[gpui_kit::test]
 fn an_edit_of_a_long_list_is_fast(cx: &mut TestAppContext) {
-    let items = (0..10_000).map(|i| format!("{}{}. x\n", "   ".repeat(i % 5), i % 5 + 1));
-    let note: String = items.collect();
-    let (view, cx) = open(cx, &note);
+    let steps = (0..10_000).map(|i| format!("{}{}. x\n", "   ".repeat(i % 5), i % 5 + 1));
+    let flat = (0..10_000).map(|i| format!("{}- x\n", "  ".repeat(i.min(1))));
+    let (steps, flat): (String, String) = (steps.collect(), flat.collect());
     let lines: Vec<usize> = (0..10_000).collect();
-    for (name, picked) in [("one", &lines[5_000..5_001]), ("all", &lines[5..])] {
+    for (name, note, picked, outdent) in [
+        ("one in", &steps, &lines[5_000..5_001], false),
+        ("all in", &steps, &lines[5..], false),
+        ("one out", &steps, &lines[5_001..5_002], true),
+        ("all out", &steps, &lines[1..], true),
+        ("one of many in", &flat, &lines[9_000..9_001], false),
+        ("many in", &flat, &lines[2..], false),
+        ("one of many out", &flat, &lines[1..2], true),
+        ("many out", &flat, &lines[1..], true),
+    ] {
+        let (view, cx) = open(cx, note);
         let took = view.update(cx, |v, _| {
             let start = Instant::now();
-            v.level_edit(picked, false, start).expect(name);
+            v.level_edit(picked, outdent, start).expect(name);
             start.elapsed()
         });
-        assert!(took < Duration::from_secs(2), "{name}: {took:?}");
+        assert!(took < Duration::from_secs(1), "{name}: {took:?}");
     }
 }

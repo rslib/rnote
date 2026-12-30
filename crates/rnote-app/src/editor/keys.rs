@@ -69,8 +69,18 @@ impl EditorView {
         let lines = self.spanned_lines();
         let in_list =
             |&l: &usize| !self.is_verbatim(l) && markdown_edit::is_list_line(&self.line_text(l));
-        if !lines.is_empty() && lines.iter().all(in_list) {
-            return self.level_edit(&lines, outdent, now);
+        let items: Vec<usize> = lines.iter().copied().filter(in_list).collect();
+        // The empty lines and the lines under an item go with the items.
+        let is_under = |&l: &usize| {
+            let text = self.line_text(l);
+            text.trim().is_empty() || text.starts_with([' ', '\t'])
+        };
+        if !items.is_empty()
+            && lines
+                .iter()
+                .all(|l| items.binary_search(l).is_ok() || is_under(l))
+        {
+            return self.level_edit(&items, outdent, now);
         }
         let plan: Vec<Replace> = lines
             .iter()

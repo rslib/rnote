@@ -170,7 +170,7 @@ Heading, List and Quote apply to each selected line, but not to code.
 | Cmd+Backspace | Delete to the start of the line |
 | Return | Start a new line, continue a list or quote, move an empty list item one level out, move to the [table cell](note-tables.md#keys-in-a-cell) below or accept an open popup |
 | Tab | Cycle through an open popup, move to the next table cell, put a list item under the one above it, indent selected lines by four spaces or insert four spaces |
-| Shift+Tab | Cycle backward through an open popup, move to the previous table cell or move a list item one level out |
+| Shift+Tab | Cycle backward through an open popup, move to the previous table cell, move a list item one level out or take four spaces off the selected lines |
 | Ctrl+Cmd+Up, Ctrl+Cmd+Down | Move a list item over the one above or below it |
 | Cmd+B | Toggle bold (`**`) |
 | Cmd+I | Toggle italic (`*`) |
@@ -191,8 +191,11 @@ Heading, List and Quote apply to each selected line, but not to code.
 | Cmd+Shift+G | Go to the previous match |
 | Escape | Close an open popup or close find |
 
-The items under a list item always go with it.
+The items, text and code under a list item always go with it.
+If the item has others under it, Return at its end starts a new first one there.
+
 In a numbered list, rnote counts the numbers again.
+A list where each number is `1.` stays that way.
 
 Find is case-insensitive unless your query contains an uppercase letter.
 

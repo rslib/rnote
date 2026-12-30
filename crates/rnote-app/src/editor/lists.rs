@@ -6,7 +6,7 @@ use std::time::Instant;
 use rnote_editor::{Replace, Selection, Selections, changed_range};
 
 use super::EditorView;
-use super::markdown_edit::{PrefixKind, is_list_line, parse_line_prefix};
+use super::markdown_edit::{is_list_line, parse_line_prefix};
 use super::outline::{Changed, Outline};
 
 type Edits = Option<Vec<Replace>>;
@@ -84,41 +84,29 @@ impl EditorView {
         (at, ix, start, line): &(usize, usize, usize, String),
         now: Instant,
     ) -> Option<Edits> {
-        let (at, ix, start) = (*at, *ix, *start);
+        let (at, column) = (*at, at - start);
         let prefix = parse_line_prefix(line).filter(|_| is_list_line(line))?;
-        if at - start < prefix.len {
+        if column < prefix.len {
             return None;
         }
-        let is_empty = line[prefix.len..].trim().is_empty();
-        let under = (at == start + line.len() && !is_empty && !self.is_verbatim(ix + 1))
-            .then(|| self.line_text(ix + 1))
-            .filter(|next| is_list_line(next) && Outline::column(next) > Outline::column(line));
-        if under.is_none() && !is_empty && !matches!(prefix.kind, PrefixKind::Ordered { .. }) {
-            return None;
-        }
-        let (first, list) = self.outline_at(ix)?;
-        if is_empty {
-            let changed = list.left(ix - first)?;
-            let edits = self.line_changes(first, &changed);
+        let (first, list) = self.outline_at(*ix)?;
+        let item = ix - first;
+        if line[prefix.len..].trim().is_empty() {
+            let edits = self.line_changes(first, &list.left(item)?);
             return Some(self.apply_line_edits(edits, now));
         }
-        // An item with others under it gets a new first one, else it would lose them.
-        let (prefix, next) = match &under {
-            Some(next) => (parse_line_prefix(next)?, ix + 1),
-            None => (prefix, first + list.end(ix - first)),
-        };
-        // The first item takes the number of the one that was first.
-        let number = match prefix.kind {
-            PrefixKind::Ordered { next } if under.is_some() => Some(next.saturating_sub(1)),
-            PrefixKind::Ordered { next } => Some(next),
-            _ => None,
-        };
-        let prefix = prefix.again(number);
-        let counted = number.and_then(|number| list.counted_on(next - first, number));
-        let mut edits = vec![(at..at, format!("\n{prefix}"))];
-        edits.extend(counted.map_or(Vec::new(), |c| self.line_changes(first, &c)));
-        if edits.len() == 1 && under.is_none() {
-            return None;
+        let mut changed = list.broken(item, column)?;
+        let mut new = changed.lines.remove(item + 1);
+        changed.from.remove(item + 1);
+        new.truncate(new.len() - (line.len() - column));
+        changed.lines[item].push_str(&line[column..]);
+        let mut edits = vec![(at..at, format!("\n{new}"))];
+        edits.extend(self.line_changes(first, &changed));
+        if edits.len() == 1 {
+            // Typed text and the new line are one step of undo.
+            let text = format!("\n{new}");
+            let plan = self.planned_edits(None, text.len());
+            return Some(self.edit_with(plan, |ed| ed.insert(&text, now)));
         }
         Some(self.apply_line_edits(edits, now))
     }
@@ -131,7 +119,8 @@ impl EditorView {
         if last >= first + list.len() {
             return None;
         }
-        let changed = list.moved(line - first..last + 1 - first, down)?;
+        let picked: Vec<usize> = lines.iter().map(|l| l - first).collect();
+        let changed = list.moved(&picked, down)?;
         let buf = self.editor.buffer();
         let old = |n: usize| self.line_text(first + n);
         let is_same = |&n: &usize| changed.from[n] == n && changed.lines[n] == old(n);
@@ -143,9 +132,9 @@ impl EditorView {
         // Where each new line starts.
         let mut starts = Vec::with_capacity(bottom - top);
         let mut end = start;
-        for n in top..bottom {
+        for (n, line) in changed.lines.iter().enumerate().take(bottom).skip(top) {
             starts.push(start + text.len());
-            text.push_str(&changed.lines[n]);
+            text.push_str(line);
             end = buf.line_to_byte(first + n) + old(n).len();
             if n + 1 < bottom {
                 // Each place keeps its own line end.
@@ -170,12 +159,14 @@ impl EditorView {
             }
         };
         let after = self.editor.selections().iter().map(|s| {
-            let end = s.end();
-            let is_whole = !s.is_empty() && buf.line_to_byte(buf.byte_to_line(end)) == end;
-            // A selection of whole lines ends in front of the next one.
-            let (new_start, new_end) = match is_whole {
-                true => (moved(s.start()), moved(end - 1) + 1),
-                false => (moved(s.start()), moved(end)),
+            let (new_start, end) = (moved(s.start()), s.end());
+            let line = buf.byte_to_line(end);
+            let new_end = if !s.is_empty() && buf.line_to_byte(line) == end {
+                // A selection of whole lines ends in front of the next one.
+                let last = buf.line_to_byte(line - 1) + self.line_text(line - 1).len();
+                (moved(last) + end - last).min(buf.len())
+            } else {
+                moved(end)
             };
             match s.head >= s.anchor {
                 true => Selection::new(new_start, new_end),
