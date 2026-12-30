@@ -151,7 +151,8 @@ pub fn rows(paths: &Paths, open: &BTreeSet<String>, hidden: &str) -> Vec<Row> {
 }
 
 /// For each row the levels whose line goes on under it, as bits: a later row of the same
-/// folder follows. Rows deeper than `TREE_DEEPEST` count as rows of that level.
+/// folder follows. Bit 0 is the top level, which has no line. Rows deeper than `TREE_DEEPEST`
+/// count as rows of that level.
 pub fn lines(rows: &[Row]) -> Vec<u64> {
     let mut below = 0_u64;
     let mut out: Vec<_> = (rows.iter().rev())

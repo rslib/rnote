@@ -187,7 +187,7 @@ pub static BASES: [Base; 5] = [
     },
 ];
 
-/// What a color is until the config sets it. A pair is for light and dark.
+/// What a color is until the config sets it. In a pair the first is for light and the second for dark.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ColorDefault {
     /// The color of the built-in theme at this place of `MAIN`.

@@ -51,7 +51,7 @@ On a Mac, `Georgia`, `Baskerville`, `Helvetica Neue` and `Menlo` are always ther
 
 A color is `#RRGGBB`.
 `page`, `text` and `accent` are the main ones.
-The others mix from the main ones until you set them, except `error`, `agent`, the callouts and the colors of code, which have a fixed light and dark value.
+Until you set them, the others come from the main ones, except `error`, `agent`, the callouts and the colors of code, which have a fixed light and dark value.
 `highlight` is a fixed yellow over the page.
 
 | Color | What it is |

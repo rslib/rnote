@@ -404,7 +404,7 @@ impl SettingsView {
     /// Goes to the row of `name` after a click on the sample.
     pub fn go_to_color(&mut self, name: ColorName, window: &mut Window, cx: &mut Context<Self>) {
         self.look.marked = Some(name);
-        self.look.all_colors |= !name.is_main();
+        self.look.all_colors |= !name.is_always_listed();
         if !self.query.is_empty() {
             self.page = Page::Appearance;
             self.clear_search(window, cx);
