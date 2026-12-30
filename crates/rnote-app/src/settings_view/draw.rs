@@ -1073,8 +1073,8 @@ impl SettingsView {
         };
         match &self.items[i] {
             Item::Row(row) => self.row(i, row, p, tones, window, cx).into_any_element(),
-            Item::KeyTools => {
-                let tools = self.key_tools(p, tones, cx).flex_none().w_full();
+            Item::KeyTools(count) => {
+                let tools = self.key_tools(*count, p, tones, cx).flex_none().w_full();
                 tools.max_w(px(COLUMN_W)).into_any_element()
             }
             Item::Key(row) => {

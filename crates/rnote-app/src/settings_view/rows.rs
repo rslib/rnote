@@ -33,7 +33,7 @@ pub(super) enum Item {
     Problem(SharedString),
     Row(Row),
     /// The field that finds a command on the Keyboard page.
-    KeyTools,
+    KeyTools(usize),
     Key(KeyRow),
     /// A title with a control at its end.
     Head(SharedString, Side),

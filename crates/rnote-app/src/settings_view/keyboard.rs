@@ -31,6 +31,8 @@ pub(super) struct Keys {
     pub find: Entity<InputState>,
     /// Its text in lower case.
     text: String,
+    /// The keys that someone pressed in the field, as `config.ts` writes them.
+    pressed: Option<String>,
     only_changed: bool,
     ask: Option<Ask>,
 }
@@ -73,6 +75,7 @@ impl Keys {
         Self {
             find: cx.new(|cx| InputState::new(window, cx).placeholder(FIND)),
             text: String::new(),
+            pressed: None,
             only_changed: false,
             ask: None,
         }
@@ -86,6 +89,10 @@ impl Keys {
 }
 
 impl KeyRow {
+    fn has(&self, key: &str, cx: &App) -> bool {
+        self.line.keys.iter().any(|k| is_same_key(&k.key, key, cx))
+    }
+
     fn finds(&self, query: &str, cx: &App) -> bool {
         let is_key = |k: &KeyNow| {
             let spelled = commands::spell(&commands::main_key(&k.key), cx);
@@ -172,7 +179,9 @@ impl SettingsView {
     ) -> [Subscription; 2] {
         let typed = cx.subscribe_in(&keys.find, window, |this, input, ev, window, cx| {
             if let InputEvent::Change = ev {
-                this.keys.text = input.read(cx).value().trim().to_lowercase();
+                let text = input.read(cx).value().trim().to_lowercase();
+                this.keys.pressed.take_if(|_| text != this.keys.text);
+                this.keys.text = text;
                 this.show(window, cx);
             }
         });
@@ -197,6 +206,7 @@ impl SettingsView {
 
     fn find_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.keys.text = text.to_lowercase();
+        self.keys.pressed = None;
         let find = self.keys.find.clone();
         find.update(cx, |input, cx| {
             input.set_value(text.to_string(), window, cx);
@@ -296,9 +306,11 @@ impl SettingsView {
 
     pub(super) fn add_keys(&self, out: &mut Vec<Item>, cx: &App) {
         let is_page = self.query.is_empty();
+        let mut rows = self.all_key_rows(cx);
         if is_page {
-            out.push(Item::KeyTools);
+            out.push(Item::KeyTools(rows.iter().filter(|row| row.own).count()));
         }
+        let pressed = self.keys.pressed.as_ref().filter(|_| is_page);
         let query = if is_page {
             &self.keys.text
         } else {
@@ -306,10 +318,13 @@ impl SettingsView {
         };
         let title = Page::Keyboard.title().to_lowercase();
         let all = !is_page && title.contains(query.as_str());
-        let mut rows = self.all_key_rows(cx);
         rows.retain(|row| {
             let has_change = !is_page || !self.keys.only_changed || row.own;
-            has_change && (all || row.finds(query, cx))
+            let finds = || match pressed {
+                Some(key) => row.has(key, cx),
+                None => row.finds(query, cx),
+            };
+            has_change && (all || finds())
         });
         let has_none = rows.is_empty();
         for group in GROUPS {
@@ -380,7 +395,19 @@ impl SettingsView {
         if stroke.is_modifier_key() {
             return false;
         }
-        if self.keys.ask.is_some() {
+        if let Some(ask) = &self.keys.ask {
+            // Such as the search, which the menu opens over the settings.
+            if !self.focus.contains_focused(window, cx) {
+                self.stop_ask(cx);
+                return false;
+            }
+            let mods = stroke.modifiers;
+            let is_plain = !mods.control && !mods.alt && !mods.platform;
+            let moves = matches!(stroke.key.as_str(), "tab" | "enter" | "space");
+            // These go to the buttons of the question.
+            if ask.pressed.is_some() && is_plain && moves {
+                return false;
+            }
             self.take_new(stroke, window, cx);
             return true;
         }
@@ -406,14 +433,11 @@ impl SettingsView {
         let key = commands::key_of(stroke, cx);
         let rows = self.all_key_rows(cx);
         let mut on = rows.iter().filter(|row| row.line.command.is_some());
-        let has = on.any(|row| {
-            let mut keys = row.line.keys.iter();
-            keys.any(|k| is_same_key(&k.key, &key, cx))
-        });
-        if !has {
+        if !on.any(|row| row.has(&key, cx)) {
             return false;
         }
         self.find_text(&key_text(&key, cx), window, cx);
+        self.keys.pressed = Some(key);
         self.show(window, cx);
         true
     }
@@ -446,6 +470,8 @@ impl SettingsView {
         if has_it {
             return self.stop_ask(cx);
         }
+        let by_code = rows.iter().filter(|row| row.link.is_some());
+        let by_code: Vec<_> = by_code.filter_map(|row| row.line.command.clone()).collect();
         let lines: Vec<KeyLine> = rows.into_iter().map(|row| row.line).collect();
         let why = match holder(&key, &command, &lines, cx) {
             _ if !has_mod && !is_f_key(&stroke.key) => {
@@ -463,10 +489,7 @@ impl SettingsView {
                 Why::Refused(format!("Text fields use {text}. Press other keys."))
             }
             Some(Holder::Commands(all)) => {
-                let by_code = all
-                    .iter()
-                    .find(|(name, _)| self.keys_by_code(name).is_some());
-                match by_code {
+                match all.iter().find(|(name, _)| by_code.contains(name)) {
                     Some((_, name)) => Why::Refused(format!(
                         "{name} has {text} by code in config.ts. Press other keys, or change the code."
                     )),
@@ -508,11 +531,19 @@ impl SettingsView {
                 None
             }
         };
-        let mut all = vec![(ask.command, keys)];
-        for other in others {
+        // A command of this file that lost the key before must not get it back now.
+        let lost = self.all_key_rows(cx).into_iter().filter(|row| {
+            let has_lost = |k: &KeyNow| k.taken_by.is_some() && is_same_key(&k.key, &key, cx);
+            row.own && row.link.is_none() && row.line.keys.iter().any(has_lost)
+        });
+        let lost: Vec<_> = lost.filter_map(|row| row.line.command).collect();
+        let lost = lost.iter().filter(|name| **name != ask.command);
+        let mut all = vec![(ask.command.clone(), keys)];
+        for other in others.iter().chain(lost) {
             let mut theirs = self.keys_now(other, cx);
             let at = theirs.iter().position(|k| is_same_key(k, &key, cx));
-            match (at, old.clone().filter(|_| swap)) {
+            let old = old.clone().filter(|_| swap && others.contains(other));
+            match (at, old) {
                 (Some(at), Some(old)) => theirs[at] = old,
                 (Some(at), None) => {
                     theirs.remove(at);
@@ -568,12 +599,15 @@ impl SettingsView {
     }
 
     /// The field that finds a command, and the filter for the changed ones.
-    pub(super) fn key_tools(&self, p: Skin, tones: &Cards, cx: &mut Context<Self>) -> Div {
+    pub(super) fn key_tools(
+        &self,
+        count: usize,
+        p: Skin,
+        tones: &Cards,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let field = tones.finder(&self.keys.find, None, p, cx).flex_1();
         let field = field.debug_selector(|| "keys-find".into());
-        let own = self.keys_of_files();
-        let is_own = |entry: &&CommandKeys| self.said_keys(self.scope, &entry.command).is_some();
-        let count = own.iter().filter(is_own).count();
         let on = self.keys.only_changed;
         let changed = (on || count > 0).then(|| {
             let name = format!("Changed: {count}");
@@ -619,11 +653,16 @@ impl SettingsView {
             .gap(px(8.))
             .child(name)
             .children(self.key_controls(i, row, ask, p, cx));
-        let note = ask.and_then(|ask| self.pressed_note(ask, p, tones, cx));
+        let note = ask.and_then(|ask| self.pressed_note(ask, row, p, tones, cx));
+        let is_fixed = command.is_none();
         div()
             .id(("key-row", i))
             .debug_selector(move || format!("row-{}", command.as_deref().unwrap_or("fixed")))
             .group(ROW)
+            .when(is_fixed, |d| {
+                d.track_focus(&self.handles[i])
+                    .focus_visible(|d| d.bg(fill(tones.on)))
+            })
             .flex_none()
             .w_full()
             .map(|d| tones.row(d, row.first, row.last, p))
@@ -694,8 +733,7 @@ impl SettingsView {
             let link = div()
                 .id("keys-link")
                 .debug_selector(|| "keys-link".into())
-                .tab_stop(true)
-                .focusable()
+                .track_focus(&handle)
                 .flex_none()
                 .text_size(px(p.sizes.ui(12.)))
                 .text_color(fill(p.muted))
@@ -785,6 +823,7 @@ impl SettingsView {
     fn pressed_note(
         &self,
         ask: &Ask,
+        row: &KeyRow,
         p: Skin,
         tones: &Cards,
         cx: &mut Context<Self>,
@@ -814,7 +853,9 @@ impl SettingsView {
                     this.give_key(key.clone(), &others, swap, window, cx);
                 })
             };
-            if ask.at.is_some() && others.len() == 1 {
+            let old = ask.at.and_then(|at| row.line.keys.get(at));
+            // A key that another command took is not there to give.
+            if old.is_some_and(|k| k.taken_by.is_none()) && others.len() == 1 {
                 buttons.push(give(true, cx, button("keys-swap", "Swap the two")));
             }
             let take = button("keys-take", "Take it").border_color(fill(p.accent));

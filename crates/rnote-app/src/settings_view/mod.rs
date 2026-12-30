@@ -684,7 +684,7 @@ impl SettingsView {
     /// The focus of the item `i`. `None` for a title.
     fn handle(&self, i: usize, cx: &App) -> Option<FocusHandle> {
         let item = self.items.get(i)?;
-        if matches!(item, Item::KeyTools) {
+        if matches!(item, Item::KeyTools(_)) {
             return Some(self.keys.find.focus_handle(cx));
         }
         let Item::Row(row) = item else {

@@ -250,9 +250,8 @@ impl Press {
 }
 
 /// The commands of rnote that a script can name.
-pub const COMMANDS: [&str; 73] = [
+pub const COMMANDS: [&str; 72] = [
     "actual-text-size",
-    "apply-suggestion",
     "bigger-text",
     "bold",
     "change-main-password",

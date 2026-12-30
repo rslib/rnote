@@ -12,6 +12,7 @@ use rnote_client::safe_fs::RNOTE_DIR;
 use rnote_client::script::theme::{DrawnPart, ThemeValues, default_palette};
 use rnote_client::script::{
     CanvasEvent, Draft, DrawAsk, EXT_CONFIG_FILE, ExtError, LogLevel, SkinAsk, key_problems,
+    shared_keys,
 };
 use rnote_core::VaultConfig;
 use rnote_core::plot::{Plot, PlotLook, layout_plot};
@@ -207,6 +208,8 @@ async fn try_scripts(
     key_problems(&loaded)
         .into_iter()
         .for_each(|why| out.no(why));
+    let shared = shared_keys(&loaded).into_iter();
+    out.log.extend(shared.map(|why| format!("warning: {why}")));
     out.loaded = serde_json::to_value(&loaded).unwrap_or_default();
     let usual = serde_json::to_value(VaultConfig::default()).unwrap_or_default();
     if let Some(settings) = out.loaded["settings"].as_object_mut() {

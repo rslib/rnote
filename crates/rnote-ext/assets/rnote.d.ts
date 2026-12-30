@@ -1072,7 +1072,6 @@ declare module "rnote/skin" {
   /** A command of rnote, or `ext:` and the name of one of yours. */
   export type Command =
     | "actual-text-size"
-    | "apply-suggestion"
     | "bigger-text"
     | "bold"
     | "change-main-password"

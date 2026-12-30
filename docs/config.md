@@ -64,17 +64,20 @@ The **Keyboard** page of the [settings](settings.md#the-keyboard-page) writes it
 
 Your keys win over [a key of rnote](keys.md), and of two commands with one key the later one has it.
 When rnote can read none of the keys of a command, the command keeps its usual ones.
-A few keys stay as they are, such as those for Copy, Paste, Undo and Quit.
+A few commands have no name here, such as Copy, Undo and Quit.
+When you give their key to another command, they have none.
 
 A key has its modifiers first and one key last, with `-` between them.
 
 | Text | Key |
 |---|---|
 | `cmd-shift-y` | A letter, after any of `cmd`, `ctrl`, `alt` and `shift` |
-| `ctrl-up` | A key with a name, such as `enter`, `escape`, `up` or `f5` |
+| `ctrl-up` | A key with a name, such as `enter`, `escape`, `space`, `pageup` or `f5` |
 | `cmd-j r` | Two keys, one after the other |
 | `super-k` | The Super key of Linux, which is Cmd on macOS |
 
+The first key needs `cmd`, `ctrl` or `alt`, because a key alone types text.
+F1 and the next ones work alone too.
 `cmd` is Ctrl on Linux, so one config has the usual keys on each system.
 For `shift` and a symbol, such as `cmd-shift-9`, rnote expects a US keyboard.
 On another keyboard, write the symbol that the two keys make, such as `cmd-)`.

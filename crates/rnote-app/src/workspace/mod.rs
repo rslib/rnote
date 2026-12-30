@@ -94,7 +94,7 @@ pub(crate) use query::{FileStamp, read_stamped};
 use rnote_client::script::theme::{NodeStyle, PartState, SkinPart, ThemeRun, ThemeValues};
 use rnote_client::script::{
     CommandAsk, CommandKeys, ConfigHashes, ExtError, ExtManifest, ExtUiCommand, Script, ToScript,
-    WorkspaceAction, key_problems, validate_vault_path,
+    WorkspaceAction, key_problems, shared_keys, validate_vault_path,
 };
 use rnote_client::trust::{CodeTrust, CommandTrust, TrustStore};
 use rnote_core::{TemplateContext, VaultConfig};
@@ -2050,7 +2050,9 @@ impl Workspace {
         let before = std::mem::replace(&mut self.ext_manifest, manifest);
         self.ext_gen += 1;
         self.ext.theme_problems.clear();
-        if let Some(why) = key_problems(&self.ext_manifest).into_iter().next() {
+        let mut problems = key_problems(&self.ext_manifest);
+        problems.extend(shared_keys(&self.ext_manifest));
+        if let Some(why) = problems.into_iter().next() {
             self.set_notice(why, cx);
         }
         let (send, mut requests) = mpsc::unbounded_channel();

@@ -14,10 +14,51 @@ pub struct CommandKeys {
     pub keys: Vec<String>,
 }
 
-/// True for a key such as `cmd-shift-y`, or more of them with spaces between.
+/// True for a key such as `cmd-shift-y`, or more of them with spaces between. The first one must
+/// not be a key that types, as the fields for text would lose it.
 pub fn is_key(key: &str) -> bool {
-    !key.trim().is_empty() && key.split_whitespace().all(is_stroke)
+    let first = key.split_whitespace().next();
+    first.is_some_and(|first| !types(first)) && key.split_whitespace().all(is_stroke)
 }
+
+/// `stroke` has none of Cmd, Ctrl and Alt and is no key such as F5.
+fn types(stroke: &str) -> bool {
+    let (mods, key) = stroke.rsplit_once('-').unwrap_or(("", stroke));
+    let has_mod = mods
+        .split('-')
+        .any(|m| !matches!(&*m.to_ascii_lowercase(), "" | "shift" | "fn"));
+    !has_mod && !is_f_key(key)
+}
+
+/// True for `f1` to `f35`.
+fn is_f_key(key: &str) -> bool {
+    let number = key
+        .strip_prefix(['f', 'F'])
+        .and_then(|n| n.parse::<u8>().ok());
+    number.is_some_and(|n| (1..=35).contains(&n))
+}
+
+/// The keys with a name. F1 and the next ones have a number too.
+const NAMES: [&str; 18] = [
+    "backspace",
+    "back",
+    "delete",
+    "down",
+    "end",
+    "enter",
+    "escape",
+    "forward",
+    "home",
+    "insert",
+    "left",
+    "menu",
+    "pagedown",
+    "pageup",
+    "right",
+    "space",
+    "tab",
+    "up",
+];
 
 fn is_stroke(stroke: &str) -> bool {
     // The last key can be `-` itself.
@@ -39,8 +80,8 @@ fn is_stroke(stroke: &str) -> bool {
     ];
     let is_modifier = |m: &str| all.iter().any(|name| name.eq_ignore_ascii_case(m));
     let modifiers_fit = modifiers.is_none_or(|m| m.split('-').all(is_modifier));
-    let is_name = !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric());
-    stroke == "-" || modifiers_fit && (is_name || key.chars().count() == 1)
+    let is_name = || NAMES.contains(&&*key.to_ascii_lowercase()) || is_f_key(key);
+    stroke == "-" || modifiers_fit && (key.chars().count() == 1 || is_name())
 }
 
 /// `key` in one spelling, so that two texts of one key are equal.
@@ -60,10 +101,14 @@ fn in_order(key: &str) -> String {
     strokes.join(" ")
 }
 
+/// True for a command that rnote has or that scripts can have.
+pub fn is_command_name(command: &str) -> bool {
+    command.starts_with("ext:") || COMMANDS.contains(&command)
+}
+
 /// What does not work in the keys of `loaded`, as sentences for the user.
 pub fn key_problems(loaded: &ExtManifest) -> Vec<String> {
     let mut out = Vec::new();
-    let mut taken: Vec<(String, &str)> = Vec::new();
     for CommandKeys { command, keys } in &loaded.keys {
         match command.strip_prefix("ext:") {
             Some(own) if !loaded.commands.iter().any(|name| name == own) => {
@@ -71,19 +116,26 @@ pub fn key_problems(loaded: &ExtManifest) -> Vec<String> {
                     "keys: there is no command {own:?} here, so the owner must have it"
                 ));
             }
-            None if !COMMANDS.contains(&command.as_str()) => {
+            None if !is_command_name(command) => {
                 let near = nearest(command, COMMANDS.iter());
                 out.push(format!("keys: rnote has no command {command:?}.{near}"));
             }
             _ => {}
         }
-        for key in keys {
-            if !is_key(key) {
-                out.push(format!(
-                    "keys: {key:?} is not a key; write it such as cmd-shift-y"
-                ));
-                continue;
-            }
+        let bad = keys.iter().filter(|key| !is_key(key));
+        out.extend(bad.map(|key| {
+            format!("keys: {key:?} does not work; use a key with cmd, ctrl or alt, such as cmd-shift-y, or one such as f5")
+        }));
+    }
+    out
+}
+
+/// The keys that two commands of `loaded` have, as sentences for the user.
+pub fn shared_keys(loaded: &ExtManifest) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut taken: Vec<(String, &str)> = Vec::new();
+    for CommandKeys { command, keys } in &loaded.keys {
+        for key in keys.iter().filter(|key| is_key(key)) {
             let key = in_order(key);
             if let Some((_, other)) = taken.iter().find(|(k, c)| *k == key && *c != command) {
                 out.push(format!(
@@ -102,11 +154,11 @@ mod tests {
 
     #[test]
     fn a_stroke_has_modifiers_and_one_key() {
-        let good = "cmd-shift-y|ctrl-up|f5|cmd--|-|cmd-,|Cmd-Shift-Y|secondary-k|cmd-j r";
+        let good = "cmd-shift-y|ctrl-up|f5|shift-F5|cmd--|cmd-,|Cmd-Shift-Y|cmd-Enter|f12|secondary-k|cmd-j r";
         for good in good.split('|') {
             assert!(is_key(good), "{good}");
         }
-        for bad in "cmd+y|y-cmd|-a|--|cmd--a|meh-y|cmd-||  |cmd-j cmd-".split('|') {
+        for bad in "cmd+y|a|-|shift-a|enter|shift-tab|fn-up|a cmd-b|y-cmd|-a|--|cmd--a|meh-y|cmd-||  |cmd-return|f99|cmd-abc|cmd-j cmd-".split('|') {
             assert!(!is_key(bad), "{bad}");
         }
     }
@@ -125,9 +177,10 @@ mod tests {
             ],
             ..ExtManifest::default()
         };
-        let [name, own, two] = &key_problems(&loaded)[..] else {
+        let [name, own] = &key_problems(&loaded)[..] else {
             panic!("{:?}", key_problems(&loaded));
         };
+        let two = &shared_keys(&loaded)[0];
         assert!(name.contains("\"new-nte\"") && name.contains("new-note"));
         assert!(own.contains("\"mine\""));
         assert!(two.contains("bold and ext:mine have the same key"));

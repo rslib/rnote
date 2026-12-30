@@ -71,7 +71,7 @@ async fn a_bad_draft_names_the_file_and_the_line() {
         ),
         (
             "yield* keys({ 'new-note': 'cmd+y' });",
-            "keys: \"cmd+y\" is not a key; write it such as cmd-shift-y",
+            "keys: \"cmd+y\" does not work; use a key with cmd, ctrl or alt, such as cmd-shift-y, or one such as f5",
         ),
     ] {
         let config = format!("{start}{config}\n}});");
@@ -79,6 +79,9 @@ async fn a_bad_draft_names_the_file_and_the_line() {
         assert_eq!(checked.problems, [why]);
     }
     assert!(!check(&[("config.ts", &long)], &[]).await.ok);
+    let shared = "yield* keys({ bold: 'f5', italic: 'f5' });";
+    let checked = check(&[("config.ts", &format!("{start}{shared}\n}});"))], &[]).await;
+    assert!(checked.ok && checked.log[0].starts_with("warning: keys: bold and italic"));
 }
 
 #[tokio::test]

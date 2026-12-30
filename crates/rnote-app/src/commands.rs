@@ -609,8 +609,7 @@ pub static COMMANDS: &[Row] = &[
         .script("move-tab-to-window"),
     row("Apply Agent Suggestion", act!(ApplyHeldEdit))
         .keys(&["secondary-alt-j"])
-        .when(When::Suggestion)
-        .script("apply-suggestion"),
+        .when(When::Suggestion),
     row("Insert Template", act!(InsertTemplate))
         .when(When::Editor)
         .script("insert-template"),

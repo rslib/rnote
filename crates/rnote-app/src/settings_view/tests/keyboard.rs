@@ -215,3 +215,57 @@ fn keys_from_code_have_a_link_to_the_code(cx: &mut TestAppContext) {
     click(d.w, "keys-link", cx);
     assert!(view.read_with(cx, |v, _| v.page == Page::Code));
 }
+
+#[gpui_kit::test]
+fn the_keyboard_answers_the_question_about_a_key(cx: &mut TestAppContext) {
+    let (d, view) = open_keys("", "", cx);
+    click(d.w, "key-open-finder-0", cx);
+    keys(d.w, "secondary-n", cx);
+    keys(d.w, "tab", cx);
+    assert!(shows(d.w, "keys-swap", cx), "Tab goes to the buttons");
+    keys(d.w, "tab enter", cx);
+    written(&d, &view, cx);
+    let k = text("cmd-k", cx) + "*";
+    assert_eq!(line(&view, "New note", cx), k, "Cancel, then Swap the two");
+}
+
+#[gpui_kit::test]
+fn a_lost_key_is_not_there_to_swap(cx: &mut TestAppContext) {
+    let calls = "  yield* keys({ \"new-board\": \"cmd-k\", \"open-tasks\": \"cmd-k\" });\n";
+    let (d, view) = open_keys(calls, "", cx);
+    click(d.w, "key-new-board-0", cx);
+    keys(d.w, "secondary-n", cx);
+    assert!(shows(d.w, "keys-take", cx) && !shows(d.w, "keys-swap", cx));
+    keys(d.w, "escape", cx);
+    click(d.w, "key-open-daily-note-add", cx);
+    keys(d.w, "secondary-k", cx);
+    click(d.w, "keys-take", cx);
+    written(&d, &view, cx);
+    let k = text("cmd-k", cx) + "*";
+    assert!(line(&view, "Open Daily Note", cx).ends_with(&k));
+    assert_eq!(line(&view, "Open Tasks", cx), "*");
+    assert_eq!(line(&view, "New Board", cx), "", "it does not come back");
+}
+
+#[gpui_kit::test]
+fn the_arrows_go_past_the_keys_that_stay(cx: &mut TestAppContext) {
+    let (d, view) = open_keys("", "", cx);
+    click(d.w, "keys-find", cx);
+    let count = view.read_with(cx, |v, _| v.items.iter().filter(|i| i.is_row()).count());
+    for _ in 1..count {
+        keys(d.w, "down", cx);
+    }
+    let last = d.w.update(cx, |_, window, cx| {
+        let v = view.read(cx);
+        v.focused_item(window, cx) == v.items.iter().rposition(Item::is_row)
+    });
+    assert!(last.unwrap());
+}
+
+#[gpui_kit::test]
+fn pressed_keys_find_each_spelling(cx: &mut TestAppContext) {
+    let (d, view) = open_keys("  yield* keys({ \"new-board\": \"cmd-(\" });\n", "", cx);
+    click(d.w, "keys-find", cx);
+    keys(d.w, "secondary-(", cx);
+    assert_eq!(list(&view, cx), ["# File", "New Board"]);
+}
