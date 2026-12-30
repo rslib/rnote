@@ -33,6 +33,14 @@ pub enum Format {
     Block(&'static str),
 }
 
+/// Moves the list items of the selection, with all under them, over the next one.
+#[derive(Debug, Clone, PartialEq, Action)]
+#[action(namespace = rnote_editor, no_json)]
+pub enum MoveItem {
+    Up,
+    Down,
+}
+
 type Edits = Option<Vec<Replace>>;
 
 impl EditorView {
@@ -92,6 +100,10 @@ impl EditorView {
                 }
                 None
             });
+        }))
+        .on_action(cx.listener(|this, to: &MoveItem, _, cx| {
+            let down = *to == MoveItem::Down;
+            this.command(cx, |this, now, _| this.move_items(down, now));
         }))
         .on_action(cx.listener(|this, format: &Format, window, cx| {
             if *format == Format::Task && this.submits_part(window, cx) {

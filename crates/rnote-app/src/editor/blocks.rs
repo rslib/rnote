@@ -70,9 +70,6 @@ pub fn fence_language(opening_line: &str) -> Option<&str> {
         .bytes()
         .take_while(|&b| b == b' ' || b == b'\t')
         .count();
-    if lead > 3 {
-        return None;
-    }
     let rest = &opening_line[lead..];
     let fence = rest.as_bytes().first().copied()?;
     if fence != b'`' && fence != b'~' {
@@ -1139,7 +1136,7 @@ mod tests {
         assert_eq!(fence_language("```c++\r\n"), Some("c++"));
         assert_eq!(fence_language("```"), None);
         assert_eq!(fence_language("~~~   "), None);
-        assert_eq!(fence_language("    ```rust"), None);
+        assert_eq!(fence_language("    ```rust"), Some("rust"));
         assert_eq!(fence_language("```inline```"), None);
         assert_eq!(fence_language("plain text"), None);
     }

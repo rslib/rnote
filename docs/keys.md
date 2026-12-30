@@ -44,6 +44,7 @@ These commands use different shortcuts on Linux because the desktop reserves the
 | Enter or leave full screen | F11 |
 | Redo | Ctrl+Shift+Z or Ctrl+Y |
 | Move the selected file to Trash | Delete |
+| Move a list item | Ctrl+Shift+Up, Ctrl+Shift+Down |
 | Move one word | Ctrl+Left, Ctrl+Right |
 | Delete one word | Ctrl+Backspace, Ctrl+Delete |
 | Move to the start or end of the line | Home, End |
@@ -167,9 +168,10 @@ Heading, List and Quote apply to each selected line, but not to code.
 | Backspace, Delete | Delete one character backward or forward. Backspace inside an empty pair such as `()` deletes both |
 | Option+Backspace, Option+Delete | Delete one word backward or forward |
 | Cmd+Backspace | Delete to the start of the line |
-| Return | Start a new line, continue a list or quote, move to the [table cell](note-tables.md#keys-in-a-cell) below or accept an open popup |
-| Tab | Cycle through an open popup, move to the next table cell, indent a list by two spaces or selected lines by four, or insert four spaces |
-| Shift+Tab | Cycle backward through an open popup, move to the previous table cell or outdent a list |
+| Return | Start a new line, continue a list or quote, move an empty list item one level out, move to the [table cell](note-tables.md#keys-in-a-cell) below or accept an open popup |
+| Tab | Cycle through an open popup, move to the next table cell, put a list item under the one above it, indent selected lines by four spaces or insert four spaces |
+| Shift+Tab | Cycle backward through an open popup, move to the previous table cell, move a list item one level out or take two spaces off the selected lines |
+| Ctrl+Cmd+Up, Ctrl+Cmd+Down | Move a list item over the one above or below it |
 | Cmd+B | Toggle bold (`**`) |
 | Cmd+I | Toggle italic (`*`) |
 | Cmd+E | Toggle inline code (`` ` ``) |
@@ -188,6 +190,12 @@ Heading, List and Quote apply to each selected line, but not to code.
 | Cmd+G | Go to the next match |
 | Cmd+Shift+G | Go to the previous match |
 | Escape | Close an open popup or close find |
+
+The items, text and code under a list item always go with it.
+If the item has others under it, Return at its end starts a new first one there.
+
+In a numbered list, rnote counts the numbers again.
+A list where each number is `1.` stays that way.
 
 Find is case-insensitive unless your query contains an uppercase letter.
 

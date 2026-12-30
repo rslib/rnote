@@ -47,6 +47,19 @@ pub struct LinePrefix<'a> {
     pub kind: PrefixKind<'a>,
 }
 
+impl LinePrefix<'_> {
+    /// The prefix of a new line like this one, with `number` or else the next one.
+    pub fn again(&self, number: Option<u64>) -> String {
+        let indent = self.indent;
+        match self.kind {
+            PrefixKind::Task { bullet } => format!("{indent}{} [ ] ", bullet as char),
+            PrefixKind::Bullet { bullet } => format!("{indent}{} ", bullet as char),
+            PrefixKind::Ordered { next } => format!("{indent}{}. ", number.unwrap_or(next)),
+            PrefixKind::Quote { prefix } => format!("{indent}{prefix}"),
+        }
+    }
+}
+
 fn split_indent(line: &str) -> (&str, &str) {
     let indent_len = line
         .bytes()
@@ -117,13 +130,7 @@ pub fn smart_enter(line: &str, col_byte: usize) -> EnterAction {
     if line[p.len..].trim().is_empty() {
         return EnterAction::ClearPrefix(p.len);
     }
-    let next = match p.kind {
-        PrefixKind::Task { bullet } => format!("{}{} [ ] ", p.indent, bullet as char),
-        PrefixKind::Bullet { bullet } => format!("{}{} ", p.indent, bullet as char),
-        PrefixKind::Ordered { next } => format!("{}{next}. ", p.indent),
-        PrefixKind::Quote { prefix } => format!("{}{prefix}", p.indent),
-    };
-    EnterAction::Continue(next)
+    EnterAction::Continue(p.again(None))
 }
 
 /// Returns `true` for bullet, task, and ordered list lines.

@@ -1118,6 +1118,8 @@ declare module "rnote/skin" {
     | "lock-secret-notes"
     | "make-secret"
     | "minimize-window"
+    | "move-item-down"
+    | "move-item-up"
     | "move-note"
     | "move-tab-to-window"
     | "new-board"

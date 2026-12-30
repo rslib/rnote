@@ -11,8 +11,6 @@ use super::{EditorView, markdown_edit};
 
 /// What Tab inserts; spaces shape the same in every font.
 const TAB: &str = "    ";
-/// What Tab adds in front of a list line.
-const LIST_INDENT: &str = "  ";
 
 impl EditorView {
     /// Enter: continues or leaves a list, task or quote, else breaks the line.
@@ -23,10 +21,14 @@ impl EditorView {
         if let Some(edits) = self.enter_in_grid(now) {
             return edits;
         }
-        let Some((at, _, start, line)) = self.caret_in_prose() else {
+        let Some(caret) = self.caret_in_prose() else {
             let plan = self.planned_edits(None, 1);
             return self.edit_with(plan, |ed| ed.insert("\n", now));
         };
+        if let Some(edits) = self.enter_in_list(&caret, now) {
+            return edits;
+        }
+        let (at, _, start, line) = caret;
         match markdown_edit::smart_enter(&line, at - start) {
             EnterAction::Continue(prefix) => {
                 let text = format!("\n{prefix}");
@@ -61,25 +63,31 @@ impl EditorView {
         lines
     }
 
-    /// Tab on a list line or over several lines indents each line; Shift+Tab removes a
-    /// step of indent from each. One undo step. Gives `None` when no line changes.
+    /// Tab puts each item of a list under the one before it, and indents other lines;
+    /// Shift+Tab goes the other way. One undo step. Gives `None` when no line changes.
     fn indent_edit(&mut self, outdent: bool, now: Instant) -> Option<Vec<Replace>> {
         let lines = self.spanned_lines();
-        let unit = if !outdent
+        let in_list =
+            |&l: &usize| !self.is_verbatim(l) && markdown_edit::is_list_line(&self.line_text(l));
+        let items: Vec<usize> = lines.iter().copied().filter(in_list).collect();
+        // The empty lines and the lines under an item go with the items.
+        let is_under = |&l: &usize| {
+            let text = self.line_text(l);
+            text.trim().is_empty() || text.starts_with([' ', '\t'])
+        };
+        if !items.is_empty()
             && lines
                 .iter()
-                .all(|&l| !self.is_verbatim(l) && markdown_edit::is_list_line(&self.line_text(l)))
+                .all(|l| items.binary_search(l).is_ok() || is_under(l))
         {
-            LIST_INDENT
-        } else {
-            TAB
-        };
+            return self.level_edit(&items, outdent, now);
+        }
         let plan: Vec<Replace> = lines
             .iter()
             .filter_map(|&l| {
                 let start = self.editor.buffer().line_to_byte(l);
                 if !outdent {
-                    return Some((start..start, unit.len()));
+                    return Some((start..start, TAB.len()));
                 }
                 let n = markdown_edit::outdent_bytes(&self.line_text(l));
                 (n > 0).then_some((start..start + n, 0))
@@ -88,7 +96,7 @@ impl EditorView {
         if plan.is_empty() {
             return None;
         }
-        let text = if outdent { "" } else { unit };
+        let text = if outdent { "" } else { TAB };
         let edits = plan.into_iter().map(|(r, _)| (r, text.to_string()));
         self.apply_line_edits(edits.collect(), now)
     }

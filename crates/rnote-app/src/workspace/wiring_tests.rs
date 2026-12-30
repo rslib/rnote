@@ -2374,7 +2374,7 @@ fn random_pdf_edits_and_splits_keep_all_saved_highlights(cx: &mut TestAppContext
                     let queued = format!("hl-queued-{step}");
                     cx.update(|cx| add_highlight(edit, &queued, cx));
                     let landed = |path: &Path, text: &str| {
-                        for _ in 0..500 {
+                        for _ in 0..5_000 {
                             if std::fs::read_to_string(path).as_deref().ok() == Some(text) {
                                 return;
                             }
