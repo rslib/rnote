@@ -4,9 +4,8 @@ page-type: howto
 
 # Draw parts of the window
 
-A [skin](skins.md) can draw a file row, a tab, the settings or the whole window with a function.
-You say how things look and where they go.
-rnote keeps the clicks, keys, scrolling and the text editor.
+A [skin](skins.md) can use a function to draw a file row, a tab, the settings or the entire window.
+You control the appearance and layout, while rnote handles clicks, keys, scrolling and text editing.
 
 ```ts
 // .rnote/skins/paper.ts
@@ -35,55 +34,54 @@ export const paper = skin("Paper sheet", {
 });
 ```
 
-The folder `examples/skins` of rnote has four full skins, `scroll`, `xp`, `game` and `piggy`.
+You can find four complete skins in rnote's `examples/skins`: `scroll`, `xp`, `game` and `piggy`.
 
 ## Before you begin
 
 - A [config](config.md) that adds the skin with `yield*`.
-- The pictures in the folder of the skin or in a folder in it.
+- Images stored in the skin's folder or a subfolder.
 
 ## Steps
 
-1. Pick the part and give it a function.
-   The function gets the facts of the part and gives one box.
-2. Put boxes in it with `row`, `col`, `box` and `label`.
-3. Place the parts of rnote, such as `w.files`, where you want them.
-4. Save the file, and the window changes.
+1. Choose the part you want to draw and give it a function that receives the part's data and returns one box.
+2. Build its contents with `row`, `col`, `box` and `label`.
+3. Place rnote's components, such as `w.files`, wherever you want them.
+4. Save the file to update the window.
 
-A function runs again when its facts change, so write it as if each run is the first one.
+The function runs again when its data changes, so write it as if each run were the first.
 
 ## Boxes
 
 | Call | What it does |
 |---|---|
-| `row(style, ...things)` | Puts things side by side |
-| `col(style, ...things)` | Puts things one below the other |
-| `box(style, ...things)` | Puts things on top of each other |
-| `label(text, style)` | Shows words on one line |
+| `row(style, ...things)` | Arranges items horizontally |
+| `col(style, ...things)` | Arranges items vertically |
+| `box(style, ...things)` | Layers items on top of each other |
+| `label(text, style)` | Shows a single line of text |
 | `clock(style)` | Shows the time |
-| `image(path, { fit })` | Gives a picture for `fill` |
+| `image(path, { fit })` | Provides an image for `fill` |
 
-You can leave the style out.
-A text in a box becomes a label, and `false` draws nothing.
-The `fit` of a picture is `cover`, `contain`, `stretch` or `tile`.
-For one picture in light mode and one in dark mode, write `image({ light: "day.png", dark: "night.png" })`.
+You can omit the style.
+A string inside a box becomes a label, and `false` draws nothing.
+An image's `fit` is `cover`, `contain`, `stretch` or `tile`.
+To use different images in light and dark mode, write `image({ light: "day.png", dark: "night.png" })`.
 
-A box takes each name of a [style](skins.md#style), and these.
+A box accepts all [style properties](skins.md#style) and these:
 
 | Name | What it is |
 |---|---|
-| `width` and `height` | A fixed size, in px |
-| `grow` | `true` takes the room that is left |
-| `pad` | The room inside, such as `8`, `[8, 16]` or `[top, right, bottom, left]` |
-| `gap` | The room between the things |
-| `align` | Where things go across the box: `start`, `center`, `end` or `stretch` |
-| `spread` | Where things go along the box: `start`, `center`, `end` or `between` |
-| `at` | The distance from the edges of the outer box, such as `{ right: 0, top: 0 }` |
-| `hover` | The look while the mouse is over the whole row or tab |
-| `spacing` | The room between the letters of a label |
-| `shadow` | `true` puts a soft shadow under the box |
+| `width` and `height` | Fixed dimensions in px |
+| `grow` | `true` fills the remaining space |
+| `pad` | Padding, such as `8`, `[8, 16]` or `[top, right, bottom, left]` |
+| `gap` | Space between items |
+| `align` | Alignment across the box: `start`, `center`, `end` or `stretch` |
+| `spread` | Alignment along the box: `start`, `center`, `end` or `between` |
+| `at` | Offset from the outer box's edges, such as `{ right: 0, top: 0 }` |
+| `hover` | Style while the mouse is over the entire row or tab |
+| `spacing` | Letter spacing in a label |
+| `shadow` | `true` adds a soft shadow under the box |
 
-A box can also be a [button](skin-buttons.md).
+A box can also act as a [button](skin-buttons.md).
 
 ## Parts
 
@@ -98,25 +96,24 @@ A box can also be a [button](skin-buttons.md).
 | `ui.settingsPage` | `title`, `index`, `isOpen` | None |
 | `ui.popup` | `kind` | `body`, `close` |
 
-- `ui.window` also gets `hasPanel`, `isNarrow` and `isWide`, and it can place `newNote`, `openSettings`, `panel` and `status`.
-  Its `agents` and `tasks` show [who works in the vault](skin-agents.md).
-- `ui.file` also gets `isFolder`, `isUnfolded`, `count` and `isSecret`.
-- `ui.settingsPage` draws each line in `pages`, the list of the settings.
-  `settings.pages({ flow: "row" })` puts them side by side, as tabs.
-- `scopes` is the choice between this vault and all vaults.
-- `ui.popup` is the box of the search and of a message, and its `kind` is `search` or `message`.
-  `popup.close` is a button that closes it.
-- Nothing of `ui.popup` shows outside its own box.
-  For a picture above the popup, give the box no `fill` and some `pad` at the top, and put `popup.body` in a second box with the `fill`.
-  A `shadow` on that box needs a `pad` of about 22 around it.
+- `ui.window` also receives `hasPanel`, `isNarrow` and `isWide`, and can place `newNote`, `openSettings`, `panel` and `status`.
+  Its `agents` and `tasks` let you show [who works in the vault](skin-agents.md).
+- `ui.file` also receives `isFolder`, `isUnfolded`, `count` and `isSecret`.
+- `ui.settingsPage` draws each row in `pages`, the list of settings pages.
+  Use `settings.pages({ flow: "row" })` to arrange them side by side as tabs.
+- `scopes` is the control that switches between this vault and all vaults.
+- `ui.popup` draws the search and message popups, with `kind` set to `search` or `message`.
+  `popup.close` is the button that closes it.
+- Nothing drawn by `ui.popup` appears outside its own box.
+  To put an image above the popup, give the outer box no `fill` and some top `pad`, then put `popup.body` in a second box with the `fill`.
+  If you add a `shadow` to that box, it needs a `pad` of about 22 around it.
 
-Give a part of rnote a style to size it, such as `w.files({ grow: true })`.
-`w.search`, `w.newNote`, `w.openSettings`, `settings.back` and `popup.close` can hold your own things, such as `w.newNote("New")`.
+Pass a style to an rnote component to size it, such as `w.files({ grow: true })`.
+You can give `w.search`, `w.newNote`, `w.openSettings`, `settings.back` and `popup.close` your own contents, such as `w.newNote("New")`.
 
 ## Draw beside the words
 
-The words of a note are always in the middle of their pane.
-`ui.margin` draws in the free room at the `"left"` or the `"right"` of them.
+Note text is always centered in its pane, and `ui.margin` draws in the available space to its `"left"` or `"right"`.
 
 ```ts
 yield* ui.margin("right", { width: 180 }, (note) =>
@@ -124,13 +121,13 @@ yield* ui.margin("right", { width: 180 }, (note) =>
 );
 ```
 
-- The drawing is `width` px wide, from 40 to 600, as high as the pane, and it stays while the note scrolls.
-- It shows only when it fits 32 px from the words, so a split or a note with [`width: full`](theme.md#the-width-of-the-words) can hide it.
-- Of two calls for one side, the later one wins.
+- The drawing is `width` px wide, from 40 to 600, fills the pane's height and stays in place while the note scrolls.
+- It appears only if it fits 32 px away from the text, so splitting the pane or using [`width: full`](theme.md#the-width-of-the-words) can hide it.
+- If you draw the same side twice, the later call wins.
 
 ## Other ways to do it
 
-The second argument draws what was there before, so you can put a frame around it.
+The second argument draws the previous version of the part, so you can wrap it in a frame.
 
 ```ts
 yield* ui.tab((tab, before) => row({ pad: [0, 12], border: "#line" }, before()));
@@ -140,26 +137,26 @@ yield* ui.tab((tab, before) => row({ pad: [0, 12], border: "#line" }, before()))
 
 | Case | What happens |
 |---|---|
-| `ui.window` does not place `note`, or `ui.note` does not place `body` | The part stays as it was, and a notice says why |
-| `ui.settings` does not place `page`, or `ui.popup` does not place `body` | The same |
-| `ui.window` does not place `files`, `panel` or `status` | rnote shows its own beside the skin |
-| A function fails or takes too long | The last good drawing stays, and a notice says why |
-| A row is not drawn yet | It shows the name of the file |
-| The note is in a split | Each half shows with no `ui.note` around it |
-| The user hid the sidebar | `hasSidebar` is `false`, so draw a box for [`toggle-sidebar`](skin-buttons.md#commands) in both cases |
-| The window is too narrow for the sidebar | `hasSidebar` is `false`, and `toggle-sidebar` shows the one of rnote over the skin |
-| A picture is over 16 MB, over 16,384 px or outside the folder of the skin | A notice says so |
-| A label has more than 2,000 letters | The rest does not show |
-| `isPanel` is `true` in `ui.settings` | The settings lie over the note, so leave out the window buttons and give the box a `border`. Escape and a click beside the box close them |
+| `ui.window` doesn't place `note`, or `ui.note` doesn't place `body` | The part keeps its previous appearance and a notice explains why |
+| `ui.settings` doesn't place `page`, or `ui.popup` doesn't place `body` | The same |
+| `ui.window` doesn't place `files`, `panel` or `status` | rnote shows its own components beside the skin |
+| A function fails or takes too long | The last working drawing stays and a notice explains why |
+| A row hasn't been drawn yet | It shows the filename |
+| The note is in a split | Each half appears without its `ui.note` wrapper |
+| The user hides the sidebar | `hasSidebar` is `false`, so include a button for [`toggle-sidebar`](skin-buttons.md#commands) in both states |
+| The window is too narrow for the sidebar | `hasSidebar` is `false`, and `toggle-sidebar` shows rnote's sidebar over the skin |
+| An image exceeds 16 MB or 16,384 px or is outside the skin's folder | rnote shows a notice |
+| A label exceeds 2,000 characters | The remaining characters don't appear |
+| `isPanel` is `true` in `ui.settings` | The settings overlay the note, so omit the window buttons and give the box a `border`. Escape or clicking outside closes them |
 
-A question for an approval is above the skin, so no skin can hide it.
-While you make a new password, rnote draws the window and the note itself.
+Approval prompts appear above the skin, so no skin can hide them.
+While you create a new password, rnote draws the window and note itself.
 It also draws the settings itself while they ask for a password or an answer.
-The page that opens a secret note is in `note`, and it looks like rnote.
+The page for unlocking a secret note appears in `note` and keeps rnote's appearance.
 
 ## What's next
 
 - [Put your own buttons in a skin](skin-buttons.md) adds clicks, switches and a title bar.
-- [Show your agents in a skin](skin-agents.md) uses the facts of the vault.
-- [Skins](skins.md) lists the names of a style and the words of a note.
+- [Show your agents in a skin](skin-agents.md) uses data from the vault.
+- [Skins](skins.md) lists the style and note text properties.
 - [Theme](theme.md) lists the colors.

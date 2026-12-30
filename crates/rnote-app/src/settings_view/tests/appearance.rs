@@ -343,8 +343,8 @@ fn an_undo_behind_a_refused_change_takes_nothing_back(cx: &mut TestAppContext) {
     let theirs = format!("{}\n", config(&d));
     d.w.update(cx, |_, window, cx| {
         view.update(cx, |v, cx| {
-            v.set_part(Part::Mode, "dark".into(), window, cx);
             std::fs::write(d.root.join(".rnote/config.ts"), &theirs).unwrap();
+            v.set_part(Part::Mode, "dark".into(), window, cx);
             v.undo(window, cx);
         })
     })
@@ -723,7 +723,7 @@ fn the_search_finds_colors_fonts_and_sizes(cx: &mut TestAppContext) {
         })
     };
     assert_eq!(find("quiet", cx), ["muted"]);
-    assert_eq!(find("pdf marks", cx), ["highlight"]);
+    assert_eq!(find("pdf selection", cx), ["highlight"]);
     assert_eq!(find("corners", cx), ["radius"]);
     assert_eq!(
         find("typeface", cx),

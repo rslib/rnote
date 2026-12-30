@@ -17,7 +17,6 @@ The address is in the output, and the page follows each change in `docs/`.
 - **The menu** comes from the tables in `docs/README.md`, so a new page needs a row there.
 - **The start page** is `home/index.mdx`.
 - **The install script** is `public/install.sh`.
-- **Starlight stays at 0.42**, because Harbor shows no icons in the menu with 0.43.
 
 `npm run build` makes each version in `dist/` and checks the links.
 The newest stable version is at the root and trunk is in `nightly/`.

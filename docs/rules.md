@@ -4,8 +4,8 @@ page-type: howto
 
 # Set rules for the agents in a vault
 
-Rules say what an AI agent may see and change in your vault, and what a note must be.
-You write them in `.rnote/config.ts`, next to your other settings.
+You can control what an AI agent sees and changes in your vault, and what makes a note valid.
+You define these rules in `.rnote/config.ts`, along with your other settings.
 
 ```ts
 import { allow, ask, check, config, deny, guard, hide } from "rnote";
@@ -24,81 +24,79 @@ export default config(function* () {
 });
 ```
 
-With no rule, an agent can read, search, create and edit.
-A rename or a delete waits for your answer.
+Without any rules, an agent can read, search, create and edit, but it needs your approval to rename or delete a file.
 The `delete` action moves one file to Trash.
-If the disk refuses the move, the file stays in the vault.
+If the disk refuses the move, the file stays in your vault.
 
 ## Before you begin
 
-- An agent that works through `rnote-mcp`, as in [Connect an AI agent to a vault](mcp.md).
-- The vault open in rnote, as the [README](../README.md) shows.
+- An agent connected through `rnote-mcp` (see [Connect an AI agent to a vault](mcp.md)).
+- Your vault open in rnote, as shown in the [README](../README.md).
 
 ## Steps
 
-1. Press Cmd+K and pick **Open Config**, and add the rules inside `config(function* () { ... })`.
-2. Click **Always allow this vault** in the bar over the note.
-   Until you allow the config, agents get an error for each request, also for a read.
+1. Press Cmd+K, pick **Open Config** and add your rules inside `config(function* () { ... })`.
+2. Click **Always allow this vault** in the bar above the note.
+   Until you approve the config, every agent request returns an error, even a read.
 3. Check your vault against the rules.
 
    ```bash
    rnote rules check ~/Notes
    ```
 
-   It lists each note that a `check` does not accept and the number of files that each rule matches.
-   It exits with 1 when a note has a problem or the config does not load.
+   This lists the notes that fail a `check` and how many files each rule matches.
+   It exits with 1 if a note fails or the config doesn't load.
 4. Ask the agent to delete a note.
-   A line over your page says what the agent wants, with its reason and yours.
+   The bar above the page shows the request, the agent's reason and yours.
 5. Click **Accept** or **Dismiss**.
 
-The rules also hold while the app is closed.
-A change that needs your answer then waits in the engine until you open the vault.
+The rules still apply when the app is closed, so any change that needs your approval waits in the engine until you open the vault.
 
 ## Pick a rule
 
 | Rule | What it does |
 |---|---|
-| `hide(...paths)` | Agents cannot see, find or change these folders and files. |
-| `allow(query, ...actions)` | A `"rename"` or a `"delete"` needs no answer from you. |
-| `check(query, rule)` | Says what a note must be. The rule gets the note. |
-| `guard(query, rule)` | Says what may happen to a file. The rule gets the change. |
+| `hide(...paths)` | Hides folders and files so agents can't see, find or change them. |
+| `allow(query, ...actions)` | Allows a `"rename"` or a `"delete"` without your approval. |
+| `check(query, rule)` | Your `rule` gets the note and says whether it's valid. |
+| `guard(query, rule)` | Your `rule` gets the change and says whether it's allowed. |
 
-A `query` has the form of a line in a query block, such as `path:Inbox/`, `tag:paper` or `prop:status=done`.
-`check` matches notes only, so its query takes no `type:`.
-`allow` and `guard` match files of every kind, such as PDFs and boards.
+A `query` uses the same syntax as a line in a query block, such as `path:Inbox/`, `tag:paper` or `prop:status=done`.
+`check` only matches notes, so its query doesn't take `type:`.
+`allow` and `guard` work with all file types, including PDFs and boards.
 
-In a rule, `yield* ask("...")` makes the change wait for you, and `yield* deny("...")` refuses it.
-Both end the rule, and the agent sees the text.
-Write `yield*` before each one, because rnote treats a rule without it as an error.
-When more than one rule speaks, `deny` wins over `ask`.
-With `ask("...", { to: "review-bot" })`, a [bot of yours](bots.md) may answer in your place.
+Within a rule, use `yield* ask("...")` to ask for approval or `yield* deny("...")` to reject the change.
+Both end the rule and return the message to the agent.
+You need the `yield*` in both cases because rnote treats a rule without it as an error.
+If rules disagree, `deny` wins over `ask`.
+With `ask("...", { to: "review-bot" })`, you can let [your own bot](bots.md) answer for you.
 
 ## What a rule gets
 
-A `check` gets a note, and a `guard` gets a change.
+A `check` gets a note, while a `guard` gets a change.
 
 | Field of a note | Holds |
 |---|---|
-| `path`, `title` | Where the note is and its name |
+| `path`, `title` | The path and name of the note |
 | `type` | `"note"`, `"pdf"`, `"image"`, `"board"` or `"file"` |
 | `props` | The front matter, such as `note.props.doi` |
-| `tags` | The tags with no `#` |
-| `text` | The whole text, empty for a file that is not text |
+| `tags` | The tags without the `#` |
+| `text` | The full text, empty for non-text files |
 
 | Field of a change | Holds |
 |---|---|
 | `action` | `"create"`, `"edit"`, `"rename"` or `"delete"` |
-| `before` | The file before the change, or `null` for a create |
-| `after` | The file after the change, or `null` for a delete |
-| `agent` | The name that the agent gives |
-| `reason` | Why, in the words of the agent, or `null` |
+| `before` | The file before the change, or `null` when creating a file |
+| `after` | The file after the change, or `null` when deleting a file |
+| `agent` | The name provided by the agent |
+| `reason` | The agent's reason for the change, or `null` |
 
-A rule can also read other notes with `Vault` and ask a web service with `Http`, when you trust the vault for network.
-A rule cannot write.
+A rule can read other notes with `Vault` and make requests to a web service with `Http` if you've trusted the vault with network access.
+It can't write.
 
 ## Use a list from the web
 
-A web service can take long to answer, so get its list on a timer and let the rule read what is there.
+A web service can be slow to respond, so fetch the list on a timer and have the rule use the last fetched list.
 
 ```ts
 import { config, deny, every, guard, Http, state } from "rnote";
@@ -119,28 +117,27 @@ export default config(function* () {
 });
 ```
 
-The list of the last run stays when the service is down, also after a restart.
-A `guard` on a list that never came must refuse, as the first line of this one does.
+If the service goes down, you still have the list from the last run, even after a restart.
+If you've never fetched the list, the `guard` must reject the change, as we do on its first line.
 
 ## Your own edits
 
-No rule stops you.
-When a note that you open does not pass a `check`, a line over the page says why.
+The rules don't block your own edits, but if you open a note that fails a `check`, you'll see why in the bar above the page.
 
 ## Edge cases
 
 | Case | What happens |
 |---|---|
-| A note had the problem before the agent's edit | The edit passes, because a `check` counts only new problems. |
-| A rename goes into or out of a folder | A `guard` of either folder runs, and `allow` must match both paths. |
-| A rule throws an error or takes too long | The change is refused, and the agent sees the error. |
-| The config does not load | Agents can do nothing until you fix it. |
-| A file changes after the agent asked to delete it | **Accept** shows the change again, so you can look first. |
-| The engine stops, such as when the Mac restarts | The waiting changes are lost, and the agent must ask again. |
-| An agent writes files without rnote | No rule runs. The history keeps the old text, so you can roll it back. |
+| A note had the problem before the agent's edit | The edit goes through because a `check` only counts new problems. |
+| A file is renamed into or out of a folder | A `guard` on either folder runs, and `allow` must match both paths. |
+| A rule throws an error or takes too long | rnote rejects the change and returns the error to the agent. |
+| The config doesn't load | Agents can't do anything until you fix it. |
+| A file changes after the agent asked to delete it | **Accept** shows you the change again so you can review it first. |
+| The engine stops, such as when your Mac restarts | Pending changes are lost, so the agent has to ask again. |
+| An agent writes files without going through rnote | No rules run, but the history keeps the old text so you can roll it back. |
 
 ## What's next
 
-- [Let a bot answer and change your rules](bots.md) puts a program of yours in your place.
-- [Tools for agents](mcp-tools.md) lists the tools that these rules apply to.
-- [The config.ts file](config.md) shows the other parts of `config.ts`.
+- [Let a bot answer and change your rules](bots.md) lets your own program handle approvals for you.
+- [Tools for agents](mcp-tools.md) lists the tools these rules apply to.
+- [The config.ts file](config.md) covers the rest of `config.ts`.

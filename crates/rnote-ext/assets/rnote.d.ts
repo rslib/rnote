@@ -156,27 +156,27 @@ declare module "rnote" {
   export interface ThemeColors {
     /** The note and its tabs. */
     page?: string;
-    /** The list of notes. The default is `page`. */
+    /** The note list. The default is `page`. */
     sidebar?: string;
-    /** Words, icons and buttons. */
+    /** Text, icons and buttons. */
     text?: string;
     /** The caret, switches and marks. */
     accent?: string;
     /** Dates, paths and hints. */
     muted?: string;
-    /** Lines between the parts. */
+    /** Lines separating parts of the app. */
     line?: string;
     /** Menus, banners and code. */
     popup?: string;
-    /** Errors and late tasks. */
+    /** Errors and overdue tasks. */
     error?: string;
     /** Agents, their badges and changes. */
     agent?: string;
-    /** The line under a link. */
+    /** Link underlines. */
     link?: string;
     /** Selected text. */
     selection?: string;
-    /** Found text and PDF marks. */
+    /** Search matches, `==text==` in notes and the text you select in a PDF. */
     highlight?: string;
     /** Note callouts. */
     note?: string;
@@ -202,35 +202,35 @@ declare module "rnote" {
 
   /** What `theme()` sets. A value that is wrong is left out, and a notice says why. */
   export interface ThemePatch {
-    /** Light, dark or as the system. */
+    /** Light, dark or the same as the system. */
     mode?: "system" | "light" | "dark";
-    /** The built-in theme that the colors start from. */
+    /** The built-in theme to start with. */
     base?: "rnote" | "Paper" | "Forest" | "Ocean" | "High contrast";
-    /** Colors for the light mode. */
+    /** Colors for light mode. */
     light?: ThemeColors;
-    /** Colors for the dark mode. */
+    /** Colors for dark mode. */
     dark?: ThemeColors;
-    /** The font of notes. */
+    /** Font for notes. */
     textFont?: string;
-    /** The font of titles and headings. */
+    /** Font for titles and headings. */
     headingFont?: string;
-    /** The font of code. */
+    /** Font for code. */
     codeFont?: string;
-    /** The font of the sidebar, tabs and menus. */
+    /** Font for the sidebar, tabs and menus. */
     windowFont?: string;
-    /** The text size of notes, in px. Headings and the line width grow with it. From 14 to 22. The default is 17. */
+    /** Note text size in px. Headings and line width scale with it. From 14 to 22. The default is 17. */
     textSize?: number;
-    /** The space of a line, as a factor of the text size. From 1.3 to 2. The default is 1.6. */
+    /** Line height as a multiple of the text size. From 1.3 to 2. The default is 1.6. */
     lineHeight?: number;
-    /** The size of the title, in px. From 24 to 44. The default is 32. */
+    /** Title size in px. From 24 to 44. The default is 32. */
     titleSize?: number;
-    /** The longest line at a text size of 17, in px, or `full` for the whole pane. From 520 to 900. The default is 660. */
+    /** Maximum line width in px at a text size of 17, or `full` to fill the pane. From 520 to 900. The default is 660. */
     lineWidth?: number | "full";
-    /** The text size of the sidebar, tabs and menus, in px. From 12 to 16. The default is 13. */
+    /** Text size in px for the sidebar, tabs and menus. From 12 to 16. The default is 13. */
     uiSize?: number;
-    /** The height of a sidebar row, in px. It grows when the text needs it. From 24 to 36. The default is 28. */
+    /** Sidebar row height in px. It grows to fit the text if needed. From 24 to 36. The default is 28. */
     rowHeight?: number;
-    /** How round corners are, in px. From 0 to 12. The default is 6. */
+    /** Corner radius in px. From 0 to 12. The default is 6. */
     radius?: number;
   }
 

@@ -4,8 +4,8 @@ page-type: howto
 
 # Give your agents the skills of rnote
 
-A skill is a short guide that an AI agent reads before a job.
-rnote has two of them, and one command puts them in the agent tools on your machine.
+A skill is a short guide an AI agent reads before a task.
+rnote provides two skills that you can install in your agent tools with one command.
 
 ```bash
 rnote skills install
@@ -18,12 +18,12 @@ rnote skills install
 
 ## Before you begin
 
-- Install `rnote` as the [README](../README.md) shows.
-- Connect the agent to a vault with [`rnote-mcp`](mcp.md), because the skills use its tools.
+- Install `rnote` as shown in the [README](../README.md).
+- Connect your agent to a vault with [`rnote-mcp`](mcp.md), because the skills use its tools.
 
 ## Steps
 
-1. See which agent tools rnote finds.
+1. Check which agent tools rnote detects.
 
    ```bash
    rnote skills list
@@ -35,27 +35,27 @@ rnote skills install
    rnote skills install
    ```
 
-3. Start the agent again, so that it reads the skills.
-4. After an update of rnote, run `rnote skills install` again.
-   For a folder that you gave with `--dir`, give it again.
+3. Restart the agent so it reads the skills.
+4. After updating rnote, run `rnote skills install` again.
+   If you specified a folder with `--dir`, pass it again.
 
 ## Other ways to do it
 
-Name the tools to install in some of them only, or in one that rnote did not find.
+Specify the tools by name to install in only those tools or in one rnote didn't detect.
 
 ```bash
 rnote skills install claude codex
 ```
 
-For a tool that rnote does not know, give its folder for skills.
-A folder in one project works too.
+If rnote doesn't know a tool, specify its skills folder.
+You can also use a folder within a project.
 
 ```bash
 rnote skills install --dir ~/.trae/skills
 ```
 
-`rnote skills remove` takes the skills out again.
-It and `list` take the same tools and `--dir`.
+Use `rnote skills remove` to uninstall the skills.
+Both this and `list` accept the same tool names and `--dir`.
 
 ## Which folder each tool reads
 
@@ -82,22 +82,22 @@ It and `list` take the same tools and `--dir`.
 | Kiro | `kiro` | `~/.kiro/skills` |
 | Cline | `cline` | `~/.cline/skills` |
 
-The tools with the same folder share one copy.
-An install or a remove for one of them holds for all, and the reply names those on your machine.
+Tools using the same folder share one copy, so installing or removing skills for one affects all of them.
+The output lists those on your machine.
 
 ## Edge cases
 
 | Case | What happens |
 |---|---|
-| You changed an installed skill | rnote keeps yours and says so. Delete it and install again to get the one of rnote. |
-| A tool also reads the folder of Claude Code, as OpenCode and Goose do | It can still have the skill after you remove it from the shared folder. |
-| The skill is a link | rnote keeps the link. |
-| You put a file of your own beside `SKILL.md` | `remove` leaves it. |
-| rnote finds no tool | It stops and lists the names that it knows. |
-| One skill could not be installed or removed | The others are done, and the command ends with status 1. |
+| You modified an installed skill | rnote keeps your version and tells you. Delete it and reinstall to get rnote's version. |
+| A tool also reads Claude Code's folder, as OpenCode and Goose do | It can still have the skill after you remove it from the shared folder. |
+| The skill is a link | rnote leaves the link intact. |
+| You added your own file beside `SKILL.md` | `remove` leaves it intact. |
+| rnote detects no tools | It stops and lists the tool names it knows. |
+| One skill fails to install or uninstall | The command finishes the others and exits with status 1. |
 
 ## What's next
 
-- [Let an agent program rnote](agent-scripts.md): what to ask once the skill is there.
+- [Let an agent program rnote](agent-scripts.md): what to ask after installing the skill.
 - [Whiteboards](boards.md): what the `rboard` skill draws.
-- [Tools for agents](mcp-tools.md): what the two skills call.
+- [Tools for agents](mcp-tools.md): the tools that the two skills call.

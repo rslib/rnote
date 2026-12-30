@@ -39,7 +39,7 @@ fn the_types_of_the_file_are_read() {
     let fields = API.fields(&theme.params.as_ref().unwrap()[0].kind);
     let mode = fields.iter().find(|f| f.name == "mode").unwrap();
     assert_eq!(mode.shape, r#""system" | "light" | "dark""#);
-    assert_eq!(mode.help, "Light, dark or as the system.");
+    assert_eq!(mode.help, "Light, dark or the same as the system.");
     let light = fields.iter().find(|f| f.name == "light").unwrap();
     assert!(API.fields(&light.kind).iter().any(|f| f.name == "accent"));
     let names: Vec<_> = API.names.iter().map(|n| n.name).collect();

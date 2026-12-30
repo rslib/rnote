@@ -4,8 +4,8 @@ page-type: reference
 
 # The config.ts file
 
-`.rnote/config.ts` holds the settings and the scripts of a vault.
-It exports one `function*` that adds each part with `yield*`.
+`.rnote/config.ts` holds your vault's settings and scripts.
+It exports one `function*` where you add each part with `yield*`.
 
 ```ts
 import { command, config, daily, keys, theme, Ui } from "rnote";
@@ -21,72 +21,72 @@ export default config(function* () {
 });
 ```
 
-It is plain code, so an `if` or a `for` can choose what to add, and a part can come from an `import`.
-A part made in the `function*` without `yield*` is an error that names its line.
+It's plain code, so you can use an `if` or a `for` to decide what to add, or bring in a part with an `import`.
+Adding a part inside the `function*` without `yield*` reports an error with its line number.
 
 ## Parts
 
 | Part | Effect |
 |---|---|
-| `theme(values or fn)` | Sets the colors, the fonts and the sizes (see [The theme](theme.md)) |
-| A `skin` from `rnote/skins` or a file of its own | Changes the look of the [file rows, tabs and buttons](skins.md) |
-| `daily({ dir, format, template })` | Sets the folder, the name and the template of the daily note |
-| `daily(fn)` | Picks the path and the template text of today's note |
-| `templates(dir)` | Sets the folder of the templates |
-| `attachments(dir or fn)` | Sets the folder of the attachments, for all notes or by note |
-| `encryption({ lockAfter, password })` | Turns on [secret notes](secret-notes.md#turn-on-secret-notes) and says where the [main password](remember.md#get-the-main-password-from-a-command) comes from |
+| `theme(values or fn)` | Sets colors, fonts and sizes (see [The theme](theme.md)) |
+| A `skin` from `rnote/skins` or a file of its own | Changes how [file rows, tabs and buttons](skins.md) look |
+| `daily({ dir, format, template })` | Sets the folder, name and template of the daily note |
+| `daily(fn)` | Picks the path and template text for today's note |
+| `templates(dir)` | Sets the templates folder |
+| `attachments(dir or fn)` | Sets the attachments folder for all notes or per note |
+| `encryption({ lockAfter, password })` | Enables [secret notes](secret-notes.md#turn-on-secret-notes) and sets the source of the [main password](remember.md#get-the-main-password-from-a-command) |
 | `hide`, `allow`, `check` and `guard` | Set the [rules for agents](rules.md) |
-| `variable(name, fn)` | Gives the value of `{{name}}` in a template |
-| `command(name, fn)` | Cmd+K lists `name`, such as `"random note"`, and runs it; it can [run a program](commands.md) |
-| `keys({ command: key })` | Sets the [keys](#keys) of `ext:<name>` or of a [built-in](skin-buttons.md#commands) such as `new-note` |
-| `highlight(words, look)` | Gives [words such as `#TODO`](highlight.md) a color, a box or bold letters in all notes |
-| `slash(name, fn)` | Adds a command to the `/` menu that types what `fn` returns |
-| `block(name, fn)` | Draws the [fences of that name](extensions.md#a-fence-of-your-own) |
-| `panel(id, spec)`, `pane(id, spec)`, `status(id, spec)` | Add a panel, a tab and an item of the status bar, with [keys and clicks](extensions.md#keys-and-clicks-in-a-pane) of their own |
+| `variable(name, fn)` | Provides the value of `{{name}}` in a template |
+| `command(name, fn)` | Adds `name` to Cmd+K, such as `"random note"`, and runs it when selected. It can [run a program](commands.md) |
+| `keys({ command: key })` | Sets the [keys](#keys) for `ext:<name>` or a [built-in](skin-buttons.md#commands) command such as `new-note` |
+| `highlight(words, look)` | Gives [words such as `#TODO`](highlight.md) a color, a box or bold text across all notes |
+| `slash(name, fn)` | Adds a command to the `/` menu that inserts what `fn` returns |
+| `block(name, fn)` | Renders [fences with that name](extensions.md#a-fence-of-your-own) |
+| `panel(id, spec)`, `pane(id, spec)`, `status(id, spec)` | Add a panel, a tab and a status bar item with their own [keys and clicks](extensions.md#keys-and-clicks-in-a-pane) |
 | `on("note.saved", fn)` | Runs after a note saves |
 | `on("pdf.highlighted", fn)` | Runs after a new highlight |
-| `stamp(query, fn)` | Sets properties of a note after a save |
-| `every(time, fn)` | Runs when the config loads and then after each `time`, such as `"5 minutes"` |
+| `stamp(query, fn)` | Sets note properties after a save |
+| `every(time, fn)` | Runs when the config loads and then every `time`, such as `"5 minutes"` |
 
-When two places set the same color, the keys of one command or the same `daily` field, the last one wins.
-The same goes for a folder and a function, so `attachments("media")` turns off an `attachments(fn)` before it.
-Two commands, blocks or other parts with one name are an error that shows both lines.
+When two places set the same color, the keys of the same command or the same `daily` field, the last one wins.
+This also applies to folders and functions, so `attachments("media")` overrides an earlier `attachments(fn)`.
+If two commands, blocks or other parts share a name, rnote reports an error with both line numbers.
 
 ## Keys
 
-`keys` gives a command all its keys, so the usual ones of that command go away.
+`keys` replaces all the keys of a command, including its defaults.
 The **Keyboard** page of the [settings](settings.md#the-keyboard-page) writes it for you.
 
 | Value | Keys of the command |
 |---|---|
-| `"cmd-j"` | One key |
-| `["cmd-n", "cmd-j"]` | Each key of the list |
+| `"cmd-j"` | One shortcut |
+| `["cmd-n", "cmd-j"]` | All shortcuts in the list |
 | `[]` | None |
 
-Your keys win over [a key of rnote](keys.md), and of two commands with one key the later one has it.
-When rnote can read none of the keys of a command, the command keeps its usual ones.
-A few commands have no name here, such as Copy, Undo and Quit.
-When you give their key to another command, they have none.
+Your shortcuts override [rnote's shortcuts](keys.md), and if two commands share a shortcut, the later one wins.
+If rnote can read none of a command's keys, the command keeps its default keys.
+Some commands have no name here, such as Copy, Undo and Quit.
+If you assign their key to another command, they lose it.
 
-A key has its modifiers first and one key last, with `-` between them.
+Write the modifiers first and the key last, separated by `-`.
 
 | Text | Key |
 |---|---|
-| `cmd-shift-y` | A letter, after any of `cmd`, `ctrl`, `alt` and `shift` |
-| `ctrl-up` | A key with a name, such as `enter`, `escape`, `space`, `pageup` or `f5` |
-| `cmd-j r` | Two keys, one after the other |
-| `super-k` | The Super key of Linux, which is Cmd on macOS |
+| `cmd-shift-y` | A letter after any of `cmd`, `ctrl`, `alt` and `shift` |
+| `ctrl-up` | A named key such as `enter`, `escape`, `space`, `pageup` or `f5` |
+| `cmd-j r` | Two keys pressed in sequence |
+| `super-k` | The Linux Super key, which is Cmd on macOS |
 
-The first key needs `cmd`, `ctrl` or `alt`, because a key alone types text.
-F1 and the next ones work alone too.
-`cmd` is Ctrl on Linux, so one config has the usual keys on each system.
-For `shift` and a symbol, such as `cmd-shift-9`, rnote expects a US keyboard.
-On another keyboard, write the symbol that the two keys make, such as `cmd-)`.
+The first key needs `cmd`, `ctrl` or `alt` because a key on its own types text.
+F1 and higher function keys also work alone.
+`cmd` maps to Ctrl on Linux, so the same config gives you the usual shortcuts on both systems.
+For `shift` with a symbol, such as `cmd-shift-9`, rnote assumes a US keyboard.
+On other keyboards, use the resulting symbol, such as `cmd-)`.
 
 ## Properties set on save
 
-`stamp` sets properties in the front matter of each note that you or an agent save.
-This one keeps the day of the last change and the day when the note was made.
+`stamp` sets front matter properties whenever you or an agent save a note.
+This one records when the note was created and last changed.
 
 ```ts
 import { config, stamp } from "rnote";
@@ -96,23 +96,23 @@ export default config(function* () {
 });
 ```
 
-The query picks the notes, such as `path:Journal/` or `tag:paper`.
-The function gets the note `before` and `after` the save, the name of the `agent` and today's `date`.
+Use a query to select the notes, such as `path:Journal/` or `tag:paper`.
+The function receives the note `before` and `after` the save, the `agent` name and today's `date`.
 `before` is `null` for a new note, and `agent` is `null` when you save.
-A `null` in what it returns takes a property out.
+Returning `null` for a property removes it.
 
 | Save | What `stamp` does |
 |---|---|
-| Yours | Your text goes to the disk at once, and the properties follow 5 seconds after your last save |
-| Of an agent | The properties are in the same write, and the [rules](rules.md) see them |
-| Of another app or a script | Nothing, and it drops the properties that still wait for your save |
-| A stamp fails on your save | A notice says why, once until a stamp works again |
-| A stamp fails on the save of an agent | The agent's change is refused |
+| Yours | Saves your text immediately and updates properties 5 seconds after your last save |
+| Of an agent | Includes the properties in the same write, where the [rules](rules.md) can see them |
+| Of another app or a script | Does nothing and drops any property updates pending from your save |
+| A stamp fails on your save | Shows a notice with the reason, only once until a stamp succeeds again |
+| A stamp fails on an agent's save | Rejects the agent's change |
 
 ## Timers and shared values
 
-`every` runs code on a timer, and `state` holds values that all parts of the config can read and set.
-This one gets a list from the web and shows how long it is.
+Use `every` to run code on a timer and `state` to share values that all parts of your config can read and update.
+This example fetches a list from the web and shows its length.
 
 ```ts
 import { config, every, Http, state, status } from "rnote";
@@ -128,21 +128,21 @@ export default config(function* () {
 });
 ```
 
-Panels, panes and status items draw again when a `state` changes.
-Set a list or an object to a new one, because a change inside it is refused or not seen.
-A `state` starts anew when the scripts load again, unless `save` gives it a name to keep it under.
-The saved values are in `~/.config/rnote/state/`, with one file for each vault.
-What the vault can change is in a second file: all values while the vault has scripts that run, and those of a `canvas` block.
-So neither can change what your own scripts saved alone.
-Two states cannot have the same name.
+Panels, panes and status items redraw when a `state` changes.
+Replace lists or objects rather than modifying them in place, because those changes are rejected or go unnoticed.
+A `state` resets when scripts reload unless you give it a name with `save`.
+rnote stores saved values in `~/.config/rnote/state/`, one file per vault.
+A second file holds everything the vault can change: all values while vault scripts run and those of a `canvas` block.
+This keeps vault scripts and canvas blocks from changing values saved by your own scripts alone.
+Two states cannot share a name.
 
 | `every` | Rule |
 |---|---|
 | Shortest time | 1 second |
 | Longest run | 10 seconds |
-| When it runs | While a window of the vault is open or an agent works in it |
-| When a run fails | A notice says why, once until a run works again |
-| `Ui.notice` in it | Shows in all windows of the vault |
+| When it runs | While a vault window is open or an agent works in the vault |
+| When a run fails | Shows a notice with the reason, only once until a run succeeds again |
+| `Ui.notice` in it | Shows in every window of the vault |
 
-A `guard` or a `check` can read a `state` too, and it waits up to 10 seconds for the first runs of the timers.
-[Rules for agents](rules.md) shows one that uses a list from the web.
+A `guard` or `check` can also read a `state` and waits up to 10 seconds for the timers' first runs.
+[Rules for agents](rules.md) shows an example using a list from the web.

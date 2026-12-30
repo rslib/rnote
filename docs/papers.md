@@ -4,10 +4,10 @@ page-type: howto
 
 # Cite papers and keep a note for each one
 
-Cite the papers of your `.bib` file in a note, and open a note for each paper that shows your PDF highlights.
-This is for people who keep their papers in Zotero or in a BibTeX file.
+You can cite papers from your `.bib` file and keep a note for each paper with its PDF highlights.
+This works whether you keep your papers in Zotero or a BibTeX file.
 
-Type `@` in a note, pick a paper and add a page:
+Type `@` in a note, select a paper and add a page number:
 
 ```markdown
 Checkpoints come in bursts [@smith2024, p. 3].
@@ -17,61 +17,60 @@ Cmd+click the citation to open the paper's note.
 
 ## Before you begin
 
-- A vault that is open in rnote.
-- A `.bib` file in any folder of the vault.
-  From Zotero, install the [Better BibTeX](https://retorque.re/zotero-better-bibtex/) add-on, then export your library into the vault with "Keep updated" on.
+- A vault open in rnote.
+- A `.bib` file anywhere in the vault.
+  If you use Zotero, install the [Better BibTeX](https://retorque.re/zotero-better-bibtex/) add-on and export your library to the vault with "Keep updated" enabled.
 
-rnote reads each `.bib` file and never changes it.
-When the file changes, the list of papers changes too.
+rnote reads every `.bib` file but never changes it.
+The paper list updates whenever the file changes.
 
 ## Steps
 
-1. Type `@` and some letters of the key, an author or the title.
-   A list of papers opens.
+1. Type `@` followed by part of a key, author name or title to bring up the paper list.
 2. Press Return.
-   rnote writes `[@smith2024]` with the caret before the `]`, so you can add `, p. 3`.
+   rnote inserts `[@smith2024]` with the caret before the `]`, so you can add `, p. 3`.
 3. Cmd+click the citation.
-   rnote opens the paper's note, or makes `papers/smith2024.md` when there is none.
+   rnote opens the paper's note or creates `papers/smith2024.md` if none exists.
 4. Press Cmd+K and run **Copy paper's PDF into the vault**.
-   rnote copies the PDF that the `.bib` entry names to `papers/smith2024.pdf` and links it in the note.
+   rnote copies the PDF referenced by the `.bib` entry to `papers/smith2024.pdf` and links it in the note.
 5. Open the PDF and highlight some text.
-   The highlight shows in the paper's note under "Highlights".
+   The highlight appears under "Highlights" in the paper's note.
 
 ## Cite on the pages of a note
 
-The [pages and the PDF of a note](pages.md) show each citation in a style, with a list of the cited papers at the end.
-Click **Page setup**, then **Citations** to choose the style for all notes of the vault.
+The [pages and the PDF of a note](pages.md) format citations in your chosen style and list the cited papers at the end.
+Go to **Page setup**, then **Citations** to choose a style for all notes in the vault.
 
 | Style | A citation |
 |---|---|
-| IEEE | [2], by the order of use |
-| ACM | [1], by the order of the authors |
+| IEEE | [2], numbered in citation order |
+| ACM | [1], numbered by author order |
 | APA | (Daly, 2006) |
 | Chicago | (Daly 2006) |
-| Nature | A small raised number |
-| A `.csl` file in the vault | As the file says |
+| Nature | A superscript number |
+| A `.csl` file in the vault | Follows the file's style |
 
-Styles as `.csl` files are in the [Zotero Style Repository](https://www.zotero.org/styles).
+You can find `.csl` styles in the [Zotero Style Repository](https://www.zotero.org/styles).
 
-- The list has the heading "References".
-  When the last heading of the note is "References", "Bibliography", "Works cited" or "Literature", the list goes under that one.
-- `[-@daly2006]` leaves out the author, for a text that says the name, such as "Daly (2006)" in APA and Chicago.
-- A paper that no `.bib` file has shows its key in red, such as `[lee2025?]`.
-  The line under the pages counts these papers, and a click on it goes to the citation.
+- The list appears under "References".
+  If the note's last heading is "References", "Bibliography", "Works cited" or "Literature", rnote uses that heading instead.
+- `[-@daly2006]` omits the author when you've already named them in the text, such as "Daly (2006)" in APA and Chicago.
+- If no `.bib` file contains a paper, its key appears in red, such as `[lee2025?]`.
+  The line below the pages counts these papers, and clicking it takes you to the citation.
 
-In the PDF, a click on a citation goes to its paper in the list, and a DOI opens the paper.
+In the PDF, clicking a citation takes you to its reference, and clicking a DOI opens the paper.
 
 ## Other ways to do it
 
 **Use a note that you already have.**
-Add `citekey: smith2024` to its front matter, and a citation of that paper opens it.
+Add `citekey: smith2024` to its front matter to open it from citations of that paper.
 
 **Take new details from Zotero.**
 Press Cmd+K and run **Refresh paper notes**.
-It writes `title`, `authors`, `year` and `doi` again from the `.bib` file and leaves the rest of each note as it is.
+This updates `title`, `authors`, `year` and `doi` from the `.bib` file without changing the rest of each note.
 
 **Show the highlights of another PDF.**
-Name the PDF in a `highlights` block, in any note:
+You can name the PDF in a `highlights` block in any note:
 
 ````markdown
 ```highlights
@@ -79,23 +78,22 @@ papers/smith2024.pdf
 ```
 ````
 
-An empty block shows the first PDF that the note links.
+An empty block shows highlights from the first PDF linked in the note.
 
 **Track what you read.**
-A new paper note has `reading: unread`.
-Change it to `reading` or `read`.
+New paper notes start with `reading: unread`, which you can change to `reading` or `read`.
 
 ## Edge cases
 
 | Case | What rnote does |
 |---|---|
-| An entry of the `.bib` file is broken | It skips that entry, shows its line and keeps the other papers. |
-| Two papers in one citation | Write `[@smith2024; @doe99]`. A Cmd+click opens the one under the pointer. |
-| `@smith2024` with no brackets | It stays plain text, because it can also be a person's name. |
-| The key has characters that a file name cannot hold | The file gets a safe name, and `citekey` keeps the real key. |
-| The front matter of a paper note cannot be edited | The refresh skips the note and counts it as skipped. |
-| A `.csl` file only names another style, or it has no list of papers | rnote uses IEEE and says so under the pages. |
-| The note is on a board | The `highlights` block shows as code. |
+| A `.bib` entry is invalid | Skips the entry, shows its line number and keeps the other papers. |
+| Two papers in one citation | Write `[@smith2024; @doe99]`. Cmd+click opens the paper under the pointer. |
+| `@smith2024` without brackets | Keeps it as plain text because it could be someone's name. |
+| A key contains characters that aren't valid in filenames | Uses a safe filename and keeps the original key in `citekey`. |
+| The front matter of a paper note can't be edited | Skips the note during refresh and counts it as skipped. |
+| A `.csl` file only references another style or has no bibliography | Falls back to IEEE and tells you below the pages. |
+| The note is on a board | Shows the `highlights` block as code. |
 
 ## What's next
 

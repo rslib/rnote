@@ -4,8 +4,8 @@ page-type: howto
 
 # Draw a plot in a note
 
-Write some TypeScript in a `canvas` fence, and rnote draws the plot in its place.
-This is for people who want a chart next to their notes and want to change every part of it.
+Write TypeScript in a `canvas` fence and rnote renders the plot in its place.
+You can keep a chart next to your notes and customize every part of it.
 
 ````markdown
 ```canvas
@@ -19,24 +19,23 @@ canvas.plot(bar(runs, { x: "month", y: "sold", fill: "team" }));
 ```
 ````
 
-Move the caret out of the fence to see the plot.
-Point at a bar to see its values.
+Move the caret outside the fence to see the plot.
+Hover over a bar to see its values.
 
 ## Before you begin
 
-- A vault that is open in rnote.
-- For a block that you did not write in rnote, a click on **Run**.
-  A script can read and change your notes.
-  Scroll through the full source before you click **Run**.
+- A vault open in rnote.
+- Click **Run** for a block you didn't write in rnote.
+  A script can read and change your notes, so scroll through the full source before clicking **Run**.
   rnote shows hidden characters as escape codes.
   **Run** works only after the same script and button have stayed in place for half a second.
-  Text that you type or paste into a new block runs with no question.
+  Text you type or paste into a new block runs without asking.
 
 ## Steps
 
-1. Give `bar` your rows and name the columns, as in `x: "month"`.
-   You can also give a function of the row, as in `y: (r) => r.sold / 10`.
-2. Give a list of marks to put more than one on the same axes.
+1. Pass your rows to `bar` and specify the columns, as in `x: "month"`.
+   You can also use a function of the row, as in `y: (r) => r.sold / 10`.
+2. Pass a list of marks to draw them on the same axes.
 
    ```canvas
    const runs = [
@@ -54,8 +53,7 @@ Point at a bar to see its values.
    );
    ```
 
-3. Put values that change in `state`, and draw from them.
-   The plot draws again when a click changes one.
+3. Keep values that change in `state` and draw from them, so the plot redraws when a click changes one.
 
    ```canvas
    const runs = [
@@ -79,8 +77,8 @@ Point at a bar to see its values.
 
 ### Draw a bar your own way
 
-Give a mark a `draw` generator, and each `shape` that it yields takes the place of the bar.
-rnote still makes the axes, the stacks, the tips and the clicks.
+Give a mark a `draw` generator that yields each `shape` to draw in place of the bar.
+rnote still handles the axes, stacking, tooltips and clicks.
 
 ```canvas
 const runs = [
@@ -105,16 +103,15 @@ canvas.plot(
 );
 ```
 
-`box` is the place of the bar in pixels, and `box.color` is its color.
-`shape` gives a new value and changes nothing, so you can build one generator from others with `yield*`.
-Save a generator such as `cap` in `.rnote/lib` to use it in more notes.
+`box` gives you the bar's position and size in pixels, and `box.color` gives you its color.
+`shape` returns a new value without changing anything, so you can compose generators with `yield*`.
+Save a generator such as `cap` in `.rnote/lib` to reuse it across notes.
 
-For only a gradient, give it to `fill` and leave `draw` out, as in `fill: gradient("name", "#page")`.
+If you only need a gradient, pass it to `fill` without `draw`, as in `fill: gradient("name", "#page")`.
 
 ### Use a plot in many notes
 
-Save a function in `.rnote/lib`, such as `.rnote/lib/lollipop.ts`.
-It returns marks, so each note can add more marks to it.
+Save a function in `.rnote/lib`, such as `.rnote/lib/lollipop.ts`, that returns marks so each note can add more marks to it.
 
 ```ts lib/lollipop.ts
 import { dot, rule } from "rnote";
@@ -136,12 +133,11 @@ const rows = [{ name: "a", value: 3 }, { name: "b", value: 7 }];
 canvas.plot([lollipop(rows), text(rows, { x: "name", y: "value", text: "value" })]);
 ```
 
-rnote asks once for all [scripts of the vault](extensions.md#scripts-of-a-vault-ask-first) before a block can use `lib/`.
+rnote asks for approval once for all [scripts in the vault](extensions.md#scripts-of-a-vault-ask-first) before a block can use `lib/`.
 
 ### Draw the rows of a query
 
-Add a `view:` line to a `query` fence.
-It names a file in `.rnote/lib` whose default export gets the rows and returns marks.
+Add a `view:` line to a `query` fence to name a file in `.rnote/lib` whose default export takes the rows and returns marks.
 
 ````markdown
 ```query
@@ -159,13 +155,13 @@ type Row = { path: string; title: string; score: number };
 export default (rows: Row[]) => bar(rows, { x: "title", y: "score" });
 ```
 
-The plot follows the notes, so it changes when a score changes.
+The plot updates with your notes, so changing a score updates the plot.
 
 ### Show where the time goes
 
 `flamegraph` takes one row per stack, with the names joined by `;` or `/`.
-You can zoom, search and see it on the full screen, as [Read a flamegraph](flamegraph.md) tells.
-`sunburst` takes the same rows and draws rings, and a click on the middle zooms out.
+You can zoom, search and enter full screen, as shown in [Read a flamegraph](flamegraph.md).
+`sunburst` draws the same rows as rings, and you can click the center to zoom out.
 
 ```canvas
 const samples = [
@@ -179,7 +175,7 @@ canvas.plot(flamegraph(samples, { path: "stack", value: "n", fill: "kind" }));
 ### Read notes and open them
 
 A block can wait for a service with `yield*`.
-It runs again when a note that it read changes.
+It runs again whenever a note it read changes.
 
 ```canvas
 import { Editor } from "rnote";
@@ -206,11 +202,11 @@ canvas.plot(
 
 | Case | What happens |
 |---|---|
-| A sync, an agent or another app changes a block | The block asks again with **Run** |
-| A block fails | It shows the reason, and runs again after you edit it |
-| A block runs again | Its `state` starts from the first values |
-| `canvas.plot` is called twice | The last plot shows |
-| A block is in a board | The plot fills its node |
+| Sync, an agent or another app changes a block | The block asks for approval again with **Run** |
+| A block fails | It shows the error and runs again after you edit it |
+| A block runs again | Its `state` resets to the initial values |
+| You call `canvas.plot` twice | Only the last plot appears |
+| A block is on a board | The plot fills its node |
 
 ## What's next
 

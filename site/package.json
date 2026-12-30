@@ -8,7 +8,7 @@
     "build": "node build.mjs"
   },
   "dependencies": {
-    "@astrojs/starlight": "^0.42.11",
+    "@astrojs/starlight": "^0.43.4",
     "astro": "^7.5.5",
     "sharp": "^0.35.6",
     "starlight-theme-harbor": "file:.harbor/starlight-harbor"
