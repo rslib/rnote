@@ -8,8 +8,8 @@ use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, Hsla, MouseButton,
-    SharedString, Stateful, Styled, Window, WindowControlArea, anchored, deferred, div, px,
-    relative, transparent_black,
+    SharedString, Stateful, Styled, Window, anchored, deferred, div, px, relative,
+    transparent_black,
 };
 use rnote_client::script::ConfigScope;
 use rnote_client::script::settings::Page;
@@ -20,6 +20,7 @@ use super::rows::{Act, Control, Item, Row};
 use super::{SettingsEvent, SettingsView};
 use crate::drawn::{Drawn, GROUP, Painter, Paper, Part, shadow};
 use crate::dress::{Dress, MOST_SLICE_ROUND};
+use crate::frame;
 use crate::style::{LIGHTS_END, MEDIUM};
 use crate::theme::{Color, Look, Skin, fill, line_of, tint, window_font};
 use crate::workspace::bare;
@@ -426,7 +427,14 @@ pub(super) fn press(
 }
 
 impl SettingsView {
-    fn nav(&self, narrow: bool, p: Skin, tones: &Cards, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn nav(
+        &self,
+        narrow: bool,
+        p: Skin,
+        tones: &Cards,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let is_styled = !Dress::new(SkinPart::SettingsPage, cx).is_none()
             || (self.drawn(cx)).is_some_and(|d| d.read(cx).draws(Part::SettingsPage, cx));
         let own = is_styled && !narrow && !self.is_asking();
@@ -454,14 +462,10 @@ impl SettingsView {
             .h_full()
             .w(px(if narrow { NAV_ICONS_W } else { NAV_W }))
             .bg(fill(p.sidebar))
+            .map(|d| frame::round(d, frame::LEFT, window, cx))
             .px(px(8.))
             .pb(px(10.))
-            .child(
-                div()
-                    .h(px(BAR_H))
-                    .flex_none()
-                    .window_control_area(WindowControlArea::Drag),
-            )
+            .child(frame::drag_row(div().h(px(BAR_H)).flex_none(), window))
             .when(!narrow, |d| {
                 d.child(self.search_field(None, p, tones, cx).w_full().mb(px(10.)))
             })
@@ -530,7 +534,6 @@ impl SettingsView {
     }
 
     /// The drawing of a skin that shows now, as far as the last frame knew it.
-    #[cfg(target_os = "macos")]
     pub fn front<'a>(&self, cx: &'a App) -> Option<&'a SkinNode> {
         let open = self.open.as_ref().filter(|_| !self.is_asking())?;
         let drawn = &open.workspace.read(cx).drawn;
@@ -686,28 +689,29 @@ impl SettingsView {
         let searching = !self.query.is_empty();
         let title = self.heading();
         let finds = narrow && (searching || self.search.focus_handle(cx).is_focused(window));
-        let scopes = self.scopes(p, tones, cx);
+        let scopes = self.scopes(p, tones, cx).map(frame::takes_press);
+        let room = frame::room(window, cx);
         h_flex()
             .flex_none()
             .h(px(BAR_H))
             .w_full()
             .items_center()
             .gap(px(12.))
-            .pr(px(20.))
+            .pr(px(room.right.max(20.)))
             .pl(px(if narrow {
-                (LIGHTS_END + 16. - NAV_ICONS_W).max(20.)
+                (LIGHTS_END.max(room.left) + 16. - NAV_ICONS_W).max(20.)
             } else {
                 20.
             }))
             .border_b_1()
             .border_color(fill(p.line))
-            .window_control_area(WindowControlArea::Drag)
+            .map(|d| frame::drag_row(d, window))
             .child(if finds {
                 let field = self
                     .search_field(None, p, tones, cx)
                     .flex_1()
                     .max_w(px(260.));
-                field.into_any_element()
+                frame::takes_press(field).into_any_element()
             } else {
                 let title = div().font_weight(FontWeight::SEMIBOLD).child(title);
                 title.into_any_element()
@@ -1214,7 +1218,7 @@ impl Render for SettingsView {
         }
         let look = cx.global::<Look>();
         let (p, tones) = (look.skin(), Tones::new(look.skin(), look.is_dark()));
-        let width = window.viewport_size().width.as_f32();
+        let width = frame::inside(window).size.width.as_f32();
         let narrow = width < NARROW;
         let tree = self.tree(width, cx);
         // `before` is the settings of rnote, with their own ground.
@@ -1337,7 +1341,7 @@ impl Render for SettingsView {
         let page = match is_drawn {
             true => page,
             false => {
-                let nav = self.nav(narrow, p, &cards, cx);
+                let nav = self.nav(narrow, p, &cards, window, cx);
                 let bar = self.bar(narrow, p, &cards, window, cx);
                 let page = v_flex()
                     .flex_1()
@@ -1356,7 +1360,7 @@ impl Render for SettingsView {
         };
         let strip = is_skinned.then(|| {
             let strip = div().absolute().top_0().left_0().w_full().h(px(BAR_H));
-            strip.window_control_area(WindowControlArea::Drag)
+            frame::drag_row(strip, window)
         });
         let rooms = div().size_full().relative().children(strip).children(drawn);
         div()
@@ -1377,6 +1381,7 @@ impl Render for SettingsView {
             .size_full()
             .flex()
             .bg(fill(p.page))
+            .map(|d| frame::round_page(d, cx))
             .text_color(fill(p.text))
             .child(rooms)
             .children(toast)

@@ -566,6 +566,7 @@ impl Render for PagesView {
             .size_full()
             .overflow_hidden()
             .bg(fill(p.page))
+            .map(|d| crate::frame::round_page(d, cx))
             .track_focus(&self.focus)
             .key_context("Pages")
             .font_family(window_font(cx))

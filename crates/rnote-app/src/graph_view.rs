@@ -820,6 +820,7 @@ impl Render for GraphView {
         v_flex()
             .size_full()
             .bg(fill(p.page))
+            .map(|d| crate::frame::round_page(d, cx))
             .font_family(window_font(cx))
             .text_size(px(p.sizes.ui_size))
             .text_color(fill(p.text))

@@ -8,8 +8,8 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, ClipboardItem, ContentMask, Context, CursorStyle, Entity,
-    EntityId, EventEmitter, FocusHandle, Focusable, SharedString, Subscription, Window,
-    WindowControlArea, canvas, div, point, px, transparent_black,
+    EntityId, EventEmitter, FocusHandle, Focusable, SharedString, Subscription, Window, canvas,
+    div, point, px, transparent_black,
 };
 use rnote_client::proto::Op;
 use rnote_client::script::{PanelSide, PanelSpec};
@@ -18,6 +18,7 @@ use serde::Deserialize;
 
 use crate::actions::OpenGraph;
 use crate::engine::EngineError;
+use crate::frame;
 use crate::graph_view::{LOCAL_RADIUS, dot, label, local_graph, paint_edge};
 use crate::pdf_view::{PdfView, swatch};
 use crate::style::{HEADER_H, MEDIUM, UI_LINE, UNDERLINE};
@@ -25,6 +26,9 @@ use crate::theme::{Look, Skin, fill, tint, window_font};
 use crate::vault::{EngineHandle, NoteBody, Vault};
 use crate::workspace::Workspace;
 
+/// The tabs of the panel with no extension, and the room at their left. A PDF has wider ones.
+const TABS_W: f32 = 200.0;
+const PDF_TABS_W: f32 = 210.0;
 pub const PANEL_W: f32 = 248.0;
 const PAD_X: f32 = 16.0;
 const TAB_GAP: f32 = 16.0;
@@ -495,8 +499,7 @@ impl RightPanel {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active = shown == Some(tab);
-        div()
-            .id(label)
+        frame::takes_press(div().id(label))
             .debug_selector(move || format!("panel-tab-{label}"))
             .h_full()
             .flex()
@@ -522,8 +525,7 @@ impl RightPanel {
     ) -> impl IntoElement + use<> {
         let id = spec.id.clone();
         let name = spec.id.clone();
-        div()
-            .id(SharedString::from(format!("panel-ext-{name}")))
+        frame::takes_press(div().id(SharedString::from(format!("panel-ext-{name}"))))
             .debug_selector(move || format!("panel-ext-{name}"))
             .h_full()
             .flex()
@@ -1180,7 +1182,7 @@ fn panel_row(
 }
 
 impl Render for RightPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.global::<Look>().skin();
         self.watch_editor(cx);
         let path = self.active_path(cx);
@@ -1218,11 +1220,34 @@ impl Render for RightPanel {
                 self.ext_tab_button(spec, active, p, cx)
             })
             .collect();
+        let room = match self.is_placed {
+            true => 0.,
+            false => frame::room(window, cx).right,
+        };
+        // Under the window buttons when they are too wide to be beside the tabs.
+        let is_under = room > PANEL_W - if pdf { PDF_TABS_W } else { TABS_W };
+        let header = || div().h(px(HEADER_H)).flex_none();
+        let tabs = h_flex()
+            .id("right-panel-tabs")
+            .debug_selector(|| "right-panel-tabs".into())
+            .flex_1()
+            .min_w_0()
+            .overflow_x_scroll()
+            .gap(px(TAB_GAP))
+            .items_stretch()
+            .child(self.tab_button("Outline", PanelTab::Outline, mark, p, cx))
+            .children(pdf.then(|| self.tab_button("Highlights", PanelTab::Highlights, mark, p, cx)))
+            .child(self.tab_button("Links", PanelTab::Links, mark, p, cx))
+            .child(self.tab_button("Tags", PanelTab::Tags, mark, p, cx))
+            .children((!pdf).then(|| self.tab_button("Graph", PanelTab::Graph, mark, p, cx)))
+            .children(ext_tabs);
         v_flex()
             .id("right-panel")
+            .debug_selector(|| "right-panel".into())
             .track_focus(&self.focus)
             .h_full()
             .bg(fill(p.page))
+            .map(|d| frame::round(d, frame::RIGHT, window, cx))
             .map(|d| match self.is_placed {
                 true => d.w_full(),
                 false => d.w(px(PANEL_W)).flex_none().border_l_1(),
@@ -1232,33 +1257,19 @@ impl Render for RightPanel {
             .text_size(px(p.sizes.ui_size))
             .line_height(gpui_kit::relative(UI_LINE))
             .text_color(fill(p.text))
+            .when(is_under, |d| {
+                d.child(frame::drag_row(header().w_full(), window))
+            })
             .child(
-                h_flex()
-                    .id("right-panel-tabs")
-                    .overflow_x_scroll()
-                    .h(px(HEADER_H))
+                header()
+                    .flex()
                     .w_full()
-                    .flex_none()
-                    .px(px(PAD_X))
-                    .gap(px(TAB_GAP))
-                    .items_stretch()
+                    .pl(px(PAD_X))
+                    .pr(px(if is_under { PAD_X } else { room.max(PAD_X) }))
                     .border_b_1()
                     .border_color(fill(p.line))
-                    .when(!self.is_placed, |d| {
-                        d.window_control_area(WindowControlArea::Drag)
-                    })
-                    .child(self.tab_button("Outline", PanelTab::Outline, mark, p, cx))
-                    .children(
-                        pdf.then(|| {
-                            self.tab_button("Highlights", PanelTab::Highlights, mark, p, cx)
-                        }),
-                    )
-                    .child(self.tab_button("Links", PanelTab::Links, mark, p, cx))
-                    .child(self.tab_button("Tags", PanelTab::Tags, mark, p, cx))
-                    .children(
-                        (!pdf).then(|| self.tab_button("Graph", PanelTab::Graph, mark, p, cx)),
-                    )
-                    .children(ext_tabs),
+                    .when(!self.is_placed, |d| frame::drag_row(d, window))
+                    .child(tabs),
             )
             .child(
                 v_flex()

@@ -187,8 +187,7 @@ impl Workspace {
                         .child(format!("{} can read this", names.join(", "))),
                 )
                 .child(
-                    div()
-                        .id(("secret-stop", pane.id as usize))
+                    crate::frame::takes_press(div().id(("secret-stop", pane.id as usize)))
                         .debug_selector(|| "secret-stop".into())
                         .flex_none()
                         .cursor_pointer()

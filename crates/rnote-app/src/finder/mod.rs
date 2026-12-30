@@ -858,7 +858,7 @@ impl Render for Finder {
         let paper = drawn.and_then(|drawn| Paper::new("search", &drawn, cx));
         let lines = p.sizes.ui(QUERY_PX + SMALL_PX) * LINE;
         let around = AROUND_LIST + lines + paper.as_ref().map_or(0.0, Paper::height_around);
-        let room = window.viewport_size().height.as_f32() - TOP - around;
+        let room = crate::frame::inside(window).size.height.as_f32() - TOP - around;
         let body = v_flex()
             .child(query_row)
             .child(
@@ -908,6 +908,7 @@ impl Render for Finder {
             .absolute()
             .inset_0()
             .bg(hsla(0.0, 0.0, 0.0, DIM))
+            .map(|d| crate::frame::round(d, crate::frame::ALL, window, cx))
             .flex()
             .flex_col()
             .items_center()

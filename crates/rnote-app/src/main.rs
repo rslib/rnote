@@ -17,6 +17,7 @@ mod engine;
 mod ext_surface;
 mod finder;
 mod fonts;
+mod frame;
 mod graph_view;
 mod history_view;
 mod menus;

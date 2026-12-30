@@ -49,6 +49,9 @@ These commands have other keys on Linux, because the desktop uses the first ones
 | Move to the start or end of the line | Home, End |
 | Move to the start or end of the note | Ctrl+Home, Ctrl+End |
 
+GNOME with Wayland draws no title bar, so there rnote puts the window buttons in the row of the tabs.
+Drag an empty part of that row to move the window, or click it twice to fill the screen.
+
 ## Anywhere in the window
 
 | Key | Action |

@@ -12,8 +12,8 @@ use gpui_kit::{
     Action, AnyElement, AnyWindowHandle, App, AsyncApp, Bounds, Context, DisplayId, Div, Entity,
     EntityId, FocusHandle, Focusable, FontWeight, Global, ModifiersChangedEvent, MouseButton,
     NavigationDirection, PathPromptOptions, Pixels, Point, SharedString, Size, Subscription, Task,
-    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowControlArea, WindowKind,
-    WindowOptions, div, point, px, size,
+    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowKind, WindowOptions, div, point, px,
+    size,
 };
 
 use crate::actions::{
@@ -27,6 +27,7 @@ use crate::dress::hint;
 use crate::editor::flame::{FlameEvent, FlamePlot};
 use crate::finder::{Command, Finder, FinderEvent};
 use crate::fonts::tabular;
+use crate::frame;
 use crate::graph_view::GRAPH_PATH;
 use crate::panel::{PANEL_W, RightPanel, RightPanelEvent};
 use crate::settings_view::{SettingsEvent, SettingsView, kept_texts, vault_of};
@@ -93,7 +94,6 @@ pub struct Shell {
     /// The right panel shows beside the panes: closed until Cmd+Option+\ or Cmd+Option+3.
     right_panel_open: bool,
     /// A skin draws the buttons of the window itself.
-    #[cfg(target_os = "macos")]
     hides_lights: bool,
     /// The drawer of the bottom panels shows under the panes.
     bottom_panel_open: bool,
@@ -116,6 +116,7 @@ pub struct Shell {
     _moved_screen: Subscription,
     _active: Subscription,
     _focus_lost: Subscription,
+    _buttons: Subscription,
 }
 
 /// How long a quit, a window close or a tab move waits for unsaved edits to reach the disk.
@@ -950,6 +951,7 @@ impl Shell {
         let shells = &mut cx.default_global::<Shells>().0;
         shells.retain(|s| s.upgrade().is_some());
         shells.push(me.clone());
+        let buttons = cx.observe_button_layout_changed(window, |_, window, _| window.refresh());
         window.on_window_should_close(cx, move |window, cx| may_close(&me, window, cx));
         let mut shell = Shell {
             window: window.window_handle(),
@@ -962,7 +964,6 @@ impl Shell {
             focus: cx.focus_handle(),
             marked: false,
             right_panel_open: false,
-            #[cfg(target_os = "macos")]
             hides_lights: false,
             bottom_panel_open: false,
             bottom_tab: None,
@@ -977,6 +978,7 @@ impl Shell {
             _moved_screen: moved_screen,
             _active: active,
             _focus_lost: focus_lost,
+            _buttons: buttons,
         };
         if let Some(path) = vault {
             shell.open_vault(path, note, window, cx);
@@ -1284,7 +1286,7 @@ impl Shell {
         }
     }
 
-    fn vault_rail(&self, p: Skin, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn vault_rail(&self, p: Skin, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.vault_rail_visible(cx) {
             return None;
         }
@@ -1369,6 +1371,7 @@ impl Shell {
                 .h_full()
                 .flex_none()
                 .bg(fill(p.popup))
+                .map(|d| frame::round(d, self.at_left(cx), window, cx))
                 .border_r_1()
                 .border_color(fill(p.line))
                 .pt(px(TRAFFIC_TOP))
@@ -1403,7 +1406,7 @@ impl Shell {
     }
 
     fn shows_sidebar(&self, window: &Window, cx: &App) -> bool {
-        let avail_w = window.viewport_size().width.as_f32() - self.vault_rail_width(cx);
+        let avail_w = frame::inside(window).size.width.as_f32() - self.vault_rail_width(cx);
         self.overlay || sidebar_beside(avail_w, self.sidebar_hidden(cx))
     }
 
@@ -1417,7 +1420,7 @@ impl Shell {
     /// Cmd+Shift+S or the sidebar button: hides or shows the sidebar beside the page on a
     /// wide window, opens or closes it over the page on a narrow one.
     pub(crate) fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let avail_w = window.viewport_size().width.as_f32() - self.vault_rail_width(cx);
+        let avail_w = frame::inside(window).size.width.as_f32() - self.vault_rail_width(cx);
         if sidebar_docked(avail_w) {
             let hide = !self.sidebar_hidden(cx);
             self.with_workspace(cx, |w, cx| w.set_sidebar_hidden(hide, cx));
@@ -1462,7 +1465,7 @@ impl Shell {
     /// narrow one.
     fn show_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let hidden = self.sidebar_hidden(cx);
-        let avail_w = window.viewport_size().width.as_f32() - self.vault_rail_width(cx);
+        let avail_w = frame::inside(window).size.width.as_f32() - self.vault_rail_width(cx);
         if !sidebar_beside(avail_w, hidden) && !self.overlay {
             self.toggle_sidebar(window, cx);
         }
@@ -1580,7 +1583,7 @@ impl Shell {
                 }
             }
             WorkspaceEvent::SetSidebar(open) => {
-                let avail_w = window.viewport_size().width.as_f32() - self.vault_rail_width(cx);
+                let avail_w = frame::inside(window).size.width.as_f32() - self.vault_rail_width(cx);
                 let currently_open = if sidebar_docked(avail_w) {
                     !self.sidebar_hidden(cx)
                 } else {
@@ -1624,7 +1627,12 @@ impl Shell {
     }
 
     /// The drawer under the panes, when it is open and has a panel.
-    fn bottom_drawer(&self, p: Skin, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn bottom_drawer(
+        &self,
+        p: Skin,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let o = self.open.as_ref().filter(|_| self.bottom_panel_open)?;
         let panels = o.workspace.read(cx).ext_panels(PanelSide::Bottom);
         let shown = panels
@@ -1671,6 +1679,7 @@ impl Shell {
                 .h(px(DRAWER_H))
                 .flex_none()
                 .bg(fill(p.page))
+                .map(|d| frame::round(d, frame::BOTTOM, window, cx))
                 .border_t_1()
                 .border_color(fill(p.line))
                 .child(
@@ -1729,7 +1738,18 @@ impl Shell {
         )
     }
 
-    fn status_bar(&self, p: Skin, cx: &App) -> Option<AnyElement> {
+    /// The corners at the left of what is over the status bar.
+    fn at_left(&self, cx: &App) -> frame::At {
+        let has_status = |w: &Entity<Workspace>| !w.read(cx).ext_statuses().is_empty();
+        [
+            true,
+            false,
+            false,
+            !self.workspace().is_some_and(has_status),
+        ]
+    }
+
+    fn status_bar(&self, p: Skin, window: &Window, cx: &App) -> Option<AnyElement> {
         let bar = self.status_items(p, cx)?.w_full().h(px(STATUS_H));
         Some(
             bar.flex_none()
@@ -1737,6 +1757,7 @@ impl Shell {
                 .border_t_1()
                 .border_color(fill(p.line))
                 .bg(fill(p.page))
+                .map(|d| frame::round(d, frame::BOTTOM, window, cx))
                 .into_any_element(),
         )
     }
@@ -1746,8 +1767,7 @@ impl Shell {
         self.hides_lights
     }
 
-    /// Hides the buttons of the Mac while a skin draws its own.
-    #[cfg(target_os = "macos")]
+    /// Hides the window buttons while a skin draws its own.
     fn sync_lights(&mut self, skin: Option<&SkinNode>, window: &Window, cx: &App) {
         let front = match &self.settings {
             Some((settings, ..)) => settings.read(cx).front(cx),
@@ -1757,10 +1777,12 @@ impl Shell {
         let is_covered = self.flame().is_some() || self.open.as_ref().is_some_and(asks);
         let has_own = front.is_some_and(|tree| tree.has_command("close-window"));
         let hides = has_own && !is_covered && !window.is_fullscreen();
-        if std::mem::replace(&mut self.hides_lights, hides) != hides {
+        #[cfg(target_os = "macos")]
+        if self.hides_lights != hides {
             let x = if hides { -200.0 } else { TRAFFIC_LIGHTS.0 };
             window.set_traffic_light_position(point(px(x), px(TRAFFIC_LIGHTS.1)));
         }
+        self.hides_lights = hides;
     }
 
     fn with_workspace(
@@ -2213,9 +2235,10 @@ impl Shell {
         tree: &SkinNode,
         docked: bool,
         main: AnyElement,
-        p: Skin,
+        window: &Window,
         cx: &mut App,
     ) -> AnyElement {
+        let p = cx.global::<Look>().skin();
         // A skin that forgets the files still has them.
         // One with a switch can have them in a box that is shut now.
         let has_files = ["files", "before"].iter().any(|name| tree.has_piece(name));
@@ -2295,7 +2318,7 @@ impl Shell {
             div()
                 .w_full()
                 .h(px(HEADER_H))
-                .window_control_area(WindowControlArea::Drag)
+                .map(|d| frame::drag_row(d, window))
         };
         let is_asking = !questions.is_empty();
         v_flex()
@@ -2345,24 +2368,23 @@ impl Render for Shell {
         let p = look.skin();
         let settings = self.settings.as_ref().map(|s| s.0.clone());
         let notes = settings.is_none();
-        let rail = self.vault_rail(p, cx).filter(|_| notes);
+        let rail = self.vault_rail(p, window, cx).filter(|_| notes);
         let rail_w = if rail.is_some() { VAULT_RAIL_W } else { 0.0 };
-        let avail_w = window.viewport_size().width.as_f32() - rail_w;
+        let avail_w = frame::inside(window).size.width.as_f32() - rail_w;
         let docked = sidebar_beside(avail_w, self.sidebar_hidden(cx));
         if docked {
             self.overlay = false;
         }
         self.sync_skin(window, cx);
         let skin = self.window_skin(docked, notes, avail_w, cx);
-        #[cfg(target_os = "macos")]
         self.sync_lights(skin.as_deref(), window, cx);
         let places = |name| skin.as_ref().is_some_and(|tree| tree.has_piece(name));
         let room = avail_w - if docked { SIDEBAR_W } else { 0.0 };
         let own_panel = self.right_panel_open && !places("panel");
         let panel_beside = own_panel && room - PANEL_W >= PANE_MIN_W;
         let panel_over = own_panel && !panel_beside;
-        let drawer = self.bottom_drawer(p, cx).filter(|_| notes);
-        let status = self.status_bar(p, cx);
+        let drawer = self.bottom_drawer(p, window, cx).filter(|_| notes);
+        let status = self.status_bar(p, window, cx);
         let status = status.filter(|_| notes && !places("status"));
         if let Some(o) = self.open.as_ref().filter(|_| notes) {
             let below = drawer.as_ref().map_or(0.0, |_| DRAWER_H)
@@ -2401,6 +2423,7 @@ impl Render for Shell {
             }))
             .size_full()
             .bg(fill(p.page))
+            .map(|d| frame::round(d, frame::ALL, window, cx))
             .text_color(fill(p.text))
             .font_family(window_font(cx))
             .font_features(tabular())
@@ -2444,6 +2467,11 @@ impl Render for Shell {
             None => o.workspace.clone().into_any_element(),
         };
         let row = h_flex().flex_1().w_full().min_h_0().children(rail);
+        // The sidebar over the page is over the status bar too.
+        let (at_left, over_at) = match rail_w > 0. {
+            true => ([false; 4], [false; 4]),
+            false => (self.at_left(cx), frame::LEFT),
+        };
         let over = |o: &Open| {
             div()
                 .absolute()
@@ -2452,6 +2480,7 @@ impl Render for Shell {
                 .h_full()
                 .w(px(SIDEBAR_W))
                 .bg(fill(p.sidebar))
+                .map(|d| frame::round(d, over_at, window, cx))
                 .occlude()
                 .shadow(vec![gpui_kit::BoxShadow {
                     color: tint(Color(0x000000), 0.18),
@@ -2469,10 +2498,17 @@ impl Render for Shell {
                 let main = main(o);
                 let has_files = skin.as_ref().is_some_and(|tree| tree.has_piece("files"));
                 overlay = (self.overlay && !has_files).then(|| over(o));
-                row.children(skin.map(|tree| self.skinned(o, &tree, docked, main, p, cx)))
+                row.children(skin.map(|tree| self.skinned(o, &tree, docked, main, window, cx)))
             }
             Some(o) if docked => row
-                .child(div().h_full().flex_none().child(o.sidebar.clone()))
+                .child(
+                    div()
+                        .h_full()
+                        .flex_none()
+                        .bg(fill(p.sidebar))
+                        .map(|d| frame::round(d, at_left, window, cx))
+                        .child(o.sidebar.clone()),
+                )
                 .child(main(o)),
             Some(o) => {
                 overlay = self.overlay.then(|| over(o));
@@ -2488,7 +2524,7 @@ impl Render for Shell {
                             .h(px(HEADER_H))
                             .w_full()
                             .flex_none()
-                            .window_control_area(WindowControlArea::Drag),
+                            .map(|d| frame::drag_row(d, window)),
                     )
                     .child(crate::note_view::welcome(p, cx)),
             ),
@@ -2507,6 +2543,7 @@ impl Render for Shell {
                     .h_full()
                     .w(px(PANEL_W))
                     .bg(fill(p.page))
+                    .map(|d| frame::round(d, frame::RIGHT, window, cx))
                     .occlude()
                     .shadow(vec![gpui_kit::BoxShadow {
                         color: tint(Color(0x000000), 0.18),
@@ -2521,10 +2558,17 @@ impl Render for Shell {
         };
         let flame = self.flame().filter(|_| notes).map(|flame| {
             let cover = div().absolute().inset_0().occlude();
-            cover.bg(fill(p.page)).child(flame.clone())
+            let cover = cover.bg(fill(p.page)).child(flame.clone());
+            frame::round(cover, frame::ALL, window, cx)
         });
         let root = root.children(flame);
         root.when_some(self.finder.as_ref(), |d, (f, _, _)| d.child(f.clone()))
+            .when(cfg!(any(test, not(target_os = "macos"))), |d| {
+                d.child(frame::follow())
+            })
+            .when(!self.hides_lights, |d| {
+                d.children(frame::controls(p, window, cx))
+            })
     }
 }
 

@@ -88,8 +88,9 @@ Each color can have a place, such as `["#3a93ff", 0.1]`.
 | Case | What happens |
 |---|---|
 | `open` has a path that is not in the vault | The box is `disabled` |
-| The drawing has a box for `close-window` | The buttons of the Mac go away |
-| The window is full screen, or it asks a question | The buttons of the Mac are back |
+| The drawing has a box for `close-window` | The buttons of the Mac or of rnote on Linux go away |
+| The drawing has no box for it | Those buttons lie over the drawing, at the left on a Mac and mostly at the right on Linux |
+| The window is full screen, or it asks a question | Those buttons are back |
 | A box with `press` holds another one, a part of rnote or `movesWindow` | A notice says so |
 | A fade has more than 2 colors | It works in `fill` of a box, not in a style or a state |
 | A switch closed the box with `files` | rnote does not put its own sidebar there |
