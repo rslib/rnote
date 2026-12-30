@@ -420,6 +420,8 @@ pub struct EditorView {
     pressed_box: Option<usize>,
     /// Where the item that the mouse drags goes.
     drop_place: Option<drag::DropPlace>,
+    /// The lines of this note that the mouse drags.
+    dragged: Option<Range<usize>>,
     /// How far the note scrolls in one step while an item is dragged at its edge, in px.
     edge_step: f32,
     edge_task: Option<Task<()>>,
@@ -582,6 +584,7 @@ impl EditorView {
             hover_box: None,
             pressed_box: None,
             drop_place: None,
+            dragged: None,
             edge_step: 0.0,
             edge_task: None,
             folds: None,
@@ -2630,7 +2633,6 @@ impl EditorView {
             }
             self.paint_guides(window);
             self.paint_dot(window);
-            self.paint_place(window, cx);
             // Under the selection, so a selected highlight still shows as selected.
             for l in &self.frame.lines {
                 self.in_grid(l, window, |window| {
@@ -2690,6 +2692,7 @@ impl EditorView {
                     }
                 }
             }
+            self.paint_place(window, cx);
         });
         self.paint_margin(bounds, window, cx);
         window.handle_input(

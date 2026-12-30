@@ -249,6 +249,8 @@ A query without matches shows "No matching notes".
 | Click on a note title | Rename the note inline |
 | Click on a fold button, fold dots or note embed | Fold or unfold the heading or list item, or open the embedded note |
 | Click on the dot or number of a list item | Zoom in to that item |
+| Drag the dot, number or checkbox of a list item | Move it with everything under it to another place, note or folder |
+| Drag a note in the file list | Move it to another folder |
 | Click on a vertical line of a list | Fold the item that the line belongs to |
 | Click on an agent's badge in the margin | Open the note's history at that change |
 | Click on Accept or Dismiss above the note | Apply or discard the agent's requested change |

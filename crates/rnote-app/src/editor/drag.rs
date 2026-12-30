@@ -11,15 +11,20 @@ use rnote_editor::Replace;
 
 use super::EditorView;
 use super::lists::{DOT_X, LEVEL_W};
-use crate::theme::{Skin, fill as ink};
+use crate::theme::{Skin, fill as ink, tint};
 
 /// How near the top or the bottom of the note the pointer scrolls it, in px.
 const EDGE: f32 = 32.0;
 /// The most px that one step of this scroll takes.
 const EDGE_STEP: f32 = 14.0;
+/// From the mouse to the box with the words, which must not hide the new place.
+const CHIP_AT: Point<Pixels> = point(px(14.0), px(12.0));
 const EDGE_TIME: Duration = Duration::from_millis(16);
 /// The dot at the start of the line that shows the new place, in px.
 const PLACE_DOT: f32 = 7.0;
+
+/// How much of the page covers the item that the mouse took.
+const DRAGGED_VEIL: f32 = 0.6;
 
 /// What the mouse holds while it drags an item.
 #[derive(Clone)]
@@ -35,20 +40,29 @@ pub struct DraggedItem {
     count: usize,
     /// It is in a secret note or part, which nothing leaves.
     pub stays: bool,
+    /// Where the mouse took it, from the top left of its dot.
+    at: Point<Pixels>,
     p: Skin,
 }
 
 impl Render for DraggedItem {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let more = (self.count > 0).then(|| format!("+{}", self.count).into());
-        chip(self.words.clone(), more, self.p)
+        chip(self.words.clone(), more, self.at, self.p)
     }
 }
 
 /// What the mouse holds, as words in a small box.
-pub(crate) fn chip(words: SharedString, more: Option<SharedString>, p: Skin) -> Div {
+/// `at` goes from the
+/// top left of the thing that the mouse took to the mouse.
+pub(crate) fn chip(
+    words: SharedString,
+    more: Option<SharedString>,
+    at: Point<Pixels>,
+    p: Skin,
+) -> Div {
     let more = more.map(|more| div().flex_none().text_color(ink(p.muted)).child(more));
-    div()
+    let chip = div()
         .flex()
         .gap(px(6.0))
         .px(px(10.0))
@@ -61,7 +75,9 @@ pub(crate) fn chip(words: SharedString, more: Option<SharedString>, p: Skin) -> 
         .text_size(px(p.sizes.small()))
         .text_color(ink(p.text))
         .child(div().min_w_0().truncate().child(words))
-        .children(more)
+        .children(more);
+    let at = at + CHIP_AT;
+    div().flex().pl(at.x).pt(at.y).child(chip)
 }
 
 /// Where the item goes when the mouse lets go.
@@ -90,6 +106,7 @@ impl EditorView {
             line,
             words: self.words_shown(line),
             count: list.count_under(line - first),
+            at: Point::default(),
             p: Self::skin(cx),
         };
         let at = rect.origin - self.frame.bounds.origin;
@@ -100,7 +117,9 @@ impl EditorView {
             .top(at.y)
             .w(rect.size.width)
             .h(rect.size.height)
-            .on_drag(held, |held, _, _, cx| cx.new(|_| held.clone()));
+            .on_drag(held, |held, at, _, cx| {
+                cx.new(|_| DraggedItem { at, ..held.clone() })
+            });
         Some(handle.into_any_element())
     }
 
@@ -127,6 +146,12 @@ impl EditorView {
         let at = e.event.position;
         let is_in = e.bounds.contains(&at);
         let held = e.drag(cx).clone();
+        self.hover_list(None, cx);
+        let is_own = held.source.entity_id() == cx.entity_id() && held.edit_gen == self.edit_gen;
+        self.dragged = self
+            .list_of(held.line)
+            .filter(|_| is_own)
+            .map(|(first, list)| held.line..first + list.end(held.line - first));
         let place = is_in.then(|| self.place_at(&held, at, cx)).flatten();
         if place != self.drop_place {
             self.drop_place = place;
@@ -341,7 +366,19 @@ impl EditorView {
     }
 
     pub(super) fn paint_place(&self, window: &mut Window, cx: &Context<Self>) {
-        let Some(place) = self.drop_place.filter(|_| cx.has_active_drag()) else {
+        if !cx.has_active_drag() {
+            return;
+        }
+        if let Some(own) = &self.dragged {
+            let rows = self.frame.lines.iter().filter(|row| own.contains(&row.ix));
+            let veil = tint(Self::skin(cx).page, DRAGGED_VEIL);
+            for row in rows {
+                let at = self.frame.bounds.origin + point(px(-DOT_X * 2.0), row.y);
+                let area = size(self.laid_width + px(DOT_X * 2.0), row.laid.height());
+                window.paint_quad(fill(Bounds::new(at, area), veil));
+            }
+        }
+        let Some(place) = self.drop_place else {
             return;
         };
         let color = self.style.list_inks[2];

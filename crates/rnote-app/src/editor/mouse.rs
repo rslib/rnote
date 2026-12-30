@@ -238,6 +238,7 @@ impl EditorView {
 
     /// Notes the line and the line of a list under the pointer.
     pub(super) fn hover_list(&mut self, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        let at = at.filter(|_| !cx.has_active_drag());
         let line = at.and_then(|at| {
             let y = at.y - self.frame.bounds.origin.y;
             let mut lines = self.frame.lines.iter();

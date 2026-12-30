@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, HeadlessAppContext, MouseButton, MouseDownEvent, MouseMoveEvent,
-    PlatformInput, ScrollDelta, ScrollEvent, Window, WindowHandle, point, px, size,
+    App, Context, Entity, HeadlessAppContext, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
+    PlatformInput, Point, ScrollDelta, ScrollEvent, Window, WindowHandle, point, px, size,
 };
 use rnote_client::proto::{Event, Presence};
 use rnote_client::script::settings::Page;
@@ -243,6 +243,54 @@ fn a_list_of_a_note() {
         editor(&mut it, &|v, cx| v.zoom_to(Some(6), cx));
         point_at(&mut it, (600., 500.), &[]);
         shoot(&mut it, &format!("list-zoomed-{mode}"));
+    }
+}
+
+#[test]
+fn an_item_that_the_mouse_takes_along() {
+    for mode in ["light", "dark"] {
+        let mut it = plain(mode, &[], PLANS);
+        point_at(&mut it, (600., 300.), &[]);
+        let (cx, w) = &mut it;
+        let spots = w.update(cx, |shell, _, cx| {
+            let ws = shell.workspace().unwrap().read(cx);
+            let view = ws.focused_editor().unwrap().read(cx);
+            [6, 4].map(|line| view.handle_of(line).unwrap().center())
+        });
+        let [from, to] = spots.unwrap();
+        point_at(&mut it, (from.x.into(), from.y.into()), &[]);
+        let press = PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position: from,
+            click_count: 1,
+            ..Default::default()
+        });
+        let drag = |at: Point<Pixels>| {
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: at,
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            })
+        };
+        let mut send = |events: &[PlatformInput], name: &str| {
+            let (cx, w) = &mut it;
+            for event in events {
+                cx.update_window((*w).into(), |_, window, cx| {
+                    window.dispatch_event(event.clone(), cx);
+                    window.draw(cx).clear(cx);
+                })
+                .unwrap();
+                cx.run_until_parked();
+            }
+            shoot(&mut it, &format!("drag-{name}-{mode}"));
+        };
+        let near = from + point(px(5.), px(5.));
+        let to = to + point(px(0.), px(9.));
+        send(&[press, drag(near), drag(to), drag(to)], "line");
+        for (name, y) in [("folder", 122.), ("note", 150.), ("none", 500.)] {
+            let at = point(px(100.), px(y));
+            send(&[drag(at), drag(at)], name);
+        }
     }
 }
 

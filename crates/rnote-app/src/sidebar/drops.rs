@@ -16,17 +16,21 @@ use crate::theme::{Skin, tint};
 const OPEN_AFTER: Duration = Duration::from_millis(600);
 /// The fill of the place that takes the drop, as accent at this strength.
 const DROP_FILL: f32 = 0.18;
+/// The same for the whole list, which is much larger than a row.
+const LIST_FILL: f32 = 0.06;
 
 /// A note that the mouse takes to another folder.
 #[derive(Clone)]
 pub struct DraggedNote {
     pub path: SharedString,
+    /// Where the mouse took it, from the top left of its row.
+    pub at: Point<Pixels>,
     pub p: Skin,
 }
 
 impl Render for DraggedNote {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        crate::editor::drag::chip(title(&self.path).to_string().into(), None, self.p)
+        crate::editor::drag::chip(title(&self.path).to_string().into(), None, self.at, self.p)
     }
 }
 
@@ -96,7 +100,7 @@ impl Sidebar {
             .min_h_0()
             .flex()
             .flex_col()
-            .when(is_on, |d| d.bg(drop_fill(p)))
+            .when(is_on, |d| d.bg(tint(p.accent, LIST_FILL)))
             .on_drag_move(
                 cx.listener(move |this, e: &DragMoveEvent<DraggedItem>, _, cx| {
                     let at = e.event.position;

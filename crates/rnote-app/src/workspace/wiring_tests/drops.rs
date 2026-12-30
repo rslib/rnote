@@ -141,3 +141,71 @@ fn a_note_dragged_in_the_list_goes_to_the_folder(cx: &mut TestAppContext) {
         on_disk(&d, "In/b.md") == "b"
     });
 }
+
+#[gpui_kit::test]
+fn an_item_goes_to_the_note_beside_and_never_twice(cx: &mut TestAppContext) {
+    let notes = [("A.md", "- a\n  - b\n- c\n"), ("B.md", "- x\n- y\n")];
+    let (d, view) = open_vault(&notes, cx);
+    emit(&view, link("B", true), cx);
+    draw(d.w, cx);
+    let other = d.ws.read_with(cx, |w, _| w.focused_editor().unwrap());
+    assert_eq!(text(&other, cx), notes[1].1);
+    view.update(cx, |v, cx| v.toggle_fold(0, cx));
+    draw(d.w, cx);
+    let (from, to) = (dot(&view, 0, cx), dot(&other, 0, cx));
+    let vcx = &mut VisualTestContext::from_window(d.w.into(), cx);
+    drag(from, to + point(px(0.0), px(8.0)), vcx);
+    assert_eq!(text(&view, vcx), "- c\n");
+    assert_eq!(text(&other, vcx), "- x\n- a\n  - b\n- y\n");
+    let folds = other.read_with(vcx, |v, _| v.kept_folds());
+    assert_eq!(folds, [(1, "a".to_string())], "the fold comes along");
+
+    // The same note in both panes stays one note.
+    emit(&view, link("A", true), vcx);
+    draw(d.w, vcx);
+    let twin = d.ws.read_with(vcx, |w, _| w.focused_editor().unwrap());
+    assert_ne!(twin, view);
+    assert_eq!(
+        text(&twin, vcx),
+        notes[0].1,
+        "it shows the text on the disk"
+    );
+    let (from, to) = (dot(&view, 0, vcx), dot(&twin, 0, vcx));
+    drag(from, to + point(px(0.0), px(8.0)), vcx);
+    assert_eq!(text(&twin, vcx), notes[0].1);
+    assert_eq!(text(&view, vcx), "- c\n");
+}
+
+#[gpui_kit::test]
+fn a_closed_folder_opens_under_a_dragged_note(cx: &mut TestAppContext) {
+    let notes = [("A.md", "a"), ("In/c.md", "c"), ("b.md", "b")];
+    let (d, _) = open_vault(&notes, cx);
+    let vcx = &mut VisualTestContext::from_window(d.w.into(), cx);
+    let (from, to) = (row("b.md", vcx), row("In", vcx));
+    let step = |at: Point<Pixels>, vcx: &mut VisualTestContext| {
+        vcx.simulate_mouse_move(at, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    step(from + point(px(4.0), px(4.0)), vcx);
+    step(to, vcx);
+    let is_open = |vcx: &mut VisualTestContext| {
+        d.vault
+            .read_with(vcx, |v, _| v.state.open_folders.contains("In"))
+    };
+    vcx.executor().advance_clock(Duration::from_millis(300));
+    vcx.run_until_parked();
+    assert!(!is_open(vcx));
+    vcx.executor().advance_clock(Duration::from_millis(400));
+    vcx.run_until_parked();
+    assert!(is_open(vcx));
+    step(to, vcx);
+    // A note in the folder stands for the folder.
+    let to = row("In/c.md", vcx);
+    step(to, vcx);
+    vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    wait(&d, vcx, "the note to move", |_| {
+        on_disk(&d, "In/b.md") == "b"
+    });
+}

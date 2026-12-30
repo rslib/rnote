@@ -691,11 +691,12 @@ impl Sidebar {
                 let path = row.path.clone();
                 let held = drops::DraggedNote {
                     path: path.clone().into(),
+                    at: Default::default(),
                     p,
                 };
-                let d = d.on_drag(held, |held, _, _, cx| {
+                let d = d.on_drag(held, |held, at, _, cx| {
                     cx.stop_propagation();
-                    cx.new(|_| held.clone())
+                    cx.new(|_| drops::DraggedNote { at, ..held.clone() })
                 });
                 d.hoverable_tooltip(move |_, cx| peek(&path, cx))
                     .tooltip_show_delay(LIST_PEEK)
