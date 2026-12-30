@@ -81,7 +81,9 @@ pub(super) struct Appearance {
     controls: Option<Controls>,
     now: InUse,
     /// The colors that the page shows and changes are those of the dark mode.
-    dark: bool,
+    pub dark: bool,
+    /// The mode of the window when `dark` last followed it.
+    seen_dark: bool,
     pub all_colors: bool,
     /// The code of the theme, while it shows.
     pub code: Option<SharedString>,
@@ -106,8 +108,10 @@ pub(super) struct Appearance {
 
 impl Appearance {
     pub fn new(cx: &App) -> Self {
+        let dark = cx.try_global::<Look>().is_some_and(Look::is_dark);
         Self {
-            dark: cx.try_global::<Look>().is_some_and(Look::is_dark),
+            dark,
+            seen_dark: dark,
             fonts: fonts::known(cx),
             ..Self::default()
         }
@@ -422,6 +426,14 @@ impl SettingsView {
             mode => mode == Mode::Dark,
         };
         if dark != self.look.dark {
+            self.show_mode(dark, window, cx);
+        }
+    }
+
+    /// Shows the colors of the window when it goes to the other mode, such as at night.
+    pub(super) fn follow_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dark = cx.global::<Look>().is_dark();
+        if std::mem::replace(&mut self.look.seen_dark, dark) != dark && dark != self.look.dark {
             self.show_mode(dark, window, cx);
         }
     }

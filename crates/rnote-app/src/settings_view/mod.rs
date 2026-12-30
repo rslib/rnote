@@ -199,6 +199,7 @@ impl SettingsView {
             events.push(
                 cx.observe_global_in::<crate::theme::Look>(window, |this, window, cx| {
                     this.take_facts(window, cx);
+                    this.follow_window(window, cx);
                 }),
             );
             events.push(cx.observe_in(&open.vault, window, |this, _, window, cx| {

@@ -152,7 +152,7 @@ declare module "rnote" {
   export interface ThemeColors {
     /** The note and its tabs. */
     page?: string;
-    /** The list of notes. The default is the color of the page. */
+    /** The list of notes. The default is `page`. */
     sidebar?: string;
     /** Words, icons and buttons. */
     text?: string;

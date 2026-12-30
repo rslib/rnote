@@ -369,6 +369,27 @@ fn a_change_of_someone_else_is_no_step_of_undo(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_colors_follow_the_window_to_the_other_mode(cx: &mut TestAppContext) {
+    use gpui_kit::WindowAppearance;
+    let (d, view) = open_look("", "", cx);
+    let shows = |cx: &TestAppContext| view.read_with(cx, |v, _| v.look.dark);
+    let turn = |to, cx: &mut TestAppContext| {
+        cx.update(|cx| crate::theme::window_appearance_changed(to, cx));
+        cx.run_until_parked();
+    };
+    turn(WindowAppearance::Light, cx);
+    assert!(!shows(cx));
+    turn(WindowAppearance::Dark, cx);
+    assert!(shows(cx));
+    click(d.w, "colors-light", cx);
+    turn(WindowAppearance::VibrantDark, cx);
+    assert!(!shows(cx), "the window did not change its mode");
+    turn(WindowAppearance::Light, cx);
+    turn(WindowAppearance::Dark, cx);
+    assert!(shows(cx));
+}
+
+#[gpui_kit::test]
 fn a_color_field_takes_a_code_and_says_when_it_is_none(cx: &mut TestAppContext) {
     let (d, view) = open_look("", "", cx);
     let before = config(&d);

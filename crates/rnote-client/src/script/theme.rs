@@ -312,7 +312,7 @@ pub const TABLE: [Setting; 15 + COLOR_COUNT] = [
     set("rowHeight", "The height of a sidebar row, in px. It grows when the text needs it.", px(SizeName::Row, 24.0, 36.0, 28.0, 1.0)).shown("Row height", ""),
     set("radius", "How round corners are, in px.", px(SizeName::Radius, 0.0, 12.0, 6.0, 1.0)).shown("Corners", ""),
     set("page", "The note and its tabs.", main(0)).shown("Page", "the note and its tabs"),
-    set("sidebar", "The list of notes.", Kind::Color(ColorName::Sidebar, ColorDefault::Page)).shown("Sidebar", "the list of notes"),
+    set("sidebar", "The list of notes. The default is `page`.", Kind::Color(ColorName::Sidebar, ColorDefault::Page)).shown("Sidebar", "the list of notes"),
     set("text", "Words, icons and buttons.", main(1)).shown("Text", "words, icons and buttons"),
     set("accent", "The caret, switches and marks.", main(2)).shown("Accent", "caret, switches and marks"),
     set("muted", "Dates, paths and hints.", text_mix(ColorName::Muted, 72, 72)).shown("Quiet text", "dates, paths and hints"),
