@@ -54,6 +54,16 @@ fn the_keys_of_a_list_take_all_under_an_item(cx: &mut TestAppContext) {
         ("# t\n\n- a\n- b|\n\ntext", UP, "# t\n\n- b|\n- a\n\ntext"),
         ("- a\n- b|", DOWN, "- a\n- b|"),
         ("plain|\n- a", DOWN, "plain|\n- a"),
+        (
+            "- a\n  - b|\n    ```make\n    all:\n    \tcc x\n    ```",
+            "shift-tab",
+            "- a\n- b|\n  ```make\n  all:\n  \tcc x\n  ```",
+        ),
+        (
+            "- a\n- b|\n  ```\n  \t- x\n  ```",
+            "tab",
+            "- a\n  - b|\n    ```\n    \t- x\n    ```",
+        ),
         ("- a\r\n- b|\r\n", UP, "- b|\r\n- a\r\n"),
         ("- a\r\n- b|", UP, "- b|\r\n- a"),
         ("|- a\r\n|- b\r\n", DOWN, "- b\r\n|- a\r\n|"),
@@ -104,9 +114,13 @@ fn enter_keeps_the_items_under_the_right_one(cx: &mut TestAppContext) {
             "- a\n- |\n  ```\n  - b\n  ```",
         ),
         ("in a quote", "> - a|", "> - a\n> |"),
+        ("zeros", "01. a\n02. b|", "01. a\n02. b\n03. |"),
+        ("a space at the end", "- a| \n  - b", "- a\n  - | \n  - b"),
     ] {
         assert_eq!(after(old, "enter", cx), new, "{name}");
     }
+    let code = "1. a\n   - b\n\n     ```\n     3. x|\n     3. y\n     ```";
+    assert_eq!(after(code, DOWN, cx), code, "code has no items");
     let all = after("- a\n  - b\n    - |", "enter enter enter", cx);
     assert_eq!(all, "- a\n  - b\n|", "each Enter leaves one level");
 }

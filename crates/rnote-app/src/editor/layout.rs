@@ -14,6 +14,7 @@ use rnote_editor::Buffer;
 
 use super::blocks::{self, CalloutKind, TokenKind};
 use super::grid::{self, CellBox, RowLook, Side};
+use super::outline::{self, Outline};
 use super::style::{EditorStyle, Face};
 
 /// The corners of a box behind words, and its room at each side of them.
@@ -735,24 +736,41 @@ pub fn verbatim_lines(buf: &Buffer) -> Vec<Range<usize>> {
         });
     }
     lines.sort_unstable();
-    let mut open: Option<(usize, char, usize)> = None;
+    let mut open: Option<(usize, usize, char, usize)> = None;
     for ix in lines {
-        let Some((c, n, bare)) = fence_of(chars(ix)) else {
+        let Some((lead, c, n, bare)) = fence_of(chars(ix)) else {
             continue;
         };
         match open {
-            None => open = Some((ix, c, n)),
-            Some((start, oc, on)) if c == oc && n >= on && bare => {
+            None if lead <= FENCE_LEAD || is_in_item(buf, ix) => open = Some((ix, lead, c, n)),
+            Some((start, first, oc, on))
+                if c == oc && n >= on && bare && lead <= first + FENCE_LEAD =>
+            {
                 out.push(start..ix + 1);
                 open = None;
             }
-            Some(_) => {}
+            _ => {}
         }
     }
     if let Some((start, ..)) = open {
         out.push(start..usize::MAX);
     }
     out
+}
+
+/// True when line `ix` starts at the text of a list item over it, or up to 3 columns further.
+fn is_in_item(buf: &Buffer, ix: usize) -> bool {
+    let rope = buf.rope();
+    let column = Outline::column(&rope.line(ix).to_string());
+    for above in (0..ix).rev() {
+        let line = rope.line(above).to_string();
+        match outline::content_column(&line) {
+            Some(content) if content <= column => return column - content <= FENCE_LEAD,
+            None if !line.starts_with(char::is_whitespace) => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// True when `text` is a code fence line, as `verbatim_lines` finds them.
@@ -786,7 +804,7 @@ pub fn math_lines(buf: &Buffer, verbatim: &[Range<usize>]) -> Vec<Range<usize>> 
     out
 }
 
-/// Calls `f` with each line whose first char after up to 3 spaces or tabs is `c`, in order,
+/// Calls `f` with each line whose first char after spaces or tabs is `c`, in order,
 /// until `f` gives false. It finds `c` and the line ends with `str::find` per rope chunk and
 /// looks up a line only for a hit, so the cost is about two fast passes over the text.
 fn each_line_led_by(buf: &Buffer, c: char, mut f: impl FnMut(usize) -> bool) {
@@ -798,20 +816,19 @@ fn each_line_led_by(buf: &Buffer, c: char, mut f: impl FnMut(usize) -> bool) {
         while let Some(i) = chunk[from..].find(c) {
             let p = from + i;
             let mut k = p;
-            while k > 0 && p - k < 4 && matches!(b[k - 1], b' ' | b'\t') {
+            while k > 0 && matches!(b[k - 1], b' ' | b'\t') {
                 k -= 1;
             }
-            let led = p - k <= 3
-                && match k {
-                    0 => {
-                        let mut j = at;
-                        while j > 0 && at - j + p < 4 && matches!(rope.byte(j - 1), b' ' | b'\t') {
-                            j -= 1;
-                        }
-                        at - j + p <= 3 && (j == 0 || rope.byte(j - 1) == b'\n')
+            let led = match k {
+                0 => {
+                    let mut j = at;
+                    while j > 0 && matches!(rope.byte(j - 1), b' ' | b'\t') {
+                        j -= 1;
                     }
-                    _ => b[k - 1] == b'\n',
-                };
+                    j == 0 || rope.byte(j - 1) == b'\n'
+                }
+                _ => b[k - 1] == b'\n',
+            };
             if led && !f(buf.byte_to_line(at + p)) {
                 return;
             }
@@ -827,12 +844,15 @@ fn rule_of(chars: &mut std::iter::Peekable<impl Iterator<Item = char>>) -> bool 
     dashes && chars.all(char::is_whitespace)
 }
 
-/// The fence char, its run length and whether only spaces follow, for a fence line:
-/// up to 3 spaces or tabs, then 3 or more backticks or tildes. After backticks, the info
+/// How many spaces or tabs a fence has in front of it at most, from the text of its item.
+const FENCE_LEAD: usize = 3;
+
+/// The spaces and tabs in front, the fence char, its run length and whether only spaces follow,
+/// for a fence line: 3 or more backticks or tildes. After backticks, the info
 /// string holds no backtick, so a one-line code span is no fence.
 fn fence_of(
     mut chars: std::iter::Peekable<impl Iterator<Item = char>>,
-) -> Option<(char, usize, bool)> {
+) -> Option<(usize, char, usize, bool)> {
     let mut lead = 0;
     while chars.next_if(|&c| c == ' ' || c == '\t').is_some() {
         lead += 1;
@@ -847,7 +867,7 @@ fn fence_of(
         bare &= x.is_whitespace();
         tick |= x == '`';
     }
-    (lead <= 3 && n >= 3 && !(c == '`' && tick)).then_some((c, n, bare))
+    (n >= 3 && !(c == '`' && tick)).then_some((lead, c, n, bare))
 }
 
 fn set(attr: &mut [Attr], r: Range<usize>, f: &dyn Fn(&mut Attr)) {

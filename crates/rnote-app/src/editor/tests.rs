@@ -2379,6 +2379,12 @@ fn verbatim_lines_pair_fences_and_find_the_front_matter() {
     assert_eq!(v("---\na: 1\n---\n```\n```"), vec![0..3, 3..5]);
     assert_eq!(v("---\na: 1"), Vec::<std::ops::Range<usize>>::new());
     assert_eq!(v("x\n---\na\n---"), Vec::<std::ops::Range<usize>>::new());
+    let deep = v("10. a\n    - b\n\n      ```\n      x\n      ```\n- c");
+    assert_eq!(deep, [3..6], "a fence under a list item");
+    assert_eq!(
+        v("- a\n\n        ```\n- b"),
+        Vec::<std::ops::Range<usize>>::new()
+    );
 }
 
 #[test]
@@ -2415,7 +2421,13 @@ fn verbatim_by_lines(t: &str) -> Vec<std::ops::Range<usize>> {
         let c = s.chars().next().filter(|c| *c == '`' || *c == '~')?;
         let n = s.len() - s.trim_start_matches(c).len();
         let tick = c == '`' && s[n..].contains('`');
-        (l.len() - s.len() <= 3 && n >= 3 && !tick).then(|| (c, n, s[n..].trim().is_empty()))
+        (n >= 3 && !tick).then(|| (l.len() - s.len(), c, n, s[n..].trim().is_empty()))
+    };
+    // The only item in the notes of the test is `- a`, whose text starts at column 2.
+    let is_in_item = |ix: usize| {
+        let mut above = lines[..ix].iter().rev();
+        above.find(|l| !l.starts_with([' ', '\t'])) == Some(&"- a")
+            && matches!(lines[ix].find(['`', '~']), Some(4))
     };
     let mut out = Vec::new();
     let mut from = 0;
@@ -2424,18 +2436,18 @@ fn verbatim_by_lines(t: &str) -> Vec<std::ops::Range<usize>> {
         out.push(0..end + 1);
         from = end + 1;
     }
-    let mut open: Option<(usize, char, usize)> = None;
+    let mut open: Option<(usize, usize, char, usize)> = None;
     for (ix, l) in lines.iter().enumerate().skip(from) {
-        let Some((c, n, bare)) = fence(l) else {
+        let Some((lead, c, n, bare)) = fence(l) else {
             continue;
         };
         match open {
-            None => open = Some((ix, c, n)),
-            Some((s, oc, on)) if c == oc && n >= on && bare => {
+            None if lead <= 3 || is_in_item(ix) => open = Some((ix, lead, c, n)),
+            Some((s, first, oc, on)) if c == oc && n >= on && bare && lead <= first + 3 => {
                 out.push(s..ix + 1);
                 open = None;
             }
-            Some(_) => {}
+            _ => {}
         }
     }
     if let Some((s, ..)) = open {

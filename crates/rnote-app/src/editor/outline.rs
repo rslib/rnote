@@ -1,15 +1,19 @@
 //! The items of a list with the lines under them, and what moves an item as a whole.
 //!
-//! A change says which item holds each line. The indents and numbers follow from that, so a line
+//! A line that starts between the mark and the text of an item counts as under it, although
+//! Markdown asks for more. A change says which item holds each line. The indents and numbers follow from that, so a line
 //! never ends up too far to the left for Markdown to see it under its item.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use super::markdown_edit::{PrefixKind, parse_line_prefix};
+use super::blocks::heading_level;
+use super::markdown_edit::{LinePrefix, PrefixKind, parse_line_prefix};
 
 /// How far a tab goes at most.
 const TAB_STOP: usize = 4;
+/// How much further to the right than its item a line under it starts at least.
+const LEAST_STEP: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -66,6 +70,15 @@ impl Line {
             Some(n) if old.starts_with('0') => format!("{n:0width$}", width = old.len()).into(),
             Some(n) => n.to_string().into(),
             None => old.into(),
+        }
+    }
+
+    /// The mark for a new item beside this one, whose prefix is `prefix`.
+    fn mark(&self, prefix: &LinePrefix) -> String {
+        let mark = prefix.again(self.number());
+        match self.number() {
+            Some(n) => mark.replacen(&n.to_string(), self.digits(), 1),
+            None => mark,
         }
     }
 
@@ -141,11 +154,19 @@ fn kind_of(text: &str) -> Kind {
     }
 }
 
+/// The column of the text of a line that is an item.
+pub fn content_column(line: &str) -> Option<usize> {
+    match kind_of(line) {
+        Kind::Item { width, .. } => Some(Outline::column(line) + width),
+        _ => None,
+    }
+}
+
 /// True for a line that goes on with the paragraph above it, wherever it starts.
 fn is_wrapped(text: &str) -> bool {
     let text = text.trim();
     let is_rule = text.len() > 2 && text.bytes().all(|b| matches!(b, b'-' | b'*' | b'_' | b' '));
-    !text.starts_with(['#', '>', '|']) && !is_rule
+    heading_level(text).is_none() && !text.starts_with(['>', '|']) && !is_rule
 }
 
 impl Outline {
@@ -177,7 +198,10 @@ impl Outline {
                 parent = Some(item);
                 paragraph = above;
             } else if kind != Kind::Blank {
-                while open.last().is_some_and(|&i| all[i].column >= column) {
+                while open
+                    .last()
+                    .is_some_and(|&i| all[i].column + LEAST_STEP > column)
+                {
                     open.pop();
                 }
                 parent = open.last().copied();
@@ -310,7 +334,7 @@ impl Outline {
         let mut plan = self.plan();
         self.lift(i, &[i], &mut plan);
         let line = &mut plan.lines[i];
-        let mark = prefix.again(held.number());
+        let mark = held.mark(&prefix);
         line.text = format!("{}{}", line.indent(), mark.trim_start());
         line.kind = kind_of(&line.text);
         self.finish(plan)
@@ -321,12 +345,12 @@ impl Outline {
     pub fn broken(&self, i: usize, at: usize) -> Option<Changed> {
         let line = &self.lines[i];
         let next = (i + 1..self.ends[i]).find(|&j| self.lines[j].kind != Kind::Blank);
-        let child = next.filter(|&j| self.lines[j].is_item() && at == line.text.len());
+        let child = next.filter(|&j| self.lines[j].is_item() && line.text[at..].trim().is_empty());
         let like = child.map_or(line, |j| &self.lines[j]);
         let prefix = parse_line_prefix(&like.text)?;
         let new = self.lines.len();
         let mut plan = self.plan();
-        let mark = prefix.again(like.number());
+        let mark = like.mark(&prefix);
         let mut text = mark.clone();
         text.push_str(&line.text[at..]);
         // A mark with no text yet is as wide as one with text.
@@ -442,7 +466,11 @@ impl Outline {
             is_changed[i] |= plan.placed.contains(&i);
             let mut indent = None;
             if plan.placed.contains(&i) {
-                indent = Some(match (last.get(&line.parent), line.parent) {
+                // An item of the first level only loses its own indent.
+                let is_first = i < self.lines.len() && self.lines[i].parent.is_none();
+                let beside = last.get(&line.parent);
+                let beside = beside.filter(|_| line.parent.is_some() || !is_first);
+                indent = Some(match (beside, line.parent) {
                     (Some(&beside), _) => indent_of(beside).to_string(),
                     (None, Some(parent)) => {
                         let holder = indent_of(parent);
@@ -521,19 +549,18 @@ impl Outline {
         let firsts: HashSet<usize> = old.iter().map(|list| list[0]).collect();
         let known: HashSet<Vec<usize>> = old.into_iter().collect();
         for list in numbered(&plan.lines, plan.order.iter().copied()) {
-            if known.contains(&list) {
+            // Markdown starts a list right under other text only at 1.
+            let is_moved = plan.placed.contains(&list[0]) || plan.kept.contains(&list[0]);
+            if known.contains(&list) && !is_moved {
                 continue;
             }
             let is_new = |i: usize| plan.placed.contains(&i) || i >= self.lines.len();
             let stay = || list.iter().copied().filter(|&i| !is_new(i));
             let first = stay().find(|i| firsts.contains(i));
             // A list that was cut in two goes on with its own number.
-            let cut = || {
-                stay()
-                    .next()
-                    .filter(|i| *i == list[0] && !plan.kept.contains(i))
-            };
-            let start = first.or_else(cut).and_then(|i| numbers[i]).unwrap_or(1);
+            let cut = || stay().next().filter(|i| *i == list[0]);
+            let start = first.or_else(cut).filter(|_| !is_moved);
+            let start = start.and_then(|i| numbers[i]).unwrap_or(1);
             // `1. 1. 1.` is a list that Markdown counts by itself.
             let is_flat = stay().count() > 1 && stay().all(|i| numbers[i] == Some(start));
             for (n, &i) in list.iter().enumerate() {
@@ -568,18 +595,19 @@ fn numbered(lines: &[Line], order: impl Iterator<Item = usize>) -> Vec<Vec<usize
 
 #[cfg(test)]
 mod tests {
+    use rnote_editor::Buffer;
+
     use super::*;
+    use crate::editor::layout::verbatim_lines;
 
     fn outline(text: &str) -> Outline {
-        let mut fence = None;
-        Outline::new(text.split('\n').map(|line| {
-            let is_fence = line.trim_start().starts_with("```");
-            let indent = is_fence.then(|| line[..indent_len(line)].to_string());
-            let block = fence.clone().or(indent.clone());
-            if is_fence {
-                fence = indent.filter(|_| fence.is_none());
-            }
-            (line.to_string(), block)
+        let blocks = verbatim_lines(&Buffer::new(text));
+        let lines: Vec<&str> = text.split('\n').collect();
+        Outline::new(lines.iter().enumerate().map(|(i, line)| {
+            let block = blocks.iter().find(|block| block.contains(&i));
+            let fence = block.map(|block| lines[block.start]);
+            let indent = fence.map(|fence| fence[..indent_len(fence)].to_string());
+            (line.to_string(), indent)
         }))
     }
 
@@ -890,6 +918,28 @@ mod tests {
     }
 
     #[test]
+    fn a_list_under_other_text_starts_at_1() {
+        for (old, new) in [
+            ("1. a\n- c\n2. d", "1. a\n- c\n  1. d"),
+            ("- a\n - b", "- a\n  - b"),
+        ] {
+            let last = old.lines().count() - 1;
+            check(old, outline(old).indented(&[last]), new);
+        }
+        for (old, new) in [
+            ("9. a\n   - b\n   9. c", "9. a\n- b\n   1. c"),
+            ("- a\n  1. b\n5. c", "- a\n1. b\n2. c"),
+        ] {
+            check(old, outline(old).outdented(&[1]), new);
+        }
+        check(
+            "one space",
+            outline("- a\n - b\n - c").outdented(&[1]),
+            "- a\n- b\n - c",
+        );
+    }
+
+    #[test]
     fn a_paragraph_between_two_lists_keeps_them_apart() {
         let old = outline("- p\n  1. a\n\n  then\n\n  1. x\n  2. y");
         let new = "- p\n  1. a\n  2. \n\n  then\n\n  1. x\n  2. y";
@@ -901,6 +951,11 @@ mod tests {
             "a wrapped line belongs to its item",
             outline("- a\n  - z\n  - b\n  wrapped").moved(&[2], false),
             "- a\n  - b\n  wrapped\n  - z",
+        );
+        check(
+            "and one that starts with a tag",
+            outline("- a\n  - z\n  - b\n  #tag").moved(&[2], false),
+            "- a\n  - b\n  #tag\n  - z",
         );
     }
 
