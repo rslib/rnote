@@ -825,7 +825,8 @@ fn tools_row() -> Row {
             Control::Button("Copy the line".into(), Act::CopyPath),
         ),
         State::Missing => row(
-            "Puts rnote and rnote-mcp in ~/.local/bin, for you and your agents.".into(),
+            "Links rnote and rnote-mcp of this version in ~/.local/bin, for you and your agents."
+                .into(),
             Control::Button("Install".into(), Act::InstallTools),
         ),
         State::Taken(file) => row(

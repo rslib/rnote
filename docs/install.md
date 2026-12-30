@@ -4,7 +4,7 @@ page-type: howto
 
 # Install rnote
 
-Install a package on a Mac or a Linux PC, with no Rust on it.
+Install a package on a Mac or a Linux PC.
 There are two channels.
 
 | Channel | What it is | Where |
@@ -12,8 +12,7 @@ There are two channels.
 | Stable | Each version with a number, such as `0.2.0` | [The latest release](https://github.com/rslib/rnote/releases/latest) |
 | Nightly | The newest code, built each night when it changed. It can have faults. | [The nightly release](https://github.com/rslib/rnote/releases/tag/nightly) |
 
-Get the file for your computer.
-`<label>` is the version number, or `nightly`.
+Get the file for your computer, where `<label>` is the version number or `nightly`.
 
 | Computer | File |
 |---|---|
@@ -42,7 +41,8 @@ chmod +x rnote-nightly-linux-x86_64.AppImage
 ./rnote-nightly-linux-x86_64.AppImage ~/Notes
 ```
 
-Keep it in a folder where it can stay, because the command line tools link to it.
+Use the name of your own file here and below.
+Keep the file in a folder where it can stay, because the command line tools link to it.
 
 The `.tar.gz` file puts the programs in `~/.local/bin`, and rnote in the menu of the desktop:
 
@@ -53,7 +53,8 @@ tar -C ~/.local --strip-components=1 -xzf rnote-nightly-linux-x86_64.tar.gz
 
 ## Get the command line tools
 
-Open Settings, go to **About** and press **Install** next to Command line tools.
+The `.tar.gz` file already has them in `~/.local/bin`.
+For the other packages, open Settings, go to **About** and press **Install** next to Command line tools.
 rnote puts two links in `~/.local/bin`:
 
 - `rnote` opens a vault, and [runs commands](keys.md) such as `rnote ctl` and `rnote check`.
@@ -75,9 +76,8 @@ rnote never installs anything by itself, so do this:
 2. Quit rnote.
 3. Install the new file as you did the first time.
    On a Mac, let Finder replace the old app.
-4. If you use the AppImage, press **Install** in **About** again.
-   Its name has the version in it, so the links must go to the new file.
-   Then you can delete the old one.
+4. Open **About**, and press **Install** next to Command line tools if the button is there.
+   A Stable AppImage has the version in its name, so the links must go to the new file.
 
 **Channel** says which of the two rnote looks at.
 rnote does not offer a version that is older than yours.

@@ -181,7 +181,7 @@ impl Client {
                 }
                 if is_late {
                     return Err(io::Error::other(
-                        "an engine with an older protocol is running and did not stop",
+                        "an older engine is running and did not stop",
                     ));
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;

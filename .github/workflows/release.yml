@@ -21,6 +21,7 @@ jobs:
       release: ${{ steps.plan.outputs.release }}
       version: ${{ steps.plan.outputs.version }}
       since: ${{ steps.plan.outputs.since }}
+      newest: ${{ steps.plan.outputs.newest }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -42,6 +43,7 @@ jobs:
             echo "release=$release"
             echo "version=$version"
             echo "since=$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2> /dev/null || true)"
+            echo "newest=$(git tag --list 'v*' | grep -v '[-]' | sort -V | tail -1)"
           } >> "$GITHUB_OUTPUT"
 
   package:
@@ -70,13 +72,19 @@ jobs:
           RELEASE: ${{ needs.plan.outputs.release }}
           VERSION: ${{ needs.plan.outputs.version }}
           SINCE: ${{ needs.plan.outputs.since }}
+          NEWEST: ${{ needs.plan.outputs.newest }}
         run: |
           echo "$RELEASE" > latest.json
           sha256sum rnote-* latest.json > SHA256SUMS
           flags=(--verify-tag --title "rnote $VERSION" --generate-notes)
           [ -z "$SINCE" ] || flags+=(--notes-start-tag "$SINCE")
           # The Stable channel does not offer a version such as 1.0.0-beta.1.
-          [[ $VERSION != *-* ]] || flags+=(--prerelease)
+          if [[ $VERSION == *-* ]]; then
+            flags+=(--prerelease)
+          elif [ "v$VERSION" != "$NEWEST" ]; then
+            # GitHub makes each new release the latest one, also a late tag of an old version.
+            flags+=(--latest=false)
+          fi
           # A run that was stopped can leave a draft.
           if [ "$(gh release view "v$VERSION" --json isDraft --jq .isDraft)" = true ]; then
             gh release delete "v$VERSION" --yes

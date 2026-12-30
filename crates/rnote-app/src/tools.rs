@@ -104,10 +104,15 @@ impl Tools {
             if self.is_ours(&link, program) {
                 continue;
             }
+            let target = self.target(program);
+            if !target.is_file() {
+                let why = format!("{} is not there", target.display());
+                return Err(io::Error::new(io::ErrorKind::NotFound, why));
+            }
             if is_old_link(&link) {
                 std::fs::remove_file(&link)?;
             }
-            std::os::unix::fs::symlink(self.target(program), &link)?;
+            std::os::unix::fs::symlink(target, &link)?;
         }
         Ok(())
     }
@@ -189,6 +194,20 @@ mod tests {
         assert_eq!(tools.state(), State::Taken(other.clone()));
         assert!(tools.install().is_err());
         assert!(other.is_symlink());
+    }
+
+    #[test]
+    fn a_program_that_is_not_there_gets_no_link() {
+        let home = tempfile::tempdir().unwrap();
+        let mut tools = tools(home.path());
+        std::fs::remove_file(tools.from.join("rnote-mcp")).unwrap();
+        assert!(tools.install().is_err());
+        let link = tools.to.join("rnote-mcp");
+        assert!(!link.is_symlink());
+        // The programs lie in the folder of the links, and one is gone.
+        tools.from = tools.to.clone();
+        assert!(tools.install().is_err());
+        assert!(!link.is_symlink());
     }
 
     #[test]
