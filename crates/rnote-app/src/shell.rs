@@ -1378,10 +1378,13 @@ impl Shell {
                 .map(|d| frame::round(d, self.at_left(cx), window, cx))
                 .border_r_1()
                 .border_color(fill(p.line))
-                .pt(px(TRAFFIC_TOP))
                 .pb(px(RAIL_PAD_B))
                 .items_center()
                 .gap(px(RAIL_GAP))
+                .child(frame::drag_row(
+                    div().w_full().flex_none().h(px(TRAFFIC_TOP - RAIL_GAP)),
+                    window,
+                ))
                 .child(
                     v_flex()
                         .id("vault-rail-list")

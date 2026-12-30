@@ -1306,3 +1306,8 @@ fn vault_rail_auto_shows_with_two_vaults_and_toggles_via_action(cx: &mut TestApp
         "ToggleVaultRail shows it again"
     );
 }
+
+#[test]
+fn macos_leaves_the_clicks_in_the_header_to_rnote() {
+    assert!(window_options(Bounds::default(), None, false).app_owns_titlebar_drag);
+}
