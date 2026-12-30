@@ -736,6 +736,11 @@ pub fn verbatim_lines(buf: &Buffer) -> Vec<Range<usize>> {
         });
     }
     lines.sort_unstable();
+    let column = |ix: usize| Outline::column(&rope.line(ix).to_string());
+    // The two fences can have other white space.
+    let is_near = |ix, start, lead, first| {
+        lead <= first + FENCE_LEAD || column(ix) <= column(start) + FENCE_LEAD
+    };
     let mut open: Option<(usize, usize, char, usize)> = None;
     for ix in lines {
         let Some((lead, c, n, bare)) = fence_of(chars(ix)) else {
@@ -744,7 +749,7 @@ pub fn verbatim_lines(buf: &Buffer) -> Vec<Range<usize>> {
         match open {
             None if lead <= FENCE_LEAD || is_in_item(buf, ix) => open = Some((ix, lead, c, n)),
             Some((start, first, oc, on))
-                if c == oc && n >= on && bare && lead <= first + FENCE_LEAD =>
+                if c == oc && n >= on && bare && is_near(ix, start, lead, first) =>
             {
                 out.push(start..ix + 1);
                 open = None;

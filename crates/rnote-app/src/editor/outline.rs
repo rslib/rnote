@@ -215,7 +215,8 @@ impl Outline {
             };
             if line.is_item() {
                 open.push(all.len());
-                paragraph = Some(all.len());
+                let mark = parse_line_prefix(&line.text).map_or(0, |mark| mark.len);
+                paragraph = Some(all.len()).filter(|_| line.text.trim_end().len() > mark);
             } else if line.kind == Kind::Text && is_prose && is_wrapped(&line.text) {
                 paragraph = line.parent;
             }
@@ -550,7 +551,8 @@ impl Outline {
         let known: HashSet<Vec<usize>> = old.into_iter().collect();
         for list in numbered(&plan.lines, plan.order.iter().copied()) {
             // Markdown starts a list right under other text only at 1.
-            let is_moved = plan.placed.contains(&list[0]) || plan.kept.contains(&list[0]);
+            let is_moved = (plan.placed.contains(&list[0]) || plan.kept.contains(&list[0]))
+                && plan.lines[list[0]].parent != self.lines[list[0]].parent;
             if known.contains(&list) && !is_moved {
                 continue;
             }
@@ -926,6 +928,8 @@ mod tests {
             let last = old.lines().count() - 1;
             check(old, outline(old).indented(&[last]), new);
         }
+        let old = "  3. a\n  4. b";
+        check(old, outline(old).outdented(&[0]), "3. a\n  4. b");
         for (old, new) in [
             ("9. a\n   - b\n   9. c", "9. a\n- b\n   1. c"),
             ("- a\n  1. b\n5. c", "- a\n1. b\n2. c"),

@@ -2380,7 +2380,9 @@ fn verbatim_lines_pair_fences_and_find_the_front_matter() {
     assert_eq!(v("---\na: 1"), Vec::<std::ops::Range<usize>>::new());
     assert_eq!(v("x\n---\na\n---"), Vec::<std::ops::Range<usize>>::new());
     let deep = v("10. a\n    - b\n\n      ```\n      x\n      ```\n- c");
-    assert_eq!(deep, [3..6], "a fence under a list item");
+    assert_eq!(deep, vec![3..6; 1], "a fence under a list item");
+    let mixed = v("- a\n\t- b\n\t\t```\n\t\tx\n        ```\n- c");
+    assert_eq!(mixed, vec![2..5; 1], "tabs and spaces");
     assert_eq!(
         v("- a\n\n        ```\n- b"),
         Vec::<std::ops::Range<usize>>::new()
