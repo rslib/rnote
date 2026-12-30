@@ -23,9 +23,16 @@ pub struct Kept {
     pub daily: bool,
     /// The one that the user picked. Else it is the channel of this package.
     pub channel: Option<Channel>,
-    /// The time of the last answer, in seconds.
-    pub checked: Option<u64>,
-    /// The newest release at that time.
+    pub answer: Option<Answer>,
+}
+
+/// The last answer of GitHub.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Answer {
+    pub channel: Channel,
+    /// In seconds.
+    pub time: u64,
+    /// The newest release, if the channel has one.
     pub latest: Option<Release>,
 }
 
@@ -95,25 +102,35 @@ pub fn channel(cx: &App) -> Channel {
     kept(cx).channel.unwrap_or(own)
 }
 
+/// The last answer for the channel of now. A package of the other channel can have
+/// left one.
+fn answer(cx: &App) -> Option<&Answer> {
+    let answer = kept(cx).answer.as_ref();
+    answer.filter(|answer| answer.channel == channel(cx))
+}
+
 /// The release that the user can get.
 pub fn newer(cx: &App) -> Option<&Release> {
     let this = this(cx)?;
-    kept(cx).latest.as_ref().filter(|new| new.time > this.time)
+    let latest = answer(cx)?.latest.as_ref();
+    latest.filter(|new| new.time > this.time)
 }
 
 pub fn said(cx: &App) -> Said {
-    match cx.try_global::<Updates>().map(|updates| &updates.now) {
-        Some(Now::Asking) => return Said::Asking,
-        Some(Now::Failed) => return Said::Failed,
-        _ => {}
+    let now = cx.try_global::<Updates>().map(|updates| &updates.now);
+    if let Some(Now::Asking) = now {
+        return Said::Asking;
     }
     if let Some(newer) = newer(cx) {
         return Said::Newer(newer.clone());
     }
-    match (kept(cx).checked, &kept(cx).latest) {
-        (None, _) => Said::NotAsked,
-        (Some(_), None) => Said::NoneYet,
-        (Some(_), Some(latest)) => Said::Current {
+    if let Some(Now::Failed) = now {
+        return Said::Failed;
+    }
+    match answer(cx).map(|answer| &answer.latest) {
+        None => Said::NotAsked,
+        Some(None) => Said::NoneYet,
+        Some(Some(latest)) => Said::Current {
             is_ahead: this(cx).is_some_and(|this| this.time > latest.time),
         },
     }
@@ -125,13 +142,7 @@ pub fn set_daily(on: bool, cx: &mut App) {
 }
 
 pub fn set_channel(channel: Channel, cx: &mut App) {
-    keep(cx, |kept| {
-        *kept = Kept {
-            daily: kept.daily,
-            channel: Some(channel),
-            ..Kept::default()
-        };
-    });
+    keep(cx, |kept| kept.channel = Some(channel));
     set_now(Now::Idle, cx);
     check_if_due(cx);
 }
@@ -157,10 +168,9 @@ fn check_if_due(cx: &mut App) {
 }
 
 fn due(cx: &App) -> bool {
-    let kept = kept(cx);
     // A clock that went back must not stop the looks.
-    let is_old = |checked: u64| seconds().abs_diff(checked) >= DAY;
-    kept.daily && kept.checked.is_none_or(is_old)
+    let is_old = |answer: &Answer| seconds().abs_diff(answer.time) >= DAY;
+    kept(cx).daily && answer(cx).is_none_or(is_old)
 }
 
 pub fn check(cx: &mut App) {
@@ -175,23 +185,31 @@ fn check_with(ask: impl FnOnce(Channel) -> Option<Option<Release>> + Send + 'sta
     let of = channel(cx);
     let asked = cx.background_executor().spawn(async move { ask(of) });
     cx.spawn(async move |cx| {
-        let answer = asked.await;
+        let asked = asked.await;
         cx.update(|cx| {
             // The user picked the other channel in the meantime.
             if channel(cx) != of {
                 return;
             }
-            let Some(latest) = answer else {
+            let Some(latest) = asked else {
                 return set_now(Now::Failed, cx);
             };
-            keep(cx, |kept| {
-                kept.checked = Some(seconds());
-                kept.latest = latest;
-            });
-            set_now(Now::Idle, cx);
+            // The file is away for a moment while a new nightly goes up.
+            let latest = latest.or_else(|| answer(cx)?.latest.clone());
+            keep_answer(latest, cx);
         });
     })
     .detach();
+}
+
+fn keep_answer(latest: Option<Release>, cx: &mut App) {
+    let answer = Answer {
+        channel: channel(cx),
+        time: seconds(),
+        latest,
+    };
+    keep(cx, |kept| kept.answer = Some(answer));
+    set_now(Now::Idle, cx);
 }
 
 /// `None` when there is no answer, and `Some(None)` when the channel has no release.
@@ -221,8 +239,8 @@ fn ask(channel: Channel) -> Option<Option<Release>> {
 
 /// The hours since the last answer.
 pub fn age(cx: &App) -> u64 {
-    let checked = kept(cx).checked.unwrap_or_default();
-    seconds().saturating_sub(checked) / 3600
+    let time = answer(cx).map_or(0, |answer| answer.time);
+    seconds().saturating_sub(time) / 3600
 }
 
 fn seconds() -> u64 {
@@ -255,11 +273,7 @@ pub(crate) mod tests {
 
     /// As after an answer of now.
     pub(crate) fn know(latest: Option<Release>, cx: &mut App) {
-        keep(cx, |kept| {
-            kept.checked = Some(seconds());
-            kept.latest = latest;
-        });
-        set_now(Now::Idle, cx);
+        keep_answer(latest, cx);
     }
 
     pub(crate) fn answer(answer: Option<Option<Release>>, cx: &mut TestAppContext) {
@@ -292,9 +306,24 @@ pub(crate) mod tests {
         cx.update(|cx| begin(Some(release(Channel::Nightly, 20)), cx));
         let new = release(Channel::Nightly, 21);
         answer(Some(Some(new.clone())), cx);
+        for nothing in [None, Some(None)] {
+            answer(nothing, cx);
+            assert_eq!(cx.update(|cx| said(cx)), Said::Newer(new.clone()));
+        }
+        cx.update(|cx| begin(Some(new), cx));
         answer(None, cx);
         assert_eq!(cx.update(|cx| said(cx)), Said::Failed);
-        assert_eq!(cx.update(|cx| newer(cx).cloned()), Some(new));
+    }
+
+    #[gpui_kit::test]
+    fn a_package_of_the_other_channel_does_not_use_the_answer(cx: &mut TestAppContext) {
+        cx.update(|cx| begin(Some(release(Channel::Nightly, 20)), cx));
+        answer(Some(Some(release(Channel::Nightly, 25))), cx);
+        cx.update(|cx| {
+            begin(Some(release(Channel::Stable, 22)), cx);
+            assert_eq!(newer(cx), None);
+            assert_eq!(said(cx), Said::NotAsked);
+        });
     }
 
     #[gpui_kit::test]
@@ -318,8 +347,13 @@ pub(crate) mod tests {
         });
         cx.update(|cx| {
             let day_ago = seconds() - DAY;
-            let is_due = |daily, checked, cx: &mut App| {
-                keep(cx, |kept| (kept.daily, kept.checked) = (daily, checked));
+            let is_due = |daily, time: Option<u64>, cx: &mut App| {
+                let answer = time.map(|time| Answer {
+                    channel: Channel::Stable,
+                    time,
+                    latest: None,
+                });
+                keep(cx, |kept| (kept.daily, kept.answer) = (daily, answer));
                 due(cx)
             };
             assert!(!is_due(false, None, cx));

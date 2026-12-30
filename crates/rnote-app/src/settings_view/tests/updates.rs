@@ -54,7 +54,6 @@ fn the_look_and_the_channel_are_kept(cx: &mut TestAppContext) {
     let is = |cx: &mut TestAppContext| cx.update(|cx| kept(cx).clone());
     let now = is(cx);
     assert_eq!((now.channel, now.daily), (Some(Channel::Stable), false));
-    assert_eq!((now.latest, now.checked), (None, None));
     assert_eq!(name(&view, cx), "Newer versions");
 }
 

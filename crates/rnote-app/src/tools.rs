@@ -75,9 +75,7 @@ impl Tools {
             if self.is_ours(&link, program) {
                 continue;
             }
-            // A link to an rnote that is gone can go too.
-            let is_dead = link.is_symlink() && !link.exists();
-            if !is_dead && link.symlink_metadata().is_ok() {
+            if !is_old_link(&link) && link.symlink_metadata().is_ok() {
                 return State::Taken(link);
             }
             missing = true;
@@ -106,13 +104,24 @@ impl Tools {
             if self.is_ours(&link, program) {
                 continue;
             }
-            if link.is_symlink() && !link.exists() {
+            if is_old_link(&link) {
                 std::fs::remove_file(&link)?;
             }
             std::os::unix::fs::symlink(self.target(program), &link)?;
         }
         Ok(())
     }
+}
+
+/// True for a link that a package of rnote made, such as an AppImage of an older version.
+fn is_old_link(link: &Path) -> bool {
+    let Ok(target) = std::fs::read_link(link) else {
+        return false;
+    };
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    let is_image = name.starts_with("rnote") && name.ends_with(".AppImage");
+    let folder = target.parent().unwrap_or(&target);
+    is_image || folder.ends_with("rnote.app/Contents/MacOS")
 }
 
 /// True for a file of an open dmg. macOS also runs a fresh download from such a disk.
@@ -173,17 +182,32 @@ mod tests {
         assert_eq!(tools.state(), State::Taken(other.clone()));
         assert!(tools.install().is_err());
         assert_eq!(std::fs::read(&other).unwrap(), b"mine");
+
+        // The disk of this one can come back.
+        std::fs::remove_file(&other).unwrap();
+        std::os::unix::fs::symlink("/Volumes/away/rnote-mcp", &other).unwrap();
+        assert_eq!(tools.state(), State::Taken(other.clone()));
+        assert!(tools.install().is_err());
+        assert!(other.is_symlink());
     }
 
     #[test]
-    fn a_link_to_an_old_place_is_made_again() {
+    fn a_link_to_an_older_rnote_is_made_again() {
         let home = tempfile::tempdir().unwrap();
         let tools = tools(home.path());
         std::fs::create_dir_all(&tools.to).unwrap();
-        std::os::unix::fs::symlink("/gone/rnote", tools.to.join("rnote")).unwrap();
-        assert_eq!(tools.state(), State::Missing);
-        tools.install().unwrap();
-        assert_eq!(tools.state(), State::Linked { is_on_path: false });
+        let image = home.path().join("rnote-0.1.0-linux-x86_64.AppImage");
+        std::fs::write(&image, "old").unwrap();
+        let gone = PathBuf::from("/gone/rnote.app/Contents/MacOS/rnote");
+        for old in [&image, &gone] {
+            let link = tools.to.join("rnote");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(old, &link).unwrap();
+            assert_eq!(tools.state(), State::Missing);
+            tools.install().unwrap();
+            assert_eq!(tools.state(), State::Linked { is_on_path: false });
+        }
+        assert_eq!(std::fs::read(&image).unwrap(), b"old");
     }
 
     #[test]

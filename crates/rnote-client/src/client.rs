@@ -2,6 +2,8 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -21,6 +23,10 @@ const SPAWN_WAIT: Duration = Duration::from_secs(5);
 
 /// How long a starter waits for a stale engine to leave before it gives up.
 const STOP_WAIT: Duration = SPAWN_WAIT;
+
+/// The oldest package whose engine this process takes. It is 0 after this process started
+/// an engine, so an old `rnote-engine` on the disk is not started again and again.
+static OLDEST: LazyLock<AtomicU64> = LazyLock::new(|| AtomicU64::new(crate::release::time()));
 
 /// How long a starter waits for `Status` or `Shutdown` on an existing engine.
 const HANDSHAKE_WAIT: Duration = Duration::from_secs(2);
@@ -134,16 +140,17 @@ impl Client {
     /// package than this program, is asked to stop and is replaced, once.
     pub async fn connect_or_spawn() -> io::Result<Client> {
         let sock = socket_path(&ensure_runtime_dir()?);
-        Self::connect_or_spawn_at(&sock, crate::release::time(), spawn_engine).await
+        Self::connect_or_spawn_at(&sock, &OLDEST, spawn_engine).await
     }
 
-    /// Like `connect_or_spawn` for the socket `sock` and a program of `time`, starting an
-    /// engine with `spawn`.
+    /// Like `connect_or_spawn` for the socket `sock` and engines of the time `oldest` or
+    /// later, starting an engine with `spawn`.
     pub async fn connect_or_spawn_at(
         sock: &Path,
-        time: u64,
+        oldest: &AtomicU64,
         spawn: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<Client> {
+        let time = oldest.load(Ordering::Relaxed);
         let is_new = |s: &StatusReply| s.protocol >= PROTOCOL_VERSION && s.time >= time;
         if let Ok(mut c) = Self::connect_to(sock).await {
             let status = tokio::time::timeout(HANDSHAKE_WAIT, c.status())
@@ -181,6 +188,7 @@ impl Client {
             }
         }
         spawn()?;
+        oldest.store(0, Ordering::Relaxed);
         let until = Instant::now() + SPAWN_WAIT;
         while Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(25)).await;

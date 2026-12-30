@@ -69,8 +69,15 @@ rnote gets one small file from GitHub and sends nothing about you or your notes.
 GitHub sees your IP address, as each website does.
 
 When a newer version is ready, a dot shows on the gear.
-Press **Get it** to open the page with the packages, and install the new file over the old one.
-rnote never installs anything by itself.
+rnote never installs anything by itself, so do this:
+
+1. Press **Get it** to open the page with the packages, and get the new file.
+2. Quit rnote.
+3. Install the new file as you did the first time.
+   On a Mac, let Finder replace the old app.
+4. If you use the AppImage, press **Install** in **About** again.
+   Its name has the version in it, so the links must go to the new file.
+   Then you can delete the old one.
 
 **Channel** says which of the two rnote looks at.
 rnote does not offer a version that is older than yours.
