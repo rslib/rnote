@@ -7,7 +7,7 @@ use gpui_kit::{
 };
 use rnote_client::script::ConfigScope;
 use rnote_client::script::settings::{
-    ATTACHMENTS, DAILY_DIR, ENCRYPTION, HIDE, LOCK_AFTER, TEMPLATES,
+    ATTACHMENTS, DAILY_DIR, ENCRYPTION, HIDE, LOCK_AFTER, TEMPLATES, setting,
 };
 use rnote_client::trust::CodeTrust;
 
@@ -898,11 +898,44 @@ fn the_switch_and_the_list_change_the_config(cx: &mut TestAppContext) {
         !config(&d).contains("lockAfter"),
         "the start value needs no text"
     );
+    click(d.w, "control-encryption.lockAfter", cx);
+    assert!(shows(d.w, "value-10 minutes", cx));
+    d.w.update(cx, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let ten = Some("10 minutes".into());
+            v.change(setting(LOCK_AFTER).unwrap(), ten, window, cx)
+        })
+    })
+    .unwrap();
+    assert!(!shows(d.w, "value-10 minutes", cx), "the value is another");
+    written(&d, &view, cx);
+    click(d.w, "control-encryption.lockAfter", cx);
+    d.w.update(cx, |_, window, cx| {
+        view.update(cx, |v, cx| v.set_scope(ConfigScope::Global, window, cx))
+    })
+    .unwrap();
+    assert!(!shows(d.w, "value-10 minutes", cx), "the file is another");
+    click(d.w, "settings-This vault", cx);
 
     click(d.w, "control-password", cx);
     assert!(pane(d.w, cx).is_none());
     let page = d.ws.read_with(cx, |w, _| w.current().map(str::to_string));
     assert_eq!(page.as_deref(), Some("@secret/Change main password"));
+}
+
+#[gpui_kit::test]
+fn a_typed_setting_is_saved_before_its_vault_closes(cx: &mut TestAppContext) {
+    let (d, view) = open("", "", cx);
+    input(d.w, &view, DAILY_DIR, "Journal", cx);
+    let path = d.root.to_string_lossy().into_owned();
+    d.w.update(cx, |shell, window, cx| shell.close_vault(path, window, cx))
+        .unwrap();
+    wait(&d, cx, "the vault to close", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        d.w.read_with(cx, |shell, _| shell.workspace().is_none())
+            .unwrap()
+    });
+    assert!(config(&d).contains(r#"dir: "Journal""#), "{}", config(&d));
 }
 
 #[gpui_kit::test]

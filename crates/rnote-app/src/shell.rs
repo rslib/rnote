@@ -1869,14 +1869,10 @@ impl Shell {
 
     /// Cmd+K: the finder over this window's vault.
     fn open_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open.is_none() {
-            return;
-        }
         if let Some((f, _, _)) = &self.finder {
             window.focus(&f.focus_handle(cx), cx);
             return;
         }
-        self.close_menu(window, cx);
         let Some(o) = &self.open else {
             return;
         };
@@ -1968,6 +1964,7 @@ impl Shell {
     }
 
     fn show_finder(&mut self, finder: Entity<Finder>, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_menu(window, cx);
         self.close_flame(window, cx);
         if let Some(ws) = self.workspace() {
             let drawn = ws.read(cx).drawn.clone();

@@ -8,7 +8,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Bounds, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, Global,
-    KeyDownEvent, Pixels, ScrollHandle, Subscription, Task, Window,
+    KeyDownEvent, Pixels, ScrollHandle, SharedString, Subscription, Task, Window,
 };
 use rnote_client::release::Channel;
 use rnote_client::script::ConfigScope;
@@ -24,7 +24,7 @@ use code::Code;
 pub use code::{kept_texts, vault_of};
 pub(crate) use files::own_config_dir;
 use files::{Edit, EditKind, Files};
-use rows::{Act, Item, Shown};
+use rows::{Act, Control, Item, Shown};
 #[cfg(test)]
 pub(crate) use tests::OwnDir;
 
@@ -589,15 +589,20 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// The open list stays when the new rows still have it with the same values.
+    /// The open list stays when the new rows still have it as it was.
     fn keep_menu(&mut self, old: &[Item]) {
-        let list = |item: &Item| match item {
-            Item::Row(row) => row.choice().map(|(_, v)| (row.id.clone(), v.to_vec())),
-            _ => None,
-        };
+        fn list(item: &Item) -> Option<(&str, &SharedString, &[SharedString])> {
+            let Item::Row(row) = item else {
+                return None;
+            };
+            match &row.control {
+                Control::Choice { value, values, .. } => Some((row.id, value, values)),
+                _ => None,
+            }
+        }
         self.menu = self.menu.take().and_then(|menu| {
             let was = list(old.get(menu.item)?)?;
-            let item = (self.items.iter()).position(|item| list(item).as_ref() == Some(&was))?;
+            let item = (self.items.iter()).position(|item| list(item) == Some(was))?;
             Some(Menu { item, ..menu })
         });
     }

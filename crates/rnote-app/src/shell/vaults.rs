@@ -151,6 +151,7 @@ impl Shell {
     /// no other window shows goes first.
     fn leave_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_menu(window, cx);
+        self.show_notes(window, cx);
         let mut others = self.rail_vaults(cx);
         others.retain(|p| p.is_dir() && !self.shows_vault(&p.to_string_lossy(), cx));
         let me = cx.entity().downgrade();
@@ -166,7 +167,6 @@ impl Shell {
         match others.into_iter().next() {
             Some(next) => self.open_vault(next.to_string_lossy().into_owned(), None, window, cx),
             None => {
-                self.show_notes(window, cx);
                 self.leave_open(cx);
                 self.templates = Vec::new();
                 self.overlay = false;
