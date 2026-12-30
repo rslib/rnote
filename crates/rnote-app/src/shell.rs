@@ -1398,7 +1398,8 @@ impl Shell {
             .child("+");
         // The buttons of the window are wider than the bar, so the bar starts under them.
         let is_under = LIGHTS_END.max(frame::room(window, cx).left) > VAULT_RAIL_W;
-        let top = match is_under && !self.hides_lights {
+        let has_buttons = !self.hides_lights && !window.is_fullscreen();
+        let top = match is_under && has_buttons {
             false => p.popup,
             true if self.open.is_some() && self.shows_sidebar(window, cx) => p.sidebar,
             true => p.page,
@@ -1863,13 +1864,17 @@ impl Shell {
 
     /// Cmd+K: the finder over this window's vault.
     fn open_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(o) = &self.open else {
+        if self.open.is_none() {
             return;
-        };
+        }
         if let Some((f, _, _)) = &self.finder {
             window.focus(&f.focus_handle(cx), cx);
             return;
         }
+        self.close_menu(window, cx);
+        let Some(o) = &self.open else {
+            return;
+        };
         let v = o.vault.read(cx);
         let paths = std::sync::Arc::new(v.files.without_folder(&v.config.attachments_dir));
         let call = self.engine_call(cx);
