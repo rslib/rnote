@@ -4,9 +4,13 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use gpui_kit::Context;
-use rnote_editor::{Replace, Selection, Selections, motion::Motion};
+use rnote_editor::motion::{self, Motion};
+use rnote_editor::{Replace, Selection, Selections};
 
 use super::{EditorEvent, EditorView, blocks, markdown_edit};
+
+/// How many lines with the same words a search for a lost fold compares, up and down.
+const LOOK: usize = 16;
 
 /// A heading or a list item whose lines are folded away. It stays on its line through edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,14 +19,23 @@ pub struct Fold {
     at: usize,
     /// The line without its white space and its mark, to find a line that an edit wrote anew.
     words: String,
+    /// The words of the line below, to tell it from other lines with the same words.
+    below: String,
     /// The edit took the line away, so only `words` can find it.
     is_lost: bool,
 }
 
 impl Fold {
-    /// The line will end at the byte `at`, where an edit breaks it.
-    pub(super) fn end_at(&mut self, at: usize) {
-        self.at = at;
+    /// An edit breaks the line that ends at the byte `end`, so it will end at `at`.
+    pub(super) fn end_at(&mut self, end: usize, at: usize) {
+        if self.at == end {
+            self.at = at;
+        }
+    }
+
+    /// Whether the two lines and the lines below them have the same words.
+    fn is_like(&self, other: &Fold) -> bool {
+        self.words == other.words && (other.below.is_empty() || self.below == other.below)
     }
 }
 
@@ -52,9 +65,10 @@ impl EditorView {
         }
         let line = self.line_text(ix);
         if blocks::heading_level(&line).is_some() {
-            let text = self.editor.text();
-            let lines: Vec<&str> = text.split('\n').collect();
-            return blocks::heading_fold_range(&lines, ix, self.verbatim_or_scan());
+            let count = self.editor.buffer().line_count();
+            return blocks::heading_fold_range(count, ix, |ix| {
+                blocks::heading_level(&self.line_text(ix)).filter(|_| !self.is_verbatim(ix))
+            });
         }
         if self.source_mode || !markdown_edit::is_list_line(&line) {
             return None;
@@ -78,6 +92,7 @@ impl EditorView {
         let fold = |(line, words): &(usize, String)| Fold {
             at: buf.line_to_byte((*line).min(last)),
             words: words.clone(),
+            below: String::new(),
             is_lost: true,
         };
         self.folded = kept.iter().map(fold).collect();
@@ -102,7 +117,8 @@ impl EditorView {
         folded.retain(|fold| {
             let ix = self.editor.buffer().byte_to_line(fold.at);
             let Some(under) = self.lines_under(ix).filter(|_| !fold.is_lost) else {
-                return false;
+                // A list shows as its raw text for now.
+                return self.source_mode && !fold.is_lost;
             };
             // The item in view shows all that is under it.
             if self.is_zoomed_item(ix) {
@@ -125,17 +141,26 @@ impl EditorView {
         let buf = self.editor.buffer();
         let ix = buf.byte_to_line(fold.at.min(buf.len()));
         let mut found = ix;
-        if fold.is_lost && words_of(&self.line_text(ix)) != fold.words {
+        let is_it = |ix: usize| self.fold_of(ix).is_like(fold);
+        if fold.is_lost && !is_it(ix) {
             let lines = lines.get_or_insert_with(|| self.lines_by_words());
             let Some(same) = lines.get(&fold.words) else {
                 return;
             };
             let next = same.partition_point(|at| *at < ix);
-            let near = &same[next.saturating_sub(1)..same.len().min(next + 1)];
-            let Some(nearest) = near.iter().min_by_key(|at| at.abs_diff(ix)) else {
+            let (above, below) = same.split_at(next);
+            let near = |ends: [Option<&usize>; 2]| {
+                let ends = ends.into_iter().flatten();
+                ends.min_by_key(|at| at.abs_diff(ix)).copied()
+            };
+            let alike = near([
+                above.iter().rev().take(LOOK).find(|at| is_it(**at)),
+                below.iter().take(LOOK).find(|at| is_it(**at)),
+            ]);
+            let Some(nearest) = alike.or_else(|| near([above.last(), below.first()])) else {
                 return;
             };
-            found = *nearest;
+            found = nearest;
         }
         *fold = self.fold_of(found);
     }
@@ -154,9 +179,12 @@ impl EditorView {
 
     pub(super) fn fold_of(&self, ix: usize) -> Fold {
         let line = self.line_text(ix);
+        let count = self.editor.buffer().line_count();
+        let below = (ix + 1 < count).then(|| words_of(&self.line_text(ix + 1)).to_string());
         Fold {
             at: self.editor.buffer().line_to_byte(ix) + line.len(),
             words: words_of(&line).to_string(),
+            below: below.unwrap_or_default(),
             is_lost: false,
         }
     }
@@ -232,11 +260,66 @@ impl EditorView {
         self.frame.stale = true;
     }
 
-    /// A caret that a move put on a folded line unfolds it.
+    /// The end of a selection on a hidden line unfolds it, but not when the selection holds all
+    /// that the fold hides.
     pub(super) fn reveal_caret(&mut self) {
         if let Some(at) = self.single_caret() {
             self.reveal_line(self.editor.buffer().byte_to_line(at));
+            return;
         }
+        if self.folded.is_empty() {
+            return;
+        }
+        for s in self.editor.selections().clone().iter() {
+            self.ensure_folds();
+            let buf = self.editor.buffer();
+            let (start, end) = (buf.byte_to_line(s.start()), buf.byte_to_line(s.end()));
+            let end_of = |ix: usize| buf.line_to_byte(ix) + self.line_text(ix).len();
+            let holds = self
+                .hidden_at(end)
+                .is_some_and(|r| start < r.start && s.end() == end_of(r.end - 1));
+            for ix in [Some(start), Some(end).filter(|_| !holds)]
+                .into_iter()
+                .flatten()
+            {
+                self.ensure_folds();
+                if self.is_hidden(ix) {
+                    self.reveal_line(ix);
+                }
+            }
+        }
+    }
+
+    /// Before a key that deletes the text from a caret to where `by` goes: that text can be
+    /// hidden, so the key only shows it. Text out of the zoom stays. Gives true when nothing is
+    /// left to delete.
+    pub(super) fn keeps_hidden(&mut self, by: Motion) -> bool {
+        if self.folded.is_empty() && self.zoom.is_none() {
+            return false;
+        }
+        self.ensure_folds();
+        let (buf, max) = (self.editor.buffer(), self.end_visible_byte());
+        let mut rest = Vec::new();
+        for s in self.editor.selections().iter() {
+            let to = motion::apply(buf, *s, by, false).head;
+            if !s.is_empty() || to <= max {
+                rest.push(*s);
+            } else if s.head < max {
+                rest.push(Selection::new(s.head, max));
+            }
+            let ix = buf.byte_to_line(to.min(max));
+            if s.is_empty() && self.is_hidden(ix) {
+                self.reveal_line(ix);
+                return true;
+            }
+        }
+        if rest.is_empty() {
+            return true;
+        }
+        if rest.len() < self.editor.selections().len() || rest.iter().any(|s| !s.is_empty()) {
+            self.editor.set_selections(Selections::new(rest));
+        }
+        false
     }
 
     /// Folds the lines under the heading or the list item on line `ix` (from 0) or, when they
@@ -299,6 +382,7 @@ impl EditorView {
         let heads = (self.first_visible_line()..=line).rev().filter(is_heading);
         let mut around = items
             .chain(heads)
+            .filter(|ix| *ix >= self.first_visible_line())
             .filter(|ix| !self.is_folded(*ix) && !self.is_zoomed_item(*ix));
         let found = around.find_map(|ix| Some((ix, self.lines_under(ix)?)));
         if let Some((ix, under)) = found {
@@ -306,12 +390,14 @@ impl EditorView {
         }
     }
 
-    /// Takes a caret that `motion` put on a hidden line past the fold.
+    /// Takes the caret, or the end of the selection that `motion` moved, past a fold.
     pub(super) fn step_over_fold(&mut self, motion: Motion) {
         self.ensure_folds();
-        let Some(at) = self.single_caret() else {
+        let sels = self.editor.selections();
+        let Some(moved) = sels.iter().next().filter(|_| sels.len() == 1).copied() else {
             return;
         };
+        let at = moved.head;
         let buf = self.editor.buffer();
         let ix = buf.byte_to_line(at);
         let Some(hidden) = self.hidden_at(ix) else {
@@ -333,8 +419,9 @@ impl EditorView {
             | Motion::LineDown => end_of(head),
             _ => return,
         };
-        let caret = Selections::new(vec![Selection::cursor(to)]);
-        self.editor.set_selections(caret);
+        let anchor = if moved.is_empty() { to } else { moved.anchor };
+        let moved = Selections::new(vec![Selection::new(anchor, to)]);
+        self.editor.set_selections(moved);
     }
 
     /// Where a new item after the folded one on line `ix` goes: the last line under it.

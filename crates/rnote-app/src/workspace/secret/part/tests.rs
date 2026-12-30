@@ -95,6 +95,9 @@ fn make_secret_clears_both_undo_stacks(cx: &mut TestAppContext) {
         .update(cx, |v, _| v.config.lock_after_ms = Some(300000));
     d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
     draw(d.w, cx);
+    d.vault.update(cx, |v, cx| {
+        v.keep_folds("A.md", vec![(0, "rareword".into())], cx)
+    });
     let previous = d.ws.read_with(cx, |w, _| w.focused_editor().unwrap());
     d.w.update(cx, |_, window, cx| {
         d.ws.update(cx, |w, cx| {
@@ -114,6 +117,8 @@ fn make_secret_clears_both_undo_stacks(cx: &mut TestAppContext) {
         d.root.join("purged.json").exists() && d.ws.read_with(cx, |w, _| w.secrets.part.is_some())
     });
     assert!(previous.read_with(cx, |e, _| e.text().is_empty()));
+    d.vault
+        .read_with(cx, |v, _| assert!(v.state.folds.is_empty()));
     let parent = d.ws.read_with(cx, |w, _| w.focused_editor().unwrap());
     d.w.update(cx, |_, window, cx| {
         window.focus(&parent.focus_handle(cx), cx)

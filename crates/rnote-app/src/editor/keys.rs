@@ -329,14 +329,15 @@ impl EditorView {
             } else {
                 self.editor.move_by(mo);
             }
-            if !shift {
-                self.step_over_fold(mo);
-            }
+            self.step_over_fold(mo);
             self.clamp_selections();
             self.after_move(cx);
             return true;
         }
         let delete = |this: &mut Self, m: Motion, f: fn(&mut Editor, Instant) -> bool| {
+            if this.keeps_hidden(m) {
+                return None;
+            }
             let plan = this.planned_edits(Some(m), 0);
             this.edit_with(plan, |ed| f(ed, now))
         };
@@ -424,13 +425,13 @@ impl EditorView {
                     None => backspace(self, Motion::CharLeft, Editor::backspace),
                 },
             },
-            "delete" if self.single_caret() == Some(self.end_visible_byte()) => None,
             "delete" if by_word => delete(self, Motion::WordRight, Editor::delete_word_forward),
             "delete" => delete(self, Motion::CharRight, Editor::delete_forward),
             "enter" if !cmd => self.enter_edit(now),
             _ => return false,
         };
         self.edited(edits, cx);
+        cx.notify();
         true
     }
 }

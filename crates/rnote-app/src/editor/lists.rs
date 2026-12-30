@@ -158,10 +158,15 @@ impl EditorView {
         if self.source_mode || self.style.list_lines == ListLines::None {
             return guides;
         }
+        // The end of the last row at the left edge, such as a table, which no line crosses.
+        let mut cut = px(f32::MIN);
         for line in lines {
             let start = self.verbatim_range(line.ix).map_or(line.ix, |r| r.start);
             // A line at the left edge that is no item is in no list.
             if line.laid.left == px(0.0) {
+                if !self.line_text(line.ix).trim().is_empty() {
+                    cut = line.y + line.laid.height();
+                }
                 continue;
             }
             let Some((first, list)) = self.list_of(start) else {
@@ -175,9 +180,10 @@ impl EditorView {
                 if level < above {
                     break;
                 }
-                let bottom = line.y + line.laid.height();
+                let bottom = line.y + line.laid.height() - line.laid.extra;
                 let item = first + i;
-                if let Some(guide) = guides.iter_mut().find(|guide| guide.item == item) {
+                let mut same = guides.iter_mut();
+                if let Some(guide) = same.find(|g| g.item == item && g.bottom > cut) {
                     guide.bottom = bottom;
                 } else if list.has_items(i) {
                     guides.push(Guide {
@@ -187,6 +193,9 @@ impl EditorView {
                         bottom,
                     });
                 }
+            }
+            if line.laid.extra > px(0.0) {
+                cut = line.y + line.laid.height();
             }
         }
         guides
@@ -352,8 +361,8 @@ impl EditorView {
             edits.extend(self.line_changes(first, &changed));
             edits.sort_by_key(|(at, _)| at.start);
             // The words before the caret stay in view as the title.
-            if let Some(zoom) = &mut self.zoom {
-                zoom.end_at(at);
+            for fold in self.folded.iter_mut().chain(&mut self.zoom) {
+                fold.end_at(start + line.len(), at);
             }
             return Some(self.apply_line_edits(edits, now));
         }
@@ -374,9 +383,12 @@ impl EditorView {
             let mut edits = vec![(end..end, format!("\n{new}"))];
             edits.extend(self.line_changes(first, &changed));
             edits.sort_by_key(|(at, _)| at.start);
-            let caret = Selections::new(vec![Selection::cursor(end)]);
-            self.editor.set_selections(caret);
-            return Some(self.apply_line_edits(edits, now));
+            let plan: Vec<Replace> = edits.iter().map(|(r, t)| (r.clone(), t.len())).collect();
+            let mut caret = Selections::new(vec![Selection::cursor(end)]);
+            for (at, len) in plan.iter().rev() {
+                caret.map_edit(at.clone(), *len);
+            }
+            return Some(self.edit_with(plan, |ed| ed.apply_edits(edits, Some(caret), now)));
         }
         let mut changed = list.broken(item, column)?;
         let mut new = changed.lines.remove(item + 1);
@@ -404,10 +416,15 @@ impl EditorView {
         if last >= first + list.len() {
             return None;
         }
-        if self.is_zoomed_item(line) {
+        let picked: Vec<usize> = lines.iter().map(|l| l - first).collect();
+        // The item in view and its own text stay.
+        if let Some(zoomed) = self.zoomed().map(|lines| lines.start - first)
+            && picked
+                .iter()
+                .any(|&i| i == zoomed || !list.is_item(i) && list.parent(i) == Some(zoomed))
+        {
             return None;
         }
-        let picked: Vec<usize> = lines.iter().map(|l| l - first).collect();
         let changed = list.moved(&picked, down)?;
         let buf = self.editor.buffer();
         let old = |n: usize| self.line_text(first + n);

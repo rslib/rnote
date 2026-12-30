@@ -876,27 +876,17 @@ pub fn heading_level(line: &str) -> Option<u8> {
     matches!(rest.as_bytes().get(hashes), Some(b' ' | b'\t')).then_some(hashes as u8)
 }
 
-/// Returns the foldable line range `heading_line + 1 .. end` beneath a heading.
+/// Returns the foldable lines under the heading on line `ix` of `count`, where `level` gives the
+/// level of a line that is a heading.
 pub fn heading_fold_range(
-    lines: &[&str],
-    heading_line: usize,
-    verbatim: &[Range<usize>],
+    count: usize,
+    ix: usize,
+    level: impl Fn(usize) -> Option<u8>,
 ) -> Option<Range<usize>> {
-    if heading_line >= lines.len() || in_ranges(heading_line, verbatim) {
-        return None;
-    }
-    let this_level = heading_level(lines[heading_line])?;
-    let mut end = lines.len();
-    for (ix, &line) in lines.iter().enumerate().skip(heading_line + 1) {
-        if !in_ranges(ix, verbatim)
-            && let Some(level) = heading_level(line)
-            && level <= this_level
-        {
-            end = ix;
-            break;
-        }
-    }
-    (end > heading_line + 1).then_some(heading_line + 1..end)
+    let own = level(ix)?;
+    let ends = |at: &usize| level(*at).is_some_and(|level| level <= own);
+    let end = (ix + 1..count).find(ends).unwrap_or(count);
+    (end > ix + 1).then_some(ix + 1..end)
 }
 
 fn in_ranges(at: usize, ranges: &[Range<usize>]) -> bool {
@@ -1492,11 +1482,12 @@ mod tests {
             "body",
             "# Next",
         ];
-        let verbatim = std::slice::from_ref(&(2..5));
-        assert_eq!(heading_fold_range(&lines, 0, verbatim), Some(1..7));
-        assert_eq!(heading_fold_range(&lines, 5, verbatim), Some(6..7));
-        assert_eq!(heading_fold_range(&lines, 3, verbatim), None);
-        assert_eq!(heading_fold_range(&lines, 7, verbatim), None);
+        let level = |ix: usize| heading_level(lines[ix]).filter(|_| !(2..5).contains(&ix));
+        let under = |ix| heading_fold_range(lines.len(), ix, level);
+        assert_eq!(under(0), Some(1..7));
+        assert_eq!(under(5), Some(6..7));
+        assert_eq!(under(3), None);
+        assert_eq!(under(7), None);
     }
 
     #[test]

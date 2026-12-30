@@ -527,6 +527,8 @@ impl Workspace {
                         win.update(cx, |w, cx| w.replace_clear_note(&path, &path, cx));
                     }
                     v.clear_versions(&path);
+                    // The words of a fold can be in the part.
+                    v.keep_folds(&path, Vec::new(), cx);
                     v.took_save(&path, wire);
                     v.refresh_tasks(cx);
                     cx.notify();

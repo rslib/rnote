@@ -704,6 +704,7 @@ impl EditorView {
         }
         let prev_min_line = self.first_visible_line();
         self.source_mode = on;
+        self.folds = None;
         let min_line = self.first_visible_line();
         if self.top_line < min_line {
             let at_top = self.top_line == 0 && self.offset <= -self.head_h + px(0.5);
@@ -996,6 +997,7 @@ impl EditorView {
     /// text it covered, moved by what went in before it.
     pub fn insert_at(&mut self, offset: usize, text: &str, cx: &mut Context<Self>) {
         let at = self.snap(offset);
+        self.leave_zoom_for(self.editor.buffer().byte_to_line(at));
         let kept = self.editor.selections().clone();
         self.editor
             .set_selections(Selections::new(vec![Selection::new(at, at)]));

@@ -14,6 +14,13 @@ const DOWN: &str = if cfg!(target_os = "macos") {
     "ctrl-shift-down"
 };
 
+/// Linux sends the char of a shifted key.
+const OUT: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-."
+} else {
+    "ctrl->"
+};
+
 /// Presses `keys` in the note `old`, where `|` is the caret or each end of the selection.
 /// Gives the note in the same way.
 fn after(old: &str, keys: &str, cx: &mut TestAppContext) -> String {
@@ -416,13 +423,13 @@ fn a_click_on_a_dot_shows_only_that_item(cx: &mut TestAppContext) {
     assert!(title);
 
     // Out goes to the item above, then to the note.
-    cx.simulate_keystrokes("secondary-shift-.");
+    cx.simulate_keystrokes(OUT);
     draw(cx);
     assert_eq!(
         lefts(cx),
         [(0, 0.0), (1, 0.0), (2, 24.0), (3, 0.0), (4, 0.0)]
     );
-    cx.simulate_keystrokes("secondary-shift-.");
+    cx.simulate_keystrokes(OUT);
     draw(cx);
     assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3, 4, 5]);
 
@@ -490,6 +497,139 @@ fn the_keys_stay_in_the_item_in_view(cx: &mut TestAppContext) {
         assert_eq!(got, new, "{keys} in {old:?}");
         assert_eq!(lines_in_view(&view, cx)[0], 1, "{keys} in {old:?}");
     }
+
+    let word = if cfg!(target_os = "macos") {
+        "alt-delete"
+    } else {
+        "ctrl-delete"
+    };
+    for (note, keys, new) in [
+        ("- a\n  - b\n\n- e", word, "- a\n  - b\n- e"),
+        ("- a\n  - b\n- e", word, "- a\n  - b\n- e"),
+        ("- a\n  - b\n- e", "delete", "- a\n  - b\n- e"),
+        // The text of the item goes with it, so it stays too.
+        (
+            "- a\n  - b\n    text\n  - c",
+            &format!("down {DOWN}"),
+            "- a\n  - b\n    text\n  - c",
+        ),
+        (
+            "- a\n  - b\n    - c",
+            "secondary-alt-[",
+            "- a\n  - b\n    - c",
+        ),
+    ] {
+        let (view, cx) = open(cx, note);
+        cx.update(|_, cx| view.update(cx, |v, cx| v.zoom_to(Some(1), cx)));
+        cx.simulate_keystrokes("home end");
+        cx.simulate_keystrokes(keys);
+        draw(cx);
+        assert_eq!(text(&view, cx), new, "{keys} in {note:?}");
+        assert_eq!(lines_in_view(&view, cx)[0], 1, "{keys} in {note:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn no_key_deletes_text_that_a_fold_hides(cx: &mut TestAppContext) {
+    let (del, back) = match cfg!(target_os = "macos") {
+        true => ("alt-delete", "alt-backspace"),
+        false => ("ctrl-delete", "ctrl-backspace"),
+    };
+    // Line 0 is folded, and `|` is the caret.
+    for (old, keys, new, shown) in [
+        (
+            "- a|\n  - b\n  - c\n- d",
+            "delete",
+            "- a|\n  - b\n  - c\n- d",
+            4,
+        ),
+        (
+            "- a|\n  beta\n  - c\n- d",
+            del,
+            "- a|\n  beta\n  - c\n- d",
+            4,
+        ),
+        ("- a\n  - b\n\n|text", back, "- a\n  - b\n\n|text", 4),
+        // The selection holds all that the fold hides.
+        ("- a|\n  - b\n  - c\n- d", "shift-down backspace", "- a|", 1),
+        (
+            "- a|\n  - b\n  - c",
+            "shift-down backspace",
+            "- |\n  - b\n  - c",
+            1,
+        ),
+        (
+            "- a|\n  - b\n- c",
+            "enter secondary-z",
+            "- a|\n  - b\n- c",
+            2,
+        ),
+    ] {
+        let at = old.find('|').unwrap();
+        let (view, cx) = open(cx, &old.replace('|', ""));
+        cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(0, cx)));
+        select(&view, at, at, cx);
+        draw(cx);
+        cx.simulate_keystrokes(keys);
+        draw(cx);
+        let mut got = text(&view, cx);
+        got.insert(head(&view, cx), '|');
+        assert_eq!(got, new, "{keys} in {old:?}");
+        assert_eq!(lines_in_view(&view, cx).len(), shown, "{keys} in {old:?}");
+    }
+
+    // Items that go under a folded one show.
+    let (view, cx) = open(cx, "- a\n  - b\n- c\n- d");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(0, cx)));
+    select(&view, 10, 17, cx);
+    draw(cx);
+    cx.simulate_keystrokes("tab");
+    draw(cx);
+    assert_eq!(text(&view, cx), "- a\n  - b\n  - c\n  - d");
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3]);
+}
+
+#[gpui_kit::test]
+fn a_fold_finds_its_item_among_others_with_the_same_words(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "- Task\n  - one\n- Task\n  - two");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(0, cx)));
+    select(&view, 6, 6, cx);
+    draw(cx);
+    cx.simulate_keystrokes(DOWN);
+    draw(cx);
+    assert_eq!(text(&view, cx), "- Task\n  - two\n- Task\n  - one");
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2]);
+    cx.simulate_keystrokes("secondary-z");
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 2, 3]);
+
+    // The raw text shows all, and the fold waits for the note.
+    let source = |on: bool, cx: &mut VisualTestContext| {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.set_source_mode(on, cx)));
+        draw(cx);
+    };
+    source(true, cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3]);
+    cx.simulate_input("x");
+    draw(cx);
+    source(false, cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 2, 3]);
+}
+
+#[gpui_kit::test]
+fn a_table_in_a_list_cuts_the_lines_of_its_items(cx: &mut TestAppContext) {
+    let table = "      | name | y |\n      |---|---|\n      | 1 | 2 |";
+    let note = format!("- a\n  - b\n    - c\n\n{table}\n    - d\n");
+    let (view, cx) = open(cx, &note);
+    draw(cx);
+    view.read_with(cx, |v, _| {
+        let lines = &v.frame.lines;
+        let row = lines.iter().find(|line| line.ix == 4).unwrap();
+        let is_over = |g: &&Guide| g.top <= row.y && row.y < g.bottom;
+        assert_eq!(v.frame.guides.iter().filter(is_over).count(), 0);
+        let of_a = v.frame.guides.iter().filter(|g| g.item == 0);
+        assert_eq!(of_a.count(), 2, "above the table and under it");
+    });
 }
 
 #[gpui_kit::test]
