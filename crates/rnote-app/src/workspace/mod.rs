@@ -4073,7 +4073,7 @@ impl Render for Workspace {
     }
 }
 
-/// The Search field: a faint box with the placeholder and the key hint. A click opens Cmd+K.
+/// The Search field: a box with a border, the placeholder and the key hint. A click opens Cmd+K.
 pub fn search_field(p: Skin, cx: &App) -> AnyElement {
     div()
         .w_full()

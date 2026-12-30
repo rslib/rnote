@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use crate::paths::Paths;
+use crate::style::TREE_DEEPEST;
 
 /// What a row is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,13 +151,13 @@ pub fn rows(paths: &Paths, open: &BTreeSet<String>, hidden: &str) -> Vec<Row> {
 }
 
 /// For each row the levels whose line goes on under it, as bits: a later row of the same
-/// folder follows. Levels past 63 have no line.
+/// folder follows. Rows deeper than `TREE_DEEPEST` count as rows of that level.
 pub fn lines(rows: &[Row]) -> Vec<u64> {
     let mut below = 0_u64;
     let mut out: Vec<_> = (rows.iter().rev())
         .map(|row| {
-            let at = 1_u64.checked_shl(row.depth as u32).unwrap_or(0);
-            let on = below & at.wrapping_shl(1).wrapping_sub(1);
+            let at = 1 << row.depth.min(TREE_DEEPEST);
+            let on = below & ((at << 1) - 1);
             below = on | at;
             on
         })
@@ -272,6 +273,17 @@ mod tests {
         let rows = rows(&paths.into_iter().collect(), &open, "");
         // A, B, c, d, e, f
         assert_eq!(lines(&rows), [0b1, 0b11, 0b111, 0b11, 0b1, 0]);
+
+        let row = |depth| Row {
+            path: String::new(),
+            name: String::new(),
+            depth,
+            kind: RowKind::Note,
+        };
+        let last = 1 << TREE_DEEPEST;
+        let deep = [6, 7, 90, 5].map(row);
+        let goes_on: Vec<_> = lines(&deep).iter().map(|on| on & last != 0).collect();
+        assert_eq!(goes_on, [true, true, false, false]);
     }
 
     fn names(rows: &[Row]) -> Vec<String> {

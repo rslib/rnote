@@ -34,8 +34,8 @@ use crate::smoke;
 use crate::style::{
     AGENT_DOT, BADGE, BADGE_GAP, BADGES_W, FOOT_H, HEADER_H, MEDIUM, RECENT_GAP, RECENT_PAD_Y,
     ROW_INSET, ROW_PAD, SIDEBAR_PAD_X, SIDEBAR_TAB_GAP, SIDEBAR_TAB_UNDER, SIDEBAR_W, TOGGLE_HIT,
-    TOGGLE_ICON, TREE_ICON, TREE_ICON_GAP, TREE_LINE_ROUND, TREE_LINE_W, TRIANGLE_PX, UNDERLINE,
-    home_short, toggle_x, tree_icon_x, tree_line_x,
+    TOGGLE_ICON, TREE_DEEPEST, TREE_ICON, TREE_ICON_GAP, TREE_LINE_ROUND, TREE_LINE_W, TRIANGLE_PX,
+    UNDERLINE, home_short, toggle_x, tree_icon_x, tree_line_x,
 };
 use crate::theme::{Look, Skin, fill, tint};
 use crate::vault::{Vault, VaultEvent, followed};
@@ -523,9 +523,10 @@ impl Sidebar {
         let x = tree_icon_x(row.depth);
         let text_x = x + TREE_ICON + TREE_ICON_GAP;
         let lines = self.lines.get(ix).copied().unwrap_or_default();
-        let guides = (1..=row.depth).flat_map(move |level| {
+        let deepest = row.depth.min(TREE_DEEPEST);
+        let guides = (1..=deepest).flat_map(move |level| {
             let at = || div().absolute().top_0().left(px(tree_line_x(level)));
-            let turn = (level == row.depth).then(|| {
+            let turn = (level == deepest).then(|| {
                 at().h(px(row_h / 2.0))
                     .w(px(TREE_LINE_W))
                     .border_l_1()
@@ -533,7 +534,7 @@ impl Sidebar {
                     .border_color(fill(p.line))
                     .rounded_bl(px(TREE_LINE_ROUND))
             });
-            let goes_on = level < 64 && lines >> level & 1 == 1;
+            let goes_on = lines >> level & 1 == 1;
             let down = goes_on.then(|| at().bottom_0().w(px(1.0)).bg(fill(p.line)));
             turn.into_iter().chain(down)
         });

@@ -1152,6 +1152,25 @@ fn the_vaults_of_rnote() {
 }
 
 #[test]
+fn the_vault_bar_of_a_skin_has_no_line_between_the_window_buttons() {
+    let parts = "yield* ui.window((w, before) => box({ fill: '#4a6fa5' }, before()));";
+    let mut it = Drawn::new(&own(parts), "", (1000., 620.));
+    it.until_drawn();
+    let other = crate::test_dir().to_string_lossy().into_owned();
+    let vaults = vec![it.vault.read_with(&it.cx, |v, _| v.path.clone()), other];
+    it.cx.update(|cx| {
+        cx.global_mut::<Saved>().app.recent = vaults;
+        cx.refresh_windows();
+    });
+    it.draw();
+    it.shot("vaults-skin");
+    let image = it.cx.capture_screenshot(it.w.into()).unwrap();
+    let has_line = |y: u32| image.get_pixel(35 * 2, y * 2) != image.get_pixel(33 * 2, y * 2);
+    assert!(!has_line(20), "the buttons are here");
+    assert!(has_line(300));
+}
+
+#[test]
 fn a_skin_can_put_a_frame_around_what_rnote_draws() {
     let parts = "yield* ui.window((w, before) => box({ fill: '#4a6fa5', pad: 20 }, before())); \
          yield* ui.note((note, before) => box({ border: '#accent' }, before())); \

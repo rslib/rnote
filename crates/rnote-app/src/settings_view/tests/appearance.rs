@@ -2,7 +2,7 @@
 
 use gpui_kit::component::input::{Search, Undo};
 use gpui_kit::{ClipboardItem, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point};
-use rnote_client::script::theme::{ColorName, FontName, Part};
+use rnote_client::script::theme::{ColorName, FontName, Mode, Part, ThemeValues};
 use serde_json::{Value, json};
 
 use super::super::appearance::rows::PartValue;
@@ -369,7 +369,7 @@ fn a_change_of_someone_else_is_no_step_of_undo(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn the_colors_follow_the_window_to_the_other_mode(cx: &mut TestAppContext) {
+fn the_colors_follow_the_system_and_not_the_vault_in_front(cx: &mut TestAppContext) {
     use gpui_kit::WindowAppearance;
     let (d, view) = open_look("", "", cx);
     let shows = |cx: &TestAppContext| view.read_with(cx, |v, _| v.look.dark);
@@ -383,7 +383,16 @@ fn the_colors_follow_the_window_to_the_other_mode(cx: &mut TestAppContext) {
     assert!(shows(cx));
     click(d.w, "colors-light", cx);
     turn(WindowAppearance::VibrantDark, cx);
-    assert!(!shows(cx), "the window did not change its mode");
+    assert!(!shows(cx), "the system did not change its mode");
+    for mode in [Mode::Light, Mode::System] {
+        cx.update(|cx| {
+            let mut values = ThemeValues::default();
+            values.mode = mode;
+            cx.set_global(Look::new(&values, true));
+        });
+        cx.run_until_parked();
+        assert!(!shows(cx), "only the vault in front changed");
+    }
     turn(WindowAppearance::Light, cx);
     turn(WindowAppearance::Dark, cx);
     assert!(shows(cx));
@@ -733,6 +742,10 @@ fn the_page_works_with_no_vault(cx: &mut TestAppContext) {
     click(w, "undo", cx);
     cx.run_until_parked();
     assert!(!own_config(cx).contains("Ocean"));
+    let dark = gpui_kit::WindowAppearance::Dark;
+    cx.update(|cx| crate::theme::window_appearance_changed(dark, cx));
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.look.dark));
 }
 
 #[gpui_kit::test]

@@ -36,8 +36,8 @@ use crate::sidebar::{Bare, Sidebar};
 use crate::smoke;
 use crate::state::{Saved, SavedWindow};
 use crate::style::{
-    BANNER_H, HEADER_H, MEDIUM, ROW_INSET, SIDEBAR_W, TAB_PAD, TRAFFIC_LIGHTS, UNDERLINE,
-    sidebar_docked,
+    BANNER_H, HEADER_H, LIGHTS_END, MEDIUM, ROW_INSET, SIDEBAR_W, TAB_PAD, TRAFFIC_LIGHTS,
+    UNDERLINE, sidebar_docked,
 };
 use crate::theme::{self, Color, Look, Skin, fill, tint, window_font};
 use crate::vault::{self, EngineHandle, Vault};
@@ -1391,11 +1391,13 @@ impl Shell {
             })
             .child("+");
         let line = |d: Div| d.border_r_1().border_color(fill(p.line));
-        // A skin has no line under its header, so there the bar has one from the top.
+        // The buttons of the window are wider than the bar, so the line starts under them.
+        let is_wider = LIGHTS_END.max(frame::room(window, cx).left) > VAULT_RAIL_W;
+        let is_under = is_wider && !self.hides_lights && !window.is_fullscreen();
+        // Without a skin the line comes from `rail_corner`.
         Some(
             v_flex()
                 .debug_selector(|| "vault-rail".into())
-                .relative()
                 .w(px(VAULT_RAIL_W))
                 .h_full()
                 .flex_none()
@@ -1406,7 +1408,7 @@ impl Shell {
                         .w_full()
                         .flex_none()
                         .h(px(HEADER_H))
-                        .when(is_skinned, line),
+                        .when(is_skinned && !is_under, line),
                     window,
                 ))
                 .child(
@@ -1415,6 +1417,7 @@ impl Shell {
                         .flex_1()
                         .min_h_0()
                         .when(is_skinned, line)
+                        .when(is_skinned && is_under, |d| d.border_t_1())
                         .pt(px(RAIL_GAP))
                         .pb(px(RAIL_PAD_B))
                         .items_center()
@@ -1436,28 +1439,32 @@ impl Shell {
         )
     }
 
-    /// The line around the content, from the vault bar round to the line under the header.
-    fn rail_corner(p: Skin, ground: Color) -> Div {
-        let side = || div().absolute().left(px(VAULT_RAIL_W - 1.0));
-        side()
+    /// The line around the content, from the vault bar to the line under the header, with a
+    /// corner `round` px round over `ground`.
+    fn rail_corner(round: f32, p: Skin, ground: Color) -> Div {
+        div()
+            .absolute()
+            .left(px(VAULT_RAIL_W - 1.0))
             .top(px(HEADER_H - 1.0))
             .bottom_0()
             .w(px(RAIL_ROUND))
-            .child(
-                div().size(px(RAIL_ROUND)).bg(fill(p.page)).child(
-                    div()
-                        .size_full()
-                        .bg(fill(ground))
-                        .border_t_1()
-                        .border_l_1()
-                        .border_color(fill(p.line))
-                        .rounded_tl(px(RAIL_ROUND)),
-                ),
-            )
+            .when(round > 0.0, |d| {
+                d.child(
+                    div().size(px(round)).bg(fill(p.page)).child(
+                        div()
+                            .size_full()
+                            .bg(fill(ground))
+                            .border_t_1()
+                            .border_l_1()
+                            .border_color(fill(p.line))
+                            .rounded_tl(px(round)),
+                    ),
+                )
+            })
             .child(
                 div()
                     .absolute()
-                    .top(px(RAIL_ROUND))
+                    .top(px(round))
                     .bottom_0()
                     .left_0()
                     .w(px(1.0))
@@ -2625,11 +2632,13 @@ impl Render for Shell {
             Some(o) if notes && panel_beside => row.child(o.right_panel.clone()),
             _ => row,
         };
-        let ground = match docked && self.open.is_some() {
-            true => p.sidebar,
-            false => p.page,
+        // A banner of the note or the sidebar over it would show under a round corner.
+        let (round, ground) = match self.open {
+            Some(_) if docked => (RAIL_ROUND, p.sidebar),
+            Some(_) => (0.0, p.page),
+            None => (RAIL_ROUND, p.page),
         };
-        let corner = (rail_w > 0. && !is_skinned).then(|| Self::rail_corner(p, ground));
+        let corner = (rail_w > 0. && !is_skinned).then(|| Self::rail_corner(round, p, ground));
         let row = row.relative().children(corner);
         let root = root.child(row).children(status).children(overlay);
         let root = match &self.open {

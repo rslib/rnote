@@ -35,7 +35,7 @@ pub const TAB_MAX_W: f32 = 240.0;
 /// The dot after a tab whose save is late or failed, and its gap from the name.
 pub const LATE_DOT: f32 = 5.0;
 pub const LATE_DOT_GAP: f32 = 6.0;
-/// The Search field: a faint box with the placeholder and the key hint.
+/// The Search field: a box with a border, the placeholder and the key hint.
 pub const SEARCH_H: f32 = 28.0;
 pub const SEARCH_FILL: f32 = 0.05;
 /// Where macOS puts the first window button, so its center is at (24, 20) in the strip.
@@ -109,9 +109,12 @@ pub const TREE_LINE_W: f32 = TREE_STEP - TREE_ICON / 2.0 - TREE_LINE_GAP;
 /// The corner where the line turns to a row.
 pub const TREE_LINE_ROUND: f32 = 6.0;
 
+/// Deeper rows do not move right, so their names keep some room.
+pub const TREE_DEEPEST: usize = 6;
+
 /// The x of the icon of a row at `depth`, in the box of the row.
 pub fn tree_icon_x(depth: usize) -> f32 {
-    ROW_PAD + TREE_STEP * depth as f32
+    ROW_PAD + TREE_STEP * depth.min(TREE_DEEPEST) as f32
 }
 
 /// The x of the line for `level` (1 is the line under a top-level folder), in the box of
@@ -273,6 +276,7 @@ mod tests {
         assert_eq!(tree_line_x(1), tree_icon_x(0) + 7.0);
         assert_eq!(tree_line_x(1) + TREE_LINE_W, tree_icon_x(1) - 4.0);
         assert_eq!(tree_line_x(2) - tree_line_x(1), 20.0);
+        assert_eq!(tree_icon_x(40), tree_icon_x(TREE_DEEPEST));
     }
 
     #[test]
