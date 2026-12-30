@@ -363,7 +363,8 @@ impl EditorView {
         self.ensure_folds();
         let line = self.editor.buffer().byte_to_line(self.head());
         if !fold {
-            if let Some(ix) = (0..=line).rev().find(|ix| self.is_folded(*ix)) {
+            let shown = self.first_visible_line()..=line;
+            if let Some(ix) = shown.rev().find(|ix| self.is_folded(*ix)) {
                 self.toggle_fold(ix, cx);
             }
             return;

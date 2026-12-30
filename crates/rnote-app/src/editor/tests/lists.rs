@@ -433,6 +433,16 @@ fn a_click_on_a_dot_shows_only_that_item(cx: &mut TestAppContext) {
     draw(cx);
     assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3, 4, 5]);
 
+    // In goes on from the item in view, and the caret stays.
+    select(&view, 8, 8, cx);
+    for ix in [0, 1] {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.zoom_to(Some(ix), cx)));
+        draw(cx);
+        assert_eq!(lines_in_view(&view, cx)[0], ix);
+        assert_eq!(head(&view, cx), 8);
+    }
+    cx.update(|_, cx| view.update(cx, |v, cx| v.zoom_to(None, cx)));
+
     // In takes the item of the caret, and the path goes back.
     select(&view, 16, 16, cx);
     cx.simulate_keystrokes("secondary-.");
@@ -600,6 +610,24 @@ fn a_fold_finds_its_item_among_others_with_the_same_words(cx: &mut TestAppContex
     assert_eq!(text(&view, cx), "- Task\n  - two\n- Task\n  - one");
     assert_eq!(lines_in_view(&view, cx), [0, 1, 2]);
     cx.simulate_keystrokes("secondary-z");
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 2, 3]);
+
+    // New words of the item go with the fold.
+    select(&view, 6, 6, cx);
+    cx.simulate_input("!");
+    cx.simulate_keystrokes(DOWN);
+    draw(cx);
+    assert_eq!(text(&view, cx), "- Task\n  - two\n- Task!\n  - one");
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2]);
+    cx.simulate_keystrokes("secondary-z secondary-z");
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 2, 3]);
+
+    // Unfold leaves the items out of view.
+    select(&view, 21, 21, cx);
+    cx.simulate_keystrokes("secondary-. secondary-alt-]");
+    cx.simulate_keystrokes(OUT);
     draw(cx);
     assert_eq!(lines_in_view(&view, cx), [0, 2, 3]);
 

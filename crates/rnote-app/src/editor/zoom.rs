@@ -87,7 +87,9 @@ impl EditorView {
                 Some(buf.line_to_byte(lines.start) + self.line_text(lines.start).len())
             }
             // The item that it came from is in view.
-            (_, Some(old)) => Some(buf.line_to_byte(old) + self.line_text(old).len()),
+            (lines, Some(old)) if lines.as_ref().is_none_or(|lines| lines.contains(&old)) => {
+                Some(buf.line_to_byte(old) + self.line_text(old).len())
+            }
             _ => None,
         };
         if let Some(caret) = caret {
