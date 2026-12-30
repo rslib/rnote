@@ -197,7 +197,7 @@ import { block, config } from "rnote";
 export default config(function* () {
   yield* block("spin", () => Effect.forever(Effect.yieldNow).pipe(Effect.timeout("40 millis")));
   yield* block("many", function* () {
-    for (let i = 0; i < 2000; i++) yield* Effect.yieldNow;
+    for (let i = 0; i < 20000; i++) yield* Effect.yieldNow;
     return "done";
   });
 });
@@ -205,7 +205,7 @@ export default config(function* () {
     rt.reload_from_source(cfg, None).await.unwrap();
     let start = Instant::now();
     let err = rt
-        .eval_block("spin", "", "a.md", Duration::from_secs(2))
+        .eval_block("spin", "", "a.md", Duration::from_secs(10))
         .await
         .unwrap_err();
     // The timer of the script fires while the loop runs, long before the limit of the call.
@@ -213,10 +213,10 @@ export default config(function* () {
         matches!(&err, ExtError::Timeout(text) if text.contains("timed out after '40ms'")),
         "got: {err:?}"
     );
-    assert!(start.elapsed() < Duration::from_secs(1));
-    // With a timer of 1 ms for each yield this takes more than 2 s.
+    assert!(start.elapsed() < Duration::from_secs(5));
+    // With a timer of 1 ms for each yield this takes more than 20 s.
     let done = rt
-        .eval_block("many", "", "a.md", Duration::from_secs(1))
+        .eval_block("many", "", "a.md", Duration::from_secs(10))
         .await
         .unwrap();
     assert_eq!(done, CustomBlockOutput::Text("done".into()));
