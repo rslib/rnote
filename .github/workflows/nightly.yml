@@ -29,6 +29,7 @@ jobs:
     outputs:
       build: ${{ steps.plan.outputs.build }}
       release: ${{ steps.plan.outputs.release }}
+      label: ${{ steps.plan.outputs.label }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -50,7 +51,9 @@ jobs:
             echo "No change since the last nightly." >> "$GITHUB_STEP_SUMMARY"
           fi
           echo "build=$build" >> "$GITHUB_OUTPUT"
-          echo "release=$(packaging/release.sh nightly)" >> "$GITHUB_OUTPUT"
+          release=$(packaging/release.sh nightly)
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          jq -r '"label=nightly-\(.date)-\(.commit)"' <<< "$release" >> "$GITHUB_OUTPUT"
 
   package:
     needs: plan
@@ -58,7 +61,7 @@ jobs:
     uses: ./.github/workflows/packages.yml
     with:
       release: ${{ needs.plan.outputs.release }}
-      label: nightly
+      label: ${{ needs.plan.outputs.label }}
 
   publish:
     needs: [plan, package]
@@ -98,4 +101,9 @@ jobs:
           gh api -X PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=true > /dev/null
           # rnote reads this one to see if a newer nightly is ready.
           gh release upload nightly --clobber latest.json
+          # The names hold the date, so the files of the last nightly are still there.
+          names=$(gh release view nightly --json assets --jq '.assets[].name')
+          while read -r name; do
+            [ -e "$name" ] || gh release delete-asset nightly "$name" --yes
+          done <<< "$names"
           gh release upload nightly --clobber SHA256SUMS

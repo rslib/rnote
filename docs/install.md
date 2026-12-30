@@ -12,7 +12,7 @@ There are two channels.
 | Stable | Each version with a number, such as `0.2.0` | [The latest release](https://github.com/rslib/rnote/releases/latest) |
 | Nightly | The newest code, built each night when it changed. It can have faults. | [The nightly release](https://github.com/rslib/rnote/releases/tag/nightly) |
 
-Get the file for your computer, where `<label>` is the version number or `nightly`.
+Get the file for your computer, where `<label>` is the version, or `nightly` with its date and commit.
 
 | Computer | File |
 |---|---|
@@ -37,8 +37,8 @@ On Linux, have glibc 2.35 or newer, as in Ubuntu 22.04, and a Vulkan driver.
 The AppImage is one file that runs as it is:
 
 ```bash
-chmod +x rnote-nightly-linux-x86_64.AppImage
-./rnote-nightly-linux-x86_64.AppImage ~/Notes
+chmod +x rnote-nightly-2026-12-30-faf7992-linux-x86_64.AppImage
+./rnote-nightly-2026-12-30-faf7992-linux-x86_64.AppImage ~/Notes
 ```
 
 Use the name of your own file here and below.
@@ -48,7 +48,7 @@ The `.tar.gz` file puts the programs in `~/.local/bin`, and rnote in the menu of
 
 ```bash
 mkdir -p ~/.local
-tar -C ~/.local --strip-components=1 -xzf rnote-nightly-linux-x86_64.tar.gz
+tar -C ~/.local --strip-components=1 -xzf rnote-nightly-2026-12-30-faf7992-linux-x86_64.tar.gz
 ```
 
 ## Get the command line tools
@@ -77,7 +77,7 @@ rnote never installs anything by itself, so do this:
 3. Install the new file as you did the first time.
    On a Mac, let Finder replace the old app.
 4. Open **About**, and press **Install** next to Command line tools if the button is there.
-   A Stable AppImage has the version in its name, so the links must go to the new file.
+   Each AppImage has its version or date in its name, so the links must go to the new file.
 
 **Channel** says which of the two rnote looks at.
 rnote does not offer a version that is older than yours.
