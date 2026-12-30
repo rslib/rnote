@@ -72,7 +72,7 @@ unsafe fn submenu(menu: &AnyObject, title: &NSString) -> Option<Retained<AnyObje
 
 fn about() {
     let Some(app) = app() else { return };
-    let version = NSString::from_str(env!("CARGO_PKG_VERSION"));
+    let version = NSString::from_str(crate::version().trim_start_matches("rnote "));
     let options = NSDictionary::<NSString, NSString>::from_slices(
         &[
             ns_string!("ApplicationName"),

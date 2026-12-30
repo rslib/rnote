@@ -169,6 +169,8 @@ fn window_options(
         } else {
             WindowKind::Normal
         },
+        // The desktop finds the icon by the file `packaging/linux/<this name>.desktop`.
+        app_id: Some("io.github.rslib.rnote".into()),
         ..Default::default()
     }
 }

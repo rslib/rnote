@@ -1,0 +1,128 @@
+name: nightly
+
+# Packages of the newest trunk, in the release `nightly`. A night with no change makes none.
+on:
+  schedule:
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build also when nothing changed
+        type: boolean
+        default: false
+  # A change of the packages themselves is tried, and not published.
+  pull_request:
+    paths: ["packaging/**", ".github/workflows/nightly.yml"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A stop in the middle of a publish would leave a release with old and new files.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      stamp: ${{ steps.plan.outputs.stamp }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - id: plan
+        env:
+          FORCE: ${{ github.event_name == 'pull_request' || inputs.force }}
+          GH_TOKEN: ${{ github.token }}
+        # SHA256SUMS goes up last, so a release with no such file is not complete.
+        # rnote-mcp holds the pages of docs/.
+        run: |
+          build=true
+          if [ "$FORCE" != true ] &&
+            gh release view nightly --json assets --jq '.assets[].name' | grep -x SHA256SUMS > /dev/null &&
+            git diff --quiet refs/tags/nightly HEAD -- crates skills examples packaging ':(glob)docs/*.md' \
+              Cargo.toml Cargo.lock LICENSE .github/workflows/nightly.yml; then
+            build=false
+            echo "No change since the last nightly." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "stamp=nightly $(date -u +%F) ($(git rev-parse --short=7 HEAD))" >> "$GITHUB_OUTPUT"
+
+  package:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, name: rnote-nightly-macos-arm64, system: macos }
+          # The oldest Ubuntu here, because a program needs a glibc as new as the one it was built with.
+          - { os: ubuntu-22.04, name: rnote-nightly-linux-x86_64, system: linux }
+          - { os: ubuntu-22.04-arm, name: rnote-nightly-linux-aarch64, system: linux }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        run: >-
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends
+          pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev
+          libxcb1-dev libfontconfig-dev libfreetype-dev patchelf file
+          libvulkan1 mesa-vulkan-drivers xvfb xauth
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked --workspace --bins
+        env:
+          RNOTE_NIGHTLY: ${{ needs.plan.outputs.stamp }}
+      - run: packaging/${{ matrix.system }}/package.sh target/release dist ${{ matrix.name }}
+      - name: Start each package
+        run: packaging/try.sh dist "${{ needs.plan.outputs.stamp }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: [plan, package]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/trunk'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Put the packages in the release `nightly`
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          STAMP: ${{ needs.plan.outputs.stamp }}
+        run: |
+          sha256sum rnote-* > SHA256SUMS
+          notes="The newest trunk, built each night when the code changed. It can have faults that a release has not.
+          Commit: $GITHUB_SHA"
+          if [ "$(gh release view nightly --json isDraft --jq .isDraft)" = false ]; then
+            if gh release view nightly --json assets --jq '.assets[].name' | grep -x SHA256SUMS; then
+              gh release delete-asset nightly SHA256SUMS --yes
+            fi
+            gh release upload nightly --clobber rnote-*
+            gh release edit nightly --prerelease --title "$STAMP" --notes "$notes"
+          else
+            # A run that was stopped can leave a draft.
+            gh release delete nightly --yes || true
+            gh release create nightly --prerelease --target "$GITHUB_SHA" --title "$STAMP" --notes "$notes" rnote-*
+          fi
+          gh api -X PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=true > /dev/null
+          gh release upload nightly --clobber SHA256SUMS

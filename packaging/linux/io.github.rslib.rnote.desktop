@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=rnote
+Comment=Notes in plain Markdown, for you and your agents
+Exec=rnote %f
+Icon=io.github.rslib.rnote
+Terminal=false
+Categories=Office;TextEditor;
+Keywords=notes;markdown;vault;
+StartupWMClass=io.github.rslib.rnote
