@@ -1,11 +1,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
     Entity, EntityInputHandler, Modifiers, MouseButton, MouseDownEvent, Pixels, Point, ScrollDelta,
     ScrollEvent, TestAppContext, TestDispatcher, VisualTestContext, point, px,
 };
+use rnote_client::script::theme::{HighlightCall, WordRules};
 use rnote_editor::Pick;
 
 use super::bench::bench_key;
@@ -185,6 +187,43 @@ fn a_long_line_wraps_to_the_width() {
             laid.position(trimmed).x <= px(WIDTH) + px(0.5),
             "row {r} is too wide"
         );
+    }
+}
+
+#[test]
+fn a_box_behind_words_has_one_part_for_each_row() {
+    let mut cx = text_cx();
+    let words = "one two three four five six seven eight nine ten";
+    let line = format!("Before {words} after");
+    let call = HighlightCall {
+        text: Some(words.into()),
+        look: serde_json::json!({ "fill": "#ff0000" }),
+        ..HighlightCall::default()
+    };
+    let (_, cx) = open(&mut cx, &line);
+    let laid = cx.update(|window, _| {
+        let look = crate::theme::Look::default();
+        let rules = Arc::new(WordRules::read(&[call]).0);
+        let style = EditorStyle::new(&look).with_words(&rules, look.skin());
+        LaidLine::shape(
+            &line,
+            false,
+            None,
+            &layout::Show::Preview,
+            px(150.),
+            &style,
+            window,
+        )
+    });
+    let boxes = laid.word_boxes();
+    assert!(laid.rows() > 2 && boxes.len() == laid.rows(), "{boxes:?}");
+    for (row, at) in boxes.iter().enumerate() {
+        let start = laid.starts[row].max(7);
+        let end = laid.starts.get(row + 1).copied().unwrap_or(line.len());
+        let end = line[..end.min(7 + words.len())].trim_end().len();
+        let edge = |x: Pixels, i: usize| (x - laid.x_in_row(i, row)).abs();
+        assert_eq!(edge(at.left(), start), px(2.0), "{row}");
+        assert_eq!(edge(at.right(), end), px(2.0), "{row}");
     }
 }
 

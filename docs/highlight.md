@@ -43,13 +43,17 @@ A text in quotes is a whole word or some words, in the same case.
 `"#TODO"` finds that tag, but not `#TODO/home`, which is another tag.
 
 For all else, use a RegExp of JavaScript, such as `/\bfix(ed)?\b/i` for any case.
+rnote reads each one as with the flag `u`, so `\p{Lu}` is a capital letter.
 
 | Not in a RegExp here | In its place |
 |---|---|
 | Look-ahead and look-behind, such as `(?=a)` | Find the whole text |
 | A group again, such as `\1` | Write each text with `\|` between them |
+| `-` after `\w` in `[]`, such as `[\w-.]` | Put it last, as in `[\w.-]` |
 | `\B` and the flags `v`, `y` and `d` | None |
 
+A mark such as `- ` or `**`, and text that has no look, count as spaces.
+So `/^\s*TODO/` finds `TODO` at the start of a line, also in a list.
 rnote looks at one line at a time, at its first 10,000 bytes.
 
 ## Where it works
@@ -61,14 +65,14 @@ They leave these alone:
 
 - Code and math
 - The front matter
-- A URL and a citation
+- The address of a link and a citation
 - A done task
 
 ## When a rule is wrong
 
 rnote leaves a wrong rule out and shows its line, and the other rules work.
 `rnote check <vault folder>` lists all wrong rules.
-A config can have 100 rules.
+A config can have 100 rules, and a text or a RegExp can have 1,000 letters.
 
 ## What's next
 

@@ -357,6 +357,41 @@ struct WordBox {
     round: Pixels,
 }
 
+impl Attr {
+    /// `highlight` sees a space here.
+    fn is_masked(&self) -> bool {
+        self.hide || self.code || self.apart
+    }
+}
+
+/// The parts of the match `at` that get a box: not the marks at its ends, and nothing around
+/// text such as code.
+fn pieces(line: &str, attr: &[Attr], at: Range<usize>) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    let mut is_cut = true;
+    for x in at {
+        let a = &attr[x];
+        if a.code || a.apart {
+            is_cut = true;
+        } else if !a.hide {
+            match out.last_mut().filter(|_| !is_cut) {
+                Some(last) => last.end = x + 1,
+                None => out.push(x..x + 1),
+            }
+            is_cut = false;
+        }
+    }
+    if out.len() > 1 {
+        for piece in &mut out {
+            let words = &line[piece.clone()];
+            let start = piece.start + words.len() - words.trim_start().len();
+            *piece = start..start + words.trim().len();
+        }
+        out.retain(|piece| !piece.is_empty());
+    }
+    out
+}
+
 /// Gives the words that a rule of `highlight` fits their letters, and the boxes behind them.
 /// Marks and code count as spaces, so the caret on a line changes nothing.
 fn give_words(text: &str, attr: &mut [Attr], style: &EditorStyle) -> Vec<WordBox> {
@@ -365,17 +400,22 @@ fn give_words(text: &str, attr: &mut [Attr], style: &EditorStyle) -> Vec<WordBox
     if words.rules.is_empty() {
         return boxes;
     }
-    let is_apart = |a: &Attr| a.hide || a.code || a.apart || (a.mono && a.shut);
+    // The address of a link that shows as typed, such as one to a file.
+    for (at, _) in text.match_indices("](") {
+        if let Some(end) = text[at..].find(')') {
+            set(attr, at + 2..at + end, &|a| a.apart = true);
+        }
+    }
     let mut line = String::with_capacity(text.len());
     for (at, c) in text.char_indices() {
-        match is_apart(&attr[at]) {
+        match attr[at].is_masked() {
             true => line.extend(std::iter::repeat_n(' ', c.len_utf8())),
             false => line.push(c),
         }
     }
     words.rules.find(&line, |rule, at| {
         let look = &words.looks[rule];
-        for a in &mut attr[at.clone()] {
+        for a in attr[at.clone()].iter_mut().filter(|a| !a.is_masked()) {
             if look.color.is_some() {
                 a.ink = rule as u8 + 1;
             }
@@ -385,18 +425,19 @@ fn give_words(text: &str, attr: &mut [Attr], style: &EditorStyle) -> Vec<WordBox
         if look.fill.is_none() && look.border.is_none() && look.round.is_none() {
             return;
         }
-        match boxes.iter_mut().find(|b| b.at == at) {
-            Some(old) => {
-                old.fill = look.fill.or(old.fill);
-                old.border = look.border.or(old.border);
-                old.round = look.round.unwrap_or(old.round);
-            }
-            None => boxes.push(WordBox {
+        for at in pieces(&line, attr, at) {
+            // The later rule goes on top.
+            let old = boxes.iter().position(|b| b.at == at);
+            let old = old.map(|old| boxes.remove(old));
+            let (fill, border, round) = old.map_or((None, None, WORD_ROUND), |old| {
+                (old.fill, old.border, old.round)
+            });
+            boxes.push(WordBox {
                 at,
-                fill: look.fill,
-                border: look.border,
-                round: look.round.unwrap_or(WORD_ROUND),
-            }),
+                fill: look.fill.or(fill),
+                border: look.border.or(border),
+                round: look.round.unwrap_or(round),
+            });
         }
     });
     boxes.retain(|b| b.fill.is_some() || b.border.is_some());
@@ -1228,6 +1269,7 @@ fn inline_marks(text: &str, attr: &mut [Attr]) {
         for (x, a) in attr.iter_mut().enumerate().take(r.end).skip(r.start) {
             let delim = x == r.start || x + 1 == r.end;
             a.shut = true;
+            a.apart = true;
             a.muted |= delim;
             a.hide |= delim;
             a.mono |= !delim;
@@ -1682,7 +1724,11 @@ impl LaidLine {
                 let end = self.starts.get(row + 1).copied().unwrap_or(self.len);
                 let words = text.get(start..end.min(word.at.end)).unwrap_or_default();
                 // The space where a row wraps has no box.
-                self.spans(start, start + words.trim_end().len(), px(0.0))
+                let words = match end < word.at.end {
+                    true => words.trim_end(),
+                    false => words,
+                };
+                self.spans(start, start + words.len(), px(0.0))
             };
             for span in rows.flat_map(in_row).collect::<Vec<_>>() {
                 let top = span.origin.y + (self.row_h - high) / 2.0;
@@ -1693,6 +1739,11 @@ impl LaidLine {
                 self.boxes.push((at, word.clone()));
             }
         }
+    }
+
+    #[cfg(test)]
+    pub fn word_boxes(&self) -> Vec<Bounds<Pixels>> {
+        self.boxes.iter().map(|(bounds, _)| *bounds).collect()
     }
 
     fn paint_boxes(&self, at: Point<Pixels>, window: &mut Window) {
@@ -2048,6 +2099,8 @@ mod tests {
             ("https://a.b/TODO", 0),
             ("`TODO` and $TODO$", 0),
             ("[@TODO] x", 0),
+            ("![a](https://a.b/TODO.png)", 0),
+            ("[a](notes/TODO.md) TODO", 1),
             ("a\u{e9}TODO TODO", 1),
         ] {
             for show in [Show::Preview, Show::Marks] {
@@ -2059,6 +2112,63 @@ mod tests {
         for show in [Show::Verbatim, Show::Code(None), Show::Math { raw: true }] {
             assert_eq!(worn("TODO", &show, &style), (vec![], vec![]), "{show:?}");
         }
+    }
+
+    #[test]
+    fn a_match_over_marks_and_code_leaves_them_alone() {
+        let look = json!({ "color": "#ff0000", "fill": "#00ff00" });
+        let cases = [
+            ("/^\\s*TODO", "- TODO a", vec!["TODO"], vec!["TODO"]),
+            ("/^\\s*TODO", "# TODO a", vec!["TODO"], vec!["TODO"]),
+            ("/^\\s*TODO", "> TODO a", vec!["TODO"], vec!["TODO"]),
+            (
+                "/TODO.*",
+                "TODO a `b` c",
+                vec!["TODO a ", " c"],
+                vec!["TODO a", "c"],
+            ),
+            ("/ {2}", "- [x] a b", vec![], vec![]),
+            ("/ {2}$", "a  ", vec!["  "], vec!["  "]),
+        ];
+        for (what, text, words, boxes) in cases {
+            let style = worded(&[(what, look.clone())]);
+            for show in [Show::Preview, Show::Marks] {
+                let (some, behind) = worn(text, &show, &style);
+                assert_eq!(some, words, "{text} {show:?}");
+                assert_eq!(behind, boxes, "{text} {show:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_rule_never_cuts_a_letter() {
+        let style = worded(&[("/ {2}$", json!({ "color": "#ff0000" }))]);
+        let text = "x `\u{e9}`";
+        for show in [Show::Preview, Show::Marks] {
+            let m = line_marks(text, &show);
+            let st = runs(text, false, &m, None, &show, &style);
+            let shown = st.shown.map_or_else(|| text.to_string(), |s| s.text);
+            let mut at = 0;
+            for run in &st.runs {
+                at += run.len;
+                assert!(shown.is_char_boundary(at), "{show:?} at {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_box_goes_on_top() {
+        let style = worded(&[
+            ("TODO", json!({ "fill": "#ff0000", "round": 7 })),
+            ("/TODO a", json!({ "fill": "#0000ff" })),
+            ("TODO", json!({ "fill": "#00ff00" })),
+        ]);
+        let m = line_marks("TODO a", &Show::Preview);
+        let st = runs("TODO a", false, &m, None, &Show::Preview, &style);
+        let boxes: Vec<_> = st.boxes.iter().map(|b| (b.at.clone(), b.fill)).collect();
+        let looks = &style.words.looks;
+        assert_eq!(boxes, [(0..6, looks[1].fill), (0..4, looks[2].fill)]);
+        assert_eq!(st.boxes[1].round, px(7.0));
     }
 
     #[test]

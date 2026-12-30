@@ -576,9 +576,11 @@ export function highlight(what, look) {
   if (!(what instanceof RegExp)) return highlights.add(call);
   const { source, flags } = what;
   try {
-    if (!/[uv]/.test(flags)) new RegExp(source, `${flags}u`);
+    // The flag u refuses a \ before a sign that needs none, such as \#, but it means the same.
+    const plain = source.replace(/\\([^])/g, (all, c) => (/[#@!"%&',:;<=>_`~-]/.test(c) ? "\\/" : all));
+    if (!/[uv]/.test(flags)) new RegExp(plain, `${flags}u`);
   } catch (e) {
-    return highlights.add({ ...call, problem: `/${source}/ does not work with the flag u: ${e.message}` });
+    return highlights.add({ ...call, problem: `/${source}/ does not work here: ${e.message}` });
   }
   return highlights.add({ ...call, pattern: source, flags });
 }

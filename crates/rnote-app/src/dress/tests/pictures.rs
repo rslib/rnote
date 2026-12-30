@@ -861,6 +861,8 @@ export default config(function* () {
     };
     let before = reds(&mut it);
     assert!(before > 4000, "{before}");
+    // The words of the right cell end at its right side.
+    assert!(is_red(&mut it, 694, 593) && !is_red(&mut it, 686, 593));
     let dark = gpui_kit::WindowAppearance::Dark;
     it.cx
         .update(|cx| crate::theme::window_appearance_changed(dark, cx));

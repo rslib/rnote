@@ -109,11 +109,18 @@ impl WordRules {
         let line = &line[..line.floor_char_boundary(LINE_ROOM)];
         for (i, (what, _)) in self.rules.iter().enumerate() {
             match what {
-                What::Text(text) => line
-                    .match_indices(text.as_str())
-                    .map(|(at, _)| at..at + text.len())
-                    .filter(|at| is_whole(line, at))
-                    .for_each(|at| found(i, at)),
+                What::Text(text) => {
+                    let mut from = 0;
+                    while let Some(at) = line[from..].find(text.as_str()) {
+                        let at = from + at..from + at + text.len();
+                        // The next one can start inside one that does not fit.
+                        from = line.ceil_char_boundary(at.start + 1);
+                        if is_whole(line, &at) {
+                            from = at.end;
+                            found(i, at);
+                        }
+                    }
+                }
                 What::Pattern(pattern) => pattern
                     .find_iter(line)
                     .map(|m| m.range())
@@ -134,7 +141,7 @@ impl What {
             (_, Some(pattern)) => (pattern, true),
             _ => return Err("highlight needs a text or a RegExp first".into()),
         };
-        if text.trim().is_empty() {
+        if !is_pattern && text.trim().is_empty() {
             return Err("highlight needs a text that is not empty".into());
         }
         if text.chars().count() > LONGEST_WHAT {
@@ -223,14 +230,16 @@ fn is_whole(line: &str, at: &Range<usize>) -> bool {
     }
     let needs = |edge: Option<char>| edge.is_some_and(|c| joins(c) || c == '@');
     // A tag or a name with an @ is a word of its own.
-    let is_led = before.is_some_and(|c| matches!(c, '#' | '@'));
+    let token = line[..at.start].rsplit(char::is_whitespace).next();
+    let tag = token.and_then(|token| token.strip_prefix('#'));
+    let is_led = before == Some('@') || tag.is_some_and(|tag| tag.chars().all(in_tag));
     let first = text.chars().next();
     let opens = !needs(first) || !before.is_some_and(joins) && !is_led;
     let closes = !text.chars().next_back().is_some_and(joins) || !after.is_some_and(joins);
     opens && closes
 }
 
-/// A JavaScript pattern as one of the `regex` crate that finds the same.
+/// A JavaScript pattern, read with the flag u, as one of the `regex` crate that finds the same.
 fn to_rust(source: &str) -> Result<String, String> {
     let mut out = String::with_capacity(source.len());
     let mut chars = source.chars().peekable();
@@ -251,6 +260,9 @@ fn to_rust(source: &str) -> Result<String, String> {
                     ('b' | 'B' | 'c' | 'k' | '1'..='9', _) => {
                         return Err(format!("it has \\{next}"));
                     }
+                    // The crate gives these a meaning, or does not know them.
+                    ('<' | '>', _) => out.push(next),
+                    _ if !next.is_ascii() => out.push(next),
                     _ => out.extend(['\\', next]),
                 }
             }

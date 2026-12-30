@@ -79,7 +79,7 @@ async fn a_bad_draft_names_the_file_and_the_line() {
         ),
         (
             "yield* highlight(/a{/, { bold: true });",
-            "config.ts:3: highlight: /a{/ does not work with the flag u: invalid repetition count",
+            "config.ts:3: highlight: /a{/ does not work here: invalid repetition count",
         ),
         (
             "yield* keys({ 'new-note': 'cmd+y' });",

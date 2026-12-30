@@ -92,10 +92,17 @@ pub struct EditorStyle {
 }
 
 /// The rules of `highlight` and the look of each one.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct WordStyle {
     pub rules: Arc<WordRules>,
     pub looks: Vec<WordPaint>,
+}
+
+impl PartialEq for WordStyle {
+    // Each frame compares it, and the rules change only when the config loads.
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.rules, &other.rules) && self.looks == other.looks
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
