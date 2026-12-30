@@ -5,7 +5,7 @@ GitHub builds a dmg, an AppImage and a `.tar.gz`, and starts each one before it 
 ## Make a stable release
 
 1. Set `version` under `[workspace.package]` in `Cargo.toml`, run `cargo check` so that `Cargo.lock` follows, and merge that to `trunk`.
-2. Run the Mac benches on that commit with `gh workflow run bench.yml`, because a pull request does not run them.
+2. Run the Mac benches on that commit with `gh workflow run bench.yml`, because most pull requests do not run them.
    They take about 15 minutes.
 3. Tag the merged commit and push the tag:
 

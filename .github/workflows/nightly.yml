@@ -57,9 +57,10 @@ jobs:
           fi
           echo "build=$build" >> "$GITHUB_OUTPUT"
           # The tag moves also when a bench failed, so this compares with the last night that was all green.
+          # With no answer the benches run.
           bench=true
           green=$(gh run list --workflow nightly.yml --branch trunk --status success --limit 1 \
-            --json headSha --jq '.[].headSha')
+            --json headSha --jq '.[].headSha' || true)
           if [ "$FORCE" != true ] && [ -n "$green" ] &&
             git diff --quiet "$green" HEAD -- crates Cargo.toml Cargo.lock .github/workflows/bench.yml; then
             bench=false
