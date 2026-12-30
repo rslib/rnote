@@ -887,6 +887,11 @@ fn the_switch_and_the_list_change_the_config(cx: &mut TestAppContext) {
     written(&d, &view, cx);
     assert_eq!(says(&view, LOCK_AFTER, cx), "10 minutes*");
     click(d.w, "control-encryption.lockAfter", cx);
+    // News that comes in keeps the open list.
+    d.w.update(cx, |_, window, cx| {
+        view.update(cx, |v, cx| v.show(window, cx))
+    })
+    .unwrap();
     click(d.w, "value-5 minutes", cx);
     written(&d, &view, cx);
     assert!(

@@ -521,6 +521,7 @@ impl SettingsView {
     pub fn go_to(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.code.asks = false;
         self.commit_all(window, cx);
+        self.menu = None;
         self.page = page;
         cx.set_global(LastPage(page));
         self.drop_saved();
@@ -538,6 +539,7 @@ impl SettingsView {
     fn set_scope(&mut self, scope: ConfigScope, window: &mut Window, cx: &mut Context<Self>) {
         self.code.asks = false;
         self.commit_all(window, cx);
+        self.menu = None;
         self.scope = scope;
         self.drop_saved();
         self.show(window, cx);
@@ -561,11 +563,12 @@ impl SettingsView {
         }
         self.read_theme();
         self.sync_offer(cx);
-        self.items = self.make_items(cx);
+        let items = self.make_items(cx);
+        let old = std::mem::replace(&mut self.items, items);
+        self.keep_menu(&old);
         while self.handles.len() < self.items.len() {
             self.handles.push(cx.focus_handle());
         }
-        self.menu = None;
         for i in 0..self.fields.len() {
             let field = &self.fields[i];
             let Shown::Text { text, .. } = self.shown(field.setting) else {
@@ -584,6 +587,19 @@ impl SettingsView {
         self.show_controls(window, cx);
         self.show_code(window, cx);
         cx.notify();
+    }
+
+    /// The open list stays when the new rows still have it with the same values.
+    fn keep_menu(&mut self, old: &[Item]) {
+        let list = |item: &Item| match item {
+            Item::Row(row) => row.choice().map(|(_, v)| (row.id.clone(), v.to_vec())),
+            _ => None,
+        };
+        self.menu = self.menu.take().and_then(|menu| {
+            let was = list(old.get(menu.item)?)?;
+            let item = (self.items.iter()).position(|item| list(item).as_ref() == Some(&was))?;
+            Some(Menu { item, ..menu })
+        });
     }
 
     fn act(&mut self, act: &Act, window: &mut Window, cx: &mut Context<Self>) {
