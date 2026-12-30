@@ -761,7 +761,10 @@ impl Outline {
                             }
                         }
                     }
-                    (None, None) if !is_first => self.lines[0].indent().into(),
+                    (None, None) if !is_first => {
+                        let first = self.lines.iter().find(|line| line.kind != Kind::Blank);
+                        first.map_or("", Line::indent).into()
+                    }
                     (None, None) => {
                         let old = line.indent();
                         let less = old.strip_prefix('\t').or_else(|| old.strip_prefix("  "));
@@ -1371,6 +1374,7 @@ mod tests {
                 1,
                 "- a\n\t- b\n\t- x\n\t  - y",
             ),
+            ("under spaces", "    \n- a", "- x", 0, 0, "    \n- x\n- a"),
             ("from a number", "- a", "5. x", 1, 1, "- a\n  1. x"),
         ] {
             let new: Vec<String> = new.split('\n').map(String::from).collect();

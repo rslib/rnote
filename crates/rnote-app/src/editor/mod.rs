@@ -418,8 +418,8 @@ pub struct EditorView {
     /// The task whose box is under the pointer, and the byte in the box that the mouse went down on.
     hover_box: Option<usize>,
     pressed_box: Option<usize>,
-    /// Where the item that the mouse drags goes.
-    drop_place: Option<drag::DropPlace>,
+    /// What the mouse drags over this note, and where it is in the window.
+    drag_at: Option<(drag::DraggedItem, Point<Pixels>)>,
     /// The lines of this note that the mouse drags.
     dragged: Option<Range<usize>>,
     /// How far the note scrolls in one step while an item is dragged at its edge, in px.
@@ -583,7 +583,7 @@ impl EditorView {
             pressed_dot: None,
             hover_box: None,
             pressed_box: None,
-            drop_place: None,
+            drag_at: None,
             dragged: None,
             edge_step: 0.0,
             edge_task: None,

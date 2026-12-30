@@ -780,6 +780,28 @@ fn a_dragged_item_goes_to_another_list_or_to_the_text(cx: &mut TestAppContext) {
             true,
             "- a\n  - b\n- x\n\ntext\n\n- c",
         ),
+        // Over the paragraph in front of its own list.
+        (
+            "one\nmore\n\n1. a\n2. b\n3. c",
+            5,
+            0,
+            false,
+            "one\nmore\n\n1. c\n2. a\n3. b",
+        ),
+        (
+            "one\nmore\n\n1. a\n2. b\n3. c",
+            4,
+            0,
+            false,
+            "one\nmore\n\n1. b\n2. a\n3. c",
+        ),
+        (
+            "one\nmore\n1. a\n2. b",
+            3,
+            0,
+            false,
+            "one\nmore\n1. b\n2. a",
+        ),
         // Between two paragraphs, and no paragraph is cut in two.
         (
             "one\n\ntwo\n\n- a\n- b",
@@ -821,6 +843,126 @@ fn a_dragged_item_goes_to_another_list_or_to_the_text(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_drop_at_the_edge_goes_where_the_note_scrolled_to(cx: &mut TestAppContext) {
+    let note: String = (0..60).map(|i| format!("- {i}\n")).collect();
+    let (view, cx) = open(cx, &note);
+    draw(cx);
+    let bounds = view.read_with(cx, |v, _| v.frame.bounds);
+    let from = dot(&view, 0, cx);
+    let edge = point(from.x, bounds.bottom() - px(4.0));
+    cx.simulate_mouse_move(from, None, Modifiers::default());
+    draw(cx);
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    for at in [from + point(px(4.0), px(4.0)), edge] {
+        cx.simulate_mouse_move(at, MouseButton::Left, Modifiers::default());
+        draw(cx);
+    }
+    let last = |cx: &mut VisualTestContext| *lines_in_view(&view, cx).last().unwrap();
+    let before = last(cx);
+    for _ in 0..20 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.run_until_parked();
+        draw(cx);
+    }
+    let after = last(cx);
+    assert!(after > before, "{before} {after}");
+    cx.simulate_mouse_up(edge, MouseButton::Left, Modifiers::default());
+    draw(cx);
+    let new = text(&view, cx);
+    let at = new.lines().position(|line| line == "- 0").unwrap();
+    assert!(at.abs_diff(after) <= 1, "{at} {after}");
+}
+
+#[gpui_kit::test]
+fn a_drag_loses_no_words_in_a_random_note(cx: &mut TestAppContext) {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+
+    let mut rng = StdRng::seed_from_u64(7);
+    let (view, cx) = open(cx, "");
+    let words = |text: &str| {
+        let words = text
+            .split_whitespace()
+            .filter(|w| w.ends_with(char::is_numeric));
+        let mut words: Vec<String> = words.map(String::from).collect();
+        words.sort_unstable();
+        words
+    };
+    let mut moved = 0;
+    for _ in 0..400 {
+        let mut lines: Vec<String> = Vec::new();
+        let mut depth = 0;
+        for n in 0..rng.random_range(3..14) {
+            match rng.random_range(0..12) {
+                0 => lines.push(format!("w{n}")),
+                1 => lines.extend([String::new(), format!("w{n}"), String::new()]),
+                2 => lines.extend(["```".into(), format!("- code{n}"), "```".into()]),
+                3 => lines.extend(["$$".into(), format!("+ math{n}"), "$$".into()]),
+                4 => lines.push(String::new()),
+                5 => lines.push(format!("# w{n}")),
+                _ => {
+                    depth = rng.random_range(0..=depth + 1).min(3);
+                    let mark = ["-", "1.", "9.", "- [ ]"][rng.random_range(0..4)];
+                    lines.push(format!("{}{mark} w{n}", "   ".repeat(depth)));
+                }
+            }
+        }
+        let note = lines.join("\n");
+        cx.update(|_, cx| view.update(cx, |v, cx| v.set_text(&note, cx)));
+        select(&view, 0, 0, cx);
+        draw(cx);
+        let (handles, bounds) = view.read_with(cx, |v, _| {
+            let lines = v.frame.lines.iter().map(|line| line.ix);
+            let handles = lines.filter(|ix| v.handle_of(*ix).is_some());
+            (handles.collect::<Vec<_>>(), v.frame.bounds)
+        });
+        if handles.is_empty() {
+            continue;
+        }
+        let line = handles[rng.random_range(0..handles.len())];
+        let (x, y) = (rng.random_range(0.0..90.0), rng.random_range(0.0..450.0));
+        let to = bounds.origin + point(px(x), px(y));
+        drag_to(&view, line, to, cx);
+        let new = text(&view, cx);
+        assert_eq!(
+            words(&new),
+            words(&note),
+            "{line} to {y}:\n{note}\n---\n{new}"
+        );
+        if new != note {
+            moved += 1;
+            let blocks = |text: &str| {
+                let block = |mark: &str| text.matches(mark).count();
+                (block("```\n- code"), block("$$\n+ math"))
+            };
+            assert_eq!(
+                blocks(&new),
+                blocks(&note),
+                "{line} to {y}:\n{note}\n---\n{new}"
+            );
+            cx.simulate_keystrokes("secondary-z");
+            assert_eq!(text(&view, cx), note);
+        }
+    }
+    assert!(moved > 150, "{moved}");
+}
+
+#[gpui_kit::test]
+fn an_item_goes_between_a_text_and_a_secret_part(cx: &mut TestAppContext) {
+    let armor = include_str!("../../../../rnote-seal/tests/armor_scrypt.txt");
+    let part = format!("```secret\n{armor}```\n");
+    let (view, cx) = open(cx, &format!("text\n\n{part}\n- a\n- b\n"));
+    draw(cx);
+    let line = 2 + part.lines().count() + 1;
+    let place = view.read_with(cx, |v, _| {
+        let row = v.frame.lines.iter().find(|row| row.ix == 1).unwrap();
+        v.frame.bounds.origin + point(px(2.0), row.y + row.laid.height() * 0.75)
+    });
+    drag_to(&view, line, place, cx);
+    let new = format!("text\n\n- a\n\n{part}\n- b\n");
+    assert_eq!(text(&view, cx), new);
+}
+
+#[gpui_kit::test]
 fn a_dragged_item_keeps_its_fold_and_the_caret_in_another_list(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "- a\n  - b\n- c\n\ntext\n\n- x\n- y");
     cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(0, cx)));
@@ -841,6 +983,10 @@ fn an_item_goes_to_the_end_of_a_note_that_is_not_open() {
     for (note, new) in [
         ("", "- a\n  - b\n"),
         ("text\n", "text\n\n- a\n  - b\n"),
+        (
+            "- x\n\n$$\na\n+ b\n$$\n",
+            "- x\n- a\n  - b\n\n$$\na\n+ b\n$$\n",
+        ),
         ("1. x\n2. y\n\nend\n", "1. x\n2. y\n3. a\n   - b\n\nend\n"),
         ("- x\n  - y\n", "- x\n  - y\n- a\n  - b\n"),
         (

@@ -148,15 +148,10 @@ impl EditorView {
         let held = e.drag(cx).clone();
         self.hover_list(None, cx);
         let is_own = held.source.entity_id() == cx.entity_id() && held.edit_gen == self.edit_gen;
-        self.dragged = self
-            .list_of(held.line)
-            .filter(|_| is_own)
-            .map(|(first, list)| held.line..first + list.end(held.line - first));
-        let place = is_in.then(|| self.place_at(&held, at, cx)).flatten();
-        if place != self.drop_place {
-            self.drop_place = place;
-            cx.notify();
-        }
+        let list = is_own.then(|| self.list_of(held.line)).flatten();
+        self.dragged = list.map(|(first, list)| held.line..first + list.end(held.line - first));
+        self.drag_at = is_in.then_some((held, at));
+        cx.notify();
         let (above, below) = (at.y - e.bounds.top(), e.bounds.bottom() - at.y);
         let near = |far: Pixels| ((EDGE - f32::from(far)) / EDGE).clamp(0.0, 1.0) * EDGE_STEP;
         let step = if is_in {
@@ -180,8 +175,6 @@ impl EditorView {
                         return false;
                     }
                     this.offset += px(this.edge_step);
-                    // The rows moved under the pointer, so the next move finds the place.
-                    this.drop_place = None;
                     cx.notify();
                     true
                 });
@@ -237,10 +230,12 @@ impl EditorView {
     ) -> Option<DropPlace> {
         let is_own = self.holds(held, cx);
         let is_closed = self.source_mode || self.stopped || self.paused || self.frame.stale;
-        if is_closed || !is_own && (!self.may_take(held, cx)) {
+        // The other text of the same note does not have the item at this line.
+        let is_other = !self.is_note_of(held) && held.source.entity_id() != cx.entity_id();
+        if is_closed || !is_own && !(is_other && self.may_take(held, cx)) {
             return None;
         }
-        let own = self.list_of(held.line).filter(|_| is_own);
+        let own = is_own.then(|| self.list_of(held.line)).flatten();
         let y = at.y - self.frame.bounds.origin.y;
         let rows = &self.frame.lines;
         let row = rows.iter().rfind(|row| row.y <= y).or(rows.first())?;
@@ -252,10 +247,17 @@ impl EditorView {
         };
         let title = self.zoomed().map(|lines| lines.start);
         gap = gap.max(title.map_or(self.first_line(), |title| title + 1));
-        let own = own.filter(|(first, list)| (*first..=first + list.len()).contains(&gap));
-        let item = own.as_ref().map(|(first, _)| held.line - first);
-        let Some((first, list)) = own.or_else(|| self.list_near(gap)) else {
-            let gap = self.text_gap(gap);
+        let list_at = |gap: usize| {
+            let own = own.clone();
+            let own = own.filter(|(first, list)| (*first..=first + list.len()).contains(&gap));
+            let item = own.as_ref().map(|(first, _)| held.line - first);
+            Some((item, own.or_else(|| self.list_near(gap))?))
+        };
+        let near = list_at(gap).or_else(|| {
+            gap = self.text_gap(gap);
+            list_at(gap)
+        });
+        let Some((item, (first, list))) = near else {
             let above = rows.iter().rfind(|row| row.ix < gap);
             let y = above.map_or(px(0.0), |row| row.y + row.laid.height());
             return Some(DropPlace {
@@ -309,9 +311,16 @@ impl EditorView {
         })
     }
 
-    pub(super) fn drop_item(&mut self, held: &DraggedItem, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn drop_item(
+        &mut self,
+        held: &DraggedItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.edge_step = 0.0;
-        let Some(place) = self.drop_place.take() else {
+        self.drag_at = None;
+        // The note can have scrolled under the mouse since its last move.
+        let Some(place) = self.place_at(held, window.mouse_position(), cx) else {
             return;
         };
         cx.notify();
@@ -378,7 +387,8 @@ impl EditorView {
                 window.paint_quad(fill(Bounds::new(at, area), veil));
             }
         }
-        let Some(place) = self.drop_place else {
+        let place = self.drag_at.as_ref();
+        let Some(place) = place.and_then(|(held, at)| self.place_at(held, *at, cx)) else {
             return;
         };
         let color = self.style.list_inks[2];
