@@ -17,7 +17,13 @@ Get the file for your computer from the [nightly release](https://github.com/rsl
 
 ## Before you begin
 
-On Linux, have glibc 2.35 or newer, as in Ubuntu 22.04, and a Vulkan driver.
+- On Linux, have glibc 2.35 or newer, as in Ubuntu 22.04, and a Vulkan driver.
+- To start rnote in a terminal, have `~/.local/bin` on your `PATH`.
+  Put this line in `~/.zprofile` on a Mac or in `~/.profile` on Linux, then open a new terminal or log in again:
+
+  ```bash
+  export PATH="$HOME/.local/bin:$PATH"
+  ```
 
 ## Install on a Mac
 
@@ -28,12 +34,12 @@ On Linux, have glibc 2.35 or newer, as in Ubuntu 22.04, and a Vulkan driver.
    The button is there for about an hour after you tried to open the app.
 
 The other programs are in the app too.
-Link the ones you use in a terminal to a folder on your `PATH`:
+Link the ones you use in a terminal:
 
 ```bash
 mkdir -p ~/.local/bin
-ln -s /Applications/rnote.app/Contents/MacOS/rnote ~/.local/bin/rnote
-ln -s /Applications/rnote.app/Contents/MacOS/rnote-mcp ~/.local/bin/rnote-mcp
+ln -sf /Applications/rnote.app/Contents/MacOS/rnote ~/.local/bin/rnote
+ln -sf /Applications/rnote.app/Contents/MacOS/rnote-mcp ~/.local/bin/rnote-mcp
 ```
 
 ## Install on Linux
@@ -43,7 +49,7 @@ The AppImage is one file that runs as it is:
 ```bash
 mkdir -p ~/.local/bin
 install -m 755 rnote-nightly-linux-x86_64.AppImage ~/.local/bin/rnote
-ln -s rnote ~/.local/bin/rnote-mcp
+ln -sf rnote ~/.local/bin/rnote-mcp
 rnote ~/Notes
 ```
 
@@ -71,10 +77,9 @@ The engine keeps running after you close the app, so without this step the new a
 
 | Case | What to do |
 |---|---|
-| The AppImage says that it needs FUSE | Install the package `fuse3`, or start it with `APPIMAGE_EXTRACT_AND_RUN=1`. |
+| The AppImage says that it needs FUSE | Install the package `fuse3`, or use the `.tar.gz` file. |
 | You want to check a download | Compare `shasum -a 256 <file>` with its line in `SHA256SUMS` of the same release. |
 | The Mac has an Intel processor | [Build from source](../README.md#build-from-source). |
-| `rnote` is not found | Add `~/.local/bin` to your `PATH`. |
 | No window opens on Linux | Install the Vulkan driver of your graphics card, such as `mesa-vulkan-drivers`. |
 
 ## What's next
