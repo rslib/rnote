@@ -1223,7 +1223,7 @@ fn a_drawing_beside_the_words_shows_only_where_it_fits() {
     let parts = "yield* ui.window((w) => row(w.files({ width: 200 }), w.note)); \
          yield* ui.margin('left', { width: 100 }, () => box({ fill: '#00ff00' })); \
          yield* ui.margin('left', { width: 100 }, (note) => \
-         box({ at: { left: 0, top: 0, bottom: 0 }, width: 500, fill: note.title === 'Voyage plan' && note.tasks.total > 0 ? '#ff0000' : undefined })); \
+         box(box({ at: { left: 0, top: 0, bottom: 0 }, width: 500, fill: note.title === 'Voyage plan' && note.tasks.total > 0 ? '#ff0000' : undefined }))); \
          yield* ui.margin('right', { width: 200 }, (note) => { const lamp = note.toggle('lamp'); \
          return box({ press: lamp, fill: lamp.isOn ? '#ff0000' : undefined }); });";
     let start = |width: f32| {

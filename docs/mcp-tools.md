@@ -184,7 +184,7 @@ Nothing changes until you press **Keep** in rnote.
 
 | Tool | What it does |
 |---|---|
-| `settings_read` | Returns `{ settings, last_suggestion }`. Each setting has its `name`, `value`, `default`, `set_by`, limits and `can_suggest`, and `or` is a word that it takes in place of a number. A color for text also has its `contrast` with the page. `names` picks some, such as `theme.light` or `theme.textSize`. |
+| `settings_read` | Returns `{ settings, last_suggestion }`. Each setting has its `name`, `value`, `default`, `set_by`, limits and `can_suggest`. A setting that takes a word in place of a number has the word as `or`. A color for text also has its `contrast` with the page. `names` picks some, such as `theme.light` or `theme.textSize`. |
 | `settings_suggest` | Takes a `name` of 1 to 60 characters and `changes`, a map such as `{ "theme.light.page": "#fbf3e4" }`. A `null` takes the value out of the config of the vault. Returns `{ id, state, changes, low_contrast }`. |
 
 `last_suggestion` has the `state` of the agent's last suggestion.
