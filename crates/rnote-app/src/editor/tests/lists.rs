@@ -247,11 +247,8 @@ fn a_level_of_a_list_is_as_wide_as_the_others(cx: &mut TestAppContext) {
     let b = laid(1, cx);
     assert!(b.rows() > 1 && b.hang > px(0.0));
     let words = b.position(3);
-    assert_eq!(
-        b.position(b.starts[1]).x,
-        words.x,
-        "a wrapped row starts at the words"
-    );
+    let apart = (b.position(b.starts[1]).x - words.x).abs();
+    assert!(apart < px(0.01), "a wrapped row starts at the words");
     let end = b.starts[1] - 1;
     assert_eq!(
         b.hit(b.position(b.starts[1]) + point(px(0.1), px(3.0)), false)

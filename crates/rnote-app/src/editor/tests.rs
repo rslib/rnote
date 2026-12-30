@@ -2385,6 +2385,8 @@ fn verbatim_lines_pair_fences_and_find_the_front_matter() {
     assert_eq!(deep, vec![3..6; 1], "a fence under a list item");
     let mixed = v("- a\n\t- b\n\t\t```\n\t\tx\n        ```\n- c");
     assert_eq!(mixed, vec![2..5; 1], "tabs and spaces");
+    let one = v(" ```\n code\n    ```\n more\n ```\nend");
+    assert_eq!(one, vec![0..5; 1], "four spaces close nothing");
     assert_eq!(
         v("- a\n\n        ```\n- b"),
         Vec::<std::ops::Range<usize>>::new()
@@ -2428,10 +2430,13 @@ fn verbatim_by_lines(t: &str) -> Vec<std::ops::Range<usize>> {
         (n >= 3 && !tick).then(|| (l.len() - s.len(), c, n, s[n..].trim().is_empty()))
     };
     // The only item in the notes of the test is `- a`, whose text starts at column 2.
+    let column = |ix: usize| {
+        let white = lines[ix].bytes().take_while(|b| matches!(b, b' ' | b'\t'));
+        white.fold(0, |at, b| if b == b'\t' { at + 4 - at % 4 } else { at + 1 })
+    };
     let is_in_item = |ix: usize| {
         let mut above = lines[..ix].iter().rev();
-        above.find(|l| !l.starts_with([' ', '\t'])) == Some(&"- a")
-            && matches!(lines[ix].find(['`', '~']), Some(4))
+        column(ix) >= 2 && above.find(|l| !l.starts_with([' ', '\t'])) == Some(&"- a")
     };
     let mut out = Vec::new();
     let mut from = 0;
@@ -2446,8 +2451,15 @@ fn verbatim_by_lines(t: &str) -> Vec<std::ops::Range<usize>> {
             continue;
         };
         match open {
-            None if lead <= 3 || is_in_item(ix) => open = Some((ix, lead, c, n)),
-            Some((s, first, oc, on)) if c == oc && n >= on && bare && lead <= first + 3 => {
+            None => {
+                let far = if is_in_item(ix) { 5 } else { 3 };
+                if lead <= 3 || column(ix) <= far {
+                    open = Some((ix, far, c, n));
+                }
+            }
+            Some((s, far, oc, on))
+                if c == oc && n >= on && bare && (lead <= 3 || column(ix) <= far) =>
+            {
                 out.push(s..ix + 1);
                 open = None;
             }

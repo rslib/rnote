@@ -745,25 +745,27 @@ pub fn verbatim_lines(buf: &Buffer) -> Vec<Range<usize>> {
         });
     }
     lines.sort_unstable();
-    let column = |ix: usize| Outline::column(&rope.line(ix).to_string());
-    // The two fences can have other white space.
-    let is_near = |ix, start, lead, first| {
-        lead <= first + FENCE_LEAD || column(ix) <= column(start) + FENCE_LEAD
-    };
+    // The first line, how far to the right the last one may start, the char and its count.
     let mut open: Option<(usize, usize, char, usize)> = None;
     for ix in lines {
         let Some((lead, c, n, bare)) = fence_of(chars(ix)) else {
             continue;
         };
+        let column = || Outline::column(&rope.line(ix).to_string());
         match open {
-            None if lead <= FENCE_LEAD || is_in_item(buf, ix) => open = Some((ix, lead, c, n)),
-            Some((start, first, oc, on))
-                if c == oc && n >= on && bare && is_near(ix, start, lead, first) =>
-            {
-                out.push(start..ix + 1);
-                open = None;
+            None => {
+                let far = item_column(buf, ix) + FENCE_LEAD;
+                if lead <= FENCE_LEAD || column() <= far {
+                    open = Some((ix, far, c, n));
+                }
             }
-            _ => {}
+            Some((start, far, oc, on)) if c == oc && n >= on && bare => {
+                if lead <= FENCE_LEAD || column() <= far {
+                    out.push(start..ix + 1);
+                    open = None;
+                }
+            }
+            Some(_) => {}
         }
     }
     if let Some((start, ..)) = open {
@@ -772,19 +774,19 @@ pub fn verbatim_lines(buf: &Buffer) -> Vec<Range<usize>> {
     out
 }
 
-/// True when line `ix` starts at the text of a list item over it, or up to 3 columns further.
-fn is_in_item(buf: &Buffer, ix: usize) -> bool {
+/// The column of the text of the list item that holds line `ix`, or 0.
+fn item_column(buf: &Buffer, ix: usize) -> usize {
     let rope = buf.rope();
     let column = Outline::column(&rope.line(ix).to_string());
-    for above in (0..ix).rev() {
+    for above in (0..ix).rev().take_while(|_| column > 0) {
         let line = rope.line(above).to_string();
         match outline::content_column(&line) {
-            Some(content) if content <= column => return column - content <= FENCE_LEAD,
-            None if !line.starts_with(char::is_whitespace) => return false,
+            Some(content) if content <= column => return content,
+            None if !line.starts_with(char::is_whitespace) => return 0,
             _ => {}
         }
     }
-    false
+    0
 }
 
 /// True when `text` is a code fence line, as `verbatim_lines` finds them.
