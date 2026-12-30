@@ -629,6 +629,8 @@ impl SettingsView {
                     .pt(px(18.))
                     .gap(px(8.))
                     .bg(fill(color(ColorName::Sidebar)))
+                    .border_r_1()
+                    .border_color(fill(color(ColorName::Line)))
                     .children(names),
             )
             .child(
