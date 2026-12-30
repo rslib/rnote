@@ -216,7 +216,7 @@ impl Outline {
             if line.is_item() {
                 open.push(all.len());
                 let mark = parse_line_prefix(&line.text).map_or(0, |mark| mark.len);
-                paragraph = Some(all.len()).filter(|_| line.text.trim_end().len() > mark);
+                paragraph = (line.text.trim_end().len() > mark).then_some(all.len());
             } else if line.kind == Kind::Text && is_prose && is_wrapped(&line.text) {
                 paragraph = line.parent;
             }
