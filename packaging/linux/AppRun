@@ -1,0 +1,9 @@
+#!/bin/sh
+# A link to the AppImage with the name of another program of rnote starts that one.
+here=$(dirname "$(readlink -f "$0")")
+name=$(basename "${ARGV0:-rnote}")
+case $name in
+  rnote-engine | rnote-mcp | rnote-pages) ;;
+  *) name=rnote ;;
+esac
+exec "$here/usr/bin/$name" "$@"

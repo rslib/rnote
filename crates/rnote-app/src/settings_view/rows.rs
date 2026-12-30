@@ -449,7 +449,7 @@ impl SettingsView {
             Page::About => {
                 let about = Row::new(
                     "about",
-                    concat!("rnote ", env!("CARGO_PKG_VERSION")),
+                    crate::version(),
                     "A native app for Markdown notes.",
                     Control::Button("Open the docs".into(), Act::Docs),
                 );
