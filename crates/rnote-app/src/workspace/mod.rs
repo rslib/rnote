@@ -1611,7 +1611,7 @@ impl Workspace {
         self.close_menu(window, cx);
         // These cards are drawn over all of the window.
         for pdf in self.pdfs.values() {
-            pdf.view.update(cx, |view, cx| view.set_covered(true, cx));
+            pdf.view.update(cx, |view, cx| view.cover(window, cx));
         }
         self.close_pages_cards(cx);
         if let Some(all) = &self.ext.blocks.canvases {
@@ -1623,7 +1623,8 @@ impl Workspace {
     pub(crate) fn uncover(&mut self, cx: &mut Context<Self>) -> Option<FocusHandle> {
         self.is_covered = false;
         for pdf in self.pdfs.values() {
-            pdf.view.update(cx, |view, cx| view.set_covered(false, cx));
+            let to = pdf.view.update(cx, |view, cx| view.uncover(cx));
+            self.focus_later = self.focus_later.take().or(to);
         }
         cx.set_global(asks::Uncovered(cx.background_executor().now()));
         cx.notify();

@@ -218,6 +218,8 @@ pub struct PdfView {
     popup: Option<Popup>,
     /// The settings are over the page, so the popover waits.
     is_covered: bool,
+    /// The comment field had the keyboard when they came.
+    had_keyboard: bool,
     find: Option<FindBar>,
     search_hits: Vec<SearchHit>,
     search_active: usize,
@@ -320,6 +322,7 @@ impl PdfView {
             drag: None,
             popup: None,
             is_covered: false,
+            had_keyboard: false,
             find: None,
             search_hits: Vec::new(),
             search_active: 0,
@@ -948,23 +951,48 @@ impl PdfView {
         cx.notify();
     }
 
-    pub(crate) fn set_covered(&mut self, is_covered: bool, cx: &mut Context<Self>) {
-        self.is_covered = is_covered;
+    pub(crate) fn cover(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.is_covered = true;
+        self.had_keyboard = self.comment_focused(window, cx);
         if self.popup.is_some() {
             cx.notify();
         }
     }
 
-    /// Shows the popover of a new area with a typed comment, and gives it the keyboard.
+    /// Returns what takes the keyboard when the field that had it is gone.
+    pub(crate) fn uncover(&mut self, cx: &mut Context<Self>) -> Option<FocusHandle> {
+        self.is_covered = false;
+        if self.popup.is_some() {
+            cx.notify();
+            return None;
+        }
+        std::mem::take(&mut self.had_keyboard).then(|| self.focus.clone())
+    }
+
+    /// Shows the popover of the first highlight, or of a new area, with a typed comment, and
+    /// gives it the keyboard.
     #[cfg(test)]
-    pub(crate) fn type_comment(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.popup = Some(Popup {
-            target: PopupTarget::New(Selection {
+    pub(crate) fn type_comment(
+        &mut self,
+        is_new: bool,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = match is_new {
+            true => PopupTarget::New(Selection {
                 page: 1,
                 kind: HighlightKind::Area,
                 quote: String::new(),
                 rects: vec![[0.2, 0.3, 0.4, 0.2]],
             }),
+            false => PopupTarget::Saved {
+                idx: 0,
+                id: self.highlights[0].id.clone(),
+            },
+        };
+        self.popup = Some(Popup {
+            target,
             input: None,
         });
         self.ensure_comment_input(window, cx);

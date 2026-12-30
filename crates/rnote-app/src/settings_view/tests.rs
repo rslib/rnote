@@ -514,6 +514,10 @@ fn a_click_on_the_top_row_closes_and_a_second_press_does_not(cx: &mut TestAppCon
     );
     input(d.w, &view, DAILY_DIR, "daily", cx);
     let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    let tiling = gpui_kit::Tiling::tiled();
+    cx.simulate_window_decorations_change(d.w.into(), gpui_kit::Decorations::Client { tiling });
+    draw(d.w, cx);
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
     let left = gpui_kit::MouseButton::Left;
     vcx.simulate_mouse_down(top, left, Modifiers::none());
     let to = top + gpui_kit::point(px(30.), px(0.));

@@ -1676,7 +1676,7 @@ fn a_comment_on_a_new_highlight_waits_behind_the_settings(cx: &mut TestAppContex
     let view = pdf_view(&d, cx);
     until_pdf_opens(&d, &view, cx);
     d.w.update(cx, |_, window, cx| {
-        view.update(cx, |v, cx| v.type_comment("why", window, cx))
+        view.update(cx, |v, cx| v.type_comment(true, "why", window, cx))
     })
     .unwrap();
     draw(d.w, cx);
@@ -1694,6 +1694,15 @@ fn a_comment_on_a_new_highlight_waits_behind_the_settings(cx: &mut TestAppContex
     assert!(field.unwrap());
     keys("secondary-right ! enter", vcx);
     assert_eq!(comments(&view, vcx), ["on disk", "why!"]);
+
+    d.w.update(vcx, |shell, window, cx| {
+        view.update(cx, |v, cx| v.type_comment(false, "gone", window, cx));
+        shell.toggle_settings(window, cx);
+        view.update(cx, |v, cx| v.set_highlights(Vec::new(), cx));
+        shell.toggle_settings(window, cx);
+        assert!(view.focus_handle(cx).is_focused(window));
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]

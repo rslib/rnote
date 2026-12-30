@@ -117,6 +117,14 @@ fn the_card_takes_a_click_only_after_it_showed_for_a_moment(cx: &mut TestAppCont
     click("command-allow", vcx);
     assert!(!may_run(&d, &one, vcx), "it just moved");
     vcx.executor().advance_clock(moment);
+    for _ in 0..2 {
+        d.w.update(vcx, |shell, window, cx| shell.toggle_settings(window, cx))
+            .unwrap();
+        draw(d.w, vcx);
+    }
+    click("command-allow", vcx);
+    assert!(!may_run(&d, &one, vcx), "the settings were over it");
+    vcx.executor().advance_clock(moment);
     click("command-allow", vcx);
     assert!(may_run(&d, &one, vcx));
     vcx.run_until_parked();
