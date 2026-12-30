@@ -43,6 +43,11 @@ The **Appearance** page writes the skin and the call of [`theme()`](theme.md) fo
 - **Copy theme** copies the call, and **Paste theme** reads one from the clipboard.
   Paste takes only plain values and never runs the text.
 
+## The About page
+
+The **About** page looks for a [newer version](install.md#get-a-newer-version) and installs the [command line tools](install.md#get-the-command-line-tools).
+Its switches are for this computer, so they are not in `config.ts`.
+
 ## The Configuration page
 
 The **Configuration** page of the settings is an editor for `config.ts`.
