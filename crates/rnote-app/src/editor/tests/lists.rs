@@ -53,6 +53,12 @@ fn the_keys_of_a_list_take_all_under_an_item(cx: &mut TestAppContext) {
         ("- a\n  - |b\n    - c", "shift-tab", "- a\n- |b\n  - c"),
         ("1. a\n2. b|\n3. c", "tab", "1. a\n   1. b|\n2. c"),
         ("- a|\n- b", "tab", "- a|\n- b"),
+        // A line of math is no item.
+        (
+            "- a\n  $$\n  + b|\n  $$",
+            "tab",
+            "- a\n  $$\n  + b    |\n  $$",
+        ),
         ("- a\n|- b\n- c|", "tab", "- a\n  |- b\n  - c|"),
         ("- a\n- b|\n  - c", UP, "- b|\n  - c\n- a"),
         ("- a|\n  - c\n- b", DOWN, "- b\n- a|\n  - c"),

@@ -33,6 +33,11 @@ impl EditorView {
         Some(fence)
     }
 
+    /// Whether line `ix` starts as an item and is not in code or math.
+    pub(super) fn is_list_item(&self, ix: usize) -> bool {
+        is_list_line(&self.line_text(ix)) && !self.is_verbatim(ix) && self.math_block(ix).is_none()
+    }
+
     /// The lines around `line` that are in one list, and the list itself.
     fn outline_at(&self, line: usize) -> Option<(usize, Outline)> {
         let note = self.first_line()..self.editor.buffer().line_count();

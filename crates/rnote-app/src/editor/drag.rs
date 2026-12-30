@@ -150,8 +150,11 @@ impl EditorView {
         let is_own = held.source.entity_id() == cx.entity_id() && held.edit_gen == self.edit_gen;
         let list = is_own.then(|| self.list_of(held.line)).flatten();
         self.dragged = list.map(|(first, list)| held.line..first + list.end(held.line - first));
+        // Each open note gets each move of the mouse, also far from it.
+        if is_in || self.drag_at.is_some() {
+            cx.notify();
+        }
         self.drag_at = is_in.then_some((held, at));
-        cx.notify();
         let (above, below) = (at.y - e.bounds.top(), e.bounds.bottom() - at.y);
         let near = |far: Pixels| ((EDGE - f32::from(far)) / EDGE).clamp(0.0, 1.0) * EDGE_STEP;
         let step = if is_in {
