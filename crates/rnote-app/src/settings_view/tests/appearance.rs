@@ -338,6 +338,8 @@ fn the_keys_work_after_a_button_that_goes_away(cx: &mut TestAppContext) {
 fn an_undo_behind_a_refused_change_takes_nothing_back(cx: &mut TestAppContext) {
     let (d, view) = open_look("", "", cx);
     set_hex(&d, &view, ColorName::Accent, "#111111", cx);
+    // A read on its way would see their text before the change starts.
+    written(&d, &view, cx);
     let theirs = format!("{}\n", config(&d));
     d.w.update(cx, |_, window, cx| {
         view.update(cx, |v, cx| {
