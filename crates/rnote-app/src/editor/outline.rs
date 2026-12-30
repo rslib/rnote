@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 
 use super::blocks::heading_level;
 use super::layout::is_break;
@@ -81,6 +82,25 @@ impl Line {
             Some(n) => mark.replacen(&n.to_string(), self.digits(), 1),
             None => mark,
         }
+    }
+
+    /// Writes this item as a number or a dot, as `beside` is.
+    fn take_mark(&mut self, beside: &Line) {
+        if self.number().is_some() == beside.number().is_some() {
+            return;
+        }
+        let Some(own) = self.text[self.indent..].split_whitespace().next() else {
+            return;
+        };
+        let Some(mark) = beside.text[beside.indent..].split_whitespace().next() else {
+            return;
+        };
+        self.text = format!(
+            "{}{mark}{}",
+            self.indent(),
+            &self.text[self.indent + own.len()..]
+        );
+        self.kind = kind_of(&self.text);
     }
 
     /// The first column that is under this item when its number is `number`.
@@ -497,6 +517,66 @@ impl Outline {
         self.finish(plan)
     }
 
+    /// The levels that item `i` can have when it goes in front of line `gap`, and the line above
+    /// its new place. The lines under that place keep their items.
+    pub fn levels_at(
+        &self,
+        i: usize,
+        gap: usize,
+    ) -> Option<(RangeInclusive<usize>, Option<usize>)> {
+        let own = i..self.ends[i];
+        if own.start < gap && gap < own.end {
+            return None;
+        }
+        let is_other = |j: &usize| !own.contains(j) && self.lines[*j].kind != Kind::Blank;
+        let above = (0..gap).rev().find(is_other);
+        let below = (gap..self.lines.len()).find(is_other);
+        if below.is_some_and(|j| !self.is_item(j)) {
+            return None;
+        }
+        let least = below.map_or(0, |j| self.level(j));
+        let most = above.map_or(0, |j| self.level(j) + usize::from(self.is_item(j)));
+        (least <= most).then_some((least..=most, above))
+    }
+
+    /// Puts item `i`, with all under it, in front of line `gap` at `level`.
+    pub fn put(&self, i: usize, gap: usize, level: usize) -> Option<Changed> {
+        let (levels, above) = self.levels_at(i, gap)?;
+        if !levels.contains(&level) {
+            return None;
+        }
+        let holders = std::iter::successors(above, |&j| self.parent(j));
+        let parent = match level.checked_sub(1) {
+            Some(up) => Some(
+                holders
+                    .into_iter()
+                    .find(|&j| self.is_item(j) && self.level(j) == up)?,
+            ),
+            None => None,
+        };
+        let own = i..self.ends[i];
+        let mut plan = self.plan();
+        // It goes right after the lines above, in front of the empty ones.
+        let to = above.map_or(0, |j| j + 1);
+        plan.order = (0..to)
+            .filter(|j| !own.contains(j))
+            .chain(own.clone())
+            .chain((to..self.lines.len()).filter(|j| !own.contains(j)))
+            .collect();
+        if plan.order.iter().enumerate().all(|(n, &j)| n == j) && self.lines[i].parent == parent {
+            return None;
+        }
+        plan.lines[i].parent = parent;
+        plan.placed.insert(i);
+        plan.fitted.extend(parent);
+        let is_beside =
+            |j: &usize| !own.contains(j) && self.is_item(*j) && self.lines[*j].parent == parent;
+        if let Some(beside) = (0..self.lines.len()).find(is_beside) {
+            plan.lines[i].take_mark(&self.lines[beside]);
+        }
+        self.finish(plan)
+    }
+
     /// Sets the numbers and the indents of `plan`.
     fn finish(&self, plan: Plan) -> Option<Changed> {
         let numbers = self.numbers(&plan);
@@ -558,6 +638,7 @@ impl Outline {
                             }
                         }
                     }
+                    (None, None) if !is_first => self.lines[0].indent().into(),
                     (None, None) => {
                         let old = line.indent();
                         let less = old.strip_prefix('\t').or_else(|| old.strip_prefix("  "));
@@ -756,6 +837,52 @@ mod tests {
             ),
         ] {
             check(name, outline(old).indented(&picked), new);
+        }
+    }
+
+    #[test]
+    fn an_item_goes_to_a_new_place_with_all_that_it_holds() {
+        for (old, i, gap, level, new) in [
+            ("- a\n- b\n- c", 2, 0, 0, Some("- c\n- a\n- b")),
+            ("- a\n  - x\n- b", 0, 3, 0, Some("- b\n- a\n  - x")),
+            ("- a\n  - x\n- b", 0, 3, 1, Some("- b\n  - a\n    - x")),
+            ("- a\n  - x\n- b", 2, 1, 1, Some("- a\n  - b\n  - x")),
+            (
+                "- a\n  - x\n    - y\n- b",
+                2,
+                0,
+                0,
+                Some("- y\n- a\n  - x\n- b"),
+            ),
+            // Only the depth changes.
+            ("- a\n  - x\n- b", 2, 2, 2, Some("- a\n  - x\n    - b")),
+            // The numbers count again, and the item takes the mark of its new list.
+            ("1. a\n2. b\n3. c", 2, 1, 0, Some("1. a\n2. c\n3. b")),
+            ("1. a\n2. b\n   - x", 2, 0, 0, Some("1. x\n2. a\n3. b")),
+            (
+                "- [ ] a\n- p\n  1. x",
+                0,
+                3,
+                1,
+                Some("- p\n  1. x\n  2. [ ] a"),
+            ),
+            // The empty lines and the text of an item.
+            (
+                "- a\n\n- b\n\n  text",
+                2,
+                0,
+                0,
+                Some("- b\n\n  text\n- a\n"),
+            ),
+            // Its own place, a place in itself and a depth that has no item above it.
+            ("- a\n- b", 0, 1, 0, None),
+            ("- a\n  - x\n    - y", 0, 2, 1, None),
+            ("- a\n- b\n- c", 2, 1, 2, None),
+            ("- a\n  - x\n- b", 2, 1, 0, None),
+        ] {
+            let got = outline(old).put(i, gap, level);
+            let got = got.map(|new| new.lines.join("\n"));
+            assert_eq!(got.as_deref(), new, "{i} to {gap} at {level} in {old:?}");
         }
     }
 
@@ -1089,8 +1216,8 @@ mod tests {
         use rand::{Rng, SeedableRng, rngs::StdRng};
 
         let mut rng = StdRng::seed_from_u64(3);
-        let mut changes = [0; 4];
-        for _ in 0..20_000 {
+        let mut changes = [0; 5];
+        for _ in 0..25_000 {
             let mut lines: Vec<String> = Vec::new();
             let mut open: Vec<(usize, String)> = Vec::new();
             for n in 0..rng.random_range(2..12) {
@@ -1138,12 +1265,14 @@ mod tests {
             let Some(&i) = items.get(rng.random_range(0..items.len().max(1))) else {
                 continue;
             };
-            let key = rng.random_range(0..4);
+            let key = rng.random_range(0..5);
+            let (gap, level) = (rng.random_range(0..=lines.len()), rng.random_range(0..4));
             let changed = match key {
                 0 => list.indented(&[i]),
                 1 => list.outdented(&[i]),
                 2 => list.moved(&[i], rng.random_bool(0.5)),
-                _ if list.lines[i].is_item() => list.broken(i, lines[i].len() - 1),
+                3 if list.lines[i].is_item() => list.broken(i, lines[i].len() - 1),
+                4 if list.lines[i].is_item() => list.put(i, gap, level),
                 _ => None,
             };
             let Some(changed) = changed else { continue };
@@ -1164,6 +1293,11 @@ mod tests {
                     1 if at == i => old[i].and_then(|holder| old[holder]),
                     1 if at > i && beside(at) && old[i].is_some() => Some(i),
                     3 if !is_new && old[at] == Some(i) => Some(lines.len()),
+                    4 if at == i => {
+                        let (_, above) = list.levels_at(i, gap).unwrap();
+                        let mut up = std::iter::successors(above, |&j| old[j]);
+                        up.find(|&j| level == list.level(j) + 1)
+                    }
                     _ => old[at],
                 };
                 assert_eq!(holder, want, "{key} {i} {lines:#?} {changed:#?}");
