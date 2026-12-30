@@ -296,6 +296,17 @@ struct Frame {
     /// The badges of the changes, with the change of each.
     badges: Vec<(Hitbox, i64)>,
     overlays: Vec<Overlay>,
+    guides: Vec<Guide>,
+}
+
+/// The line down from the dot of an item, along all that is under it.
+#[derive(Debug, Clone, PartialEq)]
+struct Guide {
+    /// The line of the text that the item is on.
+    item: usize,
+    x: Pixels,
+    top: Pixels,
+    bottom: Pixels,
 }
 
 /// The source editor of one note.
@@ -392,6 +403,8 @@ pub struct EditorView {
     folds: Option<folds::Hidden>,
     /// The line under the pointer.
     hover_line: Option<usize>,
+    /// The item whose line of the list is under the pointer.
+    hover_guide: Option<usize>,
     /// The lists that were in view since the last change, each with its first line.
     lists: RefCell<Vec<(usize, Rc<Outline>)>>,
     /// The marks in the left margin; an edit clears the change marks over its lines.
@@ -544,6 +557,7 @@ impl EditorView {
             math: None,
             folded: Vec::new(),
             hover_line: None,
+            hover_guide: None,
             folds: None,
             lists: RefCell::default(),
             margin_marks: Vec::new(),
@@ -1787,6 +1801,7 @@ impl EditorView {
             let y = view_h + px(10_000.);
             overlays.push(Overlay::Part { at: live, y });
         }
+        let guides = self.guides_for(&lines);
         self.frame = Frame {
             bounds,
             lines,
@@ -1796,6 +1811,7 @@ impl EditorView {
             hitbox: None,
             badges: Vec::new(),
             overlays,
+            guides,
         };
     }
 
@@ -2576,6 +2592,7 @@ impl EditorView {
             if let Some(look) = style.quote_box {
                 self.paint_quote_boxes(look, bounds, window);
             }
+            self.paint_guides(window);
             // Under the selection, so a selected highlight still shows as selected.
             for l in &self.frame.lines {
                 self.in_grid(l, window, |window| {
@@ -2983,6 +3000,7 @@ impl Render for EditorView {
                     cx.notify();
                 }
                 if !hovered {
+                    this.hover_list(None, cx);
                     this.hover_at(None, false, cx);
                     this.hover_grid(None, cx);
                 }
@@ -3032,7 +3050,8 @@ impl Render for EditorView {
                             view.update(cx, |this, _| {
                                 this.set_head_h(head_h);
                                 this.layout(bounds, window);
-                                let boxes: Vec<_> = this.task_rects().map(|(b, ..)| b).collect();
+                                let boxes = this.task_rects().map(|(b, ..)| b);
+                                let boxes: Vec<_> = boxes.chain(this.guide_rects()).collect();
                                 (
                                     this.frame.head_y,
                                     this.frame.foot_y,

@@ -6,7 +6,9 @@ use gpui_kit::{
     Anchor, AnchoredPositionMode, AnyElement, App, Bounds, Context, Div, Focusable, FontWeight,
     Point, SharedString, Stateful, Window, anchored, deferred, div, point, px, relative, size,
 };
-use rnote_client::script::theme::{BASES, Base, COLOR_COUNT, ColorName, FontName, Mode, Part};
+use rnote_client::script::theme::{
+    BASES, Base, COLOR_COUNT, ColorName, FontName, LIST_LINES, Mode, Part,
+};
 
 use super::super::SettingsView;
 use super::super::draw::{Cards, OPEN, press};
@@ -341,6 +343,17 @@ impl SettingsView {
             (_, Part::Size(name)) => card
                 .when(row.is_own, |d| d.child(reset()))
                 .children(self.look.slider(name).cloned()),
+            (PartValue::ListLines(now), _) => {
+                let reset = row.is_own.then(&mut reset);
+                let all = LIST_LINES.map(|(value, label, lines)| {
+                    let id = move || format!("list-lines-{value}");
+                    let button = tones.segment(label, id, lines == *now, p);
+                    press(button, cx, move |this, window, cx| {
+                        this.set_part(part, value.into(), window, cx);
+                    })
+                });
+                card.children(reset).child(tones.segments(p).children(all))
+            }
             _ => card,
         }
     }

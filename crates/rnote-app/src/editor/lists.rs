@@ -4,17 +4,23 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
 
-use gpui_kit::Window;
+use gpui_kit::{Bounds, Pixels, Point, Window, fill, point, px, size};
 
 use rnote_editor::{Replace, Selection, Selections, changed_range};
 
-use super::EditorView;
 use super::layout::{Place, Show};
 use super::markdown_edit::{is_list_line, parse_line_prefix};
 use super::outline::{Changed, Outline};
+use super::{EditorView, FrameLine, Guide};
+use crate::theme::ListLines;
 
 /// The px from one level of a list to the next.
 pub(super) const LEVEL_W: u32 = 24;
+
+/// From the left of an item to the middle of its dot, in px.
+const DOT_X: f32 = 3.0;
+/// The room around the line of an item that takes a click, in px.
+const GUIDE_HIT: f32 = 13.0;
 
 type Edits = Option<Vec<Replace>>;
 
@@ -113,6 +119,88 @@ impl EditorView {
         let (first, list) = self.list_of(ix)?;
         let is_item = list.is_item(ix - first);
         is_item.then(|| self.level_edit(&[ix], true, now))
+    }
+
+    /// The line of each item that holds other ones, along `lines`, which are in view.
+    pub(super) fn guides_for(&self, lines: &[FrameLine]) -> Vec<Guide> {
+        let mut guides: Vec<Guide> = Vec::new();
+        if self.source_mode || self.style.list_lines == ListLines::None {
+            return guides;
+        }
+        for line in lines {
+            let start = self.verbatim_range(line.ix).map_or(line.ix, |r| r.start);
+            // A line at the left edge that is no item is in no list.
+            if line.laid.left == px(0.0) {
+                continue;
+            }
+            let Some((first, list)) = self.list_of(start) else {
+                continue;
+            };
+            let mut holder = list.parent(start - first);
+            while let Some(i) = holder {
+                holder = list.parent(i);
+                let bottom = line.y + line.laid.height();
+                let item = first + i;
+                if let Some(guide) = guides.iter_mut().find(|guide| guide.item == item) {
+                    guide.bottom = bottom;
+                } else if list.has_items(i) {
+                    guides.push(Guide {
+                        item,
+                        x: px(list.level(i) as f32 * LEVEL_W as f32 + DOT_X),
+                        top: line.y,
+                        bottom,
+                    });
+                }
+            }
+        }
+        guides
+    }
+
+    /// The part of the window around each line of an item that takes a click.
+    pub(super) fn guide_rects(&self) -> impl Iterator<Item = Bounds<Pixels>> {
+        let o = self.frame.bounds.origin;
+        self.frame.guides.iter().map(move |guide| {
+            let at = point(o.x + guide.x - px(GUIDE_HIT / 2.0), o.y + guide.top);
+            Bounds::new(at, size(px(GUIDE_HIT), guide.bottom - guide.top))
+        })
+    }
+
+    /// The item whose line is under the window point `at`.
+    pub(super) fn guide_at(&self, at: Point<Pixels>) -> Option<usize> {
+        let hit = self.guide_rects().position(|rect| rect.contains(&at))?;
+        Some(self.frame.guides[hit].item)
+    }
+
+    pub(super) fn paint_guides(&self, window: &mut Window) {
+        let o = self.frame.bounds.origin;
+        let [soft, near, on] = self.style.list_inks;
+        // The innermost item around the pointer, which the lines have last.
+        let around = self.hover_line.and_then(|ix| {
+            let y = self.frame.lines.iter().find(|line| line.ix == ix)?.y;
+            let is_around = |guide: &&Guide| {
+                guide.item == ix || guide.item < ix && guide.top <= y && y < guide.bottom
+            };
+            let around = self.frame.guides.iter().filter(is_around);
+            around.map(|guide| guide.item).max()
+        });
+        for guide in &self.frame.guides {
+            let is_on = self.hover_guide == Some(guide.item);
+            let ink = if is_on {
+                on
+            } else if around == Some(guide.item) {
+                near
+            } else if self.style.list_lines == ListLines::Soft {
+                soft
+            } else {
+                continue;
+            };
+            let at = point(o.x + guide.x, o.y + guide.top);
+            let line = Bounds::new(
+                at,
+                size(px(if is_on { 2.0 } else { 1.0 }), guide.bottom - guide.top),
+            );
+            window.paint_quad(fill(line, ink));
+        }
     }
 
     /// Where line `ix` goes, whose text is `text`: each level of a list is as wide as the others.

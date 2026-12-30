@@ -11,7 +11,7 @@ use rnote_client::script::theme::{
     self, COLOR_COUNT, ColorName, FontName, Ink, MOST_PLOT_COLORS, SizeName, SkinDraws, Styles,
     ThemeCall, ThemeValues, default_palette,
 };
-pub use rnote_client::script::theme::{Color, Mode};
+pub use rnote_client::script::theme::{Color, ListLines, Mode};
 use serde_json::Value;
 
 use crate::fonts;
@@ -233,6 +233,7 @@ pub struct Look {
     pub palette: Palette,
     pub sizes: Sizes,
     pub fonts: Fonts,
+    pub list_lines: ListLines,
     /// What the skin says about the parts of a window.
     pub styles: Arc<Styles>,
 }
@@ -258,6 +259,7 @@ impl Look {
             palette: Palette::new(values.colors(dark)),
             sizes: Sizes::new(values),
             fonts: Fonts::new(values),
+            list_lines: values.list_lines(),
             styles: Arc::new(values.styles().clone()),
         }
     }

@@ -11,8 +11,8 @@ use rnote_client::script::settings::{
     ATTACHMENTS, DAILY_DIR, DAILY_FORMAT, DAILY_TEMPLATE, SETTINGS, Setting, TEMPLATES,
 };
 use rnote_client::script::theme::{
-    BASES, FULL, InUse, Kind, Part, SizeName, Source, Suggested, ThemeValues, is_hard_to_read,
-    nearest, suggest,
+    BASES, FULL, InUse, Kind, LIST_LINES, Part, SizeName, Source, Suggested, ThemeValues,
+    is_hard_to_read, nearest, suggest,
 };
 use rnote_client::script::{ConfigHashes, ConfigScope};
 use rnote_client::{agent_label, is_hidden_char};
@@ -321,6 +321,10 @@ impl Facts {
             Kind::Base => {
                 row["kind"] = "choice".into();
                 row["choices"] = BASES.iter().map(|base| base.name).collect();
+            }
+            Kind::ListLines => {
+                row["kind"] = "choice".into();
+                row["choices"] = LIST_LINES.iter().map(|lines| lines.0).collect();
             }
             Kind::Font(..) => row["kind"] = "font".into(),
             Kind::Size {

@@ -258,6 +258,11 @@ impl Outline {
         self.ends[i]
     }
 
+    /// Whether an item is under item `i`.
+    pub fn has_items(&self, i: usize) -> bool {
+        self.lines[i + 1..self.ends[i]].iter().any(Line::is_item)
+    }
+
     /// How many items are under item `i`.
     pub fn count_under(&self, i: usize) -> usize {
         let under = &self.lines[i + 1..self.ends[i]];

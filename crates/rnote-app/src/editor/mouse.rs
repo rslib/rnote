@@ -84,6 +84,14 @@ impl EditorView {
             }
             return;
         }
+        if !e.modifiers.shift
+            && let Some(item) = self.guide_at(e.position)
+        {
+            if !self.frame.stale && e.click_count <= 1 {
+                self.toggle_fold(item, cx);
+            }
+            return;
+        }
         // A click opens the link that the hover names, and no link off the text.
         if e.modifiers.secondary(cx)
             && let Some(target) = self.link_under(e.position)
@@ -203,7 +211,7 @@ impl EditorView {
             self.pointer_in = true;
             self.hover_at(Some(e.position), e.modifiers.secondary(cx), cx);
             self.hover_grid(Some(e.position), cx);
-            self.hover_line_at(e.position, cx);
+            self.hover_list(Some(e.position), cx);
             return;
         }
         let (at, up) = self.hit_at(e.position, false);
@@ -219,14 +227,17 @@ impl EditorView {
         self.upstream = up;
     }
 
-    /// Notes the line under the pointer, for the buttons that show only there.
-    fn hover_line_at(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
-        let y = at.y - self.frame.bounds.origin.y;
-        let mut lines = self.frame.lines.iter();
-        let line = lines.find(|l| l.y <= y && y < l.y + l.laid.height());
-        let line = line.map(|l| l.ix);
-        if line != self.hover_line {
-            self.hover_line = line;
+    /// Notes the line and the line of a list under the pointer.
+    pub(super) fn hover_list(&mut self, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        let line = at.and_then(|at| {
+            let y = at.y - self.frame.bounds.origin.y;
+            let mut lines = self.frame.lines.iter();
+            let line = lines.find(|l| l.y <= y && y < l.y + l.laid.height())?;
+            Some(line.ix)
+        });
+        let guide = at.and_then(|at| self.guide_at(at));
+        if (line, guide) != (self.hover_line, self.hover_guide) {
+            (self.hover_line, self.hover_guide) = (line, guide);
             cx.notify();
         }
     }

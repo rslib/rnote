@@ -552,7 +552,7 @@ fn summary(steps: &[Step]) -> String {
             Part::Color { dark, .. } => colors[usize::from(dark)] += 1,
             Part::Font(_) => fonts.push(label),
             Part::Size(_) => sizes.push(label),
-            Part::Mode | Part::Base => first.push(label),
+            Part::Mode | Part::Base | Part::ListLines => first.push(label),
         }
     }
     let the = |label: &str| format!("the {}", label.to_lowercase());

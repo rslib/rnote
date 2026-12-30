@@ -29,9 +29,11 @@ yield* theme({
 | `headingFont` | Font for titles and headings. |
 | `codeFont` | Font for code. |
 | `windowFont` | Font for the sidebar, tabs and menus. |
+| `listLines` | The lines between the items of a list: always soft, only under the mouse or none. |
 
 `mode` is `system`, `light` or `dark`.
 `base` is `rnote`, `Paper`, `Forest`, `Ocean` or `High contrast`.
+`listLines` is `soft`, `hover` or `none`.
 Use a font name from your device, or `System` for the system font.
 On a Mac, `Georgia`, `Baskerville`, `Helvetica Neue` and `Menlo` are always available.
 

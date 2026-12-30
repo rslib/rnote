@@ -360,3 +360,29 @@ fn the_fold_keys_take_the_item_around_the_caret(cx: &mut TestAppContext) {
     assert_eq!(keys("secondary-alt-["), [0]);
     assert_eq!(keys("secondary-alt-]"), [0, 1, 2, 5]);
 }
+
+#[gpui_kit::test]
+fn a_line_joins_what_is_under_an_item(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "- a\n  - b\n    - c\n\n  - d\n- e\n  text\n\nend");
+    let guides = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let frame = &view.read(cx).frame;
+            let y = |ix: usize| frame.lines.iter().find(|l| l.ix == ix).map(|l| l.y);
+            let ends = |g: &Guide| (Some(g.top) == y(g.item + 1), g.bottom);
+            let of = |g: &Guide| (g.item, f32::from(g.x), ends(g).0, Some(ends(g).1) == y(5));
+            frame.guides.iter().map(of).collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(guides(cx), [(0, 3.0, true, true), (1, 27.0, true, false)]);
+
+    let at = cx.update(|_, cx| {
+        let rects: Vec<_> = view.read(cx).guide_rects().collect();
+        rects[1].center()
+    });
+    cx.simulate_mouse_move(at, None, Modifiers::default());
+    assert_eq!(cx.update(|_, cx| view.read(cx).hover_guide), Some(1));
+    cx.simulate_click(at, Modifiers::default());
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(guides(cx).len(), 1);
+}

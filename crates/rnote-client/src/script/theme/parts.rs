@@ -11,6 +11,7 @@ pub enum Part {
     Color { dark: bool, name: ColorName },
     Font(FontName),
     Size(SizeName),
+    ListLines,
 }
 
 impl Part {
@@ -25,6 +26,7 @@ impl Part {
         let rest = TABLE.iter().filter_map(|s| match s.kind {
             Kind::Font(name, _) => Some(Part::Font(name)),
             Kind::Size { name, .. } => Some(Part::Size(name)),
+            Kind::ListLines => Some(Part::ListLines),
             _ => None,
         });
         let first = [Part::Mode, Part::Base].into_iter();
@@ -33,7 +35,9 @@ impl Part {
 
     pub fn setting(self) -> &'static Setting {
         let is_it = |s: &&Setting| match (self, s.kind) {
-            (Part::Mode, Kind::Mode) | (Part::Base, Kind::Base) => true,
+            (Part::Mode, Kind::Mode)
+            | (Part::Base, Kind::Base)
+            | (Part::ListLines, Kind::ListLines) => true,
             (Part::Color { name, .. }, Kind::Color(n, _)) => n == name,
             (Part::Font(name), Kind::Font(n, _)) => n == name,
             (Part::Size(name), Kind::Size { name: n, .. }) => n == name,
@@ -171,6 +175,11 @@ impl ThemeValues {
             }
             Part::Font(name) => self.font(name).map(Value::from),
             Part::Size(name) => self.sizes[name as usize].map(size_value),
+            Part::ListLines => {
+                let lines = self.list_lines?;
+                let of = LIST_LINES.iter().find(|(.., l)| *l == lines)?;
+                Some(of.0.into())
+            }
         }
     }
 
@@ -190,6 +199,7 @@ impl ThemeValues {
                 }
                 Part::Font(name) => self.fonts[name as usize] = None,
                 Part::Size(name) => self.sizes[name as usize] = None,
+                Part::ListLines => self.list_lines = None,
             }
             return Ok(());
         };
@@ -230,7 +240,9 @@ impl ThemeValues {
         }
         out.push_str(&colors(false));
         out.push_str(&colors(true));
-        for part in Part::all().filter(|part| matches!(part, Part::Font(_) | Part::Size(_))) {
+        for part in Part::all()
+            .filter(|part| matches!(part, Part::Font(_) | Part::Size(_) | Part::ListLines))
+        {
             if let Some(value) = self.get(part) {
                 out.push_str(&line(part.setting().name, &value));
             }

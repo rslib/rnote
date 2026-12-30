@@ -3,7 +3,7 @@
 use gpui_kit::SharedString;
 use rnote_client::script::settings::Page;
 use rnote_client::script::theme::{
-    BASES, Color, ColorName, Kind, Part, Source, TABLE, is_hard_to_read,
+    BASES, Color, ColorName, Kind, ListLines, Part, Source, TABLE, is_hard_to_read,
 };
 
 use super::super::SettingsView;
@@ -45,6 +45,7 @@ pub enum PartValue {
     Font(SharedString),
     /// Its slider has the number.
     Size,
+    ListLines(ListLines),
 }
 
 const HARD: &str = "Hard to read";
@@ -121,6 +122,10 @@ impl SettingsView {
                         ("Fonts", problem, PartValue::Font(label.into()))
                     }
                     Part::Size(_) => ("Sizes and space", None, PartValue::Size),
+                    Part::ListLines => {
+                        let lines = self.look.now.values.list_lines();
+                        ("Sizes and space", None, PartValue::ListLines(lines))
+                    }
                     _ => continue,
                 };
                 if section != wanted || !self.finds_part(part, section, words, &finds) {

@@ -196,6 +196,35 @@ fn a_table_of_a_note() {
     }
 }
 
+const PLANS: &str = "# Plans
+
+- Trip to the reef
+  - What we take with us, and who brings it, also for the way back when the wind turns
+    - Rope
+    - Water for twelve days
+  - Boat
+    1. Ask the pilot
+    2. Load it
+  - [ ] Send the letters
+- Paper
+  - Method
+
+    A line of text under the method.
+    ```python
+    water = 12
+    ```
+- Garden
+";
+
+#[test]
+fn a_list_of_a_note() {
+    for mode in ["light", "dark"] {
+        let mut it = plain(mode, &[], PLANS);
+        point_at(&mut it, (600., 300.), &[]);
+        shoot(&mut it, &format!("list-{mode}"));
+    }
+}
+
 #[test]
 fn pictures() {
     for mode in ["light", "dark"] {
