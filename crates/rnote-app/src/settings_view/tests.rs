@@ -107,9 +107,16 @@ fn click(w: WindowHandle<Shell>, what: &'static str, cx: &mut TestAppContext) {
 
 /// Scrolls the page when `what` is under the end of the panel.
 fn scroll_into_panel(w: WindowHandle<Shell>, what: &'static str, cx: &mut TestAppContext) {
+    scroll_above(w, what, 0., cx);
+}
+
+/// Scrolls the page when `what` is less than `room` over the end of the panel.
+fn scroll_above(w: WindowHandle<Shell>, what: &'static str, room: f32, cx: &mut TestAppContext) {
     let mut vcx = VisualTestContext::from_window(w.into(), cx);
     let at = vcx.debug_bounds(what).expect(what).center().y;
-    let end = vcx.debug_bounds("settings").map(|panel| panel.bottom());
+    let end = vcx
+        .debug_bounds("settings")
+        .map(|panel| panel.bottom() - px(room));
     let Some((view, end)) = pane(w, cx).zip(end).filter(|(_, end)| at > *end) else {
         return;
     };
@@ -513,7 +520,6 @@ fn a_click_on_the_top_row_closes_and_a_second_press_does_not(cx: &mut TestAppCon
         "why the text was refused still shows"
     );
     input(d.w, &view, DAILY_DIR, "daily", cx);
-    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
     let tiling = gpui_kit::Tiling::tiled();
     cx.simulate_window_decorations_change(d.w.into(), gpui_kit::Decorations::Client { tiling });
     draw(d.w, cx);
