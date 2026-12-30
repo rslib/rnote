@@ -12,7 +12,7 @@ use rnote_client::script::settings::{
 use rnote_client::trust::CodeTrust;
 
 use super::rows::{Control, Item, Row};
-use super::{LastPage, Page, READ_EVERY, SettingsView};
+use super::{LastPage, Menu, Page, READ_EVERY, SettingsView};
 use crate::shell::Shell;
 use crate::workspace::in_process;
 use crate::workspace::windows::{draw, setup, type_in};
@@ -98,8 +98,36 @@ fn keys(w: WindowHandle<Shell>, keys: &'static str, cx: &mut TestAppContext) {
 
 fn click(w: WindowHandle<Shell>, what: &'static str, cx: &mut TestAppContext) {
     draw(w, cx);
+    scroll_into_panel(w, what, cx);
     let mut vcx = VisualTestContext::from_window(w.into(), cx);
     let at = vcx.debug_bounds(what).expect(what).center();
+    vcx.simulate_click(at, Modifiers::none());
+    draw(w, cx);
+}
+
+/// Scrolls the page when `what` is under the end of the panel.
+fn scroll_into_panel(w: WindowHandle<Shell>, what: &'static str, cx: &mut TestAppContext) {
+    let mut vcx = VisualTestContext::from_window(w.into(), cx);
+    let at = vcx.debug_bounds(what).expect(what).center().y;
+    let end = vcx.debug_bounds("settings").map(|panel| panel.bottom());
+    let Some((view, end)) = pane(w, cx).zip(end).filter(|(_, end)| at > *end) else {
+        return;
+    };
+    view.update(cx, |v, cx| {
+        let mut offset = v.scroll.offset();
+        offset.y -= at - end + px(300.);
+        v.scroll.set_offset(offset);
+        cx.notify();
+    });
+    draw(w, cx);
+}
+
+/// Clicks beside the panel, under the row that moves the window.
+fn click_outside(w: WindowHandle<Shell>, cx: &mut TestAppContext) {
+    draw(w, cx);
+    let mut vcx = VisualTestContext::from_window(w.into(), cx);
+    let panel = vcx.debug_bounds("settings").expect("the panel");
+    let at = panel.origin + gpui_kit::point(px(-10.), px(100.));
     vcx.simulate_click(at, Modifiers::none());
     draw(w, cx);
 }
@@ -231,11 +259,12 @@ fn closing_the_settings_gives_back_the_note_and_the_caret(cx: &mut TestAppContex
     let focus =
         |cx: &mut TestAppContext| d.w.update(cx, |_, window, cx| window.focused(cx)).unwrap();
     let before = focus(cx);
-    for close in ["escape", "secondary-,", "click"] {
+    for close in ["escape", "secondary-,", "cross", "outside"] {
         open_pane(d.w, cx);
         assert_ne!(focus(cx), before);
         match close {
-            "click" => click(d.w, "nav-Back to notes", cx),
+            "cross" => click(d.w, "settings-close", cx),
+            "outside" => click_outside(d.w, cx),
             key => keys(d.w, key, cx),
         }
         assert!(pane(d.w, cx).is_none(), "{close}");
@@ -244,6 +273,44 @@ fn closing_the_settings_gives_back_the_note_and_the_caret(cx: &mut TestAppContex
     type_in(&d.ws, "X", cx);
     let text = d.ws.read_with(cx, |w, cx| w.active_note_text(cx));
     assert_eq!(text.as_deref(), Some("alXpha"));
+}
+
+#[gpui_kit::test]
+fn a_click_outside_closes_an_open_list_first(cx: &mut TestAppContext) {
+    let (d, view) = open("", "", cx);
+    view.update(cx, |v, cx| {
+        v.menu = Some(Menu { item: 0, at: 0 });
+        cx.notify();
+    });
+    click_outside(d.w, cx);
+    assert!(view.read_with(cx, |v, _| v.menu.is_none()));
+    assert!(pane(d.w, cx).is_some());
+    click_outside(d.w, cx);
+    assert!(pane(d.w, cx).is_none());
+}
+
+#[gpui_kit::test]
+fn the_settings_are_a_panel_and_fill_a_small_window(cx: &mut TestAppContext) {
+    let (d, _) = open("", "", cx);
+    for (width, height, fills) in [
+        (1280., 820., false),
+        (700., 820., true),
+        (1280., 480., true),
+    ] {
+        let room = gpui_kit::size(px(width), px(height));
+        cx.simulate_window_resize(d.w.into(), room);
+        draw(d.w, cx);
+        let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+        let area = vcx.debug_bounds("settings").unwrap();
+        assert_eq!(area.size == room, fills, "{width} {height}");
+        assert_eq!(shows(d.w, "settings-close", cx), !fills);
+        assert_eq!(shows(d.w, "nav-Back to notes", cx), fills);
+        assert_eq!(
+            shows(d.w, "tab-0-A.md", cx),
+            !fills,
+            "the note is behind it"
+        );
+    }
 }
 
 #[gpui_kit::test]
@@ -366,10 +433,13 @@ fn a_click_that_refuses_a_text_does_not_hide_why(cx: &mut TestAppContext) {
         assert!(refused && said.contains(why), "{to}: {said}");
     }
     input(d.w, &view, TEMPLATES, "../out", cx);
-    click(d.w, "nav-Back to notes", cx);
+    view.update(cx, |v, _| v.toast = None);
+    click_outside(d.w, cx);
+    let (said, refused) = toast(&view, cx).expect("why it stays");
+    assert!(refused && said.contains(why), "{said}");
+    assert!(pane(d.w, cx).is_some(), "the text is still there");
+    click_outside(d.w, cx);
     assert!(pane(d.w, cx).is_none());
-    let said = d.ws.read_with(cx, |w, cx| w.notice(cx)).unwrap().0;
-    assert!(said.contains(why), "{said}");
 }
 
 #[gpui_kit::test]

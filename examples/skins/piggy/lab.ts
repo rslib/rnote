@@ -247,20 +247,20 @@ export function* labLook(ui: SkinUi) {
 
   yield* ui.settings((s) =>
     row(
-      { fill: "#sidebar", align: "stretch" },
+      { fill: "#sidebar", align: "stretch", round: s.isPanel ? 18 : 0, border: s.isPanel ? EDGE : undefined },
       col(
         { width: s.isNarrow ? 236 : 308, pad: [25, 19, 28, 19] },
-        row({ height: 64, align: "start", pad: [0, 6], movesWindow: true }, dots()),
+        !s.isPanel && row({ height: 64, align: "start", pad: [0, 6], movesWindow: true }, dots()),
         round("Settings", 31, { height: 58, pad: [0, 13] }),
         s.search({ height: 40, size: 16, pad: [0, 12] }),
         s.pages({ grow: true, pad: [12, 0, 0, 0] }),
         s.back({ height: 43, round: 12, pad: [0, 13], hover: { fill: HOVER } }, row({ grow: true, gap: 14 }, icon("back", 22), label("Back to notes", { grow: true, size: 17, bold: true }))),
       ),
       box(
-        { grow: true, fill: "#page" },
+        { grow: true, fill: "#page", round: s.isPanel ? [0, 17, 17, 0] : 0 },
         s.isWide && box({ at: { right: 26, bottom: 14 }, width: 180, height: 140, fill: scene.thesis }),
         col(
-          { pad: [s.isNarrow ? 48 : 96, s.isWide ? 220 : s.isNarrow ? 30 : 56, 0, s.isWide ? 148 : s.isNarrow ? 30 : 56] },
+          { pad: [s.isNarrow || s.isPanel ? 48 : 96, s.isWide ? 220 : s.isNarrow ? 30 : 56, 0, s.isWide ? 148 : s.isNarrow ? 30 : 56] },
           row({ spread: "between" }, round(s.title, s.isNarrow ? 32 : 46), s.scopes),
           s.page({ grow: true, pad: [22, 0, 0, 0] }),
         ),

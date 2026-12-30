@@ -83,7 +83,7 @@ export const scroll = skin("Scroll", {
 
     yield* ui.settings((s) =>
       box(
-        { fill: paper },
+        { fill: paper, border: s.isPanel ? "#9d8f73" : undefined },
         options.coast && box({ fill: coast, at: { left: 0, bottom: 0 }, width: 460, height: 152 }),
         row(
           { align: "stretch" },

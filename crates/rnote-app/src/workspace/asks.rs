@@ -395,14 +395,14 @@ impl Workspace {
             .text_color(fill(p.agent))
             .child(offer_title(&offer));
         let look = link("Look", pane, p)
-            .debug_selector(|| "offer-look".into())
+            .debug_selector(|| "strip-look".into())
             .on_click(cx.listener(move |_, _, _, cx| {
                 if settled(since, cx) {
                     cx.emit(WorkspaceEvent::LookAtOffer(id));
                 }
             }));
         let discard = link("Discard", pane, p)
-            .debug_selector(|| "offer-discard".into())
+            .debug_selector(|| "strip-discard".into())
             .on_click(cx.listener(move |w, _, _, cx| {
                 if settled(agent_since, cx) {
                     w.vault.update(cx, |v, cx| {

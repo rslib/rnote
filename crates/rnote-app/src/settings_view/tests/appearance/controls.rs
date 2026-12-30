@@ -12,6 +12,8 @@ fn a_drag_of_a_slider_repaints_the_sample_and_writes_once(cx: &mut TestAppContex
     let at = |part: f32| point(track.left() + track.size.width * part, y);
     mouse(&d, Hand::Down, at(0.5), cx);
     assert_eq!(sample(&view, cx).sizes.text_size, 18.);
+    // The new focus draws the page once more.
+    mouse(&d, Hand::Move, at(0.55), cx);
     let (pane_draws, sample_draws) = draws(&view, cx);
     for part in [0.6, 0.7, 0.8, 0.9] {
         mouse(&d, Hand::Move, at(part), cx);

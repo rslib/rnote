@@ -879,6 +879,13 @@ impl Workspace {
         self.right_inset
     }
 
+    /// True when the window told it all of this before. `insets` are left, right and bottom.
+    pub fn is_placed(&self, insets: [f32; 3], sidebar_open: bool, right_panel_open: bool) -> bool {
+        [self.left_inset, self.right_inset, self.bottom_inset] == insets
+            && self.ext.sidebar_open == sidebar_open
+            && self.ext.right_panel_open == right_panel_open
+    }
+
     /// Takes `w` px off the right of the pane area, for a panel beside the panes.
     pub fn set_right_inset(&mut self, w: f32, cx: &mut Context<Self>) {
         if self.right_inset != w {
@@ -2962,6 +2969,10 @@ impl Workspace {
         });
         self.menu = Some((menu, closes));
         cx.notify();
+    }
+
+    pub fn skin_layout(&self) -> Option<SkinLayout> {
+        self.layout_of_skin
     }
 
     /// Takes the place that a skin gives the workspace, or `None` for the one of rnote.

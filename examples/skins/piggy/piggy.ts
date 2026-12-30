@@ -103,10 +103,10 @@ export const piggy = skin("Piggy", {
     const star = stars[options.look];
     const corner = isMoon ? 30 : 38;
 
-    const sky = (...inside: Child[]) =>
+    const sky = (style: BoxStyle, isPlain: boolean, ...inside: Child[]) =>
       box(
-        { fill: fade(isMoon ? ["#422672", "#6445a6", "#53368e"] : ["#5b3a99", "#6942aa", "#61419e"]), color: WHITE },
-        !isMoon && box({ at: { left: 0, top: 0, right: 0, bottom: 0 }, fill: gingham }),
+        { ...style, fill: fade(isMoon ? ["#422672", "#6445a6", "#53368e"] : ["#5b3a99", "#6942aa", "#61419e"]), color: WHITE },
+        !isMoon && !isPlain && box({ at: { left: 0, top: 0, right: 0, bottom: 0 }, fill: gingham }),
         row({ align: "stretch" }, ...inside),
       );
 
@@ -206,6 +206,8 @@ export const piggy = skin("Piggy", {
       const pet = petsOf(w.agents);
       const more = w.agents.length - 3;
       return sky(
+        {},
+        false,
         w.hasSidebar &&
           col(
             { width: 302, pad: [19, 20, 20, 20] },
@@ -316,9 +318,12 @@ export const piggy = skin("Piggy", {
 
     yield* ui.settings((s) =>
       sky(
+        // A picture has no round corners.
+        s.isPanel ? { round: 26, border: "#b79ae0" } : {},
+        s.isPanel,
         col(
           { width: s.isNarrow ? 230 : 302, pad: [26, 20, 28, 20] },
-          row({ height: 52, align: "start", pad: [0, 6], movesWindow: true }, dots()),
+          !s.isPanel && row({ height: 52, align: "start", pad: [0, 6], movesWindow: true }, dots()),
           round("Settings", 31, { height: 54, pad: [0, 12] }),
           s.search({ height: 40, size: 16, pad: [0, 12] }),
           s.pages({ grow: true, pad: [12, 0, 0, 0] }),
@@ -327,13 +332,13 @@ export const piggy = skin("Piggy", {
           !isMoon && s.isWide && icon("hooves", 97, 26, { at: { left: 103, bottom: 63 } }),
         ),
         col(
-          { grow: true, pad: [76, 22, 20, 0] },
+          { grow: true, pad: [s.isPanel ? 22 : 76, 22, 20, 0] },
           paper(
             col(
               row(
                 { grow: true, align: "stretch" },
                 col(
-                  { grow: true, pad: [s.isNarrow ? 34 : 56, s.isNarrow ? 30 : 40, 0, s.isNarrow ? 34 : 90] },
+                  { grow: true, pad: s.isNarrow ? [34, 30, 0, 34] : s.isPanel ? [44, 10, 0, 48] : [56, 40, 0, 90] },
                   row({ spread: "between" }, round(s.title, s.isNarrow ? 30 : 44), s.scopes),
                   s.page({ grow: true, pad: [18, 0, 0, 0] }),
                 ),

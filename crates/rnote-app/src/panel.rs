@@ -353,6 +353,10 @@ impl RightPanel {
         }
     }
 
+    pub fn has_note(&self) -> bool {
+        self.parsed.is_some() || self.parsing.is_some() || self.resolved.is_some()
+    }
+
     /// Drops the outline and links, so the next open never starts with old ones.
     pub fn forget_note(&mut self) {
         (self.parsed, self.parsing, self.resolved) = (None, None, None);

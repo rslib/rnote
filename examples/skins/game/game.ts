@@ -300,7 +300,7 @@ export const game = skin("Game", {
       board(
         col(
           { width: s.isNarrow ? 210 : 316, pad: [18, 24, 24, s.isNarrow ? 16 : 34] },
-          row({ height: 24, movesWindow: true }, studsOfWindow()),
+          !s.isPanel && row({ height: 24, movesWindow: true }, studsOfWindow()),
           title("Settings", 28, { height: 44 }),
           rule({ height: 30 }),
           s.search({ height: 40, size: 16, color: "#d7c7a4" }),

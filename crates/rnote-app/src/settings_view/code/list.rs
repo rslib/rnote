@@ -180,6 +180,7 @@ impl SettingsView {
             .map(|d| dress.frame(d))
             .child(rows.track_scroll(&list.scroll).size_full());
         let typed = list.typed as f32;
+        let bottom = self.area.bottom();
         let code_font = font(cx.global::<Look>().fonts.code.clone());
         let place = canvas(
             move |_, window, cx| {
@@ -194,8 +195,7 @@ impl SettingsView {
                 let right = pane.right() - size.width - px(EDGE);
                 let x = (cursor.left() - letter * typed).min(right).max(left);
                 let under = cursor.bottom() + px(GAP);
-                let has_room =
-                    under + size.height + px(EDGE) <= crate::frame::inside(window).bottom();
+                let has_room = under + size.height + px(EDGE) <= bottom;
                 let y = match has_room {
                     true => under,
                     false => cursor.top() - size.height - px(GAP),

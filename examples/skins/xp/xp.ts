@@ -342,25 +342,24 @@ export const xp = skin("Windows XP", {
       ),
     );
 
-    yield* ui.settings((s) =>
-      place(
-        `${s.title} - Settings`,
-        s.vault,
-        s.isNarrow,
-        col(
-          { fill: FACE, pad: [16, 16, 12, 16] },
-          s.pages({ flow: "row" }),
-          box({ grow: true, fill: "#ffffff", border: "#919b9c", pad: [10, 18, 0, 18] }, s.page),
-          row(
-            { pad: [12, 0, 0, 0], gap: 10 },
-            s.search({ width: 210, size: 12 }),
-            s.scopes,
-            box({ grow: true }),
-            row({ ...BUTTON, width: 86, height: 26, spread: "center", press: "toggle-settings" }, label("OK", { size: 12 })),
-          ),
+    yield* ui.settings((s) => {
+      const title = `${s.title} - Settings`;
+      const body = col(
+        { fill: FACE, pad: [16, 16, 12, 16] },
+        s.pages({ flow: "row" }),
+        box({ grow: true, fill: "#ffffff", border: "#919b9c", pad: [10, 18, 0, 18] }, s.page),
+        row(
+          { pad: [12, 0, 0, 0], gap: 10 },
+          s.search({ width: 210, size: 12 }),
+          s.scopes,
+          box({ grow: true }),
+          row({ ...BUTTON, width: 86, height: 26, spread: "center", press: "toggle-settings" }, label("OK", { size: 12 })),
         ),
-      ),
-    );
+      );
+      // A dialog has one button at its end, which closes only the dialog.
+      const close = row({ gap: 3 }, caption("toggle-settings", RED, cross()));
+      return s.isPanel ? frame(title, {}, body, close, false) : place(title, s.vault, true, body);
+    });
     yield* ui.settingsPage({ height: 28 }, (page) =>
       row(
         {
