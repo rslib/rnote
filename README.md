@@ -8,7 +8,13 @@ The app edits notes with live preview, so Markdown marks hide on every line exce
 
 ## Install
 
-[A package](docs/install.md) runs on a Mac with Apple silicon and on Linux, with no Rust.
+This line installs the newest nightly on a Mac with Apple silicon or on Linux, with no `sudo` and no Rust:
+
+```bash
+curl -fsSL https://rslib.github.io/rnote/install.sh | sh -s -- --nightly
+```
+
+[All packages](docs/install.md) lists the files for a download by hand.
 
 ### Build from source
 
@@ -63,6 +69,8 @@ Each change goes to the vault's history, so you can roll most of them back.
 `rnote skills install` [teaches your agents](docs/agent-skills.md) to write scripts and draw boards for rnote.
 
 ## Learn more
+
+[The website](https://rslib.github.io/rnote/) has all the guides with a search.
 
 - [Connect an AI agent to a vault](docs/mcp.md): setup and the first change, with a list of the [tools](docs/mcp-tools.md).
 - [Set rules for the agents](docs/rules.md): what they may see and change, and what a note must be.

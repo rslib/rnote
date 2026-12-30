@@ -1,0 +1,49 @@
+---
+title: Plain notes, open to your agents
+description: rnote is a notes app for folders of plain Markdown files, for you and your AI agents.
+template: splash
+tableOfContents: false
+hero:
+  tagline: rnote is a fast desktop app for a folder of Markdown files. You and your AI agents edit the same notes at the same time.
+  actions:
+    - text: Install rnote
+      link: ./install/
+      variant: primary
+    - text: Connect an agent
+      link: ./mcp/
+      variant: secondary
+---
+
+import { Image } from 'astro:assets';
+import { Card, CardGrid, Code } from '@astrojs/starlight/components';
+import dark from './window-dark.png';
+import light from './window-light.png';
+
+export const nightly = (process.env.DOCS_VERSION ?? 'nightly') === 'nightly';
+
+<Image src={light} class="dark:sl-hidden" alt="A note in rnote with a line chart and three tasks, beside a list of files." loading="lazy" />
+<Image src={dark} class="light:sl-hidden" alt="A note in rnote with a line chart and three tasks, beside a list of files." loading="lazy" />
+
+## Install it with one line
+
+<Code lang="sh" meta="commands" code={`curl -fsSL https://rslib.github.io/rnote/install.sh | sh${nightly ? ' -s -- --nightly' : ''}`} />
+
+It runs on a Mac with Apple silicon and on Linux, and needs no `sudo`.
+
+<CardGrid>
+  <Card title="Your files stay yours" icon="document">
+    A vault is a folder of `.md` files.
+    Open it with any other editor, or keep it in Git.
+  </Card>
+  <Card title="You set the limits" icon="approve-check-circle">
+    [Rules](./rules/) say what an agent may see and change.
+    You can roll back most of what it did.
+  </Card>
+  <Card title="Draw in a note" icon="pencil">
+    [Plots](./canvas/), [whiteboards](./boards/) and [live tables](./tables/) sit between your lines.
+  </Card>
+  <Card title="Change the app itself" icon="setting">
+    A [TypeScript file](./config/) sets the keys and the rules.
+    [Skins](./skins/) can redraw the whole window.
+  </Card>
+</CardGrid>

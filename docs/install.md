@@ -4,13 +4,34 @@ page-type: howto
 
 # Install rnote
 
-Install a package on a Mac or a Linux PC.
+One line in the terminal installs the newest nightly on a Mac with Apple silicon or on Linux:
+
+```bash commands
+curl -fsSL https://rslib.github.io/rnote/install.sh | sh -s -- --nightly
+```
+
+[The script](https://github.com/rslib/rnote/blob/trunk/site/public/install.sh) compares the download with its checksum, and it needs no `sudo`.
+It never replaces a program that is not from a package of rnote.
+
+| System | Where rnote goes |
+|---|---|
+| Mac | `/Applications`, or `~/Applications` when you cannot write there |
+| Linux | `~/.local` |
+
+The commands `rnote` and `rnote-mcp` go to `~/.local/bin`.
+For another folder on a Mac, put `RNOTE_APPS=<folder>` before `sh`.
+
+Linux needs glibc 2.35 or newer, as in Ubuntu 22.04, and a Vulkan driver.
+
 There are two channels.
+Without `-s -- --nightly`, the script gets the newest stable version.
 
 | Channel | What it is | Where |
 |---|---|---|
 | Stable | Each version with a number, such as `0.2.0` | [The latest release](https://github.com/rslib/rnote/releases/latest) |
 | Nightly | The newest code, built each night when it changed. It can have faults. | [The nightly release](https://github.com/rslib/rnote/releases/tag/nightly) |
+
+## Get a package yourself
 
 Get the file for your computer, where `<label>` is the version, or `nightly` with its date and commit.
 
@@ -19,10 +40,6 @@ Get the file for your computer, where `<label>` is the version, or `nightly` wit
 | Mac with Apple silicon | `rnote-<label>-macos-arm64.dmg` |
 | Linux on Intel or AMD | `rnote-<label>-linux-x86_64.AppImage` or `.tar.gz` |
 | Linux on ARM | `rnote-<label>-linux-aarch64.AppImage` or `.tar.gz` |
-
-## Before you begin
-
-On Linux, have glibc 2.35 or newer, as in Ubuntu 22.04, and a Vulkan driver.
 
 ## Install on a Mac
 
@@ -74,7 +91,7 @@ rnote never installs anything by itself, so do this:
 
 1. Press **Get it** to open the page with the packages, and get the new file.
 2. Quit rnote.
-3. Install the new file as you did the first time.
+3. Install the new file as you did the first time, or run the line at the top of this page again.
    On a Mac, let Finder replace the old app.
 4. Open **About**, and press **Install** next to Command line tools if the button is there.
    Each AppImage has its version or date in its name, so the links must go to the new file.

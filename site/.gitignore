@@ -1,0 +1,6 @@
+.astro/
+.build/
+.harbor/
+dist/
+node_modules/
+src/content/docs/

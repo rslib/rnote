@@ -1,0 +1,33 @@
+name: install
+
+# The one-line install, only when the script changes.
+on:
+  pull_request:
+    paths: ["site/public/install.sh", ".github/workflows/install.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    # The install script, with the nightly that is published now.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-x11-0 libvulkan1
+      # The second time replaces the first.
+      - run: |
+          sh site/public/install.sh --nightly
+          sh site/public/install.sh --nightly
+          ~/.local/bin/rnote --version

@@ -6,12 +6,17 @@ page-type: reference
 
 Pick the thing you want to do.
 
+## Get started
+
+| Guide | What it shows |
+|---|---|
+| [Install rnote](install.md) | One command, the packages, the command line tools and newer versions |
+| [Keys in the app](keys.md) | Keys, clicks, the menu bar and `rnote ctl` |
+
 ## Write and read
 
 | Guide | What it shows |
 |---|---|
-| [Install rnote](install.md) | The packages, the command line tools and newer versions |
-| [Keys in the app](keys.md) | Keys, clicks, the menu bar and `rnote ctl` |
 | [Tables in a note](note-tables.md) | Type in the cells of a Markdown table, add rows and columns |
 | [Live tables](tables.md) | Lists of notes and files that you edit in place, also as lanes |
 | [Whiteboards](boards.md) | Cards, shapes, arrows and pen strokes on an endless page |

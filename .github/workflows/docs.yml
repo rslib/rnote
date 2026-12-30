@@ -1,0 +1,70 @@
+name: docs
+
+# The website, from trunk and from each release.
+on:
+  push:
+    branches: [trunk]
+    paths: ["docs/**", "site/**", ".github/workflows/docs.yml"]
+  pull_request:
+    paths: ["docs/**", "site/**", ".github/workflows/docs.yml"]
+  # A release that GitHub Actions makes starts no other workflow.
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+  workflow_dispatch:
+
+concurrency:
+  # Runs of trunk wait for each other, so the newest one publishes last. A run after a failed
+  # release publishes nothing and must not take the place of one that waits.
+  group: ${{ github.workflow }}-${{ (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: site
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+      - run: shellcheck public/install.sh theme.sh
+      - run: npm run theme
+      - run: npm ci
+      - run: |
+          DOCS_RELEASES=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName --jq '.[].tagName')
+          export DOCS_RELEASES
+          npm run build
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - if: github.event_name != 'pull_request' && github.ref == 'refs/heads/trunk'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site/dist
+
+  publish:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/trunk'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - id: publish
+        uses: actions/deploy-pages@v5
