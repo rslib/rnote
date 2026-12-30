@@ -1,0 +1,59 @@
+name: packages
+
+# Builds and tries the packages of the commit that a nightly or a release asks for.
+on:
+  workflow_call:
+    inputs:
+      release:
+        description: The text of packaging/release.sh
+        type: string
+        required: true
+      label:
+        description: The word after rnote in the names of the files
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, name: macos-arm64, system: macos }
+          # The oldest Ubuntu here, because a program needs a glibc as new as the one it was built with.
+          - { os: ubuntu-22.04, name: linux-x86_64, system: linux }
+          - { os: ubuntu-22.04-arm, name: linux-aarch64, system: linux }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        run: >-
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends
+          pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev
+          libxcb1-dev libfontconfig-dev libfreetype-dev patchelf file
+          libvulkan1 mesa-vulkan-drivers xvfb xauth
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked --workspace --bins
+        env:
+          RNOTE_RELEASE: ${{ inputs.release }}
+      - run: packaging/${{ matrix.system }}/package.sh target/release dist "rnote-$LABEL-${{ matrix.name }}"
+        env:
+          LABEL: ${{ inputs.label }}
+      - name: Start each package
+        run: packaging/try.sh dist "$RELEASE"
+        env:
+          RELEASE: ${{ inputs.release }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0

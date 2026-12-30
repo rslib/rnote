@@ -1,7 +1,8 @@
 #!/bin/bash
-# try.sh <folder of packages> <text of the version>: starts the programs of each package here.
+# try.sh <folder of packages> <text of release.sh>: starts the programs of each package here.
 set -euo pipefail
-dist=$(cd "$1" && pwd) stamp=$2
+dist=$(cd "$1" && pwd)
+name=$(jq -r '.version + (if .channel == "nightly" then ", nightly \(.date) (\(.commit))" else "" end)' <<< "$2")
 work=$(mktemp -d)
 mounted=
 # The programs in it can take a moment to end.
@@ -29,7 +30,7 @@ try() {
   local said
   said=$("$1/rnote" --version)
   echo "$said"
-  [[ $said == *"$stamp"* ]] || fail "this is not $stamp"
+  [[ $said == "rnote $name" ]] || fail "this is not rnote $name"
   said=$("$1/rnote-mcp" --help 2>&1 || true)
   [[ $said == "usage: rnote-mcp"* ]] || fail "rnote-mcp: $said"
   "$1/rnote-pages" < /dev/null

@@ -1,0 +1,35 @@
+# Packages of rnote
+
+GitHub builds a dmg, an AppImage and a `.tar.gz`, and starts each one before it goes up.
+
+## Make a stable release
+
+1. Set `version` under `[workspace.package]` in `Cargo.toml`, run `cargo check` so that `Cargo.lock` follows, and merge that to `trunk`.
+2. Tag the merged commit and push the tag:
+
+   ```bash
+   git switch trunk && git pull
+   git tag -s v0.2.0 -m "rnote 0.2.0"
+   git push origin v0.2.0
+   ```
+
+3. Wait for the `release` workflow, which takes about 25 minutes, and read the notes that GitHub wrote.
+
+The workflow stops when the tag is not the version in `Cargo.toml`, or when its commit is not on `trunk`.
+A version with a dash, such as `v1.0.0-beta.1`, becomes a prerelease, which the Stable channel does not offer.
+
+## Nightly
+
+The `nightly` workflow runs each night and makes nothing when nothing changed.
+To get one now:
+
+```bash
+gh workflow run nightly.yml
+```
+
+## How rnote knows that a newer one is ready
+
+`release.sh` writes one line of JSON about a commit.
+It goes into the programs through `RNOTE_RELEASE`, and beside the packages as `latest.json`.
+rnote compares the `time` of the two, which is the time of the commit.
+A build with no `RNOTE_RELEASE`, such as one of a Linux distribution, never looks.
