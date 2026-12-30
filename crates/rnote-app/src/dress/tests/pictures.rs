@@ -1032,24 +1032,28 @@ fn the_sidebar_over_a_skin_brings_the_buttons_of_the_window_back() {
          w.hasSidebar && w.files({ height: 100 }), w.note({ grow: true }))); \
          yield* ui.settings((s) => col({ align: 'stretch' }, \
          box({ width: 40, height: 40, press: 'close-window' }), s.page));";
-    let mut it = Drawn::new(&own(parts), "", (900., 620.));
-    it.until_drawn();
-    let hides = |it: &Drawn| it.w.read_with(&it.cx, |s, _| s.hides_lights()).unwrap();
-    assert!(hides(&it));
-    for is_over in [true, false] {
-        it.w.update(&mut it.cx, |shell, window, cx| {
-            shell.toggle_sidebar(window, cx);
-        })
-        .unwrap();
+    // The settings are a panel over the skin, or all of a small window.
+    for (width, is_page) in [(900., false), (800., true)] {
+        let mut it = Drawn::new(&own(parts), "", (width, 620.));
         it.until_drawn();
-        assert_eq!(hides(&it), !is_over);
-        open_settings(&mut it);
-        assert!(hides(&it), "the settings have their own");
-        it.w.update(&mut it.cx, |shell, window, cx| {
-            shell.toggle_settings(window, cx);
-        })
-        .unwrap();
-        it.until_drawn();
+        let hides = |it: &Drawn| it.w.read_with(&it.cx, |s, _| s.hides_lights()).unwrap();
+        assert!(hides(&it));
+        for is_over in [true, false] {
+            it.w.update(&mut it.cx, |shell, window, cx| {
+                shell.toggle_sidebar(window, cx);
+            })
+            .unwrap();
+            it.until_drawn();
+            assert_eq!(hides(&it), !is_over);
+            open_settings(&mut it);
+            assert_eq!(hides(&it), is_page || !is_over);
+            it.w.update(&mut it.cx, |shell, window, cx| {
+                shell.toggle_settings(window, cx);
+            })
+            .unwrap();
+            it.until_drawn();
+            assert_eq!(hides(&it), !is_over);
+        }
     }
 }
 

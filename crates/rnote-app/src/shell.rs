@@ -1776,14 +1776,15 @@ impl Shell {
 
     /// Hides the window buttons while a skin draws its own.
     fn sync_lights(&mut self, skin: Option<&SkinNode>, window: &Window, cx: &App) {
-        let front = match &self.settings {
-            Some((settings, ..)) if settings_view::fills(window) => settings.read(cx).front(cx),
-            _ => skin,
+        let page = (self.settings.as_ref()).filter(|_| settings_view::fills(window));
+        let front = match page {
+            Some((settings, ..)) => settings.read(cx).front(cx),
+            None => skin,
         };
         let asks = |o: &Open| o.workspace.read(cx).drawn.read(cx).has_question;
         // The sidebar of rnote lies over the skin in a narrow window.
         let has_files = skin.is_some_and(|tree| tree.has_piece("files"));
-        let is_over = self.overlay && self.settings.is_none() && !has_files;
+        let is_over = self.overlay && page.is_none() && !has_files;
         let is_covered = self.flame().is_some() || is_over || self.open.as_ref().is_some_and(asks);
         let has_own = front.is_some_and(|tree| tree.has_command("close-window"));
         let hides = has_own && !is_covered && !window.is_fullscreen();
