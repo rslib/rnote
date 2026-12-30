@@ -8,6 +8,7 @@ pub(crate) mod canvas;
 mod commands;
 mod completion;
 pub(crate) mod custom_blocks;
+mod drag;
 mod find;
 pub(crate) mod flame;
 mod folds;
@@ -413,6 +414,11 @@ pub struct EditorView {
     /// The item whose dot is under the pointer, and the one whose dot the mouse went down on.
     hover_dot: Option<usize>,
     pressed_dot: Option<usize>,
+    /// Where the item that the mouse drags goes.
+    drop_place: Option<drag::DropPlace>,
+    /// How far the note scrolls in one step while an item is dragged at its edge, in px.
+    edge_step: f32,
+    edge_task: Option<Task<()>>,
     /// The lists that were in view since the last change, each with its first line.
     lists: RefCell<Vec<(usize, Rc<Outline>)>>,
     /// The marks in the left margin; an edit clears the change marks over its lines.
@@ -569,6 +575,9 @@ impl EditorView {
             hover_guide: None,
             hover_dot: None,
             pressed_dot: None,
+            drop_place: None,
+            edge_step: 0.0,
+            edge_task: None,
             folds: None,
             lists: RefCell::default(),
             margin_marks: Vec::new(),
@@ -2615,6 +2624,7 @@ impl EditorView {
             }
             self.paint_guides(window);
             self.paint_dot(window);
+            self.paint_place(window, cx);
             // Under the selection, so a selected highlight still shows as selected.
             for l in &self.frame.lines {
                 self.in_grid(l, window, |window| {
@@ -3002,6 +3012,7 @@ impl Render for EditorView {
             })
             .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| {
                 if e.keystroke.key == "escape" {
+                    cx.stop_active_drag(window);
                     this.subpaths = None;
                 }
                 this.on_key(e, window, cx);
@@ -3015,6 +3026,8 @@ impl Render for EditorView {
                     }
                 }),
             )
+            .on_drag_move(cx.listener(Self::drag_over))
+            .on_drop(cx.listener(Self::drop_item))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             // A Cmd press after a key names a link, so leaving must clear it after a key too.
@@ -3148,6 +3161,7 @@ impl Render for EditorView {
                 )
                 .size_full(),
             )
+            .children(self.drag_handle(cx))
             .children(field)
             .children(popup);
         body.when(self.part_host.is_some(), |body| {

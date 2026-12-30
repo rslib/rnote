@@ -1,6 +1,7 @@
 use std::time::Instant;
 
 use super::*;
+use crate::editor::lists::LEVEL_W;
 use crate::editor::markdown_edit::{is_list_line, parse_line_prefix};
 
 const UP: &str = if cfg!(target_os = "macos") {
@@ -705,6 +706,57 @@ fn the_fold_of_a_list_waits_while_the_raw_text_shows(cx: &mut TestAppContext) {
     select(&view, 11, 11, cx);
     source(false, cx);
     assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3], "the caret shows");
+}
+
+/// Drags the dot of `line` to the middle of the dot of `to`, moved by `(x, y)`.
+fn drag(
+    view: &Entity<EditorView>,
+    line: usize,
+    to: usize,
+    by: (f32, f32),
+    cx: &mut VisualTestContext,
+) {
+    let from = dot(view, line, cx);
+    let to = dot(view, to, cx) + point(px(by.0), px(by.1));
+    cx.simulate_mouse_move(from, None, Modifiers::default());
+    draw(cx);
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    for at in [from + point(px(4.0), px(4.0)), to, to] {
+        cx.simulate_mouse_move(at, MouseButton::Left, Modifiers::default());
+        draw(cx);
+    }
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    draw(cx);
+}
+
+#[gpui_kit::test]
+fn a_dragged_item_goes_where_the_line_shows(cx: &mut TestAppContext) {
+    let level = LEVEL_W as f32;
+    for (note, line, to, by, new) in [
+        ("- a\n- b\n- c", 2, 0, (0.0, -8.0), "- c\n- a\n- b"),
+        ("- a\n  - x\n- b", 0, 2, (0.0, 8.0), "- b\n- a\n  - x"),
+        ("- a\n  - x\n- b", 0, 2, (level, 8.0), "- b\n  - a\n    - x"),
+        // As deep as the item above lets it, and no less deep than the one below.
+        ("- a\n- b\n- c", 2, 0, (level * 5.0, 8.0), "- a\n  - c\n- b"),
+        ("- a\n  - x\n- b", 2, 0, (0.0, 8.0), "- a\n  - b\n  - x"),
+        // On itself nothing changes.
+        ("- a\n  - x\n- b", 0, 1, (0.0, 0.0), "- a\n  - x\n- b"),
+        // The text of an item stays with it.
+        (
+            "- a\n  text\n- b\n- c",
+            3,
+            0,
+            (0.0, 8.0),
+            "- a\n  text\n- c\n- b",
+        ),
+    ] {
+        let (view, cx) = open(cx, note);
+        draw(cx);
+        drag(&view, line, to, by, cx);
+        assert_eq!(text(&view, cx), new, "{line} to {to} by {by:?} in {note:?}");
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(text(&view, cx), note, "one step of undo");
+    }
 }
 
 #[gpui_kit::test]

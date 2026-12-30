@@ -18,7 +18,7 @@ use crate::theme::ListLines;
 pub(super) const LEVEL_W: u32 = 24;
 
 /// From the left of an item to the middle of its dot, in px.
-const DOT_X: f32 = 3.0;
+pub(super) const DOT_X: f32 = 3.0;
 /// The room around the line of an item that takes a click, in px.
 const GUIDE_HIT: f32 = 13.0;
 
@@ -426,6 +426,12 @@ impl EditorView {
             return None;
         }
         let changed = list.moved(&picked, down)?;
+        self.reorder(first, &changed, now)
+    }
+
+    /// Gives the list from line `first` the lines of `changed`, which are the old ones in another
+    /// order. The selections stay on their words.
+    pub(super) fn reorder(&mut self, first: usize, changed: &Changed, now: Instant) -> Edits {
         let buf = self.editor.buffer();
         let old = |n: usize| self.line_text(first + n);
         let is_same = |&n: &usize| changed.from[n] == n && changed.lines[n] == old(n);
