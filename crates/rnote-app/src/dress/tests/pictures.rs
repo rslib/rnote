@@ -814,6 +814,62 @@ fn own(parts: &str) -> Vec<(PathBuf, Vec<u8>)> {
     vec![("own.ts".into(), text.into())]
 }
 
+const WORDS: &str = r##"# Garden TODO
+
+Ask @ana for the seeds, then #TODO the beds before #later. A TODO in a word such as TODOS stays.
+
+- [ ] TODO water the beans, see ABC-1432
+- [x] TODO buy a hose
+- **TODO** and `TODO` and [TODO list](https://a.b/TODO)
+
+> TODO in a quote, and a long line that wraps so that the box of these words here goes on over the end of the row
+
+| Bed | Work |
+| --- | ---: |
+| One | TODO dig |
+| Two | #later |
+"##;
+
+#[test]
+fn words_have_the_look_that_highlight_gives() {
+    let mut it = Drawn::new(&own(""), "", (900., 640.));
+    let config = r##"import { config, highlight } from "rnote";
+export default config(function* () {
+  yield* highlight("TODO", { color: "#ffffff", fill: "#ff0000", bold: true });
+  yield* highlight("#TODO", { color: "#warning", bold: true });
+  yield* highlight("#later", { color: "#muted", border: "#line", round: 9 });
+  yield* highlight(/@\w+/, { color: "#accent", italic: true });
+  yield* highlight(/[A-Z]+-\d+/, { fill: { light: "#fff1a8", dark: "#5c4d00" } });
+  yield* highlight("the box of these words here goes on over the end", { fill: "#highlight" });
+});
+"##;
+    let root = it.vault.read_with(&it.cx, |v, _| PathBuf::from(&v.path));
+    std::fs::write(root.join(".rnote/config.ts"), config).unwrap();
+    it.vault.update(&mut it.cx, |v, cx| {
+        let body = NoteBody::Text(WORDS.into(), vault::text_hash(WORDS).into());
+        v.notes.insert("Supplies.md".into(), body);
+        cx.notify();
+    });
+    it.ws
+        .update(&mut it.cx, |w, cx| w.open_note("Supplies.md", cx));
+    it.until("the rules", |w, _| w.word_rules() == 6);
+    it.shot("words-light");
+    let reds = |it: &mut Drawn| {
+        let image = it.cx.capture_screenshot(it.w.into()).unwrap();
+        let is_red = |px: &&image::Rgba<u8>| px[0] > 220 && px[1] < 40 && px[2] < 40;
+        image.pixels().filter(is_red).count()
+    };
+    let before = reds(&mut it);
+    assert!(before > 4000, "{before}");
+    // The words of the right cell end at its right side.
+    assert!(is_red(&mut it, 694, 593) && !is_red(&mut it, 686, 593));
+    let dark = gpui_kit::WindowAppearance::Dark;
+    it.cx
+        .update(|cx| crate::theme::window_appearance_changed(dark, cx));
+    it.draw();
+    it.shot("words-dark");
+}
+
 #[test]
 fn a_box_with_press_works() {
     let parts = "yield* ui.window((w) => { const list = w.toggle('list'); \

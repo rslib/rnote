@@ -3711,7 +3711,7 @@ fn write_ext_config(root: &Path, setup: &str) {
     std::fs::create_dir_all(root.join(".rnote")).unwrap();
     let config = format!(
         r#"import {{ Effect }} from "effect";
-        import {{ ask, attachments, block, check, cmd, command, config, daily, Editor, keys, on, pane, slash, state, status, theme, Ui, variable }} from "rnote";
+        import {{ ask, attachments, block, check, cmd, command, config, daily, Editor, highlight, keys, on, pane, slash, state, status, theme, Ui, variable }} from "rnote";
         export default config(function* () {{
             {setup}
         }});"#
@@ -3881,6 +3881,20 @@ export default function* () { yield* own(); yield* theme({ radius: 2 }); }"#;
         cx.read(|cx| cx.global::<Look>().sizes.radius) == 2.0
     });
     assert_eq!(height(cx), Some(60.0));
+}
+
+#[gpui_kit::test]
+fn the_words_of_highlight_reach_the_editor_and_go_with_the_config(cx: &mut TestAppContext) {
+    let setup = r##"yield* highlight("#TODO", { color: "#ff0000" });
+        yield* highlight(/(?!a)/, { bold: true });"##;
+    let d = ext_vault(&[("A.md", "a #TODO\n")], setup, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    let looks = |cx: &mut TestAppContext| ed.read_with(cx, |e, _| e.word_looks());
+    wait(&d, cx, "the rule", |cx| looks(cx) == 1);
+    let said = notice(&d, cx).unwrap_or_default();
+    assert!(said.contains("highlight: /(?!a)/ does not work"), "{said}");
+    write_ext_config(&d.root, "");
+    wait(&d, cx, "the rule to go", |cx| looks(cx) == 0);
 }
 
 #[gpui_kit::test]

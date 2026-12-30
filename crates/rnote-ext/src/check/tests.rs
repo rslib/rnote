@@ -50,7 +50,7 @@ export default config(function* () {
 
 #[tokio::test]
 async fn a_bad_draft_names_the_file_and_the_line() {
-    let start = "import { command, config, keys, theme } from \"rnote\";\nexport default config(function* () {\n";
+    let start = "import { command, config, highlight, keys, theme } from \"rnote\";\nexport default config(function* () {\n";
     let long = format!("{start}while (true) {{}}\n}});");
     for (config, why) in [
         (
@@ -68,6 +68,18 @@ async fn a_bad_draft_names_the_file_and_the_line() {
         (
             "const a = ;",
             "config.ts:3: unexpected token in expression: ';'",
+        ),
+        (
+            "yield* highlight(/a(?=b)/, { bold: true });",
+            "config.ts:3: highlight: /a(?=b)/ does not work here: it has (?=",
+        ),
+        (
+            "yield* highlight('a', { size: 3 });",
+            "config.ts:3: highlight has no \"size\".",
+        ),
+        (
+            "yield* highlight(/a{/, { bold: true });",
+            "config.ts:3: highlight: /a{/ does not work here: invalid repetition count",
         ),
         (
             "yield* keys({ 'new-note': 'cmd+y' });",

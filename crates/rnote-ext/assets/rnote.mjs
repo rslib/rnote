@@ -498,6 +498,7 @@ const keymap = slot("keys", (all) => {
   }
   return [...out.values()];
 });
+const highlights = slot("highlight");
 const dailies = slot("daily");
 const templateDirs = slot("templates");
 const attachmentDirs = slot("attachments");
@@ -566,6 +567,23 @@ export function keys(map) {
     return [command, list];
   });
   return keymap.add(Object.fromEntries(lists));
+}
+
+/** Takes any value, as `theme` does. The app checks it. */
+export function highlight(what, look) {
+  const call = { look: look ?? null, at: scriptLine() };
+  if (typeof what === "string") return highlights.add({ ...call, text: what });
+  if (!(what instanceof RegExp)) return highlights.add(call);
+  const { source, flags } = what;
+  try {
+    // The flag u refuses a \ before a sign that needs none, such as \#, but it means the same.
+    const code = (c) => `\\x${c.charCodeAt(0).toString(16)}`;
+    const plain = source.replace(/\\([^])/g, (all, c) => (/[#@!"%&',:;<=>_`~-]/.test(c) ? code(c) : all));
+    if (!/[uv]/.test(flags)) new RegExp(plain, `${flags}u`);
+  } catch (e) {
+    return highlights.add({ ...call, problem: `/${source}/ does not work here: ${e.message}` });
+  }
+  return highlights.add({ ...call, pattern: source, flags });
 }
 
 export const daily = (values) => dailies.add(ensureValues("daily", values, ["dir", "format", "template"]));
@@ -827,6 +845,7 @@ function buildManifest() {
     })),
     statuses: specs(statuses, ({ id, align }) => ({ id, align })),
     keys: readActive(keymap),
+    highlights: readActive(highlights),
     hasTheme: readActive(themes).length > 0,
     hasDailyNote: lastFn(readActive(dailies)) !== null,
     hasAttachmentsDir: lastFn(readActive(attachmentDirs)) !== null,

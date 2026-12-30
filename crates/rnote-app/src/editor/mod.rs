@@ -604,6 +604,11 @@ impl EditorView {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub fn word_looks(&self) -> usize {
+        self.style.words.looks.len()
+    }
+
     /// Restyles the text; every line shapes again.
     pub fn set_style(&mut self, style: EditorStyle, cx: &mut Context<Self>) {
         if style != self.style {

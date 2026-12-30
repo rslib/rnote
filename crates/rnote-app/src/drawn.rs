@@ -174,6 +174,12 @@ impl Drawn {
         self.draws = draws;
     }
 
+    /// True while a tree is on its way.
+    #[cfg(test)]
+    pub fn is_asking(&self) -> bool {
+        self.is_asking || !self.waiting.is_empty()
+    }
+
     /// True when a function of the skin draws `part`.
     pub fn draws(&self, part: Part, cx: &App) -> bool {
         theme::draws_of(&self.root, cx).has(part.name())

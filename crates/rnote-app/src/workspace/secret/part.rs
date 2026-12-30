@@ -491,8 +491,7 @@ impl Workspace {
         let outer = self.secrets.open.get(&key).map(|n| n.password.clone());
         let (text, password) = opened;
         let root = PathBuf::from(&self.vault.read(cx).path);
-        let look = cx.global::<Look>();
-        let (style, column) = (EditorStyle::new(look), look.sizes.column());
+        let (style, column) = (self.editor_style(cx), cx.global::<Look>().sizes.column());
         let query = self.query_provider(cx);
         let blocks = BlockConfig {
             config_blocks: self.ext.blocks.config_blocks.clone(),

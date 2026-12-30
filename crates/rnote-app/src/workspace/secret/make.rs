@@ -565,8 +565,8 @@ impl Workspace {
                             if let Some(NoteBody::Text(text, hash)) =
                                 w.vault.read(cx).notes.get(&path).cloned()
                             {
-                                let look = cx.global::<Look>();
-                                let (style, column) = (EditorStyle::new(look), look.sizes.column());
+                                let (style, column) =
+                                    (w.editor_style(cx), cx.global::<Look>().sizes.column());
                                 w.editor(&key, (&text, &hash), &style, column, window, cx);
                             }
                             w.reopen_part(&key, window, cx);

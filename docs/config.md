@@ -39,6 +39,7 @@ A part made in the `function*` without `yield*` is an error that names its line.
 | `variable(name, fn)` | Gives the value of `{{name}}` in a template |
 | `command(name, fn)` | Cmd+K lists `name`, such as `"random note"`, and runs it; it can [run a program](commands.md) |
 | `keys({ command: key })` | Sets the [keys](#keys) of `ext:<name>` or of a [built-in](skin-buttons.md#commands) such as `new-note` |
+| `highlight(words, look)` | Gives [words such as `#TODO`](highlight.md) a color, a box or bold letters in all notes |
 | `slash(name, fn)` | Adds a command to the `/` menu that types what `fn` returns |
 | `block(name, fn)` | Draws the [fences of that name](extensions.md#a-fence-of-your-own) |
 | `panel(id, spec)`, `pane(id, spec)`, `status(id, spec)` | Add a panel, a tab and an item of the status bar, with [keys and clicks](extensions.md#keys-and-clicks-in-a-pane) of their own |

@@ -5,9 +5,9 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, Bounds, ContentMask, Font, FontStyle, Hsla, Pixels, Point, SharedString,
-    StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, WrappedLine, font, point, px,
-    size,
+    App, BorderStyle, Bounds, ContentMask, Font, FontStyle, FontWeight, Hsla, Pixels, Point,
+    SharedString, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, WrappedLine,
+    font, point, px, quad, size,
 };
 use rnote_core::{Citation, Link};
 use rnote_editor::Buffer;
@@ -15,6 +15,10 @@ use rnote_editor::Buffer;
 use super::blocks::{self, CalloutKind, TokenKind};
 use super::grid::{self, CellBox, RowLook, Side};
 use super::style::{EditorStyle, Face};
+
+/// The corners of a box behind words, and its room at each side of them.
+const WORD_ROUND: Pixels = px(4.0);
+const WORD_ROOM: Pixels = px(2.0);
 
 /// How a line looks as a whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -335,6 +339,117 @@ struct Attr {
     tok: Option<TokenKind>,
     /// The title of a callout: set in the callout's color.
     accent: Option<CalloutKind>,
+    /// Text that `highlight` never looks at, such as a URL.
+    apart: bool,
+    /// One more than the rule of `highlight` that colors it, or 0.
+    ink: u8,
+    /// What `highlight` says about the letters.
+    bold: Option<bool>,
+    italic: Option<bool>,
+}
+
+/// A fill and a border behind some words of a line, from `highlight`.
+#[derive(Debug, Clone, PartialEq)]
+struct WordBox {
+    at: Range<usize>,
+    fill: Option<Hsla>,
+    border: Option<Hsla>,
+    round: Pixels,
+}
+
+impl Attr {
+    /// `highlight` sees a space here.
+    fn is_masked(&self) -> bool {
+        self.hide || self.code || self.apart
+    }
+}
+
+/// The parts of the match `at` that get a box: not the marks at its ends, and nothing around
+/// text such as code.
+fn pieces(line: &str, attr: &[Attr], at: Range<usize>) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    let mut is_cut = true;
+    for x in at {
+        let a = &attr[x];
+        if a.code || a.apart {
+            is_cut = true;
+        } else if !a.hide {
+            match out.last_mut().filter(|_| !is_cut) {
+                Some(last) => last.end = x + 1,
+                None => out.push(x..x + 1),
+            }
+            is_cut = false;
+        }
+    }
+    if out.len() > 1 {
+        for piece in &mut out {
+            let words = &line[piece.clone()];
+            let start = piece.start + words.len() - words.trim_start().len();
+            *piece = start..start + words.trim().len();
+        }
+        out.retain(|piece| !piece.is_empty());
+    }
+    out
+}
+
+/// Gives the words that a rule of `highlight` fits their letters, and the boxes behind them.
+/// Marks and code count as spaces, so the caret on a line changes nothing.
+fn give_words(text: &str, attr: &mut [Attr], style: &EditorStyle) -> Vec<WordBox> {
+    let words = &style.words;
+    let mut boxes: Vec<WordBox> = Vec::new();
+    if words.rules.is_empty() {
+        return boxes;
+    }
+    // The address of a link that shows as typed, such as one to a file.
+    for (at, _) in text.match_indices("](") {
+        let (mut depth, mut escaped) = (0, false);
+        let end = text[at + 1..].find(|c| {
+            let counts = !escaped;
+            escaped = counts && c == '\\';
+            depth += i32::from(counts && c == '(') - i32::from(counts && c == ')');
+            depth == 0
+        });
+        let is_link = text[..at].contains('[') && !attr[at].is_masked();
+        if let Some(end) = end.filter(|_| is_link) {
+            set(attr, at + 2..at + 1 + end, &|a| a.apart = true);
+        }
+    }
+    let mut line = String::with_capacity(text.len());
+    for (at, c) in text.char_indices() {
+        match attr[at].is_masked() {
+            true => line.extend(std::iter::repeat_n(' ', c.len_utf8())),
+            false => line.push(c),
+        }
+    }
+    words.rules.find(&line, |rule, at| {
+        let look = &words.looks[rule];
+        for a in attr[at.clone()].iter_mut().filter(|a| !a.is_masked()) {
+            if look.color.is_some() {
+                a.ink = rule as u8 + 1;
+            }
+            a.bold = look.bold.or(a.bold);
+            a.italic = look.italic.or(a.italic);
+        }
+        if look.fill.is_none() && look.border.is_none() && look.round.is_none() {
+            return;
+        }
+        for at in pieces(&line, attr, at) {
+            // The later rule goes on top.
+            let old = boxes.iter().position(|b| b.at == at);
+            let old = old.map(|old| boxes.remove(old));
+            let (fill, border, round) = old.map_or((None, None, WORD_ROUND), |old| {
+                (old.fill, old.border, old.round)
+            });
+            boxes.push(WordBox {
+                at,
+                fill: look.fill.or(fill),
+                border: look.border.or(border),
+                round: look.round.unwrap_or(round),
+            });
+        }
+    });
+    boxes.retain(|b| b.fill.is_some() || b.border.is_some());
+    boxes
 }
 
 /// True when `text` is the note's first line and an H1 whose text is the note's title.
@@ -509,6 +624,7 @@ pub struct Styled {
     pub task: Option<(Range<usize>, bool)>,
     /// The line is the header of a callout, which draws its quote bar in the callout's color.
     pub callout: Option<CalloutKind>,
+    boxes: Vec<WordBox>,
 }
 
 /// How a line treats its Markdown marks.
@@ -770,6 +886,7 @@ fn link_attrs(text: &str, m: &LineMarks, attr: &mut [Attr]) {
     for c in &m.citations {
         set(attr, c.group.clone(), &|a| {
             a.shut = true;
+            a.apart = true;
             a.muted = true;
         });
     }
@@ -790,7 +907,11 @@ fn link_attrs(text: &str, m: &LineMarks, attr: &mut [Attr]) {
         set(attr, u.range.clone(), &|a| a.shut = true);
         set(attr, u.range.start..u.label.start, &hidden);
         set(attr, u.label.end..u.range.end, &hidden);
-        set(attr, u.label.clone(), &|a| a.link = true);
+        let is_bare = text.get(u.label.clone()) == Some(&u.url);
+        set(attr, u.label.clone(), &|a| {
+            a.link = true;
+            a.apart = is_bare;
+        });
     }
 }
 
@@ -884,6 +1005,7 @@ pub fn runs(
         for (i, b) in text.bytes().enumerate() {
             if b == b'|' {
                 attr[i].muted = true;
+                attr[i].apart = true;
             }
         }
     }
@@ -915,8 +1037,15 @@ pub fn runs(
             a.accent = Some(kind);
         });
     }
+    let mut boxes = Vec::new();
     if parsed && !rule {
         inline_marks(text, &mut attr);
+        if !style.words.rules.is_empty() {
+            for r in lead_marks(text, m) {
+                set(&mut attr, r, &|a| a.apart = true);
+            }
+            boxes = give_words(text, &mut attr, style);
+        }
     }
     let task = lead
         .as_ref()
@@ -970,7 +1099,24 @@ pub fn runs(
         quote: !reveal && matches!(lead, Some((_, Lead::Quote))),
         task,
         callout: callout.map(|(.., head)| head.kind),
+        boxes,
     }
+}
+
+/// The marks at the start of a line, which some lines hide and others show, and the words of a
+/// done task.
+fn lead_marks(text: &str, m: &LineMarks) -> impl Iterator<Item = Range<usize>> {
+    let is_body = m.kind == LineKind::Body;
+    let callout = || {
+        blocks::parse_callout_head(text)?;
+        Some(callout_marker(text)?.0)
+    };
+    let lead = is_body.then(|| lead(text)).flatten().map(|(r, k)| {
+        let is_done = k == Lead::Task && !text[r.clone()].contains("[ ]");
+        r.start..if is_done { text.len() } else { r.end }
+    });
+    let callout = is_body.then(callout).flatten();
+    lead.into_iter().chain(callout)
 }
 
 /// The range of a callout header's `> [!kind]`, its fold mark and the spaces after it, and
@@ -1033,12 +1179,23 @@ fn runs_of(attr: &[Attr], base: (&Font, Hsla), style: &EditorStyle) -> Vec<TextR
 
 fn run(len: usize, a: Attr, (base, ink): (&Font, Hsla), style: &EditorStyle) -> TextRun {
     let mut f = base.clone();
-    if a.strong && !a.muted && style.strong_weight.0 > base.weight.0 {
+    if a.bold.unwrap_or(a.strong) && !a.muted && style.strong_weight.0 > base.weight.0 {
         f.weight = style.strong_weight;
+    } else if a.bold == Some(false) {
+        f.weight = FontWeight::NORMAL;
     }
     if a.em && !a.muted {
         f.style = FontStyle::Italic;
     }
+    if let Some(italic) = a.italic {
+        f.style = if italic {
+            FontStyle::Italic
+        } else {
+            FontStyle::Normal
+        };
+    }
+    let own = a.ink.checked_sub(1);
+    let own = own.and_then(|rule| style.words.looks[usize::from(rule)].color);
     if a.mono || (a.code && !a.muted) {
         f.family = style.mono_family.clone();
     }
@@ -1064,6 +1221,8 @@ fn run(len: usize, a: Attr, (base, ink): (&Font, Hsla), style: &EditorStyle) -> 
             style.muted
         } else if a.done {
             style.done
+        } else if let Some(own) = own {
+            own
         } else {
             match a.tok {
                 Some(TokenKind::Keyword) => style.code_keyword,
@@ -1118,6 +1277,7 @@ fn inline_marks(text: &str, attr: &mut [Attr]) {
         for (x, a) in attr.iter_mut().enumerate().take(r.end).skip(r.start) {
             let delim = x == r.start || x + 1 == r.end;
             a.shut = true;
+            a.apart = true;
             a.muted |= delim;
             a.hide |= delim;
             a.mono |= !delim;
@@ -1213,6 +1373,8 @@ pub struct LaidLine {
     to_src: Vec<u32>,
     /// The cells of a row of a drawn table, which hold its text.
     pub cells: Vec<CellBox>,
+    /// The boxes that `highlight` puts behind words, and where, from the top left of the line.
+    boxes: Vec<(Bounds<Pixels>, WordBox)>,
     /// The side that the rows keep to, and the width that they have.
     side: Side,
     room: Pixels,
@@ -1240,6 +1402,7 @@ impl LaidLine {
             to_disp: Vec::new(),
             to_src: Vec::new(),
             cells: Vec::new(),
+            boxes: Vec::new(),
             side: Side::Left,
             room: px(0.0),
         }
@@ -1332,6 +1495,7 @@ impl LaidLine {
             ..LaidLine::blank(style)
         };
         l.starts = l.shown_starts.iter().map(|&d| l.source(d)).collect();
+        l.place_boxes(text, st.boxes);
         l.task = st.task.map(|(r, checked)| {
             let ul = &l.wrapped.unwrapped_layout;
             let cap = (st.size * TASK_BOX).round();
@@ -1401,6 +1565,7 @@ impl LaidLine {
                 ..LaidLine::blank(style)
             };
             laid.starts = laid.shown_starts.iter().map(|&d| laid.source(d)).collect();
+            laid.place_boxes(words, st.boxes);
             boxes.push(CellBox {
                 start: cell.text.start,
                 end: cell.zone.end,
@@ -1557,6 +1722,52 @@ impl LaidLine {
         out
     }
 
+    /// Puts each box behind its words, one per row.
+    fn place_boxes(&mut self, text: &str, boxes: Vec<WordBox>) {
+        let high = self.caret_h.min(self.row_h);
+        for word in boxes {
+            let rows = self.row_of(word.at.start)..=self.row_of(word.at.end);
+            let in_row = |row: usize| {
+                let start = word.at.start.max(self.starts[row]);
+                let next = self.starts.get(row + 1).copied();
+                let end = next.unwrap_or(self.len);
+                let words = text.get(start..end.min(word.at.end)).unwrap_or_default();
+                // The space where a row wraps has no box.
+                let words = match next.is_some_and(|next| next <= word.at.end) {
+                    true => words.trim_end(),
+                    false => words,
+                };
+                self.spans(start, start + words.len(), px(0.0))
+            };
+            for span in rows.flat_map(in_row).collect::<Vec<_>>() {
+                let top = span.origin.y + (self.row_h - high) / 2.0;
+                let at = Bounds::new(
+                    point(span.origin.x - WORD_ROOM, top),
+                    size(span.size.width + WORD_ROOM * 2.0, high),
+                );
+                self.boxes.push((at, word.clone()));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn word_boxes(&self) -> Vec<Bounds<Pixels>> {
+        self.boxes.iter().map(|(bounds, _)| *bounds).collect()
+    }
+
+    fn paint_boxes(&self, at: Point<Pixels>, window: &mut Window) {
+        for (bounds, word) in &self.boxes {
+            window.paint_quad(quad(
+                *bounds + at,
+                word.round.min(bounds.size.height / 2.0),
+                word.fill.unwrap_or_default(),
+                px(if word.border.is_some() { 1.0 } else { 0.0 }),
+                word.border.unwrap_or_default(),
+                BorderStyle::default(),
+            ));
+        }
+    }
+
     /// A cell that the range holds and goes past is a whole box.
     fn cell_spans(&self, a: usize, b: usize) -> Vec<Bounds<Pixels>> {
         let mut out = Vec::new();
@@ -1580,6 +1791,9 @@ impl LaidLine {
     pub fn paint(&self, at: Point<Pixels>, is_behind: bool, window: &mut Window, cx: &mut App) {
         for cell in &self.cells {
             cell.laid.paint(at + cell.words(), is_behind, window, cx);
+        }
+        if is_behind {
+            self.paint_boxes(at, window);
         }
         let at = at + point(px(0.0), self.pad_top);
         let line = &self.wrapped;
@@ -1711,6 +1925,7 @@ fn cell_runs(
             hidden(&mut attr[at - 1]);
         }
     }
+    let boxes = give_words(words, attr, style);
     let shown = (!is_open && attr.iter().any(|a| a.hide)).then(|| shown(words, attr, None));
     let mut base = font(style.text_family.clone());
     base.weight = if is_head {
@@ -1727,6 +1942,7 @@ fn cell_runs(
         quote: false,
         task: None,
         callout: None,
+        boxes,
     }
 }
 
@@ -1820,6 +2036,10 @@ impl LineCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::Look;
+    use rnote_client::script::theme::{HighlightCall, WordRules};
+    use serde_json::json;
+    use std::sync::Arc;
 
     fn lay(text: &str, show: Show) -> (String, Vec<TextRun>) {
         let style = EditorStyle::sample();
@@ -1829,6 +2049,184 @@ mod tests {
             st.shown.map_or_else(|| text.to_string(), |s| s.text),
             st.runs,
         )
+    }
+
+    /// The style with a rule for each of `rules`: a text or, with a `/` first, a pattern.
+    fn worded(rules: &[(&str, serde_json::Value)]) -> EditorStyle {
+        let calls: Vec<HighlightCall> = rules
+            .iter()
+            .map(|(what, look)| {
+                let pattern = what.strip_prefix('/').map(String::from);
+                HighlightCall {
+                    text: pattern.is_none().then(|| what.to_string()),
+                    pattern,
+                    look: look.clone(),
+                    ..HighlightCall::default()
+                }
+            })
+            .collect();
+        let (words, problems) = WordRules::read(&calls);
+        assert_eq!(problems, [""; 0]);
+        EditorStyle::sample().with_words(&Arc::new(words), Look::default().skin())
+    }
+
+    /// The words of `text` that have a color of a rule, and those with a box behind them.
+    fn worn(text: &str, show: &Show, style: &EditorStyle) -> (Vec<String>, Vec<String>) {
+        let m = line_marks(text, show);
+        let st = runs(text, false, &m, None, show, style);
+        let colors: Vec<Hsla> = style.words.looks.iter().filter_map(|l| l.color).collect();
+        let shown = st.shown.map_or_else(|| text.to_string(), |s| s.text);
+        let (mut at, mut words) = (0, Vec::new());
+        for run in &st.runs {
+            if colors.contains(&run.color) {
+                words.push(shown[at..at + run.len].to_string());
+            }
+            at += run.len;
+        }
+        let boxes = st.boxes.iter().map(|b| text[b.at.clone()].to_string());
+        (words, boxes.collect())
+    }
+
+    #[test]
+    fn a_rule_looks_the_same_on_and_off_the_caret_line() {
+        let look = json!({ "color": "#ff0000", "fill": "#00ff00" });
+        let rules = ["TODO", "#later", "tip"].map(|what| (what, look.clone()));
+        let style = worded(&rules);
+        for (text, count) in [
+            ("a TODO b", 1),
+            ("# TODO", 1),
+            ("- [ ] TODO #later", 2),
+            ("> TODO", 1),
+            ("> [!note] TODO", 1),
+            ("> [!tip] x", 0),
+            ("- [x] TODO", 0),
+            ("**TODO**: x", 1),
+            ("==TODO== x", 1),
+            ("[[a|TODO]]", 1),
+            ("[[TODO|a]]", 0),
+            ("[TODO](https://a.b/TODO)", 1),
+            ("https://a.b/TODO", 0),
+            ("`TODO` and $TODO$", 0),
+            ("[@TODO] x", 0),
+            ("![a](https://a.b/TODO.png)", 0),
+            ("[a](notes/TODO.md) TODO", 1),
+            ("[a](dir(1)/TODO.md) TODO", 1),
+            ("[a](notes\\)/TODO.md) TODO", 1),
+            ("[b] `](` TODO) TODO", 2),
+            ("see a](the TODO) TODO", 2),
+            ("a\u{e9}TODO TODO", 1),
+        ] {
+            for show in [Show::Preview, Show::Marks] {
+                let (words, boxes) = worn(text, &show, &style);
+                assert_eq!(words.len(), count, "{text} {show:?}: {words:?}");
+                assert_eq!(boxes.len(), count, "{text} {show:?}: {boxes:?}");
+            }
+        }
+        for show in [Show::Verbatim, Show::Code(None), Show::Math { raw: true }] {
+            assert_eq!(worn("TODO", &show, &style), (vec![], vec![]), "{show:?}");
+        }
+    }
+
+    #[test]
+    fn a_match_over_marks_and_code_leaves_them_alone() {
+        let look = json!({ "color": "#ff0000", "fill": "#00ff00" });
+        let cases = [
+            ("/^\\s*TODO", "- TODO a", vec!["TODO"], vec!["TODO"]),
+            ("/^\\s*TODO", "# TODO a", vec!["TODO"], vec!["TODO"]),
+            ("/^\\s*TODO", "> TODO a", vec!["TODO"], vec!["TODO"]),
+            (
+                "/TODO.*",
+                "TODO a `b` c",
+                vec!["TODO a ", " c"],
+                vec!["TODO a", "c"],
+            ),
+            ("/ {2}", "- [x] a b", vec![], vec![]),
+            ("/ {2}$", "a  ", vec!["  "], vec!["  "]),
+        ];
+        for (what, text, words, boxes) in cases {
+            let style = worded(&[(what, look.clone())]);
+            for show in [Show::Preview, Show::Marks] {
+                let (some, behind) = worn(text, &show, &style);
+                assert_eq!(some, words, "{text} {show:?}");
+                assert_eq!(behind, boxes, "{text} {show:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_rule_never_cuts_a_letter() {
+        let style = worded(&[("/ {2}$", json!({ "color": "#ff0000" }))]);
+        let text = "x `\u{e9}`";
+        for show in [Show::Preview, Show::Marks] {
+            let m = line_marks(text, &show);
+            let st = runs(text, false, &m, None, &show, &style);
+            let shown = st.shown.map_or_else(|| text.to_string(), |s| s.text);
+            let mut at = 0;
+            for run in &st.runs {
+                at += run.len;
+                assert!(shown.is_char_boundary(at), "{show:?} at {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_box_goes_on_top() {
+        let style = worded(&[
+            ("TODO", json!({ "fill": "#ff0000", "round": 7 })),
+            ("/TODO a", json!({ "fill": "#0000ff" })),
+            ("TODO", json!({ "fill": "#00ff00" })),
+        ]);
+        let m = line_marks("TODO a", &Show::Preview);
+        let st = runs("TODO a", false, &m, None, &Show::Preview, &style);
+        let boxes: Vec<_> = st.boxes.iter().map(|b| (b.at.clone(), b.fill)).collect();
+        let looks = &style.words.looks;
+        assert_eq!(boxes, [(0..6, looks[1].fill), (0..4, looks[2].fill)]);
+        assert_eq!(st.boxes[1].round, px(7.0));
+    }
+
+    #[test]
+    fn a_later_rule_wins_name_by_name() {
+        let style = worded(&[
+            (
+                "TODO",
+                json!({ "color": "#ff0000", "fill": "#00ff00", "bold": true }),
+            ),
+            (
+                "/TODO|x",
+                json!({ "color": "#0000ff", "border": "#ff00ff", "italic": true }),
+            ),
+        ]);
+        let text = "a TODO";
+        let m = line_marks(text, &Show::Preview);
+        let st = runs(text, false, &m, None, &Show::Preview, &style);
+        let run = &st.runs[1];
+        assert_eq!(Some(run.color), style.words.looks[1].color);
+        assert_eq!(run.font.weight, style.strong_weight);
+        assert_eq!(run.font.style, FontStyle::Italic);
+        assert_eq!(st.boxes.len(), 1);
+        assert_eq!(st.boxes[0].fill, style.words.looks[0].fill);
+        assert_eq!(st.boxes[0].border, style.words.looks[1].border);
+    }
+
+    #[test]
+    fn a_rule_can_take_bold_away() {
+        let style = worded(&[("TODO", json!({ "color": "#ff0000", "bold": false }))]);
+        let m = line_marks("**TODO a**", &Show::Preview);
+        let st = runs("**TODO a**", false, &m, None, &Show::Preview, &style);
+        assert_eq!(st.runs[0].font.weight, FontWeight::NORMAL);
+        assert_eq!(st.runs[1].font.weight, style.strong_weight);
+    }
+
+    #[test]
+    fn a_cell_of_a_table_has_the_rules_too() {
+        let style = worded(&[("TODO", json!({ "fill": "#ff0000", "color": "#00ff00" }))]);
+        for is_open in [true, false] {
+            let words = "a **TODO** b";
+            let mut attr = vec![Attr::default(); words.len()];
+            let st = cell_runs(words, &mut attr, false, is_open, &style);
+            assert_eq!(st.boxes.len(), 1);
+            assert_eq!(&words[st.boxes[0].at.clone()], "TODO");
+        }
     }
 
     fn run_at(runs: &[TextRun], byte: usize) -> &TextRun {
