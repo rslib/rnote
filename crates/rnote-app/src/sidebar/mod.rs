@@ -958,7 +958,7 @@ impl Sidebar {
 
 /// The foot: the vault path or the state of the engine, a letter badge for each connected
 /// agent with its name on hover, and the settings button on the right.
-fn foot(status: String, agents: &[String], p: Skin) -> AnyElement {
+fn foot(status: String, agents: &[String], has_news: bool, p: Skin) -> AnyElement {
     let tip = status.clone();
     let badges = h_flex()
         .flex_none()
@@ -986,12 +986,19 @@ fn foot(status: String, agents: &[String], p: Skin) -> AnyElement {
                 .child(status),
         )
         .when(!agents.is_empty(), |d| d.child(badges))
-        .child(crate::workspace::chrome_button(
-            "settings",
-            IconName::Settings,
-            p,
-            |window, cx| window.dispatch_action(Box::new(ToggleSettings), cx),
-        ))
+        .child(
+            div()
+                .relative()
+                .child(crate::workspace::chrome_button(
+                    "settings",
+                    IconName::Settings,
+                    p,
+                    |window, cx| window.dispatch_action(Box::new(ToggleSettings), cx),
+                ))
+                .when(has_news, |d| {
+                    d.child(crate::settings_view::news(p).right(px(4.)).top(px(4.)))
+                }),
+        )
         .into_any_element()
 }
 
@@ -1274,7 +1281,12 @@ impl Render for Sidebar {
                             .child(list),
                     )
                     .children(self.ext_sections(p, cx))
-                    .child(foot(status, &agents, p))
+                    .child(foot(
+                        status,
+                        &agents,
+                        crate::updates::newer(cx).is_some(),
+                        p,
+                    ))
             })
     }
 }

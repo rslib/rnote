@@ -36,6 +36,7 @@ pub struct AppState {
     pub vaults: BTreeMap<String, VaultState>,
     /// The windows open at the last quit, in the order they opened.
     pub windows: Vec<SavedWindow>,
+    pub updates: crate::updates::Kept,
 }
 
 /// One window of the last session.

@@ -595,6 +595,10 @@ pub static COMMANDS: &[Row] = &[
         .at(Bar::Rnote, 0, "About rnote")
         .when(When::Always)
         .listed(Listed::Nowhere),
+    row("Check for updates", act!(CheckUpdates))
+        .at(Bar::Rnote, 0, "Check for Updates...")
+        .words("version newer upgrade")
+        .when(When::Always),
     row("Settings", act!(ToggleSettings))
         .keys(&["secondary-,"])
         .at(Bar::Rnote, 1, "Settings...")

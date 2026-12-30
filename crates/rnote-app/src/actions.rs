@@ -55,6 +55,7 @@ gpui_kit::actions!(
         CopyPaperPdf,
         OpenVaultConfig,
         ToggleSettings,
+        CheckUpdates,
         MoveTabToWindow,
         GoBack,
         GoForward,

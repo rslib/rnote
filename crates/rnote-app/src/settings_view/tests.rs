@@ -19,6 +19,7 @@ use crate::workspace::windows::{draw, setup, type_in};
 use crate::workspace::wiring_tests::{Dir, answer_with, dir_vault, wait};
 
 mod remember;
+mod updates;
 
 pub struct OwnDir(pub PathBuf);
 impl Global for OwnDir {}

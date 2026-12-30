@@ -136,7 +136,7 @@ fn the_menu_bar_is_the_one_of_the_drawing(cx: &mut TestAppContext) {
     for (menu, want) in [
         (
             "rnote",
-            "About rnote|-|Settings...|Open Configuration|-|Services >|-|Hide rnote|Hide Others|Show All|-|Quit rnote",
+            "About rnote|Check for Updates...|-|Settings...|Open Configuration|-|Services >|-|Hide rnote|Hide Others|Show All|-|Quit rnote",
         ),
         (
             "File",

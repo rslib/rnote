@@ -1,6 +1,7 @@
 //! The rows of the settings: what each one says and what its control does.
 
 use gpui_kit::{App, SharedString};
+use rnote_client::release::Channel;
 use rnote_client::script::config_edit::{Call, Current, Found};
 use rnote_client::script::settings::{
     ATTACHMENTS, ENCRYPTION, HIDE, Kind, LOCK_AFTER, Page, SETTINGS, Setting, setting,
@@ -14,6 +15,8 @@ use super::appearance::skins::OptionRow;
 use super::files::ConfigText;
 use crate::actions::key_list;
 use crate::sidebar::agent_name;
+use crate::tools::{State, Tools};
+use crate::updates;
 
 const ON_THIS: &str = if cfg!(target_os = "macos") {
     "On this Mac"
@@ -92,7 +95,7 @@ pub(super) enum Control {
     Password,
     Field(&'static Setting),
     Choice {
-        setting: &'static Setting,
+        pick: Pick,
         value: SharedString,
         values: Vec<SharedString>,
     },
@@ -104,6 +107,13 @@ pub(super) enum Control {
     /// Text, then a button.
     State(SharedString, SharedString, Act),
     None,
+}
+
+/// What a choice changes.
+#[derive(Clone, Copy)]
+pub(super) enum Pick {
+    Setting(&'static Setting),
+    Channel,
 }
 
 #[derive(Clone)]
@@ -119,6 +129,12 @@ pub(super) enum Act {
     StopScripts,
     Internet(bool),
     Docs,
+    Check,
+    Daily(bool),
+    /// Opens the page with the newest package.
+    Get,
+    InstallTools,
+    CopyPath,
 }
 
 /// The value of a setting in the scope that shows.
@@ -175,11 +191,9 @@ impl Row {
         }
     }
 
-    pub fn choice(&self) -> Option<(&'static Setting, &[SharedString])> {
+    pub fn choice(&self) -> Option<(Pick, &[SharedString])> {
         match &self.control {
-            Control::Choice {
-                setting, values, ..
-            } => Some((setting, values)),
+            Control::Choice { pick, values, .. } => Some((*pick, values)),
             _ => None,
         }
     }
@@ -454,6 +468,8 @@ impl SettingsView {
                     Control::Button("Open the docs".into(), Act::Docs),
                 );
                 self.add_group(page, "", vec![about], out);
+                self.add_group(page, "Updates", update_rows(cx), out);
+                self.add_group(page, "Terminal", vec![tools_row()], out);
             }
         }
     }
@@ -535,7 +551,7 @@ impl SettingsView {
                     values.insert(0, value.clone());
                 }
                 Control::Choice {
-                    setting,
+                    pick: Pick::Setting(setting),
                     value,
                     values,
                 }
@@ -699,4 +715,123 @@ impl SettingsView {
 /// The file has settings that the reader cannot see.
 fn is_unclear(file: &ConfigText) -> bool {
     file.text.is_err() || file.config.refused.is_some()
+}
+
+fn update_rows(cx: &App) -> Vec<Row> {
+    let Some(this) = updates::this(cx) else {
+        return vec![Row::new(
+            "updates",
+            "Newer versions",
+            "This rnote is not a package from GitHub, so it does not look for a newer one.",
+            Control::Button("See the packages".into(), Act::Get),
+        )];
+    };
+    let check = |text: &'static str| Control::Button(text.into(), Act::Check);
+    let channel = updates::channel(cx);
+    let (name, help, control) = match updates::said(cx) {
+        updates::Said::NotAsked => (
+            "Newer versions".into(),
+            "rnote has not looked yet.".into(),
+            check("Check now"),
+        ),
+        updates::Said::Asking => (
+            "Newer versions".into(),
+            "Asks GitHub...".into(),
+            Control::None,
+        ),
+        updates::Said::Failed => (
+            "No answer from GitHub".into(),
+            "Is this computer online?".into(),
+            check("Try again"),
+        ),
+        updates::Said::NoneYet => (
+            format!("No {} version yet", channel.name().to_lowercase()),
+            "The channel has no package now.".into(),
+            check("Check now"),
+        ),
+        updates::Said::Newer(new) => (
+            format!("A newer {} version is ready", channel.name().to_lowercase()),
+            format!("{}. You have {}.", new.short(), this.short()),
+            Control::Button("Get it".into(), Act::Get),
+        ),
+        updates::Said::Current { is_ahead: false } => (
+            "rnote is up to date".into(),
+            checked(cx),
+            check("Check now"),
+        ),
+        updates::Said::Current { is_ahead: true } => (
+            format!(
+                "Newer than the last {} version",
+                channel.name().to_lowercase()
+            ),
+            checked(cx),
+            check("Check now"),
+        ),
+    };
+    let is_new = updates::newer(cx).is_some();
+    vec![
+        Row {
+            changed: is_new,
+            ..Row::new("updates", name, help, control)
+        },
+        Row::new(
+            "updates-daily",
+            "Look once a day",
+            "Gets one small file from GitHub. It sends nothing about you or your notes.",
+            Control::Switch {
+                on: updates::kept(cx).daily,
+                act: Act::Daily(!updates::kept(cx).daily),
+            },
+        ),
+        Row::new(
+            "updates-channel",
+            "Channel",
+            "Stable has a version number. Nightly is new each day.",
+            Control::Choice {
+                pick: Pick::Channel,
+                value: channel.name().into(),
+                values: Channel::ALL.map(|c| c.name().into()).into(),
+            },
+        ),
+    ]
+}
+
+fn checked(cx: &App) -> String {
+    match updates::age(cx) {
+        0 => "Checked less than an hour ago.".into(),
+        1 => "Checked an hour ago.".into(),
+        hours @ 2..48 => format!("Checked {hours} hours ago."),
+        hours => format!("Checked {} days ago.", hours / 24),
+    }
+}
+
+fn tools_row() -> Row {
+    let row = |help: String, control| Row::new("tools", "Command line tools", help, control);
+    let Some(tools) = Tools::here() else {
+        return row("They are beside the app.".into(), Control::None);
+    };
+    match tools.state() {
+        State::OnPath(folder) => row(
+            format!("rnote and rnote-mcp are in {}.", folder.display()),
+            Control::None,
+        ),
+        State::Linked { is_on_path: true } => row(
+            "rnote and rnote-mcp are in ~/.local/bin.".into(),
+            Control::None,
+        ),
+        State::Linked { is_on_path: false } => row(
+            "In ~/.local/bin. If the terminal does not find rnote, add this line to its profile."
+                .into(),
+            Control::Button("Copy the line".into(), Act::CopyPath),
+        ),
+        State::Missing => row(
+            "Puts rnote and rnote-mcp in ~/.local/bin, for you and your agents.".into(),
+            Control::Button("Install".into(), Act::InstallTools),
+        ),
+        State::Taken(file) => row(
+            format!("{} is another file. Move it first.", file.display()),
+            Control::None,
+        ),
+        State::Away => row("Move rnote to Applications first.".into(), Control::None),
+    }
 }

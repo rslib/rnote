@@ -34,6 +34,9 @@ impl std::fmt::Debug for SecretText {
 pub struct StatusReply {
     #[serde(default)]
     pub protocol: u32,
+    /// [`crate::release::time`] of the engine.
+    #[serde(default)]
+    pub time: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

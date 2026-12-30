@@ -6,6 +6,7 @@ pub mod client;
 pub mod command;
 pub mod paths;
 pub mod proto;
+pub mod release;
 pub mod safe_fs;
 pub mod script;
 pub mod trust;

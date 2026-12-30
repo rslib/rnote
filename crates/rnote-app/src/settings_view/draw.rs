@@ -23,6 +23,7 @@ use crate::dress::{Dress, MOST_SLICE_ROUND};
 use crate::frame;
 use crate::style::{LIGHTS_END, MEDIUM};
 use crate::theme::{Color, Look, Skin, fill, line_of, tint, window_font};
+use crate::updates;
 use crate::workspace::bare;
 
 const NAV_W: f32 = 196.0;
@@ -440,10 +441,14 @@ impl SettingsView {
         let own = is_styled && !narrow && !self.is_asking();
         let rows = own.then(|| self.page_rows(None, p, cx));
         let all: &[Page] = if own { &[] } else { &Page::ALL };
+        let has_news = updates::newer(cx).is_some();
         let pages = all.iter().map(|&page| {
             let on = page == self.page && self.query.is_empty();
             let item = nav_item(page.title(), page_icon(page), on, narrow, p, tones.tones);
             let item = item.when(page == Page::Code, |d| d.mt(px(14.)));
+            let item = item.when(page == Page::About && has_news, |d| {
+                d.relative().child(news(p).left(px(25.)).top(px(6.)))
+            });
             press(item, cx, move |this, window, cx| {
                 this.go_to(page, window, cx);
             })
@@ -557,6 +562,7 @@ impl SettingsView {
         let dress = Dress::new(SkinPart::SettingsPage, cx);
         let in_nav = style.is_none();
         let is_row = style.is_some_and(|style| style.is_flow_row);
+        let has_news = updates::newer(cx).is_some();
         let rows: Vec<_> = Page::ALL
             .into_iter()
             .enumerate()
@@ -609,6 +615,9 @@ impl SettingsView {
                                 d.px(px(9.)).child(Icon::default().data(icon).size(px(15.)))
                             })
                             .child(name),
+                    })
+                    .when(page == Page::About && has_news, |d| {
+                        d.relative().child(news(p).right(px(9.)).top(px(12.)))
                     });
                 press(row, cx, move |this, window, cx| {
                     this.go_to(page, window, cx)
@@ -924,7 +933,7 @@ impl SettingsView {
         let Item::Row(row) = &self.items[i] else {
             return None;
         };
-        let (setting, values) = row.choice()?;
+        let (what, values) = row.choice()?;
         let dress = Dress::new(SkinPart::Menu, cx);
         let on = fill(tones.on);
         let values = values.iter().enumerate().map(|(at, value)| {
@@ -943,7 +952,7 @@ impl SettingsView {
                 .child(value.clone())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
-                    this.pick(setting, &pick, window, cx);
+                    this.pick(what, &pick, window, cx);
                 }))
         });
         let list = v_flex()
@@ -1152,6 +1161,16 @@ fn nav_item(
     nav_box(name, on, narrow, p, tones)
         .child(Icon::default().data(icon.as_bytes()).size(px(15.)))
         .when(!narrow, |d| d.child(name))
+}
+
+/// The dot that says that a newer rnote is ready.
+pub(crate) fn news(p: Skin) -> Div {
+    div()
+        .absolute()
+        .debug_selector(|| "news".into())
+        .size(px(6.))
+        .rounded_full()
+        .bg(fill(p.accent))
 }
 
 /// The box around buttons of which one is on.

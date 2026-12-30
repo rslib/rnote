@@ -906,7 +906,7 @@ async fn a_stale_engine_is_replaced_by_a_current_one() {
     drop(old);
 
     let spawned = std::cell::RefCell::new(None);
-    let mut c = Client::connect_or_spawn_at(&sock, || {
+    let mut c = Client::connect_or_spawn_at(&sock, 0, || {
         *spawned.borrow_mut() = Some(Engine {
             child: d.command().spawn()?,
             sock: sock.clone(),
@@ -928,7 +928,7 @@ async fn a_stale_engine_is_replaced_by_a_current_one() {
 async fn a_current_engine_is_kept() {
     let d = Dirs::new();
     let e = d.start();
-    let mut c = Client::connect_or_spawn_at(&e.sock, || panic!("a current engine was replaced"))
+    let mut c = Client::connect_or_spawn_at(&e.sock, 0, || panic!("a current engine was replaced"))
         .await
         .unwrap();
     let s = call(&mut c, None, None, Op::Status).await;
@@ -936,11 +936,33 @@ async fn a_current_engine_is_kept() {
 }
 
 #[tokio::test]
+async fn the_engine_of_an_older_package_is_replaced() {
+    let d = Dirs::new();
+    let old = d.start();
+    let sock = old.sock.clone();
+    // The engine of a test is a build from the source, so each package is newer.
+    let spawned = std::cell::RefCell::new(None);
+    let mut c = Client::connect_or_spawn_at(&sock, 7, || {
+        *spawned.borrow_mut() = Some(Engine {
+            child: d.command().spawn()?,
+            sock: sock.clone(),
+        });
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let new = spawned.borrow().as_ref().map(|e| e.child.id());
+    let s = call(&mut c, None, None, Op::Status).await;
+    assert_eq!(s["pid"].as_u64(), new.map(u64::from));
+    assert_ne!(new, Some(old.child.id()));
+}
+
+#[tokio::test]
 async fn a_stale_engine_that_does_not_stop_fails_without_a_second_start() {
     let d = Dirs::new();
     let sock = d.run.path().join("engine.sock");
     let stale = stale_engine(&sock, false);
-    let err = Client::connect_or_spawn_at(&sock, || panic!("started beside a live engine"))
+    let err = Client::connect_or_spawn_at(&sock, 0, || panic!("started beside a live engine"))
         .await
         .err()
         .expect("a stale engine that stays must fail");

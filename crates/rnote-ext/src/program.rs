@@ -176,6 +176,30 @@ pub fn check_types(mut args: impl Iterator<Item = OsString>) -> ! {
     std::process::exit(code);
 }
 
+/// Prints the newest release of the channel in `args` as JSON, or nothing when there is none.
+pub fn latest(mut args: impl Iterator<Item = OsString>) -> ! {
+    use rnote_client::release::Channel;
+    let name = args.next();
+    let channel = Channel::ALL
+        .into_iter()
+        .find(|c| name.as_ref().is_some_and(|name| name == c.name()));
+    let Some(channel) = channel else {
+        eprintln!("rnote: no such channel");
+        std::process::exit(2);
+    };
+    match crate::latest::latest(channel, channel.url()) {
+        Ok(Some(release)) => {
+            println!("{}", serde_json::json!(release));
+            std::process::exit(0);
+        }
+        Ok(None) => std::process::exit(0),
+        Err(why) => {
+            eprintln!("{why}");
+            std::process::exit(1);
+        }
+    }
+}
+
 /// Runs only the user's scripts. Closing stdin ends the whole attempt, even during a JS loop.
 pub fn password(mut args: impl Iterator<Item = OsString>) -> ! {
     use crate::command::{Commands, PASSWORD_TIME};
