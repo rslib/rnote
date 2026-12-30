@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use crate::paths::Paths;
+use crate::style::TREE_DEEPEST;
 
 /// What a row is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +150,23 @@ pub fn rows(paths: &Paths, open: &BTreeSet<String>, hidden: &str) -> Vec<Row> {
     out
 }
 
+/// For each row the levels whose line goes on under it, as bits: a later row of the same
+/// folder follows. Bit 0 is the top level, which has no line. Rows deeper than `TREE_DEEPEST`
+/// count as rows of that level.
+pub fn lines(rows: &[Row]) -> Vec<u64> {
+    let mut below = 0_u64;
+    let mut out: Vec<_> = (rows.iter().rev())
+        .map(|row| {
+            let at = 1 << row.depth.min(TREE_DEEPEST);
+            let on = below & ((at << 1) - 1);
+            below = on | at;
+            on
+        })
+        .collect();
+    out.reverse();
+    out
+}
+
 /// The folder `path` and each folder above it, outermost first: `A/B` gives `A`, `A/B`.
 pub fn folders_to(path: &str) -> impl Iterator<Item = &str> {
     path.match_indices('/')
@@ -247,6 +265,26 @@ mod tests {
         let mut v = v.to_vec();
         v.sort_unstable();
         v.iter().collect()
+    }
+
+    #[test]
+    fn a_line_goes_on_to_the_last_row_of_its_folder() {
+        let paths = ["A/B/c.md", "A/B/d.md", "A/e.md", "f.md"];
+        let open = ["A", "A/B"].map(String::from).into();
+        let rows = rows(&paths.into_iter().collect(), &open, "");
+        // A, B, c, d, e, f
+        assert_eq!(lines(&rows), [0b1, 0b11, 0b111, 0b11, 0b1, 0]);
+
+        let row = |depth| Row {
+            path: String::new(),
+            name: String::new(),
+            depth,
+            kind: RowKind::Note,
+        };
+        let last = 1 << TREE_DEEPEST;
+        let deep = [6, 7, 90, 5].map(row);
+        let goes_on: Vec<_> = lines(&deep).iter().map(|on| on & last != 0).collect();
+        assert_eq!(goes_on, [true, true, false, false]);
     }
 
     fn names(rows: &[Row]) -> Vec<String> {

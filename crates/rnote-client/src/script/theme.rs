@@ -140,17 +140,20 @@ pub enum SizeName {
 
 pub const SIZE_COUNT: usize = SizeName::Radius as usize + 1;
 
-/// A built-in theme. Each mode has the page, the sidebar, the text and the accent.
+/// The colors that each built-in theme has of its own.
+pub const MAIN: [ColorName; 3] = [ColorName::Page, ColorName::Text, ColorName::Accent];
+
+/// A built-in theme. Each mode has the `MAIN` colors.
 #[derive(Debug, PartialEq)]
 pub struct Base {
     pub name: &'static str,
-    light: [u32; 4],
-    dark: [u32; 4],
+    light: [u32; MAIN.len()],
+    dark: [u32; MAIN.len()],
 }
 
 impl Base {
-    /// The page, the sidebar, the text and the accent.
-    pub fn main(&self, dark: bool) -> [Color; 4] {
+    /// The page, the text and the accent.
+    pub fn main(&self, dark: bool) -> [Color; MAIN.len()] {
         if dark { self.dark } else { self.light }.map(Color)
     }
 }
@@ -159,36 +162,38 @@ impl Base {
 pub static BASES: [Base; 5] = [
     Base {
         name: "rnote",
-        light: [0xFFFFFF, 0xF5F5F6, 0x2F3031, 0xD64545],
-        dark: [0x1E1E20, 0x171718, 0xDDDDDD, 0xF0716B],
+        light: [0xFFFFFF, 0x2F3031, 0xD64545],
+        dark: [0x1E1E20, 0xDDDDDD, 0xF0716B],
     },
     Base {
         name: "Paper",
-        light: [0xFBF7EE, 0xF3ECDD, 0x3B3226, 0xA8502A],
-        dark: [0x231F1A, 0x1B1814, 0xE2D8C8, 0xE08A5C],
+        light: [0xFBF7EE, 0x3B3226, 0xA8502A],
+        dark: [0x231F1A, 0xE2D8C8, 0xE08A5C],
     },
     Base {
         name: "Forest",
-        light: [0xFAFCF9, 0xEEF3EC, 0x24332A, 0x2F7D4F],
-        dark: [0x18201B, 0x121814, 0xD5E0D8, 0x74C493],
+        light: [0xFAFCF9, 0x24332A, 0x2F7D4F],
+        dark: [0x18201B, 0xD5E0D8, 0x74C493],
     },
     Base {
         name: "Ocean",
-        light: [0xFAFCFE, 0xEDF3F8, 0x1F2F3D, 0x1B6CA8],
-        dark: [0x16202A, 0x101820, 0xD3DEE8, 0x6FB6EA],
+        light: [0xFAFCFE, 0x1F2F3D, 0x1B6CA8],
+        dark: [0x16202A, 0xD3DEE8, 0x6FB6EA],
     },
     Base {
         name: "High contrast",
-        light: [0xFFFFFF, 0xF0F0F0, 0x000000, 0xB00020],
-        dark: [0x000000, 0x0C0C0C, 0xFFFFFF, 0xFF8A80],
+        light: [0xFFFFFF, 0x000000, 0xB00020],
+        dark: [0x000000, 0xFFFFFF, 0xFF8A80],
     },
 ];
 
-/// What a color is until the config sets it. A pair is for light and dark.
+/// What a color is until the config sets it. In a pair the first is for light and the second for dark.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ColorDefault {
-    /// The color of the built-in theme at this place.
+    /// The color of the built-in theme at this place of `MAIN`.
     Main(usize),
+    /// The page.
+    Page,
     /// Another color at these percents over the page.
     Mix(ColorName, [u8; 2]),
     /// A fixed color at these percents over the page.
@@ -276,8 +281,8 @@ const LINE_HEIGHT: Kind = Kind::Size {
     unit: "",
 };
 
-const fn main(name: ColorName) -> Kind {
-    Kind::Color(name, ColorDefault::Main(name as usize))
+const fn main(at: usize) -> Kind {
+    Kind::Color(MAIN[at], ColorDefault::Main(at))
 }
 
 const fn text_mix(name: ColorName, light: u8, dark: u8) -> Kind {
@@ -306,10 +311,10 @@ pub const TABLE: [Setting; 15 + COLOR_COUNT] = [
     set("uiSize", "The text size of the sidebar, tabs and menus, in px.", px(SizeName::Ui, 12.0, 16.0, 13.0, 1.0)).shown("Sidebar text", ""),
     set("rowHeight", "The height of a sidebar row, in px. It grows when the text needs it.", px(SizeName::Row, 24.0, 36.0, 28.0, 1.0)).shown("Row height", ""),
     set("radius", "How round corners are, in px.", px(SizeName::Radius, 0.0, 12.0, 6.0, 1.0)).shown("Corners", ""),
-    set("page", "The note and its tabs.", main(ColorName::Page)).shown("Page", "the note and its tabs"),
-    set("sidebar", "The list of notes.", main(ColorName::Sidebar)).shown("Sidebar", "the list of notes"),
-    set("text", "Words, icons and buttons.", main(ColorName::Text)).shown("Text", "words, icons and buttons"),
-    set("accent", "The caret, switches and marks.", main(ColorName::Accent)).shown("Accent", "caret, switches and marks"),
+    set("page", "The note and its tabs.", main(0)).shown("Page", "the note and its tabs"),
+    set("sidebar", "The list of notes. The default is `page`.", Kind::Color(ColorName::Sidebar, ColorDefault::Page)).shown("Sidebar", "the list of notes"),
+    set("text", "Words, icons and buttons.", main(1)).shown("Text", "words, icons and buttons"),
+    set("accent", "The caret, switches and marks.", main(2)).shown("Accent", "caret, switches and marks"),
     set("muted", "Dates, paths and hints.", text_mix(ColorName::Muted, 72, 72)).shown("Quiet text", "dates, paths and hints"),
     set("line", "Lines between the parts.", text_mix(ColorName::Line, 10, 12)).shown("Lines", "between the parts"),
     set("popup", "Menus, banners and code.", text_mix(ColorName::Popup, 4, 6)).shown("Popups", "menus, banners and code"),
@@ -642,6 +647,7 @@ impl ThemeValues {
             let page = out[ColorName::Page as usize];
             out[name as usize] = set[name as usize].unwrap_or_else(|| match default {
                 ColorDefault::Main(n) => Color(base[n]),
+                ColorDefault::Page => page,
                 ColorDefault::Mix(from, pct) => out[from as usize].over(page, pct[of]),
                 ColorDefault::Tint(from, pct) => Color(from[of]).over(page, pct[of]),
                 ColorDefault::Fixed(color) => Color(color[of]),

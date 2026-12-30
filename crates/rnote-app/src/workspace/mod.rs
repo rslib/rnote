@@ -65,9 +65,9 @@ use crate::peek::{EDITOR_PEEK, Peek, card_place, peeker};
 use crate::sidebar;
 use crate::style::{
     BANNER_GAP, BANNER_H, BUTTON_GAP, FOCUS_DOT, HEADER_H, HINT, LATE_DOT, LATE_DOT_GAP, MEDIUM,
-    Page, SEARCH_FILL, SEARCH_H, SIDEBAR_W, TAB_BOX_PAD, TAB_GAP, TAB_LINE_UNFOCUSED, TAB_MAX_W,
-    TAB_MIN_W, TAB_PAD, TOGGLE_HIT, TOGGLE_ICON, UNDERLINE, first_tab_point, sidebar_docked,
-    toggle_x,
+    Page, ROW_PAD, SEARCH_FILL, SEARCH_H, SIDEBAR_W, TAB_BOX_PAD, TAB_GAP, TAB_LINE_UNFOCUSED,
+    TAB_MAX_W, TAB_MIN_W, TAB_PAD, TOGGLE_HIT, TOGGLE_ICON, TREE_ICON, TREE_ICON_GAP, UNDERLINE,
+    first_tab_point, sidebar_docked, toggle_x,
 };
 use crate::theme::{Look, Skin, fill, tint};
 use crate::vault::{NOTICE_FOR, NoteBody, PathChange, PropOp, Save, Vault, VaultEvent, text_hash};
@@ -3255,6 +3255,9 @@ impl Workspace {
             .w_full()
             .flex_none()
             .items_stretch()
+            .when(self.layout_of_skin.is_none(), |d| {
+                d.border_b_1().border_color(fill(p.line))
+            })
             .px(px(TAB_PAD))
             .gap(px(TAB_GAP))
             .when(top, |d| frame::drag_row(d, window))
@@ -4070,7 +4073,7 @@ impl Render for Workspace {
     }
 }
 
-/// The Search field: a faint box with the placeholder and the key hint. A click opens Cmd+K.
+/// The Search field: a box with a border, the placeholder and the key hint. A click opens Cmd+K.
 pub fn search_field(p: Skin, cx: &App) -> AnyElement {
     div()
         .w_full()
@@ -4082,13 +4085,16 @@ pub fn search_field(p: Skin, cx: &App) -> AnyElement {
                 .id("search")
                 .w_full()
                 .h(px(SEARCH_H))
-                .px(px(8.0))
-                .gap(px(8.0))
+                .px(px(ROW_PAD - 1.0))
+                .gap(px(TREE_ICON_GAP))
                 .items_center()
                 .rounded(px(p.sizes.radius))
-                .bg(tint(p.text, SEARCH_FILL))
+                .border_1()
+                .border_color(fill(p.line))
+                .hover(|d| d.bg(tint(p.text, 0.04)))
                 .cursor_pointer()
                 .text_color(tint(p.text, HINT * 1.6))
+                .child(Icon::new(IconName::Search).size(px(TREE_ICON)))
                 .child(div().flex_1().child("Search"))
                 .child(
                     div()

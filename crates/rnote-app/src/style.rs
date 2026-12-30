@@ -35,7 +35,7 @@ pub const TAB_MAX_W: f32 = 240.0;
 /// The dot after a tab whose save is late or failed, and its gap from the name.
 pub const LATE_DOT: f32 = 5.0;
 pub const LATE_DOT_GAP: f32 = 6.0;
-/// The Search field: a faint box with the placeholder and the key hint.
+/// The Search field: a box with a border, the placeholder and the key hint.
 pub const SEARCH_H: f32 = 28.0;
 pub const SEARCH_FILL: f32 = 0.05;
 /// Where macOS puts the first window button, so its center is at (24, 20) in the strip.
@@ -79,9 +79,13 @@ const FIRST_TAB_IN: f32 = 48.0;
 pub const SIDEBAR_W: f32 = 250.0;
 /// Below this window width the sidebar hides and opens over the page.
 pub const SIDEBAR_DOCK_MIN: f32 = 975.0;
-pub const SIDEBAR_PAD_X: f32 = 16.0;
-/// The selection fill of a row sits this far in from the sidebar edges.
+/// The boxes of the sidebar, such as Search and the fill of a row, are this far in from its
+/// edges.
 pub const ROW_INSET: f32 = 8.0;
+/// Room beside the words in such a box.
+pub const ROW_PAD: f32 = 10.0;
+/// Words and icons with no box start under those in a box.
+pub const SIDEBAR_PAD_X: f32 = ROW_INSET + ROW_PAD;
 pub const SIDEBAR_TAB_GAP: f32 = 16.0;
 /// Space between a sidebar tab's text and its underline.
 pub const SIDEBAR_TAB_UNDER: f32 = 4.0;
@@ -91,37 +95,32 @@ pub fn sidebar_docked(window_w: f32) -> bool {
     window_w >= SIDEBAR_DOCK_MIN
 }
 
-/// Tree rows.
-pub const ROW_PAD_RIGHT: f32 = 16.0;
-/// The slot of a fold chevron and the chevron in it.
-pub const TRIANGLE_SLOT: f32 = 12.0;
+/// The chevron of a list that opens.
 pub const TRIANGLE_PX: f32 = 10.0;
-pub const TRIANGLE_GAP: f32 = 4.0;
-/// The fold chevron of a top-level folder starts here.
-const TREE_LEFT: f32 = 16.0;
-/// Each level moves the chevron and the guide line this far right.
-const TREE_STEP: f32 = 14.0;
-/// A note in a folder starts this far right of the folder's guide line.
-const NOTE_FROM_GUIDE: f32 = 24.0;
+/// The icon of a tree row and the space after it.
+pub const TREE_ICON: f32 = 14.0;
+pub const TREE_ICON_GAP: f32 = 7.0;
+/// Each level moves the icon and the line this far right.
+const TREE_STEP: f32 = 20.0;
+/// The line to a row ends this far before its icon.
+const TREE_LINE_GAP: f32 = 4.0;
+/// The length of the line to a row, from the line down.
+pub const TREE_LINE_W: f32 = TREE_STEP - TREE_ICON / 2.0 - TREE_LINE_GAP;
+/// The corner where the line turns to a row.
+pub const TREE_LINE_ROUND: f32 = 6.0;
 
-/// The x of the fold chevron slot of a folder at `depth`.
-pub fn tree_slot_x(depth: usize) -> f32 {
-    TREE_LEFT + TREE_STEP * depth as f32
+/// Deeper rows do not move right, so their names keep some room.
+pub const TREE_DEEPEST: usize = 6;
+
+/// The x of the icon of a row at `depth`, in the box of the row.
+pub fn tree_icon_x(depth: usize) -> f32 {
+    ROW_PAD + TREE_STEP * depth.min(TREE_DEEPEST) as f32
 }
 
-/// The x of the guide line drawn for level `level` (1 is the line under a top-level folder).
-/// The line drops from the center of its folder's chevron.
-pub fn tree_guide_x(level: usize) -> f32 {
-    tree_slot_x(level.saturating_sub(1)) + TRIANGLE_SLOT / 2.0
-}
-
-/// The x of a row's name.
-pub fn tree_text_x(depth: usize, folder: bool) -> f32 {
-    if folder || depth == 0 {
-        tree_slot_x(depth) + TRIANGLE_SLOT + TRIANGLE_GAP
-    } else {
-        tree_guide_x(depth) + NOTE_FROM_GUIDE
-    }
+/// The x of the line for `level` (1 is the line under a top-level folder), in the box of
+/// the row. The line drops from the center of the icon of its folder.
+pub fn tree_line_x(level: usize) -> f32 {
+    tree_icon_x(level.saturating_sub(1)) + TREE_ICON / 2.0
 }
 
 /// The text size that the line width of a theme is for; the column scales with the text.
@@ -272,16 +271,12 @@ mod tests {
     }
 
     #[test]
-    fn tree_columns_step_by_14() {
-        assert_eq!(tree_slot_x(0), 16.0);
-        assert_eq!(tree_text_x(0, true), 32.0);
-        assert_eq!(tree_text_x(0, false), 32.0);
-        assert_eq!(tree_guide_x(1), 22.0);
-        assert_eq!(tree_slot_x(1), 30.0);
-        assert_eq!(tree_text_x(1, false), 46.0);
-        assert_eq!(tree_text_x(1, true), 46.0);
-        assert_eq!(tree_guide_x(2), 36.0);
-        assert_eq!(tree_text_x(2, false), 60.0);
+    fn the_line_of_a_folder_starts_under_its_icon_and_ends_before_the_next() {
+        assert_eq!(ROW_INSET + tree_icon_x(0), SIDEBAR_PAD_X);
+        assert_eq!(tree_line_x(1), tree_icon_x(0) + 7.0);
+        assert_eq!(tree_line_x(1) + TREE_LINE_W, tree_icon_x(1) - 4.0);
+        assert_eq!(tree_line_x(2) - tree_line_x(1), 20.0);
+        assert_eq!(tree_icon_x(40), tree_icon_x(TREE_DEEPEST));
     }
 
     #[test]

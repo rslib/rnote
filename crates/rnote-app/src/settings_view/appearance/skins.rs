@@ -628,7 +628,12 @@ impl SettingsView {
                     .px(px(9.))
                     .pt(px(18.))
                     .gap(px(8.))
-                    .bg(fill(color(ColorName::Sidebar)))
+                    // The card can be see-through, so the same color twice would show.
+                    .when(color(ColorName::Sidebar) != color(ColorName::Page), |d| {
+                        d.bg(fill(color(ColorName::Sidebar)))
+                    })
+                    .border_r_1()
+                    .border_color(fill(color(ColorName::Line)))
                     .children(names),
             )
             .child(

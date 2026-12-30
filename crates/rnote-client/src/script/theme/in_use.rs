@@ -121,8 +121,8 @@ impl ThemeValues {
         out.dark = dark.dark;
         if out.base() != dark.base() {
             // One theme has one base, so the main colors of the other one become set.
-            for (set, color) in out.dark.iter_mut().zip(dark.base().main(true)) {
-                set.get_or_insert(color);
+            for (name, color) in MAIN.into_iter().zip(dark.base().main(true)) {
+                out.dark[name as usize].get_or_insert(color);
             }
         }
         out

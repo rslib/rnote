@@ -2,7 +2,7 @@
 
 use gpui_kit::component::input::{Search, Undo};
 use gpui_kit::{ClipboardItem, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point};
-use rnote_client::script::theme::{ColorName, FontName, Part};
+use rnote_client::script::theme::{ColorName, FontName, Mode, Part, ThemeValues};
 use serde_json::{Value, json};
 
 use super::super::appearance::rows::PartValue;
@@ -369,6 +369,56 @@ fn a_change_of_someone_else_is_no_step_of_undo(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_colors_follow_the_system_and_not_the_vault_in_front(cx: &mut TestAppContext) {
+    use gpui_kit::WindowAppearance;
+    let (d, view) = open_look("", "", cx);
+    let shows = |cx: &TestAppContext| view.read_with(cx, |v, _| v.look.dark);
+    let turn = |to, cx: &mut TestAppContext| {
+        cx.update(|cx| crate::theme::window_appearance_changed(to, cx));
+        cx.run_until_parked();
+    };
+    turn(WindowAppearance::Light, cx);
+    assert!(!shows(cx));
+    turn(WindowAppearance::Dark, cx);
+    assert!(shows(cx));
+    click(d.w, "colors-light", cx);
+    turn(WindowAppearance::VibrantDark, cx);
+    assert!(!shows(cx), "the system did not change its mode");
+    for mode in [Mode::Light, Mode::System] {
+        cx.update(|cx| {
+            let mut values = ThemeValues::default();
+            values.mode = mode;
+            cx.set_global(Look::new(&values, true));
+        });
+        cx.run_until_parked();
+        assert!(!shows(cx), "only the vault in front changed");
+    }
+    turn(WindowAppearance::Light, cx);
+    turn(WindowAppearance::Dark, cx);
+    assert!(shows(cx));
+}
+
+#[gpui_kit::test]
+fn a_fixed_mode_stays_when_the_system_changes_behind_another_page(cx: &mut TestAppContext) {
+    let (d, view) = open_look("  yield* theme({ mode: \"dark\" });\n", "", cx);
+    wait(&d, cx, "the dark window", |cx| {
+        cx.read(|cx| cx.global::<Look>().is_dark())
+    });
+    keys(d.w, "secondary-,", cx);
+    cx.update(|cx| cx.set_global(LastPage(Page::Notes)));
+    drop(view);
+    let view = open_pane(d.w, cx);
+    for to in [
+        gpui_kit::WindowAppearance::Dark,
+        gpui_kit::WindowAppearance::Light,
+    ] {
+        cx.update(|cx| crate::theme::window_appearance_changed(to, cx));
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |v, _| v.look.dark));
+    }
+}
+
+#[gpui_kit::test]
 fn a_color_field_takes_a_code_and_says_when_it_is_none(cx: &mut TestAppContext) {
     let (d, view) = open_look("", "", cx);
     let before = config(&d);
@@ -712,6 +762,10 @@ fn the_page_works_with_no_vault(cx: &mut TestAppContext) {
     click(w, "undo", cx);
     cx.run_until_parked();
     assert!(!own_config(cx).contains("Ocean"));
+    let dark = gpui_kit::WindowAppearance::Dark;
+    cx.update(|cx| crate::theme::window_appearance_changed(dark, cx));
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.look.dark));
 }
 
 #[gpui_kit::test]

@@ -81,7 +81,9 @@ pub(super) struct Appearance {
     controls: Option<Controls>,
     now: InUse,
     /// The colors that the page shows and changes are those of the dark mode.
-    dark: bool,
+    pub dark: bool,
+    /// The mode of the system when `dark` last followed it.
+    seen_dark: bool,
     pub all_colors: bool,
     /// The code of the theme, while it shows.
     pub code: Option<SharedString>,
@@ -106,8 +108,10 @@ pub(super) struct Appearance {
 
 impl Appearance {
     pub fn new(cx: &App) -> Self {
+        let look = cx.try_global::<Look>();
         Self {
-            dark: cx.try_global::<Look>().is_some_and(Look::is_dark),
+            dark: look.is_some_and(Look::is_dark),
+            seen_dark: look.is_some_and(|look| look.dark_window),
             fonts: fonts::known(cx),
             ..Self::default()
         }
@@ -400,7 +404,7 @@ impl SettingsView {
     /// Goes to the row of `name` after a click on the sample.
     pub fn go_to_color(&mut self, name: ColorName, window: &mut Window, cx: &mut Context<Self>) {
         self.look.marked = Some(name);
-        self.look.all_colors |= !name.is_main();
+        self.look.all_colors |= !name.is_always_listed();
         if !self.query.is_empty() {
             self.page = Page::Appearance;
             self.clear_search(window, cx);
@@ -422,6 +426,17 @@ impl SettingsView {
             mode => mode == Mode::Dark,
         };
         if dark != self.look.dark {
+            self.show_mode(dark, window, cx);
+        }
+    }
+
+    /// Shows the colors of the system when it goes to the other mode, such as at night. A
+    /// `Look` also changes with the vault in front, which does not count.
+    pub(super) fn follow_system(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dark = cx.global::<Look>().dark_window;
+        let is_new = std::mem::replace(&mut self.look.seen_dark, dark) != dark;
+        // `now` is only of this page, and another one can show.
+        if is_new && dark != self.look.dark && self.theme(None).values.mode == Mode::System {
             self.show_mode(dark, window, cx);
         }
     }

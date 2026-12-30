@@ -50,14 +50,14 @@ On a Mac, `Georgia`, `Baskerville`, `Helvetica Neue` and `Menlo` are always ther
 ## Colors
 
 A color is `#RRGGBB`.
-The first four are the main ones.
-The next ones mix from them until you set them, except `error`, `agent`, the callouts and the colors of code, which have a fixed light and dark value.
+`page`, `text` and `accent` are the main ones.
+Until you set them, the others come from the main ones, except `error`, `agent`, the callouts and the colors of code, which have a fixed light and dark value.
 `highlight` is a fixed yellow over the page.
 
 | Color | What it is |
 |---|---|
 | `page` | The note and its tabs. |
-| `sidebar` | The list of notes. |
+| `sidebar` | The list of notes. The default is `page`. |
 | `text` | Words, icons and buttons. |
 | `accent` | The caret, switches and marks. |
 | `muted` | Dates, paths and hints. |

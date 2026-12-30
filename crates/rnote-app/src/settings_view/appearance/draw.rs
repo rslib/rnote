@@ -222,14 +222,20 @@ impl SettingsView {
     }
 
     fn tile(&self, base: &Base, p: Skin) -> Div {
-        let [page, sidebar, text, accent] = base.main(self.look.dark);
+        let [page, text, accent] = base.main(self.look.dark);
         let line = |width: f32, color| div().h(px(4.)).w(relative(width)).rounded(px(2.)).bg(color);
         h_flex()
             .items_stretch()
             .rounded(px(p.sizes.corner(7.)))
             .overflow_hidden()
             .bg(fill(page))
-            .child(div().w(relative(0.26)).h_full().bg(fill(sidebar)))
+            .child(
+                div()
+                    .w(relative(0.26))
+                    .h_full()
+                    .border_r_1()
+                    .border_color(tint(text, 0.12)),
+            )
             .child(
                 v_flex()
                     .flex_1()

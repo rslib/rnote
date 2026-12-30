@@ -73,7 +73,8 @@ impl ColorName {
         }
     }
 
-    pub fn is_main(self) -> bool {
+    /// The settings list it before a click shows all colors.
+    pub fn is_always_listed(self) -> bool {
         self as usize <= Self::Accent as usize
     }
 

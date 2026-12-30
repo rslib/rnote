@@ -96,9 +96,11 @@ impl Sample {
             .px(px(7.))
             .py(px(12.))
             .bg(fill(p.sidebar))
+            .border_r_1()
+            .border_color(fill(p.line))
             .font_family(self.look.fonts.window.clone())
             .text_size(px(sizes.ui_size))
-            .child(row("Morning").bg(fill(p.text.over(p.sidebar, 8))))
+            .child(row("Morning").bg(fill(p.text.over(p.sidebar, 6))))
             .child(row("").text_color(fill(p.muted)).child(self.part(
                 div().child("Reading"),
                 ColorName::Muted,

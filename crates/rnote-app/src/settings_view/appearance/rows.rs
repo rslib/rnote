@@ -87,7 +87,7 @@ impl SettingsView {
                 dark: self.look.dark,
                 name,
             };
-            let hidden = query.is_empty() && !self.look.all_colors && !name.is_main();
+            let hidden = query.is_empty() && !self.look.all_colors && !name.is_always_listed();
             if hidden || !self.finds_part(part, name.section(), "colors", &finds) {
                 continue;
             }
