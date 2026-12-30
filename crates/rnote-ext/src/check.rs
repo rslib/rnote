@@ -278,9 +278,9 @@ async fn try_look(rt: &ExtRuntime, out: &mut Checked) -> Result<(), ExtError> {
                 .filter_map(|tree| part.read(tree).err())
                 .collect();
             if trees.len() != count {
-                out.no(format!("ui.{} gave no box", part.name()));
-            } else if failed.is_empty() && !out.drawn.contains(&part.name()) {
-                out.drawn.push(part.name());
+                out.no(format!("ui.{} gave no box", part.call()));
+            } else if failed.is_empty() && !out.drawn.contains(&part.call()) {
+                out.drawn.push(part.call());
             }
             failed.iter().for_each(|why| out.no(why));
         }
@@ -310,6 +310,16 @@ fn samples(part: DrawnPart) -> Vec<Value> {
         DrawnPart::Note => vec![
             json!({ "title": "Harbor", "path": "Sea/Harbor.md", "index": 0, "count": 3, "isSecret": false }),
             json!({ "title": "Key", "path": "Key.md.enc", "index": 2, "count": 3, "isSecret": true }),
+        ],
+        DrawnPart::MarginLeft | DrawnPart::MarginRight => vec![
+            json!({
+                "title": "Harbor", "path": "Sea/Harbor.md", "index": 0, "count": 3,
+                "isSecret": false, "tasks": { "done": 2, "total": 4 },
+            }),
+            json!({
+                "title": "Key", "path": "Key.md.enc", "index": 2, "count": 3,
+                "isSecret": true, "tasks": { "done": 0, "total": 0 },
+            }),
         ],
         DrawnPart::File => vec![
             json!({

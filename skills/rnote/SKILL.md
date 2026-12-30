@@ -79,6 +79,7 @@ Then add `yield* paper();` to the config, with `import { paper } from "./skins/p
 For a skin that comes with rnote, use `import { piggy } from "rnote/skins";` with `scroll`, `xp`, `game` or `piggy`.
 Start with `ui.theme`, `ui.file`, `ui.tab` and `ui.noteText`.
 Draw the window with `ui.window` last.
+Put pictures beside the words with `ui.margin`, never behind them.
 Call `preview` after each part, because the check does not see if a look is good.
 Call it with `dark`, and with `show` as `settings` and `search`, before you save.
 Look for text that you cannot read, text that is cut and parts that cover each other.

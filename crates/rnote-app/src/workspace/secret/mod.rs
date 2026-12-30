@@ -13,7 +13,8 @@ mod remember;
 mod save;
 use super::*;
 use crate::secret::{MainPassword, seal, serial};
-use rnote_seal::{ExposeSecret, SecretString};
+use rnote_seal::{ExposeSecret, SecretString, Zeroizing};
+use std::cell::Cell;
 #[cfg(test)]
 use std::path::Path;
 
@@ -179,6 +180,8 @@ struct Open {
     recovering: bool,
     view: Entity<EditorView>,
     password: SecretString,
+    /// The edit stamp and whether the note asked for all the room then.
+    full_width: Cell<Option<(u64, bool)>>,
 }
 
 impl Workspace {
@@ -513,6 +516,7 @@ impl Workspace {
                     key.clone(),
                     Open {
                         view,
+                        full_width: Cell::default(),
                         password: password.clone(),
                         _events: [events, state],
                         late: false,
@@ -635,6 +639,22 @@ impl Workspace {
         }
     }
 
+    /// The secret note that is open at `key` asks for all the room of its pane.
+    pub(super) fn is_secret_full_width(&self, key: &EdKey, cx: &App) -> bool {
+        let Some(note) = self.secrets.open.get(key) else {
+            return false;
+        };
+        let view = note.view.read(cx);
+        let stamp = view.edit_gen();
+        if let Some((_, is_full)) = note.full_width.get().filter(|(at, _)| *at == stamp) {
+            return is_full;
+        }
+        let text = Zeroizing::new(view.front_matter());
+        let is_full = props::asks_for_full_width(&rnote_core::parse_front_matter_tree(&text));
+        note.full_width.set(Some((stamp, is_full)));
+        is_full
+    }
+
     pub(super) fn secret_page(
         &mut self,
         key: EdKey,
@@ -680,7 +700,7 @@ impl Workspace {
                 window.focus(&view.focus_handle(cx), cx);
                 self.focus_note = false;
             }
-            return note_view::render(
+            let note = note_view::render(
                 &NoteBody::Loading,
                 f.p,
                 page,
@@ -691,6 +711,7 @@ impl Workspace {
                         .into_any_element(),
                 ),
             );
+            return self.with_margins(v, page, note, f.p, cx);
         }
         self.password_prompt(&key, window, cx);
         if !self.secrets.finishing.values().any(|(p, _)| *p == key.1)

@@ -526,6 +526,7 @@ impl Workspace {
             outer,
             note: Open {
                 view,
+                full_width: Cell::default(),
                 password,
                 _events: [events, state],
                 late: false,

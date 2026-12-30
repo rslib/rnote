@@ -6,7 +6,7 @@ page-type: howto
 
 A [skin](skins.md) can draw a file row, a tab, the settings or the whole window with a function.
 You say how things look and where they go.
-rnote keeps the clicks, the keys, the scrolling and the text editor.
+rnote keeps the clicks, keys, scrolling and the text editor.
 
 ```ts
 // .rnote/skins/paper.ts
@@ -35,7 +35,7 @@ export const paper = skin("Paper sheet", {
 });
 ```
 
-The folder `examples/skins` of rnote has four full skins with pictures, which are `scroll`, `xp`, `game` and `piggy`.
+The folder `examples/skins` of rnote has four full skins, `scroll`, `xp`, `game` and `piggy`.
 
 ## Before you begin
 
@@ -91,6 +91,7 @@ A box can also be a [button](skin-buttons.md).
 |---|---|---|
 | `ui.window` | `vault`, `title`, `path`, `hasSidebar` | `search`, `lists`, `files`, `tabs`, `note` |
 | `ui.note` | `title`, `path`, `index`, `count`, `isSecret` | `body`, `scroll` |
+| `ui.margin` | `title`, `path`, `index`, `count`, `isSecret`, `tasks` | None |
 | `ui.file` | `title`, `path`, `index`, `depth`, `isOpen`, `isFocused` | None |
 | `ui.tab` | `title`, `path`, `index`, `isOpen`, `isPreview`, `isSecret` | `close` |
 | `ui.settings` | `vault`, `title`, `isNarrow`, `isWide`, `isPanel` | `pages`, `page`, `search`, `scopes`, `back` |
@@ -111,6 +112,21 @@ A box can also be a [button](skin-buttons.md).
 
 Give a part of rnote a style to size it, such as `w.files({ grow: true })`.
 `w.search`, `w.newNote`, `w.openSettings`, `settings.back` and `popup.close` can hold your own things, such as `w.newNote("New")`.
+
+## Draw beside the words
+
+The words of a note are always in the middle of their pane.
+`ui.margin` draws in the free room at the `"left"` or the `"right"` of them.
+
+```ts
+yield* ui.margin("right", { width: 180 }, (note) =>
+  col({ spread: "end" }, label(`${note.tasks.done} of ${note.tasks.total} tasks`, { color: "#muted" })),
+);
+```
+
+- The drawing is `width` px wide, from 40 to 600, as high as the pane, and it stays while the note scrolls.
+- It shows only when it fits 32 px from the words, so a split or a note with [`width: full`](theme.md#the-width-of-the-words) can hide it.
+- Of two calls for one side, the later one wins.
 
 ## Other ways to do it
 

@@ -633,6 +633,33 @@ fn take_rooms(it: &mut Drawn, name: &str) {
     it.shot(&format!("{name}-search"));
 }
 
+/// A room that is wide enough for the drawings beside the words.
+#[test]
+fn wide_rooms() {
+    let looks = [
+        ("scroll", "", "scroll"),
+        ("xp", "", "xp"),
+        ("game", "", "game"),
+        ("piggy", "", "piggy"),
+        ("piggy", "{ look: \"moon\" }", "piggy-moon"),
+        ("piggy", "{ look: \"lab\" }", "piggy-lab"),
+    ];
+    for (name, call, shot) in looks {
+        let mut it = example(name, call, (1720., 960.));
+        it.shot(shot);
+        let sides = |w: &Workspace, cx: &App| {
+            let sides = [Part::MarginLeft, Part::MarginRight];
+            sides.map(|side| w.drawn.read(cx).draws(side, cx))
+        };
+        let want = match shot {
+            "piggy-lab" => [true, true],
+            "xp" | "game" => [false, false],
+            _ => [false, true],
+        };
+        assert_eq!(it.ws.read_with(&it.cx, sides), want, "{shot}");
+    }
+}
+
 #[test]
 fn the_scroll() {
     take_example("scroll", "", (1440., 900.));
@@ -1189,6 +1216,58 @@ fn is_red(it: &mut Drawn, x: u32, y: u32) -> bool {
     let image = it.cx.capture_screenshot(it.w.into()).unwrap();
     let px = image.get_pixel(x * 2, y * 2).0;
     px[0] > 200 && px[1] < 60 && px[2] < 60
+}
+
+#[test]
+fn a_drawing_beside_the_words_shows_only_where_it_fits() {
+    let parts = "yield* ui.window((w) => row(w.files({ width: 200 }), w.note)); \
+         yield* ui.margin('left', { width: 100 }, () => box({ fill: '#00ff00' })); \
+         yield* ui.margin('left', { width: 100 }, (note) => \
+         box(box({ at: { left: 0, top: 0, bottom: 0 }, width: 500, fill: note.title === 'Voyage plan' && note.tasks.total > 0 ? '#ff0000' : undefined }))); \
+         yield* ui.margin('right', { width: 200 }, (note) => { const lamp = note.toggle('lamp'); \
+         return box({ press: lamp, fill: lamp.isOn ? '#ff0000' : undefined }); });";
+    let start = |width: f32| {
+        let mut it = Drawn::new(&own(parts), "", (width, 620.));
+        it.until_drawn();
+        it
+    };
+    // The words are 660 px wide, so each side is 270 px.
+    let mut it = start(1400.);
+    for (x, is_in) in [(336, false), (340, true), (436, true), (440, false)] {
+        assert_eq!(is_red(&mut it, x, 300), is_in, "left at {x}");
+    }
+    for (x, is_in) in [(1160, false), (1164, true), (1360, true), (1364, false)] {
+        assert_eq!(is_red(&mut it, x, 300), is_in, "right at {x}");
+    }
+    it.scroll(800., 300., 200.);
+    assert!(is_red(&mut it, 1200, 100) && is_red(&mut it, 1200, 610));
+    it.click(1200., 300.);
+    it.until_drawn();
+    assert!(!is_red(&mut it, 1200, 300), "a click turns the lamp off");
+    it.click(1200., 300.);
+    it.until_drawn();
+    assert!(is_red(&mut it, 1200, 300));
+
+    let ws = it.ws.clone();
+    ws.update(&mut it.cx, |w, cx| {
+        w.split(crate::workspace::layout::Axis::Row, cx);
+    });
+    it.draw();
+    assert!(!is_red(&mut it, 1200, 300), "each half is too narrow");
+
+    let mut it = start(1200.);
+    assert!(is_red(&mut it, 300, 300), "one fits");
+    assert!(!is_red(&mut it, 1100, 300), "the other is too wide");
+    it.vault.update(&mut it.cx, |v, cx| {
+        let text = format!("---\nwidth: full\n---\n{VOYAGE}");
+        let body = NoteBody::Text(text.as_str().into(), vault::text_hash(&text).into());
+        v.notes.insert("Harbour fees.md".into(), body);
+        cx.notify();
+    });
+    let ws = it.ws.clone();
+    ws.update(&mut it.cx, |w, cx| w.open_note("Harbour fees.md", cx));
+    it.draw();
+    assert!(!is_red(&mut it, 300, 300), "the words take all the room");
 }
 
 #[test]

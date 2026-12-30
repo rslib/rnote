@@ -237,6 +237,27 @@ fn opened(
 }
 
 #[gpui_kit::test]
+fn a_secret_note_can_ask_for_all_the_room(cx: &mut TestAppContext) {
+    let (_dir, win, ws) = desk(cx);
+    let ed = opened(win, &ws, cx);
+    ed.update(cx, |ed, cx| {
+        ed.go_to_byte(0, cx);
+        ed.insert("---\nwidth: full\n---\n", cx);
+    });
+    draw(win, cx);
+    ws.update(cx, |w, cx| {
+        let area = crate::workspace::PaneArea { w: 900., h: 600. };
+        let (_, panes) = w.pane_views(area, cx);
+        assert!(w.is_full_width(&panes[0], cx));
+        w.lock(cx);
+        assert!(
+            !w.is_full_width(&panes[0], cx),
+            "a locked note says nothing"
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn a_second_edit_saves_over_the_first_reply_after_three_seconds(cx: &mut TestAppContext) {
     let (_dir, win, ws) = desk(cx);
     let ed = opened(win, &ws, cx);

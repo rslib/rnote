@@ -172,6 +172,8 @@ fn the_samples_are_the_facts_of_the_types() {
     for (part, name) in DrawnPart::ALL.into_iter().zip([
         "AppWindow",
         "NotePage",
+        "MarginNote",
+        "MarginNote",
         "FileRow",
         "Tab",
         "AppSettings",

@@ -181,6 +181,10 @@ fn a_problem_names_the_place_and_the_nearest_name() {
             r#"textSize needs a number from 14 to 22, not "18""#,
         ),
         (
+            json!({ "lineWidth": "wide" }),
+            r#"lineWidth needs a number from 520 to 900 or "full", not "wide""#,
+        ),
+        (
             json!({ "lineHeight": null }),
             "lineHeight needs a number from 1.3 to 2, not null",
         ),

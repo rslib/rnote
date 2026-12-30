@@ -37,7 +37,8 @@ use crate::frame;
 use crate::paths::Paths;
 use crate::sidebar::recent;
 use crate::theme::{self, Color, Skin, tint};
-use crate::workspace::Workspace;
+use crate::workspace::layout::PaneId;
+use crate::workspace::{NoteCopy, NoteKey, Workspace};
 
 /// The most trees of one part that one question asks for.
 const ASK_MOST: usize = 100;
@@ -108,7 +109,7 @@ pub struct Drawn {
     pub can: Vec<When>,
     /// The files that a click can open.
     pub files: Arc<Paths>,
-    checkboxes: Checkboxes,
+    checkboxes: HashMap<PaneId, Checkboxes>,
     /// A clock shows, so the window draws again with the next minute.
     is_ticking: bool,
     /// The last problem, which is told once.
@@ -118,7 +119,7 @@ pub struct Drawn {
 impl EventEmitter<SkinFailed> for Drawn {}
 impl EventEmitter<SkinOpens> for Drawn {}
 
-/// The checkboxes of the open note.
+/// The checkboxes of the note in one pane.
 #[derive(Default)]
 struct Checkboxes {
     path: String,
@@ -208,15 +209,31 @@ impl Drawn {
         cx.emit(SkinOpens(path));
     }
 
-    /// The checkboxes in the open note of `ws`: the done ones and all of them. A long note and one
-    /// with a new edit have the old numbers until a count off the main thread is done. A secret
-    /// note has none.
-    pub fn checkboxes(&mut self, ws: &Entity<Workspace>, cx: &mut Context<Self>) -> (usize, usize) {
-        let Some((path, editor, stamp)) = ws.read(cx).active_note_key(cx) else {
-            self.checkboxes = Checkboxes::default();
+    pub fn has_closed(&self, is_open: impl Fn(PaneId) -> bool) -> bool {
+        self.checkboxes.keys().any(|pane| !is_open(*pane))
+    }
+
+    /// Drops the numbers of the panes that are closed.
+    pub fn forget_closed(&mut self, is_open: impl Fn(PaneId) -> bool) {
+        self.checkboxes.retain(|pane, _| is_open(*pane));
+    }
+
+    /// The checkboxes in the note `key` of a pane, whose text is `copy`: the done ones and all of
+    /// them. A long note and one with a new edit have the old numbers until a count off the main
+    /// thread is done. A secret note has none.
+    pub fn checkboxes(
+        &mut self,
+        pane: PaneId,
+        key: Option<NoteKey>,
+        copy: &dyn Fn(&App) -> Option<NoteCopy>,
+        ws: WeakEntity<Workspace>,
+        cx: &mut Context<Self>,
+    ) -> (usize, usize) {
+        let Some((path, editor, stamp)) = key else {
+            self.checkboxes.remove(&pane);
             return (0, 0);
         };
-        let now = &mut self.checkboxes;
+        let now = self.checkboxes.entry(pane).or_default();
         let is_new = now.path != path || now.editor != editor;
         if is_new {
             let has_numbers = now.path == path;
@@ -226,25 +243,24 @@ impl Drawn {
                 (0, 0)
             };
             *now = Checkboxes {
-                path,
+                path: path.clone(),
                 editor,
                 done,
                 total,
                 ..Checkboxes::default()
             };
-            let text = ws.read(cx).active_note_copy(cx);
-            if let Some(text) = text.filter(|text| text.len() <= COUNT_NOW) {
+            if let Some(text) = copy(cx).filter(|text| text.len() <= COUNT_NOW) {
                 (now.done, now.total) = rnote_core::count_checkboxes(&text.text());
                 now.stamp = Some(stamp);
             }
         }
         if now.stamp != Some(stamp) && now.counting.is_none() {
             let wait = if is_new { Duration::ZERO } else { COUNT_WAIT };
-            let ws = ws.downgrade();
             now.counting = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(wait).await;
                 let note = ws.read_with(cx, |w, cx| {
-                    w.active_note_key(cx).zip(w.active_note_copy(cx))
+                    let key = w.note_key(pane, &path, cx);
+                    key.zip(w.note_copy(pane, &path, cx))
                 });
                 let found = match note.ok().flatten() {
                     Some((key, text)) => {
@@ -254,7 +270,9 @@ impl Drawn {
                     None => None,
                 };
                 this.update(cx, |this, cx| {
-                    let now = &mut this.checkboxes;
+                    let Some(now) = this.checkboxes.get_mut(&pane) else {
+                        return;
+                    };
                     now.counting = None;
                     if let Some(((path, editor, stamp), numbers)) = found
                         && (path == now.path && editor == now.editor)
@@ -267,7 +285,7 @@ impl Drawn {
                 .ok();
             }));
         }
-        (self.checkboxes.done, self.checkboxes.total)
+        (now.done, now.total)
     }
 
     /// Draws the window again when the minute is over.

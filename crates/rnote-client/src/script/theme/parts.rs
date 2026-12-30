@@ -278,6 +278,9 @@ impl ThemeValues {
 
 /// The number as a person writes it, so 1.35 is not 1.350000023841858.
 pub fn size_value(size: f32) -> Value {
+    if size.is_infinite() {
+        return FULL.into();
+    }
     let exact: f64 = size.to_string().parse().expect("a number is a number");
     match exact.fract() == 0.0 {
         true => (exact as i64).into(),

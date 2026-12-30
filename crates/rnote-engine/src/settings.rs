@@ -11,7 +11,8 @@ use rnote_client::script::settings::{
     ATTACHMENTS, DAILY_DIR, DAILY_FORMAT, DAILY_TEMPLATE, SETTINGS, Setting, TEMPLATES,
 };
 use rnote_client::script::theme::{
-    BASES, InUse, Kind, Part, Source, Suggested, ThemeValues, is_hard_to_read, nearest, suggest,
+    BASES, FULL, InUse, Kind, Part, SizeName, Source, Suggested, ThemeValues, is_hard_to_read,
+    nearest, suggest,
 };
 use rnote_client::script::{ConfigHashes, ConfigScope};
 use rnote_client::{agent_label, is_hidden_char};
@@ -323,6 +324,7 @@ impl Facts {
             }
             Kind::Font(..) => row["kind"] = "font".into(),
             Kind::Size {
+                name,
                 min,
                 max,
                 step,
@@ -336,6 +338,9 @@ impl Facts {
                 row["step"] = number(step);
                 if !unit.is_empty() {
                     row["unit"] = unit.into();
+                }
+                if name == SizeName::LineWidth {
+                    row["or"] = FULL.into();
                 }
             }
             Kind::Color(..) | Kind::Colors => row["kind"] = "color".into(),

@@ -11,6 +11,8 @@ const PARTS = {
   button: {},
   window: { draws: true, pieces: ["search", "lists", "files", "newNote", "openSettings", "tabs", "note", "status", "panel"] },
   note: { draws: true, pieces: ["body", "scroll"] },
+  marginLeft: { draws: true },
+  marginRight: { draws: true },
   settings: { draws: true, pieces: ["pages", "page", "search", "scopes", "back"] },
   settingsPage: { draws: true },
   setting: {},
@@ -108,7 +110,7 @@ export function image(path, { fit = "cover" } = {}) {
 /** The native parts that take what the skin puts in them in place of their own words. */
 const HOLD = { window: ["search", "newNote", "openSettings"], settings: ["back"], popup: ["close"] };
 /** The parts whose boxes take clicks. */
-const CLICKS = ["window", "note", "settings"];
+const CLICKS = ["window", "note", "marginLeft", "marginRight", "settings"];
 /** Gives `toggle` for one drawing. `states` has the switches that somebody pressed. */
 const togglesOf = (states) => (name, { on = true } = {}) => {
   if (typeof name !== "string" || name === "") throw new TypeError("toggle needs a name");
@@ -124,6 +126,10 @@ const pieceOf = (part, name) =>
     { piece: true },
   );
 
+const SIDES = { left: "marginLeft", right: "marginRight" };
+/** The name of a part as a skin writes it. */
+const nameOf = (part) => (Object.values(SIDES).includes(part) ? "margin" : part);
+
 /** Draws `part` for each of `items` with the functions `draws`, the first one below the others. */
 function drawAll(part, draws, items) {
   const pieces = Object.fromEntries((PARTS[part].pieces ?? []).map((name) => [name, pieceOf(part, name)]));
@@ -133,7 +139,7 @@ function drawAll(part, draws, items) {
     const start = () => node("piece", {}, { text: "before" });
     const draw = draws.reduce((before, draw) => () => {
       const [drawn, ...rest] = child(draw(data, before));
-      if (!drawn || rest.length > 0) throw new TypeError(`the function of ui.${part} must give one box`);
+      if (!drawn || rest.length > 0) throw new TypeError(`the function of ui.${nameOf(part)} must give one box`);
       return drawn;
     }, start);
     return draw();
@@ -189,17 +195,23 @@ function run(name, options, setup, given) {
         const given = all.length === 0 && draw ? {} : all[0];
         // Data only: a getter or a loop in it fails here, in this skin alone.
         const values = JSON.parse(JSON.stringify(given) ?? "null");
-        return part(`ui.${id}`, (at) =>
+        return part(`ui.${nameOf(id)}`, (at) =>
           out.push({ values, at, ...(id === "theme" ? {} : { part: id }), ...(draw ? { draw } : {}) }),
         );
       },
     ]),
   );
+  const parts = Object.fromEntries(Object.entries(ui).filter(([id]) => nameOf(id) === id));
+  parts.margin = (side, ...all) => {
+    if (!Object.hasOwn(SIDES, side)) throw new TypeError('ui.margin needs "left" or "right" first');
+    if (typeof all.at(-1) !== "function") throw new TypeError("ui.margin needs a function that draws");
+    return ui[SIDES[side]](...all);
+  };
   const before = running;
   running = { part, out };
   try {
     const values = optionsOf(name, options, given);
-    Effect.runSync(Effect.gen(() => setup(Object.freeze(ui), values)));
+    Effect.runSync(Effect.gen(() => setup(Object.freeze(parts), values)));
   } finally {
     ended = true;
     running = before;

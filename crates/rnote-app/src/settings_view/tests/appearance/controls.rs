@@ -256,6 +256,25 @@ fn an_open_list_covers_neither_its_control_nor_the_sample(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn the_end_of_the_text_width_is_the_whole_pane(cx: &mut TestAppContext) {
+    let (d, view) = open_look("", "", cx);
+    d.w.update(cx, |_, window, cx| {
+        let slider = view.read(cx).look.slider_focus("lineWidth", cx);
+        window.focus(&slider, cx);
+    })
+    .unwrap();
+    for _ in 0..20 {
+        keys(d.w, "right", cx);
+    }
+    assert!(sample(&view, cx).sizes.line_width.is_infinite());
+    key_up(&d, "right", cx);
+    written(&d, &view, cx);
+    assert!(config(&d).contains("lineWidth: \"full\""), "{}", config(&d));
+    keys(d.w, "left", cx);
+    assert_eq!(sample(&view, cx).sizes.line_width, 900.);
+}
+
+#[gpui_kit::test]
 fn a_click_of_no_length_on_a_slider_writes(cx: &mut TestAppContext) {
     let (d, view) = open_look("", "", cx);
     reveal(&d, &view, "track-textSize", cx);

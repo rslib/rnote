@@ -199,7 +199,7 @@ fn a_skin_of_the_vault_that_never_worked_still_hides_the_own_one() {
 #[test]
 fn the_words_of_a_note_have_looks() {
     let text = json!({
-        "align": "left", "gap": 30, "folds": "hover",
+        "gap": 30, "folds": "hover",
         "title": { "size": 76 }, "heading": { "space": 12 },
         "quote": { "italic": true, "indent": 28, "border": "#accent" },
         "task": { "mark": "brush", "size": 18, "indent": 39 },
@@ -208,7 +208,7 @@ fn the_words_of_a_note_have_looks() {
     let (values, problems) = styled("noteText", text);
     assert_eq!(problems, [""; 0]);
     let note = &values.styles().note;
-    assert!(note.is_left && note.hides_folds && note.has_brush);
+    assert!(note.hides_folds && note.has_brush);
     assert_eq!(note.gap, Some(30.0));
     assert_eq!(note.of(Words::Title).size, Some(76.0));
     assert_eq!(note.of(Words::Quote).indent, Some(28.0));
@@ -217,7 +217,6 @@ fn the_words_of_a_note_have_looks() {
 
     for (text, why) in [
         (json!({ "titel": {} }), "\"titel\""),
-        (json!({ "align": "right" }), "\"left\" or \"center\""),
         (json!({ "gap": 2 }), "from 8 to 100"),
         (json!({ "folds": true }), "\"always\" or \"hover\""),
         (
@@ -326,6 +325,18 @@ fn plots_have_colors() {
         let (values, problems) = styled("plot", text);
         assert!(problems[0].contains(why), "{problems:?}");
         assert_eq!(values.styles().plot, PlotStyle::default());
+    }
+}
+
+#[test]
+fn a_margin_needs_a_width() {
+    for style in [json!({}), json!({ "width": 20 }), json!({ "width": "90" })] {
+        let (values, problems) = styled("marginLeft", style);
+        assert!(
+            problems[0].contains("ui.margin: width needs"),
+            "{problems:?}"
+        );
+        assert_eq!(values.styles().margins, [None, None]);
     }
 }
 

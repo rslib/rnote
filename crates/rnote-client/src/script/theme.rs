@@ -138,6 +138,9 @@ pub enum SizeName {
     Radius,
 }
 
+/// The `lineWidth` with no end. In numbers it is infinite.
+pub const FULL: &str = "full";
+
 pub const SIZE_COUNT: usize = SizeName::Radius as usize + 1;
 
 /// The colors that each built-in theme has of its own.
@@ -307,7 +310,7 @@ pub const TABLE: [Setting; 15 + COLOR_COUNT] = [
     set("textSize", "The text size of notes, in px. Headings and the line width grow with it.", px(SizeName::Text, 14.0, 22.0, 17.0, 1.0)).shown("Text size", ""),
     set("lineHeight", "The space of a line, as a factor of the text size.", LINE_HEIGHT).shown("Line height", ""),
     set("titleSize", "The size of the title, in px.", px(SizeName::Title, 24.0, 44.0, 32.0, 1.0)).shown("Title size", ""),
-    set("lineWidth", "The longest line at a text size of 17, in px.", px(SizeName::LineWidth, 520.0, 900.0, 660.0, 20.0)).shown("Line width", ""),
+    set("lineWidth", "The longest line at a text size of 17, in px, or `full` for the whole pane.", px(SizeName::LineWidth, 520.0, 900.0, 660.0, 20.0)).shown("Text width", ""),
     set("uiSize", "The text size of the sidebar, tabs and menus, in px.", px(SizeName::Ui, 12.0, 16.0, 13.0, 1.0)).shown("Sidebar text", ""),
     set("rowHeight", "The height of a sidebar row, in px. It grows when the text needs it.", px(SizeName::Row, 24.0, 36.0, 28.0, 1.0)).shown("Row height", ""),
     set("radius", "How round corners are, in px.", px(SizeName::Radius, 0.0, 12.0, 6.0, 1.0)).shown("Corners", ""),
@@ -577,13 +580,20 @@ impl ThemeValues {
                 max,
                 ..
             } => match value.as_f64() {
+                _ if size == SizeName::LineWidth && value == FULL => {
+                    self.sizes[size as usize] = Some(f32::INFINITY);
+                }
                 Some(n) if (f64::from(min)..=f64::from(max)).contains(&round(n)) => {
                     self.sizes[size as usize] = Some(n as f32);
                 }
                 _ => {
                     let got = got();
+                    let or = match size {
+                        SizeName::LineWidth => format!(" or {FULL:?}"),
+                        _ => String::new(),
+                    };
                     problem(format!(
-                        "{name} needs a number from {min} to {max}, not {got}"
+                        "{name} needs a number from {min} to {max}{or}, not {got}"
                     ));
                 }
             },

@@ -224,8 +224,8 @@ declare module "rnote" {
     lineHeight?: number;
     /** The size of the title, in px. From 24 to 44. The default is 32. */
     titleSize?: number;
-    /** The longest line at a text size of 17, in px. From 520 to 900. The default is 660. */
-    lineWidth?: number;
+    /** The longest line at a text size of 17, in px, or `full` for the whole pane. From 520 to 900. The default is 660. */
+    lineWidth?: number | "full";
     /** The text size of the sidebar, tabs and menus, in px. From 12 to 16. The default is 13. */
     uiSize?: number;
     /** The height of a sidebar row, in px. It grows when the text needs it. From 24 to 36. The default is 28. */
@@ -975,8 +975,6 @@ declare module "rnote/skin" {
 
   /** The looks of the words of a note. */
   export interface NoteText {
-    /** `left` starts the text at the left side of the note. The default is `center`. */
-    align?: "left" | "center";
     /** The height of an empty line in px, from 8 to 100. */
     gap?: number;
     /** When the arrows that fold a heading show. */
@@ -1237,6 +1235,18 @@ declare module "rnote/skin" {
     /** The part of the scroll bar that moves, as wide as its box, in its `color`. */
     scroll: Piece;
   }
+  /** The note beside a drawing of `margin`. */
+  export interface MarginNote extends TakesClicks {
+    title: string;
+    path: string;
+    /** Its place among the notes that the file list shows, from 0. */
+    index: number;
+    /** How many notes the file list shows. */
+    count: number;
+    isSecret: boolean;
+    /** The checkboxes in the note. A secret note has none here. */
+    tasks: { done: number; total: number };
+  }
   /** An agent that is connected and that used a file of this vault. */
   export interface Agent {
     name: string;
@@ -1333,6 +1343,11 @@ declare module "rnote/skin" {
     noteText(style: NoteText): Part;
     /** What is around the text of the open note. A split has no such box. */
     note(draw: Draw<NotePage>): Part;
+    /**
+     * A drawing beside the words of each open note, `width` px wide and as high as the pane. It stays
+     * while the note scrolls. It shows only when it fits, 32 px from the words.
+     */
+    margin(side: "left" | "right", style: { width: number }, draw: Draw<MarginNote>): Part;
     /** Where everything goes in the window, and what is behind it. */
     window(draw: Draw<AppWindow>): Part;
     /** Where everything goes in the settings. rnote draws them itself while they ask something. */
@@ -1380,7 +1395,7 @@ declare module "rnote/skin" {
 declare module "rnote/skins" {
   import type { Part } from "rnote";
 
-  /** Quiet paper with the title of the note in the margin. `coast` draws hills behind it. */
+  /** Quiet paper with thin letters. `coast` draws hills under the files and a boat beside the note. */
   export function scroll(options?: { coast?: boolean }): Part;
   /** The blue windows of 2001. `desktop` puts the meadow around them. */
   export function xp(options?: { desktop?: boolean }): Part;

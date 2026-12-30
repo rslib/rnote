@@ -2597,6 +2597,22 @@ export default function* () { yield* own(); }"#;
     rt.reload_from_source(config, Some(dir.path()))
         .await
         .unwrap();
+    for (call, why) in [
+        (
+            "'top', { width: 90 }, () => box()",
+            "needs \"left\" or \"right\" first",
+        ),
+        ("'left', { width: 90 }", "needs a function that draws"),
+    ] {
+        let skin = format!(
+            "import {{ box, skin }} from 'rnote/skin';\nexport const own = skin('Own', {{ *setup(ui) {{\n\
+             yield* ui.margin({call}); }} }});"
+        );
+        let calls = skin_calls(USES_SKIN, &skin).await.unwrap();
+        let problem = calls[0].problem.as_deref().unwrap();
+        assert!(problem.contains(why), "{problem}");
+        assert_eq!(calls[0].at, "skin.ts:3");
+    }
     let unused = r#"import { own } from "./skin"; export default function* () { own(); }"#;
     let skin =
         r#"import { skin } from "rnote/skin"; export const own = skin("Own", { *setup() {} });"#;
@@ -2781,7 +2797,11 @@ fn the_types_and_the_docs_have_every_name_of_the_theme() {
                 limits = format!(" From {min} to {max}. The default is {default}.");
                 let row = format!("| `{name}` | {doc} | {min} to {max} | {default} |\n");
                 assert!(docs.contains(&row), "docs/theme.md has no {row}");
-                (&mut patch, "number".into())
+                let or = match name {
+                    "lineWidth" => " | \"full\"",
+                    _ => "",
+                };
+                (&mut patch, format!("number{or}"))
             }
             Kind::Color(..) => (&mut colors, "string".into()),
         };

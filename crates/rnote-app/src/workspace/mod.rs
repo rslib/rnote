@@ -64,10 +64,10 @@ use crate::panel::{PanelEvent, RightPanel};
 use crate::peek::{EDITOR_PEEK, Peek, card_place, peeker};
 use crate::sidebar;
 use crate::style::{
-    BANNER_GAP, BANNER_H, BUTTON_GAP, FOCUS_DOT, HEADER_H, HINT, LATE_DOT, LATE_DOT_GAP, MEDIUM,
-    Page, ROW_PAD, SEARCH_FILL, SEARCH_H, SIDEBAR_W, TAB_BOX_PAD, TAB_GAP, TAB_LINE_UNFOCUSED,
-    TAB_MAX_W, TAB_MIN_W, TAB_PAD, TOGGLE_HIT, TOGGLE_ICON, TREE_ICON, TREE_ICON_GAP, UNDERLINE,
-    first_tab_point, sidebar_docked, toggle_x,
+    BANNER_GAP, BANNER_H, BUTTON_GAP, FOCUS_DOT, HEADER_H, HINT, LATE_DOT, LATE_DOT_GAP,
+    MARGIN_GAP, MEDIUM, Page, ROW_PAD, SEARCH_FILL, SEARCH_H, SIDEBAR_W, TAB_BOX_PAD, TAB_GAP,
+    TAB_LINE_UNFOCUSED, TAB_MAX_W, TAB_MIN_W, TAB_PAD, TOGGLE_HIT, TOGGLE_ICON, TREE_ICON,
+    TREE_ICON_GAP, UNDERLINE, first_tab_point, sidebar_docked, toggle_x,
 };
 use crate::theme::{Look, Skin, fill, tint};
 use crate::vault::{NOTICE_FOR, NoteBody, PathChange, PropOp, Save, Vault, VaultEvent, text_hash};
@@ -231,6 +231,9 @@ impl RenderOnce for ChromeButton {
             .on_click(move |_, window, cx| click(window, cx))
     }
 }
+
+/// The path of a note, its editor and a stamp of its text.
+pub type NoteKey = (String, Option<gpui_kit::EntityId>, u64);
 
 /// The text of a note that any thread can read.
 pub enum NoteCopy {
@@ -1349,10 +1352,16 @@ impl Workspace {
 
     /// The text of the open note for another thread, with no copy of its bytes here.
     pub fn active_note_copy(&self, cx: &App) -> Option<NoteCopy> {
-        if let Some(ed) = self.focused_editor() {
-            return Some(NoteCopy::Open(ed.read(cx).editor().buffer().clone()));
+        self.note_copy(self.layout.focused, self.layout.current()?, cx)
+    }
+
+    /// The text of `path` as pane `id` has it.
+    pub fn note_copy(&self, id: PaneId, path: &str, cx: &App) -> Option<NoteCopy> {
+        if let Some(ed) = self.eds.open.get(&(id, path.to_string())) {
+            let text = ed.view.read(cx).editor().buffer().clone();
+            return Some(NoteCopy::Open(text));
         }
-        match self.vault.read(cx).notes.get(self.layout.current()?)? {
+        match self.vault.read(cx).notes.get(path)? {
             NoteBody::Text(t, _) | NoteBody::Lossy(t) => Some(NoteCopy::Read(t.clone())),
             _ => None,
         }
@@ -1385,13 +1394,17 @@ impl Workspace {
 
     /// The focused pane's note path with a stamp that changes when its editor instance or
     /// text does: `(editor_id, edit_gen)` when open, else `(None, content_hash)`.
-    pub fn active_note_key(&self, cx: &App) -> Option<(String, Option<gpui_kit::EntityId>, u64)> {
-        let path = self.layout.current()?;
-        if let Some(ed) = self.focused_editor() {
+    pub fn active_note_key(&self, cx: &App) -> Option<NoteKey> {
+        self.note_key(self.layout.focused, self.layout.current()?, cx)
+    }
+
+    /// As `active_note_key`, for `path` in pane `id`.
+    pub fn note_key(&self, id: PaneId, path: &str, cx: &App) -> Option<NoteKey> {
+        if let Some(ed) = self.eds.open.get(&(id, path.to_string())) {
             return Some((
                 path.to_string(),
-                Some(ed.entity_id()),
-                ed.read(cx).edit_gen(),
+                Some(ed.view.entity_id()),
+                ed.view.read(cx).edit_gen(),
             ));
         }
         let stamp = match self.vault.read(cx).notes.get(path)? {
@@ -3171,6 +3184,75 @@ impl Workspace {
         el.into_any_element()
     }
 
+    /// `note`, with the drawings of the skin beside its words where they fit.
+    fn with_margins(
+        &mut self,
+        v: &PaneView,
+        page: Page,
+        note: AnyElement,
+        p: Skin,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let widths = cx.global::<Look>().styles.margins;
+        let sides = [Part::MarginLeft, Part::MarginRight]
+            .into_iter()
+            .zip(widths);
+        let fits = |width: f32| page.text_x >= width + MARGIN_GAP;
+        let sides: Vec<_> = sides
+            .filter_map(|(part, width)| Some((part, width.filter(|w| fits(*w))?)))
+            .filter(|(part, _)| self.drawn.read(cx).draws(*part, cx))
+            .collect();
+        let path = v.tabs.get(v.active).filter(|_| !sides.is_empty());
+        let Some(path) = path.filter(|_| !self.makes_password()) else {
+            return note;
+        };
+        let drawn = self.drawn.clone();
+        let (index, count) = self.number_of(path, cx);
+        let (key, ws) = (self.note_key(v.id, path, cx), cx.weak_entity());
+        let copy = |cx: &App| self.note_copy(v.id, path, cx);
+        let tasks = drawn.update(cx, |d, cx| d.checkboxes(v.id, key, &copy, ws, cx));
+        let data = serde_json::json!({
+            "title": self.tab_name(path),
+            "path": path,
+            "index": index,
+            "count": count,
+            "isSecret": rnote_core::is_sealed_path(path),
+            "tasks": { "done": tasks.0, "total": tasks.1 },
+        });
+        let id = format!("{:?}", v.id);
+        let drawings: Vec<_> = sides
+            .into_iter()
+            .filter_map(|(part, width)| {
+                let tree = drawn.update(cx, |d, cx| d.tree(part, &id, data.clone(), cx))?;
+                let mut none = |_: &str, _: &NodeStyle, _: Vec<AnyElement>, _: &mut App| None;
+                let mut painter = Painter::new(p, drawn.downgrade(), &["before"], &mut none);
+                let left = match part {
+                    Part::MarginLeft => page.text_x - MARGIN_GAP - width,
+                    _ => page.text_x + page.text_w + MARGIN_GAP,
+                };
+                let el = div()
+                    .id((part.name(), v.id as usize))
+                    .debug_selector(move || part.name().into())
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(left))
+                    .w(px(width))
+                    .overflow_hidden()
+                    .flex()
+                    .child(painter.paint(&tree, cx).size_full());
+                Some(el)
+            })
+            .collect();
+        // Under the note, whose fold buttons and tables can come a little out of its column.
+        div()
+            .size_full()
+            .relative()
+            .children(drawings)
+            .child(note)
+            .into_any_element()
+    }
+
     /// The place of the note `path` in the vault and the number of notes.
     fn number_of(&mut self, path: &str, cx: &App) -> (usize, usize) {
         let v = self.vault.read(cx);
@@ -3510,8 +3592,11 @@ impl Workspace {
         {
             self.pending_caret.remove(&id);
         }
-        let is_left = cx.global::<Look>().styles.note.is_left;
-        let page = Page::new(v.width, p.sizes, f.split, is_left);
+        let mut sizes = p.sizes;
+        if self.is_full_width(v, cx) {
+            sizes.line_width = f32::INFINITY;
+        }
+        let page = Page::new(v.width, sizes, f.split);
         let body = if v
             .tabs
             .get(v.active)
@@ -3558,8 +3643,15 @@ impl Workspace {
             let quick_add = self.quick_add_input(window, cx);
             let look = cx.global::<Look>();
             let ground = div().size_full().bg(fill(p.page));
-            let list =
-                crate::tasks_view::render(kind, &tasks, &today, look, page, actions, &quick_add);
+            let list = crate::tasks_view::render(
+                kind,
+                &tasks,
+                &today,
+                look,
+                page.of_list(),
+                actions,
+                &quick_add,
+            );
             frame::round_page(ground, cx).child(list).into_any_element()
         } else if let Some(note) = v.tabs.get(v.active).and_then(|t| NoteTab::History.note(t)) {
             self.history_page(v, note, f, window, cx)
@@ -3723,7 +3815,12 @@ impl Workspace {
                         }
                         _ => None,
                     };
-                    note_view::render(b, p, page, editor)
+                    let is_note = editor.is_some();
+                    let note = note_view::render(b, p, page, editor);
+                    match is_note {
+                        true => self.with_margins(v, page, note, p, cx),
+                        false => note,
+                    }
                 }
                 _ => self.start_page(page, p, cx),
             }
@@ -3833,7 +3930,7 @@ impl Workspace {
                     .ok();
             }
         });
-        note_view::start(page, p, &agents, &recent, on)
+        note_view::start(page.of_list(), p, &agents, &recent, on)
     }
 
     fn node(
@@ -3962,6 +4059,10 @@ impl Render for Workspace {
         self.pdf_embeds.retain(is_open);
         self.collab.retain(|id, _| is_open(id));
         self.checks.retain(|id, _| is_open(id));
+        let is_pane = |id| panes.iter().any(|v| v.id == id);
+        if self.drawn.read(cx).has_closed(is_pane) {
+            self.drawn.update(cx, |d, _| d.forget_closed(is_pane));
+        }
         self.props_cache
             .retain(|p, _| open.iter().any(|(_, path)| path == p));
         self.reconcile_title_rename(&panes, cx);

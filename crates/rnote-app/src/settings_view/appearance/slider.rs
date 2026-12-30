@@ -28,6 +28,8 @@ pub struct Slider {
     max: f32,
     step: f32,
     unit: &'static str,
+    /// The step after `max` is the whole pane.
+    has_full: bool,
     value: f32,
     /// The value from before the move that goes on now.
     before: Option<f32>,
@@ -72,6 +74,7 @@ impl Slider {
             max,
             step,
             unit,
+            has_full: name == SizeName::LineWidth,
             value: default,
             before: None,
             dragging: false,
@@ -95,12 +98,20 @@ impl Slider {
 
     /// The number of steps from the start to `value`, to the next whole one.
     fn steps(&self, value: f32) -> f32 {
-        ((value - self.min) / self.step).round()
+        ((value - self.min) / self.step).round().min(self.last())
+    }
+
+    /// The number of steps to the end.
+    fn last(&self) -> f32 {
+        ((self.max - self.min) / self.step).round() + f32::from(u8::from(self.has_full))
     }
 
     fn go_to(&mut self, steps: f32, cx: &mut Context<Self>) {
-        let last = self.steps(self.max);
-        let value = self.min + steps.clamp(0., last) * self.step;
+        let steps = steps.clamp(0., self.last());
+        let value = match self.has_full && steps == self.last() {
+            true => f32::INFINITY,
+            false => self.min + steps * self.step,
+        };
         // Steps of 0.05 leave a rest far behind the comma.
         let value = (value * 100.).round() / 100.;
         if value != self.value {
@@ -140,7 +151,7 @@ impl Slider {
                     window.focus(&self.focus, cx);
                     cx.notify();
                 }
-                self.go_to((at.x * self.steps(self.max)).round(), cx);
+                self.go_to((at.x * self.last()).round(), cx);
             }
             Drag::End => self.release(cx),
         }
@@ -168,7 +179,7 @@ impl Slider {
 impl Render for Slider {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.global::<Look>().skin();
-        let part = ((self.value - self.min) / (self.max - self.min)).clamp(0., 1.);
+        let part = (self.steps(self.value) / self.last()).clamp(0., 1.);
         let id = self.id;
         let dress = |part| match self.is_plain.get() {
             true => Dress::none(part, cx),
@@ -213,6 +224,7 @@ impl Render for Slider {
             .when(shows_focus, |d| grip.ring(d))
             .shadow_sm();
         let number = match self.unit {
+            _ if self.value.is_infinite() => "Full".into(),
             "" => self.value.to_string(),
             unit => format!("{} {unit}", self.value),
         };
