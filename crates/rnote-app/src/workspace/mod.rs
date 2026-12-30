@@ -94,7 +94,7 @@ pub(crate) use query::{FileStamp, read_stamped};
 use rnote_client::script::theme::{NodeStyle, PartState, SkinPart, ThemeRun, ThemeValues};
 use rnote_client::script::{
     CommandAsk, CommandKeys, ConfigHashes, ExtError, ExtManifest, ExtUiCommand, Script, ToScript,
-    WorkspaceAction, key_problems, shared_keys, validate_vault_path,
+    WorkspaceAction, has_command, key_problems, shared_keys, validate_vault_path,
 };
 use rnote_client::trust::{CodeTrust, CommandTrust, TrustStore};
 use rnote_core::{TemplateContext, VaultConfig};
@@ -2046,12 +2046,16 @@ impl Workspace {
         done
     }
 
-    fn take_manifest(&mut self, manifest: ExtManifest, cx: &mut Context<Self>) {
+    fn take_manifest(&mut self, mut manifest: ExtManifest, cx: &mut Context<Self>) {
+        let mut problems = key_problems(&manifest);
+        problems.extend(shared_keys(&manifest));
+        let own = &manifest.commands;
+        manifest
+            .keys
+            .retain(|entry| has_command(&entry.command, own));
         let before = std::mem::replace(&mut self.ext_manifest, manifest);
         self.ext_gen += 1;
         self.ext.theme_problems.clear();
-        let mut problems = key_problems(&self.ext_manifest);
-        problems.extend(shared_keys(&self.ext_manifest));
         if let Some(why) = problems.into_iter().next() {
             self.set_notice(why, cx);
         }

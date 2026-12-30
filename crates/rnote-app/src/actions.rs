@@ -6,7 +6,7 @@ use std::rc::Rc;
 use gpui_kit::{
     Action, App, Global, KeyBinding, KeyBindingContextPredicate, KeybindingKeystroke, Modifiers,
 };
-use rnote_client::script::{CommandKeys, is_command_name, is_key};
+use rnote_client::script::{CommandKeys, is_key};
 
 use crate::commands::{self, COMMANDS};
 
@@ -193,7 +193,6 @@ fn rebind(cx: &mut App, set: &[CommandKeys]) {
 /// The entries that count. One with only bad keys leaves the command as it is.
 pub fn in_use(set: &[CommandKeys]) -> impl Iterator<Item = &CommandKeys> {
     set.iter()
-        .filter(|c| is_command_name(&c.command))
         .filter(|c| c.keys.is_empty() || c.keys.iter().any(|key| is_key(key)))
 }
 

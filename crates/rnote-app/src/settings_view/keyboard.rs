@@ -9,7 +9,7 @@ use gpui_kit::{
 };
 use rnote_client::script::config_edit::{Change, Current, Found};
 use rnote_client::script::settings::Page;
-use rnote_client::script::{CommandKeys, ConfigScope};
+use rnote_client::script::{CommandKeys, ConfigScope, is_key};
 use serde_json::Value;
 
 use super::SettingsView;
@@ -17,7 +17,8 @@ use super::draw::{Cards, press};
 use super::rows::{Act, Item, Link};
 use crate::commands;
 use crate::key_list::{
-    GROUPS, Holder, KeyLine, KeyNow, holder, is_same_key, key_list, key_text, usual_keys,
+    GROUPS, Holder, KeyLine, KeyNow, holder, is_same_key, key_list, key_text, starts_with,
+    usual_keys,
 };
 use crate::style::MEDIUM;
 use crate::theme::{Skin, fill};
@@ -81,6 +82,11 @@ impl Keys {
         }
     }
 
+    #[cfg(test)]
+    pub fn waits(&self) -> bool {
+        self.ask.is_some()
+    }
+
     /// The page goes away.
     pub fn forget(&mut self) {
         self.ask = None;
@@ -90,7 +96,7 @@ impl Keys {
 
 impl KeyRow {
     fn has(&self, key: &str, cx: &App) -> bool {
-        self.line.keys.iter().any(|k| is_same_key(&k.key, key, cx))
+        self.line.keys.iter().any(|k| starts_with(&k.key, key, cx))
     }
 
     fn finds(&self, query: &str, cx: &App) -> bool {
@@ -396,8 +402,10 @@ impl SettingsView {
             return false;
         }
         if let Some(ask) = &self.keys.ask {
-            // Such as the search, which the menu opens over the settings.
-            if !self.focus.contains_focused(window, cx) {
+            // Such as the search, which the menu opens over the settings, or a field for text.
+            let is_field = |field: &Entity<InputState>| field.focus_handle(cx).is_focused(window);
+            let types = is_field(&self.keys.find) || is_field(&self.search);
+            if types || !self.focus.contains_focused(window, cx) {
                 self.stop_ask(cx);
                 return false;
             }
@@ -480,6 +488,9 @@ impl SettingsView {
                     false => "Ctrl or Alt",
                 };
                 Why::Refused(format!("{text} types in a note. Press it with {mods}."))
+            }
+            _ if !is_key(&key) => {
+                Why::Refused(format!("{text} does not work here. Press other keys."))
             }
             None => return self.give_key(key, &[], false, window, cx),
             Some(Holder::Fixed(name)) => {
@@ -682,7 +693,7 @@ impl SettingsView {
         p: Skin,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let handle = self.handles[i].clone();
+        let handle = self.handles[i].clone().tab_stop(true);
         let mut out: Vec<AnyElement> = Vec::new();
         let command = row.line.command.clone().filter(|_| row.link.is_none());
         let words = |id: &'static str, text: &'static str| {

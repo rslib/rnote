@@ -101,9 +101,12 @@ fn in_order(key: &str) -> String {
     strokes.join(" ")
 }
 
-/// True for a command that rnote has or that scripts can have.
-pub fn is_command_name(command: &str) -> bool {
-    command.starts_with("ext:") || COMMANDS.contains(&command)
+/// True for a command of rnote and for one of `own`, the commands of the scripts.
+pub fn has_command(command: &str, own: &[String]) -> bool {
+    match command.strip_prefix("ext:") {
+        Some(name) => own.iter().any(|own| own == name),
+        None => COMMANDS.contains(&command),
+    }
 }
 
 /// What does not work in the keys of `loaded`, as sentences for the user.
@@ -111,12 +114,12 @@ pub fn key_problems(loaded: &ExtManifest) -> Vec<String> {
     let mut out = Vec::new();
     for CommandKeys { command, keys } in &loaded.keys {
         match command.strip_prefix("ext:") {
-            Some(own) if !loaded.commands.iter().any(|name| name == own) => {
+            Some(own) if !has_command(command, &loaded.commands) => {
                 out.push(format!(
                     "keys: there is no command {own:?} here, so the owner must have it"
                 ));
             }
-            None if !is_command_name(command) => {
+            None if !has_command(command, &[]) => {
                 let near = nearest(command, COMMANDS.iter());
                 out.push(format!("keys: rnote has no command {command:?}.{near}"));
             }
@@ -134,7 +137,8 @@ pub fn key_problems(loaded: &ExtManifest) -> Vec<String> {
 pub fn shared_keys(loaded: &ExtManifest) -> Vec<String> {
     let mut out = Vec::new();
     let mut taken: Vec<(String, &str)> = Vec::new();
-    for CommandKeys { command, keys } in &loaded.keys {
+    let is_there = |entry: &&CommandKeys| has_command(&entry.command, &loaded.commands);
+    for CommandKeys { command, keys } in loaded.keys.iter().filter(is_there) {
         for key in keys.iter().filter(|key| is_key(key)) {
             let key = in_order(key);
             if let Some((_, other)) = taken.iter().find(|(k, c)| *k == key && *c != command) {
@@ -180,11 +184,11 @@ mod tests {
         let [name, own] = &key_problems(&loaded)[..] else {
             panic!("{:?}", key_problems(&loaded));
         };
-        let two = &shared_keys(&loaded)[0];
+        assert!(shared_keys(&loaded).is_empty(), "nothing has the name mine");
         assert!(name.contains("\"new-nte\"") && name.contains("new-note"));
         assert!(own.contains("\"mine\""));
-        assert!(two.contains("bold and ext:mine have the same key"));
         loaded.commands = vec!["mine".into()];
+        assert!(shared_keys(&loaded)[0].contains("bold and ext:mine have the same key"));
         loaded.keys.truncate(1);
         assert!(key_problems(&loaded).is_empty());
     }

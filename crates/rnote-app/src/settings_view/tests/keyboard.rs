@@ -230,6 +230,30 @@ fn the_keyboard_answers_the_question_about_a_key(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn tab_reaches_a_key_and_leaves_the_question_for_a_field(cx: &mut TestAppContext) {
+    let (d, view) = open_keys("", "", cx);
+    click(d.w, "keys-find", cx);
+    let asks = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.keys.waits());
+    for _ in 0..6 {
+        keys(d.w, "tab enter", cx);
+        if asks(cx) {
+            break;
+        }
+    }
+    assert!(asks(cx), "Enter on the first key asks for a new one");
+    keys(d.w, "ctrl-pause", cx);
+    let why = view.read_with(cx, |v, _| v.refused_keys());
+    assert!(why.unwrap().contains("does not work here"));
+    let find = view.read_with(cx, |v, _| v.keys.find.clone());
+    d.w.update(cx, |_, window, cx| {
+        find.update(cx, |find, cx| find.focus(window, cx));
+    })
+    .unwrap();
+    keys(d.w, "n", cx);
+    assert!(!asks(cx), "the field takes the letters");
+}
+
+#[gpui_kit::test]
 fn a_lost_key_is_not_there_to_swap(cx: &mut TestAppContext) {
     let calls = "  yield* keys({ \"new-board\": \"cmd-k\", \"open-tasks\": \"cmd-k\" });\n";
     let (d, view) = open_keys(calls, "", cx);
@@ -268,4 +292,19 @@ fn pressed_keys_find_each_spelling(cx: &mut TestAppContext) {
     click(d.w, "keys-find", cx);
     keys(d.w, "secondary-(", cx);
     assert_eq!(list(&view, cx), ["# File", "New Board"]);
+
+    let calls = "  yield* keys({ \"new-board\": \"cmd-j r\", \"ext:gone\": \"cmd-n\" });\n";
+    let (d, view) = open_keys(calls, "", cx);
+    assert_eq!(
+        line(&view, "New note", cx),
+        text("cmd-n", cx),
+        "nothing took it"
+    );
+    click(d.w, "keys-find", cx);
+    keys(d.w, "secondary-j", cx);
+    assert_eq!(
+        list(&view, cx),
+        ["# File", "New Board"],
+        "the start is enough"
+    );
 }

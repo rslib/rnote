@@ -2,7 +2,7 @@
 
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::{App, KeyBinding, Keystroke, SharedString};
-use rnote_client::script::{CommandKeys, is_key};
+use rnote_client::script::{CommandKeys, has_command, is_key};
 
 use crate::actions::{RunExtCommand, base_keys, hides, in_use, key_bindings, named};
 use crate::commands::{self, COMMANDS, Listed, Row, TREE};
@@ -51,6 +51,7 @@ pub enum Holder {
 /// The commands of the app and of the scripts with the keys that `set` gives them.
 pub fn key_list(commands: &[String], set: &[CommandKeys], cx: &App) -> Vec<KeyLine> {
     let set: Vec<(&CommandKeys, Vec<KeyBinding>)> = in_use(set)
+        .filter(|entry| has_command(&entry.command, commands))
         .map(|entry| {
             let keys = entry.keys.iter();
             let on = keys.flat_map(|key| key_bindings(&entry.command, key, cx));
@@ -189,6 +190,13 @@ pub fn holder(key: &str, command: &str, lines: &[KeyLine], cx: &App) -> Option<H
         is_text && !commands::is_command(b.action()) && takes(&b)
     });
     (of_text && !is_usual()).then_some(Holder::Text)
+}
+
+/// True when `key` is the same as `start` or starts with it, as `cmd-j r` does with `cmd-j`.
+pub fn starts_with(key: &str, start: &str, cx: &App) -> bool {
+    let count = start.split_whitespace().count();
+    let head: Vec<&str> = key.split_whitespace().take(count).collect();
+    is_same_key(&head.join(" "), start, cx)
 }
 
 /// True when `a` and `b` are the same keys.

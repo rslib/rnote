@@ -328,10 +328,8 @@ fn a_list_of_keys_replaces_the_usual_ones(cx: &mut TestAppContext) {
     assert_eq!(shown(&[of("new-note", &[])], &NewNote), None);
     let usual = shown(&[of("new-note", &["cmd-"])], &NewNote);
     assert_eq!(usual.as_deref(), Some("cmd-n"), "it has no key to use");
-    for wrong in [of("new-nte", &["cmd-n"]), of("new-note", &["n"])] {
-        let usual = shown(&[wrong], &NewNote);
-        assert_eq!(usual.as_deref(), Some("cmd-n"));
-    }
+    let usual = shown(&[of("new-note", &["n"])], &NewNote);
+    assert_eq!(usual.as_deref(), Some("cmd-n"), "the key types text");
     let one = shown(&[of("new-note", &["cmd-", "cmd-j"])], &NewNote);
     assert_eq!(one.as_deref(), Some("cmd-j"));
 
