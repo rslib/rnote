@@ -202,6 +202,20 @@ impl EditorView {
             let edits = self.line_changes(first, &list.left(item)?);
             return Some(self.apply_line_edits(edits, now));
         }
+        if line[column..].trim().is_empty()
+            && let Some(last) = self.fold_end(*ix)
+        {
+            // What the fold hides stays under its item.
+            let mut changed = list.followed(item)?;
+            let new = changed.lines.remove(last - first + 1);
+            let end = self.editor.buffer().line_to_byte(last) + self.line_text(last).len();
+            let mut edits = vec![(end..end, format!("\n{new}"))];
+            edits.extend(self.line_changes(first, &changed));
+            edits.sort_by_key(|(at, _)| at.start);
+            let caret = Selections::new(vec![Selection::cursor(end)]);
+            self.editor.set_selections(caret);
+            return Some(self.apply_line_edits(edits, now));
+        }
         let mut changed = list.broken(item, column)?;
         let mut new = changed.lines.remove(item + 1);
         changed.from.remove(item + 1);

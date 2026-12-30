@@ -280,3 +280,83 @@ fn the_caret_skips_the_white_space_that_hides(cx: &mut TestAppContext) {
         assert_eq!(after(old, keys, cx), new, "{old:?} {keys}");
     }
 }
+
+#[gpui_kit::test]
+fn a_folded_item_hides_what_is_under_it_through_edits(cx: &mut TestAppContext) {
+    let note = "- a\n  - b\n    - c\n- d\n  - e\n\ntext";
+    let (view, cx) = open(cx, note);
+    let fold = |ix: usize, cx: &mut VisualTestContext| {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(ix, cx)));
+        draw(cx);
+    };
+    fold(0, cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 3, 4, 5, 6]);
+    let folds: Vec<_> = overlays(&view, cx)
+        .into_iter()
+        .filter_map(|o| match o {
+            Overlay::Fold {
+                line,
+                items,
+                folded,
+                ..
+            } => Some((line, items, folded)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(folds, [(0, Some(2), true), (3, Some(1), false)]);
+
+    // Down and Up step over what the fold hides.
+    select(&view, 1, 1, cx);
+    cx.simulate_keystrokes("down");
+    assert_eq!(cx.update(|_, cx| view.read(cx).caret_line()), 3);
+    cx.simulate_keystrokes("up");
+    assert_eq!(cx.update(|_, cx| view.read(cx).caret_line()), 0);
+    cx.simulate_keystrokes("end right");
+    assert_eq!(cx.update(|_, cx| view.read(cx).caret_line()), 3);
+    cx.simulate_keystrokes("left");
+    assert_eq!(head(&view, cx), 3);
+
+    // Typing, a new item, a move and undo keep the fold.
+    cx.simulate_input("!");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("new");
+    draw(cx);
+    assert_eq!(
+        text(&view, cx),
+        "- a!\n  - b\n    - c\n- new\n- d\n  - e\n\ntext"
+    );
+    assert_eq!(lines_in_view(&view, cx), [0, 3, 4, 5, 6, 7]);
+    select(&view, 1, 1, cx);
+    cx.simulate_keystrokes(DOWN);
+    draw(cx);
+    assert_eq!(
+        text(&view, cx),
+        "- new\n- a!\n  - b\n    - c\n- d\n  - e\n\ntext"
+    );
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 4, 5, 6, 7]);
+    cx.simulate_keystrokes("secondary-z");
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 3, 4, 5, 6, 7]);
+
+    // An item that goes under a folded one shows.
+    select(&view, 22, 22, cx);
+    cx.simulate_keystrokes("tab");
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3, 4, 5, 6, 7]);
+}
+
+#[gpui_kit::test]
+fn the_fold_keys_take_the_item_around_the_caret(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "# h\n\n- a\n  - b\n    - c\n- d");
+    at_end(&view, cx);
+    select(&view, 22, 22, cx);
+    let mut keys = |keys: &str| {
+        cx.simulate_keystrokes(keys);
+        draw(cx);
+        lines_in_view(&view, cx)
+    };
+    assert_eq!(keys("secondary-alt-["), [0, 1, 2, 3, 5]);
+    assert_eq!(keys("secondary-alt-["), [0, 1, 2, 5]);
+    assert_eq!(keys("secondary-alt-["), [0]);
+    assert_eq!(keys("secondary-alt-]"), [0, 1, 2, 5]);
+}

@@ -329,6 +329,9 @@ impl EditorView {
             } else {
                 self.editor.move_by(mo);
             }
+            if !shift {
+                self.step_over_fold(mo);
+            }
             self.clamp_selections();
             self.after_move(cx);
             return true;

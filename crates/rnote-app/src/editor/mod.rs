@@ -10,6 +10,7 @@ mod completion;
 pub(crate) mod custom_blocks;
 mod find;
 pub(crate) mod flame;
+mod folds;
 mod grid;
 pub(crate) mod highlights;
 mod ime;
@@ -37,7 +38,7 @@ mod table;
 mod tests;
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -386,12 +387,11 @@ pub struct EditorView {
     verbatim: OnceCell<Vec<Range<usize>>>,
     /// The line ranges of `$$` blocks; None after the text changed.
     math: Option<Vec<Range<usize>>>,
-    /// The headings (from line 0) whose lines under them are folded away.
-    folded_headings: HashSet<usize>,
-    /// The line count when a heading last folded: another count drops the folds.
-    folded_lines: usize,
-    /// Each folded heading with its folded lines; None after a change.
-    folds: Option<Vec<(usize, Range<usize>)>>,
+    folded: Vec<folds::Fold>,
+    /// What `folded` hides; None after a change.
+    folds: Option<folds::Hidden>,
+    /// The line under the pointer.
+    hover_line: Option<usize>,
     /// The lists that were in view since the last change, each with its first line.
     lists: RefCell<Vec<(usize, Rc<Outline>)>>,
     /// The marks in the left margin; an edit clears the change marks over its lines.
@@ -542,8 +542,8 @@ impl EditorView {
             active: false,
             verbatim: OnceCell::new(),
             math: None,
-            folded_headings: HashSet::new(),
-            folded_lines: 0,
+            folded: Vec::new(),
+            hover_line: None,
             folds: None,
             lists: RefCell::default(),
             margin_marks: Vec::new(),
@@ -1097,9 +1097,6 @@ impl EditorView {
         self.folds = None;
         self.lists.take();
         self.grids.forget();
-        if self.editor.buffer().line_count() != self.folded_lines {
-            self.folded_headings.clear();
-        }
         self.completion = None;
         if self.find_open {
             let min = self.first_visible_byte();
@@ -1593,37 +1590,9 @@ impl EditorView {
         Some((h + EMBED_GAP) as u32)
     }
 
-    /// The lines of each fold: the verbatim lines, then each folded heading's range.
-    fn ensure_folds(&mut self) {
-        if self.folds.is_some() {
-            return;
-        }
-        let mut folds = Vec::new();
-        if !self.folded_headings.is_empty() {
-            let text = self.editor.text();
-            let lines: Vec<&str> = text.split('\n').collect();
-            let verbatim = self.verbatim_or_scan();
-            let mut heads: Vec<usize> = self.folded_headings.iter().copied().collect();
-            heads.sort_unstable();
-            folds.extend(
-                heads.into_iter().filter_map(|h| {
-                    blocks::heading_fold_range(&lines, h, verbatim).map(|r| (h, r))
-                }),
-            );
-        }
-        self.folds = Some(folds);
-    }
-
     fn verbatim_or_scan(&self) -> &[Range<usize>] {
         self.verbatim
             .get_or_init(|| layout::verbatim_lines(self.editor.buffer()))
-    }
-
-    /// True when a fold hides line `ix`.
-    fn is_hidden(&self, ix: usize) -> bool {
-        self.folds
-            .as_deref()
-            .is_some_and(|f| f.iter().any(|(_, r)| r.contains(&ix)))
     }
 
     /// The height of line `ix` in the flow: none when a fold hides it.
@@ -1639,97 +1608,6 @@ impl EditorView {
             px(0.0)
         } else {
             self.laid(ix, window).height() + self.make_height(ix)
-        }
-    }
-
-    /// Unfolds each heading whose folded lines hold line `ix`.
-    fn reveal_line(&mut self, ix: usize) {
-        if self.folded_headings.is_empty() {
-            return;
-        }
-        self.ensure_folds();
-        let open: Vec<usize> = self
-            .folds
-            .iter()
-            .flatten()
-            .filter(|(_, r)| r.contains(&ix))
-            .map(|(h, _)| *h)
-            .collect();
-        if open.is_empty() {
-            return;
-        }
-        for h in open {
-            self.folded_headings.remove(&h);
-        }
-        self.folds = None;
-        self.frame.stale = true;
-    }
-
-    /// A caret that a move put on a folded line unfolds it.
-    fn reveal_caret(&mut self) {
-        if let Some(at) = self.single_caret() {
-            self.reveal_line(self.editor.buffer().byte_to_line(at));
-        }
-    }
-
-    /// Folds the lines under heading `heading_line` (from 0) or, when they are folded,
-    /// shows them again. A line that is no heading, or a heading with nothing under it,
-    /// changes nothing.
-    pub fn toggle_fold(&mut self, heading_line: usize, cx: &mut Context<Self>) {
-        if self.folded_headings.remove(&heading_line) {
-            self.folds = None;
-            self.frame.stale = true;
-            cx.notify();
-            return;
-        }
-        let text = self.editor.text();
-        let lines: Vec<&str> = text.split('\n').collect();
-        let verbatim = self.verbatim_or_scan();
-        if let Some(range) = blocks::heading_fold_range(&lines, heading_line, verbatim) {
-            self.fold(heading_line, range, cx);
-        }
-    }
-
-    fn fold(&mut self, heading: usize, range: Range<usize>, cx: &mut Context<Self>) {
-        self.folded_headings.insert(heading);
-        self.folded_lines = self.editor.buffer().line_count();
-        self.folds = None;
-        self.frame.stale = true;
-        let buf = self.editor.buffer();
-        if self.editor.selections().iter().any(|s| {
-            let lo = buf.byte_to_line(s.start());
-            let hi = buf.byte_to_line(s.end());
-            lo < range.end && hi >= range.start
-        }) {
-            let at = buf.line_to_byte(heading) + self.line_text(heading).len();
-            self.editor
-                .set_selections(Selections::new(vec![Selection::cursor(at)]));
-            self.autoscroll = true;
-        }
-        cx.notify();
-    }
-
-    /// Cmd+Alt+[ folds the nearest heading at or above the caret that has lines under it
-    /// and is not folded; Cmd+Alt+] unfolds the nearest folded one.
-    fn fold_at_caret(&mut self, fold: bool, cx: &mut Context<Self>) {
-        let line = self.editor.buffer().byte_to_line(self.head());
-        if !fold {
-            if let Some(h) = (0..=line).rev().find(|h| self.folded_headings.contains(h)) {
-                self.toggle_fold(h, cx);
-            }
-            return;
-        }
-        let text = self.editor.text();
-        let lines: Vec<&str> = text.split('\n').collect();
-        let verbatim = self.verbatim_or_scan();
-        let found = (self.first_visible_line()..=line).rev().find_map(|ix| {
-            if self.folded_headings.contains(&ix) {
-                return None;
-            }
-            blocks::heading_fold_range(&lines, ix, verbatim).map(|r| (ix, r))
-        });
-        if let Some((h, range)) = found {
-            self.fold(h, range, cx);
         }
     }
 
@@ -1853,10 +1731,8 @@ impl EditorView {
         }
 
         // A fold that grew over the top line leaves the view at the heading above it.
-        if self.is_hidden(self.top_line) {
-            while self.top_line > min_line && self.is_hidden(self.top_line) {
-                self.top_line -= 1;
-            }
+        if let Some(hidden) = self.hidden_at(self.top_line) {
+            self.top_line = (hidden.start - 1).max(min_line);
             self.offset = px(0.0);
         }
 
@@ -1875,8 +1751,8 @@ impl EditorView {
         let mut y = -self.offset;
         let mut ix = self.top_line;
         while ix < count && y < view_h {
-            if self.is_hidden(ix) {
-                ix += 1;
+            if let Some(hidden) = self.hidden_at(ix) {
+                ix = hidden.end;
                 continue;
             }
             let laid = self.laid(ix, window);
@@ -2318,6 +2194,7 @@ impl EditorView {
         self.find_origin = origin.iter().next().map_or(0, |s| s.head);
         self.tables.map(self.editor.buffer(), edits);
         self.grids.map(edits);
+        self.map_folds(edits);
         self.conflicts
             .retain_mut(|c| match map_through(&c.range_in_merged, edits) {
                 Some(r) => {

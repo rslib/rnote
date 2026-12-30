@@ -253,6 +253,17 @@ impl Outline {
         std::iter::successors(self.parent(i), |&i| self.parent(i)).count()
     }
 
+    /// The line after the last one under item `i`.
+    pub fn end(&self, i: usize) -> usize {
+        self.ends[i]
+    }
+
+    /// How many items are under item `i`.
+    pub fn count_under(&self, i: usize) -> usize {
+        let under = &self.lines[i + 1..self.ends[i]];
+        under.iter().filter(|line| line.is_item()).count()
+    }
+
     /// The bytes in front of line `i` that say which item holds it.
     pub fn lead(&self, i: usize) -> usize {
         self.lines[i].indent
@@ -392,6 +403,19 @@ impl Outline {
                 }
             }
         }
+        self.finish(plan)
+    }
+
+    /// Puts a new item with no text after item `i` and all under it.
+    pub fn followed(&self, i: usize) -> Option<Changed> {
+        let line = &self.lines[i];
+        let mark = line.mark(&parse_line_prefix(&line.text)?);
+        let mut plan = self.plan();
+        plan.order.insert(self.ends[i], self.lines.len());
+        plan.lines.push(Line {
+            text: mark,
+            ..line.clone()
+        });
         self.finish(plan)
     }
 

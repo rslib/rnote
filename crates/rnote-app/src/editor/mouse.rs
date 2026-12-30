@@ -203,6 +203,7 @@ impl EditorView {
             self.pointer_in = true;
             self.hover_at(Some(e.position), e.modifiers.secondary(cx), cx);
             self.hover_grid(Some(e.position), cx);
+            self.hover_line_at(e.position, cx);
             return;
         }
         let (at, up) = self.hit_at(e.position, false);
@@ -216,6 +217,18 @@ impl EditorView {
             .set_selections(Selections::new(vec![Selection::new(anchor, at)]));
         self.after_move(cx);
         self.upstream = up;
+    }
+
+    /// Notes the line under the pointer, for the buttons that show only there.
+    fn hover_line_at(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let y = at.y - self.frame.bounds.origin.y;
+        let mut lines = self.frame.lines.iter();
+        let line = lines.find(|l| l.y <= y && y < l.y + l.laid.height());
+        let line = line.map(|l| l.ix);
+        if line != self.hover_line {
+            self.hover_line = line;
+            cx.notify();
+        }
     }
 
     pub(super) fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {

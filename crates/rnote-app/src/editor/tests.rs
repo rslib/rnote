@@ -3869,7 +3869,7 @@ fn cmd_alt_brackets_fold_and_unfold_the_heading_at_the_caret(cx: &mut TestAppCon
 
     let fold = overlays(&view, cx).into_iter().find_map(|o| match o {
         Overlay::Fold {
-            heading: 0, folded, ..
+            line: 0, folded, ..
         } => Some(folded),
         _ => None,
     });
@@ -3918,7 +3918,7 @@ fn go_to_line_unfolds_the_heading_over_a_folded_line(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn an_edit_that_changes_the_line_count_drops_the_folds(cx: &mut TestAppContext) {
+fn a_fold_goes_with_its_heading_through_a_change_of_the_text(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, FOLDING);
     cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(0, cx)));
     draw(cx);
@@ -3929,7 +3929,7 @@ fn an_edit_that_changes_the_line_count_drops_the_folds(cx: &mut TestAppContext) 
         })
     });
     draw(cx);
-    assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 6, 7]);
 }
 
 #[gpui_kit::test]
@@ -3938,9 +3938,7 @@ fn a_folded_heading_shows_its_dots_and_a_heading_without_lines_no_button(cx: &mu
     let folds: Vec<(usize, bool)> = overlays(&view, cx)
         .into_iter()
         .filter_map(|o| match o {
-            Overlay::Fold {
-                heading, folded, ..
-            } => Some((heading, folded)),
+            Overlay::Fold { line, folded, .. } => Some((line, folded)),
             _ => None,
         })
         .collect();
@@ -3951,7 +3949,7 @@ fn a_folded_heading_shows_its_dots_and_a_heading_without_lines_no_button(cx: &mu
         matches!(
             o,
             Overlay::Fold {
-                heading: 2,
+                line: 2,
                 folded: true,
                 ..
             }
