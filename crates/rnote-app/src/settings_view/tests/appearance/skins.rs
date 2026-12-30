@@ -29,8 +29,8 @@ fn click(w: WindowHandle<Shell>, what: &'static str, cx: &mut TestAppContext) {
         });
     }
     draw(w, cx);
-    // The row at the end of the panel says what was saved.
-    super::super::scroll_above(w, what, 80., cx);
+    // The rows at the end of the panel say what was saved and what is wrong.
+    super::super::scroll_above(w, what, 200., cx);
     let mut vcx = VisualTestContext::from_window(w.into(), cx);
     let at = vcx.debug_bounds(what).expect(what).center();
     vcx.update(|window, cx| {
@@ -62,6 +62,9 @@ fn click_until(
     has: bool,
     cx: &mut TestAppContext,
 ) {
+    wait(d, cx, "the scripts", |cx| {
+        view.read_with(cx, |v, _| v.knows_vault_facts())
+    });
     click(d.w, what, cx);
     wait(d, cx, text, |cx| {
         view.read_with(cx, |v, _| v.edits.is_empty() && v.writes % 2 == 0)

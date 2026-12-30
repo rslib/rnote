@@ -122,7 +122,8 @@ fn scroll_above(w: WindowHandle<Shell>, what: &'static str, room: f32, cx: &mut 
     };
     view.update(cx, |v, cx| {
         let mut offset = v.scroll.offset();
-        offset.y -= at - end + px(300.);
+        // Not higher, as the sample at the top of a page covers what scrolls under it.
+        offset.y -= at - end + px(200. - room);
         v.scroll.set_offset(offset);
         cx.notify();
     });
