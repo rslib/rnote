@@ -39,6 +39,8 @@ for package in "$dist"/*; do
       hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mounted" "$package"
       codesign --verify --deep --strict "$mounted/rnote.app"
       try "$mounted/rnote.app/Contents/MacOS/rnote"
+      ln -s "$mounted/rnote.app/Contents/MacOS/rnote" "$work/rnote"
+      "$work/rnote" check "$work/vault"
       unmount
       ;;
     *.tar.gz)

@@ -8,7 +8,11 @@ The app edits notes with live preview, so Markdown marks hide on every line exce
 
 ## Install
 
-rnote builds from source on macOS and Linux with stable Rust (tested with 1.100).
+[A nightly package](docs/install.md) runs on a Mac with Apple silicon and on Linux, with no Rust.
+
+### Build from source
+
+rnote builds on macOS and Linux with stable Rust (tested with 1.100).
 
 On Linux, first install the system libraries that the app's UI toolkit links.
 On Debian or Ubuntu:
@@ -34,7 +38,8 @@ The binaries `rnote`, `rnote-engine`, `rnote-mcp` and `rnote-pages` go to `~/.ca
 
 ## Quickstart
 
-Open a folder of Markdown notes as a vault:
+Open a folder of Markdown notes as a vault.
+The paths here are those of a build from source, and [a package](docs/install.md) has its own:
 
 ```bash
 ~/.cargo/bin/rnote ~/Notes

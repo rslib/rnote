@@ -14,7 +14,8 @@ claude mcp add rnote -- ~/.cargo/bin/rnote-mcp --agent claude-code --vault ~/Not
 
 ## Before you begin
 
-- Install `rnote-engine` and `rnote-mcp` as the [README](../README.md) shows.
+- Install rnote [from a package](install.md) or [from source](../README.md#build-from-source).
+  The command above has the path of a build from source.
 - Have a folder of Markdown notes, such as `~/Notes`.
 
 ## Steps
