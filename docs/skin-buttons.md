@@ -88,7 +88,7 @@ These are the most common commands, and you can find the full list in the `Comma
 
 | Case | What happens |
 |---|---|
-| `open` points to a path outside the vault | The box is `disabled` |
+| `open` names a file that isn't in the vault | The box is `disabled` |
 | The drawing includes a button for `close-window` | The Mac window buttons or rnote's Linux window buttons disappear |
 | The drawing has no such button | The window buttons appear over the drawing, on the left on a Mac and usually on the right on Linux |
 | The window is in full screen, shows a prompt or rnote's sidebar overlays the drawing | The window buttons reappear |

@@ -33,8 +33,8 @@ Every tool that changes a note except `rollback` accepts an optional `reason` fo
 
 Four tools let you read tasks and edit front matter without replacing the whole note.
 `tasks_list` is read-only.
-The other three read the note and write it back against that hash, so any intervening change returns a `conflict`.
-They accept an optional `reason` for the history and write nothing if the note hasn't changed.
+The other three read the note and write it back against the hash they read, so any intervening change returns a `conflict`.
+They accept an optional `reason` for the history and write nothing if the edit would change nothing.
 
 | Tool | What it does |
 |---|---|
@@ -111,7 +111,7 @@ Here `image("paper.png")` in `skins/paper.ts` shows `/tmp/try/.rnote/skins/paper
 | Option | What it does |
 |---|---|
 | `note` | Markdown of the displayed note. Defaults to a sample containing each kind of text. |
-| `dark` | With `true`, uses the system's dark mode |
+| `dark` | With `true`, draws the window in dark mode |
 | `show` | `note`, `settings` or `search`. Defaults to `note`. |
 
 If the draft has problems, you don't get a picture.

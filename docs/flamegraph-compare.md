@@ -23,7 +23,7 @@ canvas.plot(flamegraph(after, { path: "stack", value: "ms", before }));
 
 Both lists must have the same columns.
 A box is red if its value increased, blue if it decreased and gray if it stayed about the same.
-The larger its share of the run, the stronger its color.
+The larger the change as a share of the run, the stronger the color.
 
 ## See what changed
 

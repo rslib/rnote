@@ -100,4 +100,4 @@ The output lists those on your machine.
 
 - [Let an agent program rnote](agent-scripts.md): what to ask after installing the skill.
 - [Whiteboards](boards.md): what the `rboard` skill draws.
-- [Tools for agents](mcp-tools.md): the tools both skills use.
+- [Tools for agents](mcp-tools.md): the tools that the two skills call.

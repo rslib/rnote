@@ -723,7 +723,7 @@ fn the_search_finds_colors_fonts_and_sizes(cx: &mut TestAppContext) {
         })
     };
     assert_eq!(find("quiet", cx), ["muted"]);
-    assert_eq!(find("pdf marks", cx), ["highlight"]);
+    assert_eq!(find("pdf selection", cx), ["highlight"]);
     assert_eq!(find("corners", cx), ["radius"]);
     assert_eq!(
         find("typeface", cx),

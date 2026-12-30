@@ -65,7 +65,7 @@ rnote knows only what an agent did last, not what it's doing now or how far alon
 | More than 8 agents are connected | The list shows only the first 8 by name |
 | You move the file | Its path in the list updates too |
 | You delete the file | The agent disappears from the list until it uses another file |
-| `open` points outside the vault | The box is `disabled` |
+| `open` names a file that isn't in the vault | The box is `disabled` |
 | You type in the note | Task counts update after a short pause |
 | The open note is secret | Both counts are 0 |
 

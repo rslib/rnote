@@ -58,8 +58,8 @@ The rules still apply when the app is closed, so any change that needs your appr
 |---|---|
 | `hide(...paths)` | Hides folders and files so agents can't see, find or change them. |
 | `allow(query, ...actions)` | Allows a `"rename"` or a `"delete"` without your approval. |
-| `check(query, rule)` | Takes a note and checks whether it's valid. |
-| `guard(query, rule)` | Takes a change and checks whether it's allowed. |
+| `check(query, rule)` | Your `rule` gets the note and says whether it's valid. |
+| `guard(query, rule)` | Your `rule` gets the change and says whether it's allowed. |
 
 A `query` uses the same syntax as a line in a query block, such as `path:Inbox/`, `tag:paper` or `prop:status=done`.
 `check` only matches notes, so its query doesn't take `type:`.

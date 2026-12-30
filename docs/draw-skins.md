@@ -151,7 +151,7 @@ yield* ui.tab((tab, before) => row({ pad: [0, 12], border: "#line" }, before()))
 
 Approval prompts appear above the skin, so no skin can hide them.
 While you create a new password, rnote draws the window and note itself.
-It also draws the settings itself during password or approval prompts.
+It also draws the settings itself while they ask for a password or an answer.
 The page for unlocking a secret note appears in `note` and keeps rnote's appearance.
 
 ## What's next

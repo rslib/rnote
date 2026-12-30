@@ -18,7 +18,7 @@ Rollback doesn't touch the copy in Trash and stops if a file with that name alre
 
 For a PDF, use **Put Back** in Finder or roll back the deletion in rnote.
 If the PDF had highlights, the button says **Rollback delete**.
-When you restore the original PDF, rnote restores its highlights if history still has them, without changing any existing highlights.
+When the original PDF comes back, rnote restores its highlights if history still has them, without changing any existing highlights.
 For a [secret note](secret-notes.md#restore-a-version), **Undo delete** restores the encrypted file and leaves it locked.
 
 ## Move a file to Trash

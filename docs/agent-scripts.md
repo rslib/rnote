@@ -30,9 +30,9 @@ Read the rnote guide first, and check the script before you save it.
    The tools still work without the skill, but the agent knows less about the steps.
 2. Ask for what you want.
    The agent reads the `guide`, writes a draft and tests it with `check_scripts`.
-   For a skin or plot, it also calls `preview` to see how it looks.
+   For a theme, skin or plot, it also calls `preview` to see how it looks.
 3. Review the change.
-   A banner above the note tells you that the vault's scripts have changed, and **Review** shows the affected files.
+   A banner above the note tells you that the vault's scripts have changed, and **Review** shows the `.rnote` folder.
 4. Click **Allow** to apply the change immediately.
 
 A plot goes directly in a note, so there's no banner.

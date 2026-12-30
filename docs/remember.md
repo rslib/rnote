@@ -56,7 +56,7 @@ If you fix a failed command in `config.ts`, rnote runs it the next time you open
 Your own config also accepts an Effect that returns text.
 It can run commands but can't read notes, saved state or the network through rnote.
 Any program on your account can read a plain text password in your config.
-For errors in your own scripts containing "encryption" or "password", rnote shows only the file and line.
+If one of your scripts contains the word "encryption" or "password", an error in it shows only its file and line.
 
 In `.rnote/config.ts`, only a plain `cmd(...)` works.
 rnote asks before the first run, even if you've allowed the same command for scripts.

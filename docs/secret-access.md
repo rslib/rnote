@@ -16,7 +16,7 @@ The agent can send the text to its AI service, and you can't recall it.
 3. Select **Stop** to revoke access.
    Closing the tab or window, renaming or deleting the note or disconnecting either side also revokes access.
 
-Reading the note never resets the timer.
+An agent's reads never reset the timer.
 **No** blocks all agents from this note until it locks, or for ten minutes if it's already locked.
 
 ## What the agent does

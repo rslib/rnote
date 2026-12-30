@@ -40,7 +40,7 @@ These commands use different shortcuts on Linux because the desktop reserves the
 |---|---|
 | Open today's daily note | Ctrl+Shift+D |
 | Move the focus to a pane | Alt+Shift+Left, Alt+Shift+Right, Alt+Shift+Up, Alt+Shift+Down |
-| Go to the previous or next note | Alt+Left, Alt+Right |
+| Go back or forward in the notes you opened | Alt+Left, Alt+Right |
 | Enter or leave full screen | F11 |
 | Redo | Ctrl+Shift+Z or Ctrl+Y |
 | Move the selected file to Trash | Delete |
@@ -102,7 +102,7 @@ It tells you if it can't preview a board change.
 **Accept** applies the entire change.
 
 Cmd+K also lists "Open pane: <title>" for each extension `pane` and "Toggle Bottom Panel" when an extension provides a bottom panel.
-"Toggle Vault Rail" shows or hides the slim vault rail on the left (it appears automatically when you have 2 or more vaults).
+"Toggle Vault Rail", also in Cmd+K, shows or hides the slim vault rail on the left (it appears automatically when you have 2 or more vaults).
 Right-click a vault there and choose **Close Vault**, or use the command in the File menu or Cmd+K to close the open vault.
 rnote saves your edits first, and if it can't save them, the vault stays open.
 Closing the vault removes it from the rail in every window and switches each window using it to the next vault.

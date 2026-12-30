@@ -64,7 +64,7 @@ The **Keyboard** page of the [settings](settings.md#the-keyboard-page) writes it
 | `[]` | None |
 
 Your shortcuts override [rnote's shortcuts](keys.md), and if two commands share a shortcut, the later one wins.
-If rnote can't read any of a command's keys, it keeps its defaults.
+If rnote can read none of a command's keys, the command keeps its default keys.
 Some commands have no name here, such as Copy, Undo and Quit.
 If you assign their key to another command, they lose it.
 

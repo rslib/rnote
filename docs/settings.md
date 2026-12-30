@@ -38,8 +38,8 @@ The **Appearance** page writes your skin settings and the [`theme()`](theme.md) 
 - Click a [skin](skins.md#pick-a-skin) to activate it and see its options below the cards.
   **Open skins folder** opens the folder for your own skins.
 - "Set by the skin" marks a value provided by the skin, and clicking it takes you to its line in the config.
-- You can preview a value at the top while adjusting it, and the file updates when you let go.
-- Click a part of the preview to go to its color.
+- The sample at the top shows a value while you adjust it, and the file updates when you let go.
+- Click a part of the sample to go to its color.
 - Choosing a built-in theme replaces the colors in the file, and **Undo** restores them.
 - "Hard to read" means a color is too close to the page color, and **Fix** adjusts it.
 - **Copy theme** copies the call, and **Paste theme** reads one from the clipboard.

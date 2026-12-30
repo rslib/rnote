@@ -184,7 +184,7 @@ fn a_read_gives_the_value_with_its_limits_and_who_set_it() {
         size,
         json!({
             "name": "theme.textSize",
-            "help": "The text size of notes, in px. Headings and the line width grow with it.",
+            "help": "Note text size in px. Headings and line width scale with it.",
             "kind": "number", "min": 14, "max": 22, "step": 1, "unit": "px",
             "default": 17, "value": 20, "set_by": "vault", "can_suggest": true,
         })

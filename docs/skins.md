@@ -183,7 +183,7 @@ yield* ui.noteText({
 | `gap` | Empty line height in px | 8 to 100 |
 | `folds` | When heading fold arrows appear | `always` or `hover` |
 | `title` | The first heading when it matches the note's name | `color`, `font`, `size`, `bold`, `italic`, `border` |
-| `heading` | All headings | Those of `title` and `space` |
+| `heading` | All headings | `space`, and those of `title` |
 | `heading2` | Level 2 headings, overrides `heading` | Same as `heading` |
 | `heading3` | Level 3 and lower headings, overrides `heading` | Same as `heading` |
 | `quote` | A quote and its left bar | `color`, `font`, `bold`, `italic`, `border`, `fill`, `sides`, `round`, `indent` |

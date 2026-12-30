@@ -21,7 +21,7 @@ yield* theme({
 
 | Name | What it is |
 |---|---|
-| `mode` | Light, dark or follows the system. |
+| `mode` | Light, dark or the same as the system. |
 | `base` | The built-in theme to start with. |
 | `light` | Colors for light mode. |
 | `dark` | Colors for dark mode. |
@@ -74,7 +74,7 @@ Until you set the other colors, rnote derives them from these three, except for 
 | Color | What it is |
 |---|---|
 | `page` | The note and its tabs. |
-| `sidebar` | The note list, defaults to `page`. |
+| `sidebar` | The note list. The default is `page`. |
 | `text` | Text, icons and buttons. |
 | `accent` | The caret, switches and marks. |
 | `muted` | Dates, paths and hints. |
@@ -84,7 +84,7 @@ Until you set the other colors, rnote derives them from these three, except for 
 | `agent` | Agents, their badges and changes. |
 | `link` | Link underlines. |
 | `selection` | Selected text. |
-| `highlight` | Search matches and PDF highlights. |
+| `highlight` | Search matches, in notes and PDFs, and the text you select in a PDF. |
 | `note` | Note callouts. |
 | `tip` | Tip callouts. |
 | `important` | Important callouts. |
