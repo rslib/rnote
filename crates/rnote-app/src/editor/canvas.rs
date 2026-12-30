@@ -330,6 +330,20 @@ impl Canvases {
         inner.blocks.iter_mut().find(|b| b.id == id).map(f)
     }
 
+    /// Takes away the cards that follow the mouse.
+    pub(crate) fn forget_hover(&self, cx: &mut App) {
+        let inner = self.inner.borrow();
+        let flames: Vec<_> = inner
+            .blocks
+            .iter()
+            .filter_map(|b| b.flame.clone())
+            .collect();
+        drop(inner);
+        for flame in flames {
+            flame.update(cx, |v, cx| v.forget_hover(cx));
+        }
+    }
+
     pub fn get(&self, note_path: &str, source: &str) -> CanvasBlock {
         self.open(note_path, source, None)
     }

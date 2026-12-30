@@ -925,9 +925,12 @@ impl PagesView {
 
     /// Closes the card of the page setup.
     pub(crate) fn close_setup(&mut self, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.setup_open) {
-            cx.notify();
+        self.setup_open = false;
+        self.styles_open = false;
+        if matches!(self.export, Export::Asks) {
+            self.export = Export::None;
         }
+        cx.notify();
     }
 
     /// Asks for a file and writes the pages to it. The user must be sure for a secret note.

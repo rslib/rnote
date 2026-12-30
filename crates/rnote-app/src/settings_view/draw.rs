@@ -7,8 +7,8 @@ use gpui_kit::component::input::{Input, InputState, Search, Undo};
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, Focusable, FontWeight, Hsla,
-    MouseButton, MouseDownEvent, Pixels, SharedString, Stateful, Styled, Window, anchored,
+    AnyElement, App, Bounds, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
+    Hsla, MouseButton, MouseDownEvent, Pixels, SharedString, Stateful, Styled, Window, anchored,
     deferred, div, px, relative, size, transparent_black,
 };
 use rnote_client::script::ConfigScope;
@@ -1518,7 +1518,11 @@ impl Render for SettingsView {
         // A drag of it moves the window, so it waits for the end of the click.
         let strip = div().absolute().top_0().left_0().w_full().h(px(HEADER_H));
         let strip = strip.id("settings-top").occlude();
-        let strip = strip.on_click(cx.listener(move |this, _, window, cx| leave(this, window, cx)));
+        let strip = strip.on_click(cx.listener(move |this, click: &ClickEvent, window, cx| {
+            if click.click_count() == 1 && !frame::has_moved(cx) {
+                leave(this, window, cx);
+            }
+        }));
         div()
             .id("settings-behind")
             .debug_selector(|| "settings-behind".into())

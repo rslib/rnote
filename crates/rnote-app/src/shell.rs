@@ -1996,8 +1996,9 @@ impl Shell {
         };
         view.update(cx, |view, cx| view.leave(window, cx));
         self.leaving.push((view, events));
-        self.with_workspace(cx, Workspace::uncover);
-        match before {
+        let mut later = None;
+        self.with_workspace(cx, |w, cx| later = w.uncover(cx));
+        match later.or(before) {
             Some(before) => window.focus(&before, cx),
             None => self.restore_focus(window, cx),
         }

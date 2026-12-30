@@ -493,13 +493,36 @@ fn a_click_on_the_top_row_closes_and_a_second_press_does_not(cx: &mut TestAppCon
     input(d.w, &view, DAILY_DIR, "../out", cx);
     press(1, cx);
     press(2, cx);
+    let top = gpui_kit::point(px(600.), px(10.));
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    vcx.simulate_event(gpui_kit::MouseDownEvent {
+        position: top,
+        button: gpui_kit::MouseButton::Left,
+        click_count: 2,
+        ..Default::default()
+    });
+    vcx.simulate_event(gpui_kit::MouseUpEvent {
+        position: top,
+        button: gpui_kit::MouseButton::Left,
+        click_count: 2,
+        ..Default::default()
+    });
+    draw(d.w, cx);
     assert!(
         pane(d.w, cx).is_some(),
         "why the text was refused still shows"
     );
     input(d.w, &view, DAILY_DIR, "daily", cx);
     let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
-    vcx.simulate_click(gpui_kit::point(px(600.), px(10.)), Modifiers::none());
+    let left = gpui_kit::MouseButton::Left;
+    vcx.simulate_mouse_down(top, left, Modifiers::none());
+    let to = top + gpui_kit::point(px(30.), px(0.));
+    vcx.simulate_mouse_move(to, left, Modifiers::none());
+    vcx.simulate_mouse_up(top, left, Modifiers::none());
+    draw(d.w, cx);
+    assert!(pane(d.w, cx).is_some(), "a drag moves the window");
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    vcx.simulate_click(top, Modifiers::none());
     draw(d.w, cx);
     assert!(pane(d.w, cx).is_none());
 }
@@ -518,7 +541,7 @@ fn a_smaller_window_keeps_what_is_typed_in_the_settings(cx: &mut TestAppContext)
 #[gpui_kit::test]
 fn a_click_beside_the_finder_keeps_the_settings(cx: &mut TestAppContext) {
     let (d, _) = open("", "", cx);
-    keys(d.w, "cmd-k", cx);
+    keys(d.w, "secondary-k", cx);
     assert!(shows(d.w, "under-finder", cx));
     click_outside(d.w, cx);
     assert!(!shows(d.w, "under-finder", cx) && pane(d.w, cx).is_some());

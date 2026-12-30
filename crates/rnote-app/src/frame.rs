@@ -182,6 +182,7 @@ struct Press {
     from: Option<Point<Pixels>>,
     /// A button in the row took it.
     is_taken: bool,
+    has_moved: bool,
 }
 
 impl Global for Press {}
@@ -232,6 +233,12 @@ pub fn moves<E: InteractiveElement>(el: E) -> E {
         })
 }
 
+/// True when the last press moved the window, so its end is no click.
+pub fn has_moved(cx: &App) -> bool {
+    cx.try_global::<Press>()
+        .is_some_and(|press| press.has_moved)
+}
+
 /// Follows a press on what `moves` the window. Once in a window, because the first step of the
 /// pointer can already leave the row.
 pub fn follow() -> impl IntoElement {
@@ -240,7 +247,11 @@ pub fn follow() -> impl IntoElement {
         |_, (), window, _| {
             window.on_mouse_event(|_: &MouseUpEvent, phase, _, cx| {
                 if phase == DispatchPhase::Capture && cx.has_global::<Press>() {
-                    cx.set_global(Press::default());
+                    let has_moved = has_moved(cx);
+                    cx.set_global(Press {
+                        has_moved,
+                        ..Default::default()
+                    });
                 }
             });
             window.on_mouse_event(|event: &MouseMoveEvent, phase, window, cx| {
@@ -257,6 +268,7 @@ pub fn follow() -> impl IntoElement {
                     cx.set_global(Press::default());
                 }
                 if is_far && is_held {
+                    cx.global_mut::<Press>().has_moved = true;
                     ask(Ask::Move, window, cx);
                 }
             });

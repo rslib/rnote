@@ -38,9 +38,9 @@ use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, AsyncWindowContext, Bounds, ClickEvent, Context, DismissEvent, Entity,
-    EntityId, Focusable, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
-    PlatformInput, Point, SharedString, Subscription, Task, WeakEntity, Window, anchored, canvas,
-    deferred, div, px,
+    EntityId, FocusHandle, Focusable, Keystroke, Modifiers, MouseButton, MouseDownEvent,
+    MouseUpEvent, Pixels, PlatformInput, Point, SharedString, Subscription, Task, WeakEntity,
+    Window, anchored, canvas, deferred, div, px,
 };
 
 use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
@@ -300,6 +300,8 @@ pub struct Workspace {
     pub focus_note: bool,
     /// The settings lie over the notes, which must not take the keyboard now.
     is_covered: bool,
+    /// What takes the keyboard when the settings close.
+    focus_later: Option<FocusHandle>,
     /// The width the shell gives to a right panel beside the panes, in px.
     right_inset: f32,
     /// The height the shell gives to the drawer and status bar under the panes, in px.
@@ -643,6 +645,7 @@ impl Workspace {
             layout,
             focus_note: true,
             is_covered: false,
+            focus_later: None,
             right_inset: 0.0,
             left_inset: 0.0,
             bottom_inset: 0.0,
@@ -1608,16 +1611,31 @@ impl Workspace {
         self.close_menu(window, cx);
         // These cards are drawn over all of the window.
         for pdf in self.pdfs.values() {
-            pdf.view.update(cx, |view, cx| view.close_popup(cx));
+            pdf.view.update(cx, |view, cx| view.set_covered(true, cx));
         }
         self.close_pages_cards(cx);
+        if let Some(all) = &self.ext.blocks.canvases {
+            all.forget_hover(cx);
+        }
     }
 
-    /// The settings are gone.
-    pub(crate) fn uncover(&mut self, cx: &mut Context<Self>) {
+    /// The settings are gone. Returns what asked for the keyboard behind them.
+    pub(crate) fn uncover(&mut self, cx: &mut Context<Self>) -> Option<FocusHandle> {
         self.is_covered = false;
+        for pdf in self.pdfs.values() {
+            pdf.view.update(cx, |view, cx| view.set_covered(false, cx));
+        }
         cx.set_global(asks::Uncovered(cx.background_executor().now()));
         cx.notify();
+        self.focus_later.take()
+    }
+
+    /// Gives the keyboard to `to`, or when the settings are over the notes, after they close.
+    fn focus_uncovered(&mut self, to: FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        match self.is_covered {
+            true => self.focus_later = Some(to),
+            false => window.focus(&to, cx),
+        }
     }
 
     /// Hides the card of a link, and lets each editor forget its link, so Cmd on the
@@ -3885,8 +3903,8 @@ pub fn click(
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.query.drawn = true;
-        let waits_for_focus = self.is_covered && std::mem::take(&mut self.focus_note);
         self.expire_secrets(cx);
+        let waits_for_focus = self.is_covered && std::mem::take(&mut self.focus_note);
         self.show_to_scripts();
         let look = cx.global::<Look>();
         let p = look.skin();

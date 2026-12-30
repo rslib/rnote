@@ -498,8 +498,10 @@ impl Workspace {
         if disk.hash.is_none() {
             match vault_files::read_in_vault(&root, side, SIDECAR_MAX_BYTES as u64) {
                 Ok(text) => {
-                    self.vault
-                        .update(cx, |v, _| v.took_save(side, text.clone()));
+                    self.vault.update(cx, |v, cx| {
+                        v.took_save(side, text.clone());
+                        cx.notify();
+                    });
                     disk = Sidecar::from_text(text);
                 }
                 Err(_) => usable = root.join(side).symlink_metadata().is_err(),
@@ -811,8 +813,10 @@ impl Workspace {
                     Some(NoteBody::Lossy(now)) => Sidecar::from_text(now.to_string()),
                     Some(NoteBody::Gone) => Sidecar::default(),
                     _ => {
-                        self.vault
-                            .update(cx, |v, _| v.took_save(&side, text.clone()));
+                        self.vault.update(cx, |v, cx| {
+                            v.took_save(&side, text.clone());
+                            cx.notify();
+                        });
                         Sidecar {
                             text: text.into(),
                             hash: Some(hash.into()),
@@ -822,8 +826,10 @@ impl Workspace {
                 self.reject_sidecar(pdf, &side, disk, "changed on disk", false, cx);
             }
             Ok(Save::Gone) => {
-                self.vault
-                    .update(cx, |v, _| v.notes.insert(side.clone(), NoteBody::Gone));
+                self.vault.update(cx, |v, cx| {
+                    v.notes.insert(side.clone(), NoteBody::Gone);
+                    cx.notify();
+                });
                 self.reject_sidecar(
                     pdf,
                     &side,
