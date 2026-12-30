@@ -14,9 +14,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || 'trunk' }}
-  # A publish that started goes to its end.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -41,7 +40,12 @@ jobs:
           cache-dependency-path: site/package-lock.json
       - run: npm run theme
       - run: npm ci
-      - run: npm run build
+      - run: |
+          DOCS_RELEASES=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName --jq '.[].tagName')
+          export DOCS_RELEASES
+          npm run build
+        env:
+          GH_TOKEN: ${{ github.token }}
       - if: github.event_name != 'pull_request' && github.ref == 'refs/heads/trunk'
         uses: actions/upload-pages-artifact@v5
         with:
@@ -50,12 +54,18 @@ jobs:
   install:
     # The install script, with the nightly that is published now.
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - run: shellcheck site/public/install.sh site/theme.sh
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-x11-0 libvulkan1
+      - if: runner.os == 'Linux'
+        run: shellcheck site/public/install.sh site/theme.sh
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-x11-0 libvulkan1
       # The second time replaces the first.
       - run: |
           sh site/public/install.sh --nightly
@@ -67,6 +77,10 @@ jobs:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/trunk'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency:
+      # A publish that started goes to its end.
+      group: github-pages
+      cancel-in-progress: false
     permissions:
       pages: write
       id-token: write

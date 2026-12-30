@@ -1,10 +1,10 @@
-// Makes the pages of the site from docs/, which stays plain Markdown for GitHub and for `rnote-mcp`.
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+// Makes the pages of the site from docs/, which stays plain Markdown for GitHub and for `rnote-mcp`,
+// and from site/home/, which has the start page and its pictures.
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join, posix } from 'node:path';
 
 const REPO = 'https://github.com/rslib/rnote';
 const OUT = new URL('./src/content/docs/', import.meta.url).pathname;
-const HOME = 'index.mdx';
 
 const plain = (text) => text.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replaceAll('`', '');
 
@@ -36,10 +36,11 @@ function moveLinks(text, docs, slugs, page) {
     .map((line) => {
       const mark = line.match(/^\s*(`{3,}|~{3,})/)?.[1];
       if (mark && !fence) fence = mark;
-      else if (mark && line.trim() === fence) fence = '';
+      else if (mark?.startsWith(fence) && line.trim() === mark) fence = '';
       if (fence) return line;
-      return line.replace(/`+[^`]*`+|\]\((?!https?:|#)([^)#\s]+)(#[^)]*)?\)/g, (all, to, anchor = '') => {
-        if (!to) return all;
+      return line.replace(/`+[^`]*`+|\]\((?!https?:|#)([^)#\s]+)(#[^)]*)?\)/g, (all, link, anchor = '') => {
+        if (!link) return all;
+        const to = posix.normalize(link);
         const slug = basename(to, '.md');
         if (to === 'README.md') return `](../${anchor})`;
         if (to === `${slug}.md` && slugs.has(slug)) return `](../${slug}/${anchor})`;
@@ -51,18 +52,22 @@ function moveLinks(text, docs, slugs, page) {
     .join('\n');
 }
 
-/** Writes the pages of the folder `docs` and gives the menu. */
-export function makePages(docs) {
+/** Writes the pages of the repository at `root` and gives the menu. */
+export function makePages(root) {
+  const docs = join(root, 'docs');
+  const home = join(root, 'site/home');
   const { groups, about } = readMenu(docs);
   const files = readdirSync(docs).filter((name) => name.endsWith('.md') && name !== 'README.md');
   const slugs = new Set(files.map((name) => basename(name, '.md')));
   for (const slug of slugs) {
     if (!about.has(slug)) throw new Error(`docs/README.md has no row for ${slug}.md`);
   }
+  const names = new Set([...readdirSync(home), ...[...slugs].map((slug) => `${slug}.md`)]);
   mkdirSync(OUT, { recursive: true });
   for (const name of readdirSync(OUT)) {
-    if (name !== HOME && !slugs.has(basename(name, '.md'))) rmSync(join(OUT, name));
+    if (!names.has(name)) rmSync(join(OUT, name));
   }
+  cpSync(home, OUT, { recursive: true });
   for (const slug of slugs) {
     const page = readFileSync(join(docs, `${slug}.md`), 'utf8');
     const [, title, body] = page.match(/^---\n[\s\S]*?\n---\n+# (.+)\n([\s\S]*)$/) ?? [];

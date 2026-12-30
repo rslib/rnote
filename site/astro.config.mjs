@@ -5,16 +5,17 @@ import harborTheme from 'starlight-theme-harbor';
 import { makePages } from './pages.mjs';
 
 // build.mjs sets these for each version.
-const { DOCS_FROM = '../docs', DOCS_VERSION = 'nightly', DOCS_BASE = '/rnote' } = process.env;
-const docs = resolve(DOCS_FROM);
-const sidebar = makePages(docs);
+const { DOCS_FROM = '..', DOCS_VERSION = 'nightly', DOCS_BASE = '/rnote' } = process.env;
+const root = resolve(DOCS_FROM);
+const sidebar = makePages(root);
+const sources = [resolve(root, 'docs'), resolve(root, 'site/home')];
 
 const followDocs = {
   name: 'follow-docs',
   hooks: {
     'astro:server:setup'({ server }) {
-      server.watcher.add(docs);
-      server.watcher.on('all', (_, path) => path.startsWith(docs) && makePages(docs));
+      server.watcher.add(sources);
+      server.watcher.on('all', (_, path) => sources.some((from) => path.startsWith(from)) && makePages(root));
     },
   },
 };

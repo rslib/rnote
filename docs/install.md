@@ -4,16 +4,24 @@ page-type: howto
 
 # Install rnote
 
-One line in the terminal installs the newest nightly on a Mac or a Linux PC:
+One line in the terminal installs the newest nightly on a Mac with Apple silicon or on Linux:
 
-```bash
+```bash commands
 curl -fsSL https://rslib.github.io/rnote/install.sh | sh -s -- --nightly
 ```
 
-[The script](https://github.com/rslib/rnote/blob/trunk/site/public/install.sh) needs no `sudo`.
-It compares the download with its checksum and puts `rnote` and `rnote-mcp` in `~/.local/bin`.
-On a Mac, rnote goes to `/Applications`, or to `Applications` in your home folder when you cannot write there.
-On Linux, it goes to `~/.local`.
+[The script](https://github.com/rslib/rnote/blob/trunk/site/public/install.sh) compares the download with its checksum, and it needs no `sudo`.
+It never replaces a program that is not from a package of rnote.
+
+| System | Where rnote goes |
+|---|---|
+| Mac | `/Applications`, or `~/Applications` when you cannot write there |
+| Linux | `~/.local` |
+
+The commands `rnote` and `rnote-mcp` go to `~/.local/bin`.
+For another folder on a Mac, put `RNOTE_APPS=<folder>` before `sh`.
+
+Linux needs glibc 2.35 or newer, as in Ubuntu 22.04, and a Vulkan driver.
 
 There are two channels.
 Without `-s -- --nightly`, the script gets the newest stable version.
@@ -32,10 +40,6 @@ Get the file for your computer, where `<label>` is the version, or `nightly` wit
 | Mac with Apple silicon | `rnote-<label>-macos-arm64.dmg` |
 | Linux on Intel or AMD | `rnote-<label>-linux-x86_64.AppImage` or `.tar.gz` |
 | Linux on ARM | `rnote-<label>-linux-aarch64.AppImage` or `.tar.gz` |
-
-## Before you begin
-
-On Linux, have glibc 2.35 or newer, as in Ubuntu 22.04, and a Vulkan driver.
 
 ## Install on a Mac
 

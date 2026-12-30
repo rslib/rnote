@@ -34,13 +34,40 @@ try() {
 $said"
 }
 
+# Does the program $1 run now, whatever name started it?
 is_open() {
-  pgrep -u "$(id -u)" -f "^$1( |\$)" > /dev/null
+  [ -e "$1" ] || return 1
+  if [ -d /proc/self ]; then
+    for exe in /proc/[0-9]*/exe; do
+      [ "$(readlink "$exe" 2> /dev/null)" != "$(readlink -f "$1")" ] || return 0
+    done
+    return 1
+  fi
+  lsof -a -d txt -t -- "$1" > /dev/null 2>&1
+}
+
+# Is $1 free, or from a package of rnote?
+is_ours() {
+  if [ -L "$1" ]; then
+    case $(readlink "$1") in
+      */rnote.app/Contents/MacOS/* | *.AppImage) return 0 ;;
+      *) return 1 ;;
+    esac
+  fi
+  [ ! -e "$1" ] || [ -e "$HOME/.local/share/licenses/rnote/LICENSE" ]
 }
 
 install_mac() {
   apps=${RNOTE_APPS:-/Applications}
-  [ -w "$apps" ] || apps=$HOME/Applications
+  if [ -n "${RNOTE_APPS:-}" ]; then
+    mkdir -p "$apps"
+    apps=$(cd "$apps" && pwd)
+  fi
+  if [ ! -w "$apps" ]; then
+    [ -z "${RNOTE_APPS:-}" ] || fail "You cannot write in $apps."
+    apps=$HOME/Applications
+    mkdir -p "$apps"
+  fi
   app=$apps/rnote.app
   ! is_open "$app/Contents/MacOS/rnote" || fail "Quit rnote first, then run this again."
 
@@ -49,19 +76,18 @@ install_mac() {
   mounted=$work/disk
   codesign --verify --deep --strict "$mounted/rnote.app" || fail "The app in the package is damaged."
   try "$mounted/rnote.app/Contents/MacOS/rnote"
-  mkdir -p "$apps"
   # The copy is complete before the old app goes away.
-  rm -rf "$app.new"
+  rm -rf "$app.new" "$app.old"
   cp -R "$mounted/rnote.app" "$app.new"
-  rm -rf "$app"
+  [ ! -e "$app" ] || mv "$app" "$app.old"
   mv "$app.new" "$app"
 
   mkdir -p "$bin"
   for program in rnote rnote-mcp; do
-    if [ -e "$bin/$program" ] && [ ! -L "$bin/$program" ]; then
-      echo "$bin/$program is a program of yours, so it stays as it is."
-    else
+    if is_ours "$bin/$program"; then
       ln -sfn "$app/Contents/MacOS/$program" "$bin/$program"
+    else
+      echo "$bin/$program is not from a package of rnote, so it stays as it is."
     fi
   done
   echo "Installed $said in $app"
@@ -69,18 +95,37 @@ install_mac() {
 
 install_linux() {
   ! is_open "$bin/rnote" || fail "Quit rnote first, then run this again."
+  for program in rnote rnote-engine rnote-mcp rnote-pages; do
+    is_ours "$bin/$program" || fail "$bin/$program is not from a package of rnote. Move it away, then run this again."
+  done
   mkdir "$work/tree"
   tar -C "$work/tree" --strip-components=1 -xzf "$1"
   try "$work/tree/bin/rnote"
   (cd "$work/tree" && find . -type f) > "$work/files"
+  # All files are there before the first one takes its place.
   while read -r file; do
     to=$HOME/.local/${file#./}
-    mkdir -p "$(dirname "$to")"
-    # A move, so a program that still runs keeps its old file.
-    cp "$work/tree/$file" "$to.new"
+    mkdir -p "$(dirname "$to")" || fail "It cannot write in $HOME/.local."
+    cp "$work/tree/$file" "$to.new" || fail "It cannot write in $HOME/.local."
+  done < "$work/files"
+  # A program that still runs keeps its old file.
+  while read -r file; do
+    to=$HOME/.local/${file#./}
     mv -f "$to.new" "$to"
   done < "$work/files"
   echo "Installed $said in $bin"
+}
+
+clean_up() {
+  [ -z "$mounted" ] || hdiutil detach -quiet -force "$mounted" || echo "Eject $mounted yourself." >&2
+  if [ -n "$app" ]; then
+    [ -e "$app" ] || [ ! -e "$app.old" ] || mv "$app.old" "$app"
+    rm -rf "$app.new" "$app.old"
+  fi
+  if [ -e "$work/files" ]; then
+    while read -r file; do rm -f "$HOME/.local/${file#./}.new"; done < "$work/files"
+  fi
+  rm -rf "$work"
 }
 
 main() {
@@ -101,9 +146,9 @@ main() {
   esac
 
   bin=$HOME/.local/bin
-  mounted=
+  mounted='' app=''
   work=$(mktemp -d)
-  trap '[ -z "$mounted" ] || hdiutil detach -quiet -force "$mounted"; rm -rf "$work"' EXIT
+  trap clean_up EXIT
   trap 'exit 1' INT TERM HUP
 
   if ! get "$from/SHA256SUMS" "$work/sums" 2> "$work/error"; then

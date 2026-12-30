@@ -19,25 +19,28 @@ function build(version, from, folder) {
   rmSync(`${WORK}/site`, { recursive: true });
 }
 
-/** The pages of a version, from its tag. */
-function pagesOf(version) {
+/** The docs and the start page of a version, from its tag. */
+function treeOf(version) {
   const to = `${WORK}/${version}`;
   mkdirSync(to, { recursive: true });
-  const tar = execFileSync('git', ['archive', `v${version}`, 'docs', 'README.md'], { cwd: '..', maxBuffer: 2 ** 28 });
+  const paths = ['docs', 'site/home', 'README.md'];
+  const tar = execFileSync('git', ['archive', `v${version}`, ...paths], { cwd: '..', maxBuffer: 2 ** 28 });
   execFileSync('tar', ['-x', '-C', to], { input: tar });
-  return `${to}/docs`;
+  return to;
 }
 
 rmSync(OUT, { recursive: true, force: true });
 rmSync(WORK, { recursive: true, force: true });
 mkdirSync(OUT);
 
-const tags = execFileSync('git', ['tag', '--list', 'v*', '--sort=-v:refname'], { encoding: 'utf8' });
-const stable = [...tags.matchAll(/^v(\d+\.\d+\.\d+)$/gm)].map(([, version]) => version);
+// GitHub Actions gives the tags of the published versions, one in each line.
+const tags = (process.env.DOCS_RELEASES ?? '').matchAll(/^v(\d+\.\d+\.\d+)$/gm);
+const stable = [...tags].map(([, version]) => version);
+stable.sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
 
-build(stable[0] ?? NIGHTLY, stable.length ? pagesOf(stable[0]) : '../docs', '');
-build(NIGHTLY, '../docs', NIGHTLY);
-for (const version of stable) build(version, pagesOf(version), version);
+build(stable[0] ?? NIGHTLY, stable.length ? treeOf(stable[0]) : '..', '');
+build(NIGHTLY, '..', NIGHTLY);
+for (const version of stable) build(version, treeOf(version), version);
 
 const versions = [
   ...stable.slice(0, 1).map((name) => ({ name, path: './' })),
