@@ -1,16 +1,14 @@
 //! Every action, and the keys that are on now.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-use std::collections::HashMap;
-
-use gpui_kit::component::kbd::Kbd;
 use gpui_kit::{
-    Action, App, Global, KeyBinding, KeyBindingContextPredicate, Keystroke, SharedString,
+    Action, App, Global, KeyBinding, KeyBindingContextPredicate, KeybindingKeystroke, Modifiers,
 };
-use rnote_client::script::KeyBindingSpec;
+use rnote_client::script::{CommandKeys, is_key};
 
-use crate::commands::{self, COMMANDS, Listed};
+use crate::commands::{self, COMMANDS};
 
 gpui_kit::actions!(
     rnote,
@@ -139,13 +137,13 @@ struct BaseKeys {
     /// The vault whose keymap is on.
     owner: Option<PathBuf>,
     /// The extension keymap that is on.
-    set: Vec<KeyBindingSpec>,
+    set: Vec<CommandKeys>,
 }
 
 impl Global for BaseKeys {}
 
-/// Replaces the extension keymap with the `bindings` of the vault `owner`.
-pub fn apply_ext_keymap(cx: &mut App, owner: PathBuf, bindings: &[KeyBindingSpec]) {
+/// Replaces the extension keymap with the `set` of the vault `owner`.
+pub fn apply_ext_keymap(cx: &mut App, owner: PathBuf, set: &[CommandKeys]) {
     if !cx.has_global::<BaseKeys>() {
         let base = cx.key_bindings().borrow().bindings().cloned().collect();
         cx.set_global(BaseKeys {
@@ -155,7 +153,7 @@ pub fn apply_ext_keymap(cx: &mut App, owner: PathBuf, bindings: &[KeyBindingSpec
         });
     }
     cx.global_mut::<BaseKeys>().owner = Some(owner);
-    rebind(cx, bindings);
+    rebind(cx, set);
 }
 
 /// Restores the default keys when the keymap on is the one of the vault `owner`.
@@ -169,13 +167,19 @@ pub fn clear_ext_keymap_for(cx: &mut App, owner: &Path) {
     }
 }
 
-fn rebind(cx: &mut App, bindings: &[KeyBindingSpec]) {
+fn rebind(cx: &mut App, set: &[CommandKeys]) {
     let keys = cx.global_mut::<BaseKeys>();
     let mut base = keys.base.clone();
-    let changed = keys.set != bindings;
-    keys.set = bindings.to_vec();
-    let ext: Vec<KeyBinding> = bindings.iter().filter_map(|b| ext_binding(b, cx)).collect();
-    base.retain(|key| !commands::is_command(key.action()) || !ext.iter().any(|e| hides(e, key)));
+    let changed = keys.set != set;
+    keys.set = set.to_vec();
+    let ext = bindings_of(set, cx);
+    let named: Vec<_> = in_use(set).map(|c| named(&c.command)).collect();
+    base.retain(|key| {
+        let is_named = named
+            .iter()
+            .any(|action| key.action().partial_eq(&**action));
+        !is_named && (!commands::is_command(key.action()) || !ext.iter().any(|e| hides(e, key)))
+    });
     cx.clear_key_bindings();
     // The menu shows the first key of an action, and the last binding of a key runs.
     cx.bind_keys(ext.clone());
@@ -186,33 +190,96 @@ fn rebind(cx: &mut App, bindings: &[KeyBindingSpec]) {
     }
 }
 
-/// True when `set` takes the key of the command binding `base`.
-fn hides(set: &KeyBinding, base: &KeyBinding) -> bool {
-    let context = |key: &KeyBinding| key.predicate().map(|p| p.to_string());
-    let everywhere = context(set).is_none() && context(base).as_deref() != Some(commands::TREE);
-    set.keystrokes() == base.keystrokes() && (everywhere || context(set) == context(base))
+/// The entries that count. One with only bad keys leaves the command as it is.
+pub fn in_use(set: &[CommandKeys]) -> impl Iterator<Item = &CommandKeys> {
+    set.iter()
+        .filter(|c| c.keys.is_empty() || c.keys.iter().any(|key| is_key(key)))
 }
 
-/// `None` for a binding with no key, no command or one that does not parse.
-fn ext_binding(spec: &KeyBindingSpec, cx: &App) -> Option<KeyBinding> {
-    let key = spec.key.trim();
-    let command = spec.command.trim();
-    if key.is_empty() || command.is_empty() {
-        return None;
+/// The bindings of `set` with no key that a later one takes.
+fn bindings_of(set: &[CommandKeys], cx: &App) -> Vec<KeyBinding> {
+    let mut out: Vec<KeyBinding> = Vec::new();
+    for entry in in_use(set).collect::<Vec<_>>().into_iter().rev() {
+        let is_free = |key: &KeyBinding| !out.iter().any(|later| hides(later, key));
+        let of: Vec<_> = entry_bindings(entry, cx)
+            .into_iter()
+            .filter(is_free)
+            .collect();
+        out.splice(0..0, of);
     }
-    let when = match &spec.when {
-        Some(w) => Some(KeyBindingContextPredicate::parse(w).ok()?.into()),
-        None => None,
+    out
+}
+
+/// True when `set` takes the key of the command binding `base`.
+pub fn hides(set: &KeyBinding, base: &KeyBinding) -> bool {
+    let context = |key: &KeyBinding| key.predicate().map(|p| p.to_string());
+    let everywhere = context(set).is_none() && context(base).as_deref() != Some(commands::TREE);
+    let is_there = everywhere || context(set) == context(base);
+    is_there && strokes(set).eq(strokes(base))
+}
+
+/// The strokes of `key`, with one spelling for `shift-9` and `(`.
+fn strokes(key: &KeyBinding) -> impl Iterator<Item = (Modifiers, String)> {
+    let stroke = |stroke: &KeybindingKeystroke| {
+        let mut mods = *stroke.modifiers();
+        let symbol = commands::shifted(stroke.key()).filter(|_| mods.shift);
+        mods.shift &= symbol.is_none();
+        (mods, symbol.map_or(stroke.key().into(), String::from))
     };
-    KeyBinding::load(
-        &commands::as_typed(&commands::main_key(key), cx),
-        named(command),
-        when,
-        false,
-        None,
-        cx,
-    )
-    .ok()
+    key.keystrokes().iter().map(stroke)
+}
+
+/// The bindings from before the keys of the scripts.
+pub fn base_keys(cx: &App) -> Vec<KeyBinding> {
+    match cx.try_global::<BaseKeys>() {
+        Some(keys) => keys.base.clone(),
+        None => cx.key_bindings().borrow().bindings().cloned().collect(),
+    }
+}
+
+type Context = Option<Rc<KeyBindingContextPredicate>>;
+
+/// Where a command of rnote has its keys. Text fields have those of the Edit menu too.
+fn contexts(action: &dyn Action, cx: &App) -> Vec<Context> {
+    let mut out: Vec<Context> = Vec::new();
+    let base = cx.try_global::<BaseKeys>().map(|keys| &keys.base[..]);
+    for key in base.unwrap_or_default() {
+        let context = key.predicate();
+        if key.action().partial_eq(action) && !out.contains(&context) {
+            out.push(context);
+        }
+    }
+    let own = COMMANDS
+        .iter()
+        .find(|row| (row.action)().partial_eq(action));
+    let own = own.and_then(|row| row.context).map(commands::context);
+    if out.is_empty() {
+        out.push(own);
+    }
+    out
+}
+
+fn entry_bindings(entry: &CommandKeys, cx: &App) -> Vec<KeyBinding> {
+    let of = |key: &String| key_bindings(&entry.command, key, cx);
+    entry.keys.iter().flat_map(of).collect()
+}
+
+/// `key` for `command`, once for each place where the command has its keys.
+pub fn key_bindings(command: &str, key: &str, cx: &App) -> Vec<KeyBinding> {
+    if !is_key(key) {
+        return Vec::new();
+    }
+    let action = named(command);
+    let contexts = contexts(&*action, cx);
+    let mut out = Vec::new();
+    for key in commands::typed_forms(&commands::main_key(key), cx) {
+        let bind = |context: &Context| {
+            let action = action.boxed_clone();
+            KeyBinding::load(&key, action, context.clone(), false, None, cx).ok()
+        };
+        out.extend(contexts.iter().filter_map(bind));
+    }
+    out
 }
 
 /// The action of a command by its name in the scripts: one of rnote, else one of theirs.
@@ -223,99 +290,22 @@ pub fn named(command: &str) -> Box<dyn Action> {
     })
 }
 
-/// One command and the keys that run it now.
-pub struct KeyLine {
-    pub name: SharedString,
-    pub keys: Vec<SharedString>,
-    /// `config.ts` gave it a key.
-    pub changed: bool,
-}
-
-/// The commands of the app and of the scripts: the common ones first, the ones with no key last.
-pub fn key_list(commands: &[String], set: &[KeyBindingSpec], cx: &App) -> Vec<KeyLine> {
-    let listed = COMMANDS.iter().filter(|row| row.listed != Listed::Nowhere);
-    let listed = listed.map(|row| (row.name.into(), (row.action)()));
-    let scripts = commands.iter().map(|name| {
-        let action: Box<dyn Action> = Box::new(RunExtCommand(name.clone()));
-        (name.clone().into(), action)
-    });
-    let all = listed.chain(scripts);
-
-    // A symbol that the user wrote stays: its key is not the one of a US keyboard.
-    let is_symbol = |b: &&KeyBindingSpec| {
-        let key = commands::main_key(&b.key);
-        commands::as_typed(&key, cx) == key
+/// The first key of `action` in words when `config.ts` changes it: empty when it has none now.
+pub fn changed_key(action: &dyn Action, set: &[CommandKeys], cx: &App) -> Option<String> {
+    let on = bindings_of(set, cx);
+    let Some(entry) = in_use(set).find(|entry| named(&entry.command).partial_eq(action)) else {
+        let key = commands::first_key(action, cx)?;
+        return on.iter().any(|b| hides(b, &key)).then(String::new);
     };
-    let symbols = set.iter().filter(is_symbol);
-    let symbols: Vec<KeyBinding> = symbols.filter_map(|b| ext_binding(b, cx)).collect();
-    let stroke_text = |key: &KeyBinding| {
-        let is_symbol = symbols.iter().any(|b| b.keystrokes() == key.keystrokes());
-        stroke_text(key, is_symbol, cx)
+    let is_on = |key: &&String| {
+        let runs = |b: &KeyBinding| {
+            let of_action = on.iter().filter(|b| b.action().partial_eq(action));
+            of_action
+                .into_iter()
+                .any(|on| on.keystrokes() == b.keystrokes())
+        };
+        key_bindings(&entry.command, key, cx).iter().any(runs)
     };
-    let set: Vec<KeyBinding> = set.iter().filter_map(|b| ext_binding(b, cx)).collect();
-    let map = cx.key_bindings();
-    let map = map.borrow();
-    let mut live = HashMap::new();
-    for (i, binding) in map.bindings().enumerate() {
-        live.insert(
-            (
-                stroke_text(binding),
-                binding.predicate().map(|p| p.to_string()),
-            ),
-            i,
-        );
-    }
-    let mut lines: Vec<KeyLine> = all
-        .map(|(name, action)| {
-            let runs = |b: &KeyBinding| b.action().partial_eq(&*action);
-            let keys = map.bindings().enumerate().filter(|(i, b)| {
-                let key = (stroke_text(b), b.predicate().map(|p| p.to_string()));
-                runs(b) && live.get(&key) == Some(i)
-            });
-            let mut keys: Vec<SharedString> = keys.map(|(_, b)| stroke_text(b).into()).collect();
-            // Text fields bind the keys of the Edit menu again.
-            keys.dedup();
-            KeyLine {
-                name,
-                keys,
-                changed: set.iter().any(runs),
-            }
-        })
-        .collect();
-    lines.sort_by_key(|line| line.keys.is_empty());
-    lines
-}
-
-fn stroke_text(binding: &KeyBinding, is_symbol: bool, cx: &App) -> String {
-    let strokes = binding.keystrokes().iter().map(|key| {
-        let mut modifiers = *key.modifiers();
-        let symbol = commands::with_shift(key.key(), cx).filter(|_| !is_symbol);
-        modifiers.shift |= symbol.is_some();
-        Kbd::format(&Keystroke {
-            modifiers,
-            key: symbol.unwrap_or_else(|| key.key().into()),
-            key_char: None,
-        })
-    });
-    strokes.collect::<Vec<_>>().join(" ")
-}
-
-/// True when `config.ts` gives the first key of `action` to a command that runs everywhere.
-pub fn takes_key(action: &dyn Action, set: &[KeyBindingSpec], cx: &App) -> bool {
-    let Some(key) = commands::first_key(action, cx) else {
-        return false;
-    };
-    let set = set.iter().filter(|b| b.when.is_none());
-    set.filter_map(|b| ext_binding(b, cx))
-        .any(|b| b.keystrokes() == key.keystrokes())
-}
-
-/// The key that `config.ts` gives `action`, in words.
-pub fn set_key(action: &dyn Action, set: &[KeyBindingSpec], cx: &App) -> Option<String> {
-    let runs =
-        |b: &&KeyBindingSpec| ext_binding(b, cx).is_some_and(|b| b.action().partial_eq(action));
-    set.iter()
-        .rev()
-        .find(runs)
-        .map(|b| commands::spell(&b.key, cx))
+    let key = entry.keys.iter().find(is_on);
+    Some(key.map_or(String::new(), |key| commands::spell(key, cx)))
 }

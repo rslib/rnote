@@ -13,7 +13,7 @@ use super::SettingsView;
 use super::appearance::rows::{PartRow, Side};
 use super::appearance::skins::OptionRow;
 use super::files::ConfigText;
-use crate::actions::key_list;
+use super::keyboard::KeyRow;
 use crate::sidebar::agent_name;
 use crate::tools::{State, Tools};
 use crate::updates;
@@ -32,6 +32,9 @@ pub(super) enum Item {
     /// A file cannot be read or changed.
     Problem(SharedString),
     Row(Row),
+    /// The field that finds a command on the Keyboard page.
+    KeyTools(usize),
+    Key(KeyRow),
     /// A title with a control at its end.
     Head(SharedString, Side),
     /// The skins that the scope can have.
@@ -103,7 +106,6 @@ pub(super) enum Control {
     /// Quiet text that a click follows.
     Link(SharedString, Act),
     Text(SharedString),
-    Keys(Vec<SharedString>),
     /// Text, then a button.
     State(SharedString, SharedString, Act),
     None,
@@ -177,10 +179,7 @@ impl Row {
     }
 
     pub fn has_control(&self) -> bool {
-        !matches!(
-            self.control,
-            Control::Text(_) | Control::Keys(_) | Control::None
-        )
+        !matches!(self.control, Control::Text(_) | Control::None)
     }
 
     /// The setting whose text field the row has.
@@ -271,7 +270,7 @@ impl SettingsView {
     }
 
     /// The facts are those of the values that show.
-    fn knows_facts(&self) -> bool {
+    pub(super) fn knows_facts(&self) -> bool {
         self.scope == ConfigScope::Vault && self.knows_vault_facts()
     }
 
@@ -444,7 +443,7 @@ impl SettingsView {
                 rows.push(self.rules_row());
                 self.add_group(page, section, rows, out);
             }
-            Page::Keyboard => self.add_group(page, "", self.key_rows(cx), out),
+            Page::Keyboard => self.add_keys(out, cx),
             Page::Scripts => {
                 if self.open.is_some() {
                     self.add_group(page, ON_THIS, self.script_rows(), out);
@@ -660,21 +659,6 @@ impl SettingsView {
             Row::new("agent", agent_name(name), help, Control::None)
         };
         self.agents.iter().map(row).collect()
-    }
-
-    fn key_rows(&self, cx: &App) -> Vec<Row> {
-        let keys = key_list(&self.facts.commands, &self.facts.keys, cx);
-        let row = |key: crate::actions::KeyLine| {
-            let control = match key.keys.is_empty() {
-                true => Control::Text("No key".into()),
-                false => Control::Keys(key.keys),
-            };
-            Row {
-                changed: key.changed,
-                ..Row::new("key", key.name, "", control)
-            }
-        };
-        keys.into_iter().map(row).collect()
     }
 
     fn script_rows(&self) -> Vec<Row> {

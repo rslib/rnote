@@ -11,10 +11,17 @@ const MAX_ALIASES: usize = 8;
 
 /// Starts the types of a skin, which a config cannot import.
 const SKIN: &str = "\ndeclare module \"rnote/skin\"";
+/// The one type of a skin that a config uses.
+const COMMAND: &str = "Command";
 
 pub static API: LazyLock<Api> = LazyLock::new(|| {
-    let config = DTS.split(SKIN).next();
-    Reader::new(config.unwrap_or(DTS)).read()
+    let (config, skin) = DTS.split_once(SKIN).unwrap_or((DTS, ""));
+    let mut api = Reader::new(config).read();
+    let mut skin = Reader::new(skin).read();
+    let command = skin.types.remove_entry(COMMAND);
+    api.types.extend(command);
+    api.open_keyed();
+    api
 });
 
 #[derive(Debug, Default)]
@@ -55,6 +62,8 @@ pub enum Type {
     /// Another type, or one of the language such as `string`.
     Named(&'static str),
     Function,
+    /// An object with a field for each text of this type.
+    Keyed(&'static str),
     Any(Vec<Type>),
     Other,
 }
@@ -79,6 +88,33 @@ impl Api {
                 _ => out.push(kind),
             },
             _ => out.push(kind),
+        }
+    }
+
+    /// Gives each `Keyed` parameter its fields.
+    fn open_keyed(&mut self) {
+        let types = &self.types;
+        let params = self.names.iter_mut().flat_map(|name| &mut name.params);
+        for param in params.flatten() {
+            let Type::Keyed(name) = param.kind else {
+                continue;
+            };
+            let texts = match types.get(name) {
+                Some(Type::Any(all)) => all.as_slice(),
+                _ => &[],
+            };
+            let field = |kind: &Type| match kind {
+                Type::Text(name) => Some(Field {
+                    name,
+                    help: String::new(),
+                    shape: "string | readonly string[]".into(),
+                    optional: true,
+                    rest: false,
+                    kind: Type::Named("string"),
+                }),
+                _ => None,
+            };
+            param.kind = Type::Object(texts.iter().filter_map(field).collect());
         }
     }
 
@@ -268,6 +304,16 @@ impl Reader {
         all
     }
 
+    /// `{ readonly [name in Type]?: ... }`
+    fn keyed(&mut self) -> Option<Type> {
+        let at = self.at + 1 + usize::from(self.text_at(self.at + 1) == "readonly");
+        if (self.text_at(at), self.text_at(at + 2)) != ("[", "in") {
+            return None;
+        }
+        self.skip_brackets();
+        Some(Type::Keyed(self.text_at(at + 3)))
+    }
+
     /// A field or a parameter. `None` for one with no plain name.
     fn field(&mut self, rest: bool) -> Option<Field> {
         let help = self.help();
@@ -331,7 +377,7 @@ impl Reader {
                 self.at += 1;
                 Type::Text(&text[1..text.len() - 1])
             }
-            (_, "{") => Type::Object(self.object()),
+            (_, "{") => self.keyed().unwrap_or_else(|| Type::Object(self.object())),
             (_, "(") => {
                 let start = self.at;
                 self.skip_brackets();

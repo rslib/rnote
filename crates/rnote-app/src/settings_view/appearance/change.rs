@@ -100,7 +100,7 @@ fn parse_color(text: &str) -> Option<Color> {
 
 impl SettingsView {
     /// Queues one write of `changes`.
-    pub(super) fn change_theme(
+    pub(in super::super) fn change_theme(
         &mut self,
         mut changes: Vec<Change>,
         said: String,

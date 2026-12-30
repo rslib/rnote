@@ -81,7 +81,8 @@ Each color can have a place, such as `["#3a93ff", 0.1]`.
 | Words | `bold`, `italic`, `strikethrough`, `highlight` |
 | Scripts | `reload-extensions` |
 
-`key()` in the [config](config.md#keys) takes the same names.
+These are the most used ones, and `Command` in the types of `rnote/skin` has them all.
+`keys()` in the [config](config.md#keys) takes the same names.
 
 ## Edge cases
 

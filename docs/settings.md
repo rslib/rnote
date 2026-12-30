@@ -28,7 +28,7 @@ The settings do not change such a value, and a click goes to its line on the **C
 | Tab and Shift+Tab | Go to the next or the last control |
 | Space or Return | Use the control, or save the text of a field |
 | Left and Right | Move a slider or a color |
-| Cmd+Z | Undo the last change on the Appearance page |
+| Cmd+Z | Undo the last change on the Appearance or the Keyboard page |
 | Escape | Close an open list, clear the search, then close the settings |
 
 ## The Appearance page
@@ -45,6 +45,18 @@ The **Appearance** page writes the skin and the call of [`theme()`](theme.md) fo
 - "Hard to read" marks a color that is too close to the page, and **Fix** moves it away.
 - **Copy theme** copies the call, and **Paste theme** reads one from the clipboard.
   Paste takes only plain values and never runs the text.
+
+## The Keyboard page
+
+The **Keyboard** page lists each command with its keys.
+The field at the top finds a command by its name, or by its keys when you press them there.
+
+- A click on a key asks for the new one, and **Add a key** gives one to a command with none.
+  A command can have more than one, and the **+** in its row adds it.
+- When another command has the key, you choose who gets it, or the two commands swap their keys.
+- **Remove** takes a key away, and **Back to normal** brings the usual ones back.
+- A crossed-out key does nothing, and the row says which command has it.
+- A few gray keys stay as they are, such as those of the system.
 
 ## The About page
 

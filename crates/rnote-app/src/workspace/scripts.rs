@@ -2,7 +2,7 @@
 //! about which code may run and the canvas blocks.
 
 use rnote_client::script::theme::ThemeValues;
-use rnote_client::script::{KeyBindingSpec, ScriptEvent, ScriptState, ToScript};
+use rnote_client::script::{CommandKeys, ScriptEvent, ScriptState, ToScript};
 
 use super::*;
 use crate::editor::canvas::CanvasRuntime;
@@ -37,7 +37,7 @@ pub struct ScriptFacts {
     pub attachments_by_code: bool,
     /// The folders that agents cannot see.
     pub hidden: Vec<String>,
-    pub keys: Vec<KeyBindingSpec>,
+    pub keys: Vec<CommandKeys>,
     pub commands: Vec<String>,
     /// The theme of the last load. `None` while its functions run.
     pub theme: Option<ThemeValues>,

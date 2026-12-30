@@ -287,6 +287,30 @@ impl Cards {
         }
     }
 
+    /// A field that finds something, with its box.
+    pub fn finder(
+        &self,
+        input: &Entity<InputState>,
+        own: Option<&StyleLook>,
+        p: Skin,
+        cx: &App,
+    ) -> Div {
+        let focused = self.is_typing(&input.focus_handle(cx));
+        let size = p.sizes.ui(13.);
+        let most = own.and_then(|own| own.size).unwrap_or(size);
+        h_flex()
+            .px(px(10.))
+            .rounded(px(p.sizes.corner(6.)))
+            .map(|d| self.tones.field(d, p))
+            .map(|d| self.field(d, 28_f32.max(line_of(most) + 6.), focused, p))
+            .child(self.input(input, size, own, focused, p))
+    }
+
+    /// The skin says how heavy the names in the rows are.
+    pub fn has_row_weight(&self) -> bool {
+        self.dress.has_weight()
+    }
+
     /// True when the keyboard is in the field with `handle`.
     pub fn is_typing(&self, handle: &FocusHandle) -> bool {
         self.keyboard.as_ref() == Some(handle)
@@ -509,17 +533,10 @@ impl SettingsView {
 
     /// `own` is what the skin says about this field alone.
     fn search_field(&self, own: Option<&StyleLook>, p: Skin, tones: &Cards, cx: &App) -> Div {
-        let focused = tones.is_typing(&self.search.focus_handle(cx));
-        let size = p.sizes.ui(13.);
-        let most = own.and_then(|own| own.size).unwrap_or(size);
-        h_flex()
+        let field = tones.finder(&self.search, own, p, cx);
+        field
             .debug_selector(|| "settings-search".into())
             .flex_none()
-            .px(px(10.))
-            .rounded(px(p.sizes.corner(6.)))
-            .map(|d| tones.tones.field(d, p))
-            .map(|d| tones.field(d, 28_f32.max(line_of(most) + 6.), focused, p))
-            .child(tones.input(&self.search, size, own, focused, p))
     }
 
     fn heading(&self) -> &'static str {
@@ -535,7 +552,12 @@ impl SettingsView {
         let has_both = !self.query.is_empty()
             || matches!(
                 self.page,
-                Page::Appearance | Page::Notes | Page::Secret | Page::Agents | Page::Code
+                Page::Appearance
+                    | Page::Notes
+                    | Page::Secret
+                    | Page::Agents
+                    | Page::Keyboard
+                    | Page::Code
             );
         let scopes = [
             ("This vault", ConfigScope::Vault, self.open.is_some()),
@@ -959,25 +981,6 @@ impl SettingsView {
                 .child(text.clone())
                 .into_any_element(),
             Control::Text(text) => quiet(text).into_any_element(),
-            Control::Keys(keys) => h_flex()
-                .flex_none()
-                .gap(px(6.))
-                .children(keys.iter().map(|key| {
-                    div()
-                        .h(px(26.))
-                        .min_w(px(54.))
-                        .px(px(9.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(p.sizes.corner(6.)))
-                        .border_1()
-                        .border_color(fill(p.line))
-                        .bg(fill(p.page))
-                        .text_size(px(p.sizes.ui(12.)))
-                        .child(key.clone())
-                }))
-                .into_any_element(),
         })
     }
 
@@ -1040,11 +1043,7 @@ impl SettingsView {
                 self.menu = Some(super::Menu { item: i, at });
                 return cx.notify();
             }
-            Control::Password
-            | Control::Field(_)
-            | Control::Text(_)
-            | Control::Keys(_)
-            | Control::None => return,
+            Control::Password | Control::Field(_) | Control::Text(_) | Control::None => return,
         };
         self.act(&act, window, cx);
     }
@@ -1074,6 +1073,14 @@ impl SettingsView {
         };
         match &self.items[i] {
             Item::Row(row) => self.row(i, row, p, tones, window, cx).into_any_element(),
+            Item::KeyTools(count) => {
+                let tools = self.key_tools(*count, p, tones, cx).flex_none().w_full();
+                tools.max_w(px(COLUMN_W)).into_any_element()
+            }
+            Item::Key(row) => {
+                let row = self.key_row(i, row, p, tones, cx);
+                row.max_w(px(COLUMN_W)).into_any_element()
+            }
             Item::Title(title) if tones.has_title_in() => {
                 let words = h_flex().child(tones.title_words(title, p));
                 tones.title_in(words, p).into_any_element()
@@ -1082,9 +1089,10 @@ impl SettingsView {
                 .flex_none()
                 .w_full()
                 .max_w(px(COLUMN_W))
-                .when(i > 0 && matches!(self.items[i - 1], Item::Row(_)), |d| {
-                    d.mt(px(28.))
-                })
+                .when(
+                    i > 0 && matches!(self.items[i - 1], Item::Row(_) | Item::Key(_)),
+                    |d| d.mt(px(28.)),
+                )
                 .mb(px(8.))
                 .text_size(px(p.sizes.ui(15.)))
                 .line_height(px(p.sizes.ui(22.)))
@@ -1141,6 +1149,7 @@ impl SettingsView {
                 || matches!(
                     row,
                     Item::Row(_)
+                        | Item::Key(_)
                         | Item::Skins
                         | Item::SkinOption(_)
                         | Item::Themes(_)

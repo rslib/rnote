@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use rnote_client::script::settings::SETTINGS;
 use rnote_ext::{
     CanvasShape, CustomBlockOutput, DailyNoteSpec, ExtError, ExtHost, ExtRuntime, HostFuture,
-    HttpRequest, HttpResponse, KeyBindingSpec, ModuleFiles, ModuleSource, NoopHost, PaneSpec,
-    PanelSide, PanelSpec, PointerEvent, RNOTE_DTS, SkinAsk, StatusAlign, StatusSpec, SurfaceKind,
-    UiNode, VaultConfig, WorkspaceAction, config_edit, strip_typescript_module,
+    HttpRequest, HttpResponse, ModuleFiles, ModuleSource, NoopHost, PaneSpec, PanelSide, PanelSpec,
+    PointerEvent, RNOTE_DTS, SkinAsk, StatusAlign, StatusSpec, SurfaceKind, UiNode, VaultConfig,
+    WorkspaceAction, config_edit, strip_typescript_module,
     theme::{
         BASES, Color, ColorName, Kind, STYLE_NAMES, Setting, SizeName, SkinNode, SkinNodeKind,
         SkinPart, TABLE, ThemeCall, ThemeValues,
@@ -239,11 +239,11 @@ async fn all_app_hooks_execute_and_return_typed_values() {
     let host = Arc::new(MockHost::default());
     let rt = ExtRuntime::new(host.clone()).await.unwrap();
     let cfg = r##"
-import { attachments, command, config, daily, key, on, slash, templates, theme, Ui, variable } from "rnote";
+import { attachments, command, config, daily, keys, on, slash, templates, theme, Ui, variable } from "rnote";
 
 export default config(function* () {
-  yield* key("cmd-k", "new-note");
-  yield* key("cmd-k", "ext:hello", { when: "editor" });
+  yield* keys({ "new-note": "cmd-j", "ext:hello": ["cmd-alt-y", "f5"], bold: "cmd-1" });
+  yield* keys({ "new-note": ["cmd-n"], bold: [] });
   yield* theme({ dark: { page: "#101010" } });
   yield* theme((input) => ({ [input.mode]: { accent: input.palette.page } }));
   yield* theme(() => {});
@@ -294,13 +294,16 @@ export default config(function* () {
     };
     assert_eq!(m.settings, settings);
 
+    let keys: Vec<_> = (m.keys.iter())
+        .map(|k| (k.command.as_str(), k.keys.join(" or ")))
+        .collect();
     assert_eq!(
-        m.keys,
-        vec![KeyBindingSpec {
-            key: "cmd-k".into(),
-            command: "ext:hello".into(),
-            when: Some("editor".into()),
-        }]
+        keys,
+        [
+            ("ext:hello", "cmd-alt-y or f5".into()),
+            ("new-note", "cmd-n".into()),
+            ("bold", String::new()),
+        ]
     );
 
     let daily = rt

@@ -44,7 +44,7 @@ use crate::vault::{self, EngineHandle, Vault};
 use crate::workspace::layout::{Axis, Dir, Layout, PANE_MIN_W};
 use crate::workspace::{Draft, EdKey, SkinLayout, Walk, Workspace, WorkspaceEvent, sidebar_beside};
 use rnote_client::script::theme::{NodeStyle, SkinNode};
-use rnote_client::script::{KeyBindingSpec, PaneSpec, PanelSide, StatusAlign, ToScript};
+use rnote_client::script::{CommandKeys, PaneSpec, PanelSide, StatusAlign, ToScript};
 
 mod run;
 mod vaults;
@@ -2210,12 +2210,10 @@ fn listed(can: impl Fn(When) -> bool, ext: &[String], cx: &App) -> Vec<Command> 
 }
 
 /// Puts the keys that `config.ts` sets into the hints of `commands`.
-fn hint_set_keys(commands: &mut [Command], set: &[KeyBindingSpec], cx: &gpui_kit::App) {
+fn hint_set_keys(commands: &mut [Command], set: &[CommandKeys], cx: &gpui_kit::App) {
     for command in commands {
-        if let Some(key) = actions::set_key(&*command.action, set, cx) {
+        if let Some(key) = actions::changed_key(&*command.action, set, cx) {
             command.key_hint = key.into();
-        } else if actions::takes_key(&*command.action, set, cx) {
-            command.key_hint = "".into();
         }
     }
 }

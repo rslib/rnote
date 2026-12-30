@@ -2,11 +2,13 @@
 
 use std::any::TypeId;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 use gpui_kit::component::input;
 use gpui_kit::{
-    Action, App, KeyBinding, KeyBindingContextPredicate, NoAction, OperatingSystem, OsAction,
+    Action, App, KeyBinding, KeyBindingContextPredicate, Keystroke, NoAction, OperatingSystem,
+    OsAction,
 };
 
 use crate::actions::*;
@@ -38,7 +40,8 @@ pub struct Row {
     pub words: &'static str,
     pub when: When,
     pub listed: Listed,
-    /// Its name in `key(...)` of `config.ts`.
+    /// Its name in `keys(...)` of `config.ts` and in `press` of a skin. A command that gives a
+    /// vault more rights has none, as a skin could hide it under other words.
     pub script: Option<&'static str>,
 }
 
@@ -324,8 +327,11 @@ pub static COMMANDS: &[Row] = &[
         .script("new-note"),
     row("New secret note", act!(NewSecretNote))
         .at(Bar::File, 0, "New Secret Note")
-        .when(When::Encryption),
-    row("New Board", act!(NewBoard)).at(Bar::File, 0, "New Board"),
+        .when(When::Encryption)
+        .script("new-secret-note"),
+    row("New Board", act!(NewBoard))
+        .at(Bar::File, 0, "New Board")
+        .script("new-board"),
     row("New from template", act!(NoAction))
         .at(Bar::File, 0, "New from Template")
         .list(List::Templates),
@@ -337,7 +343,8 @@ pub static COMMANDS: &[Row] = &[
     row("New window", act!(NewWindow))
         .keys(&["secondary-shift-n"])
         .at(Bar::File, 1, "New Window")
-        .when(When::Always),
+        .when(When::Always)
+        .script("new-window"),
     row("Open vault", act!(OpenVault))
         .keys(&["secondary-o"])
         .at(Bar::File, 1, "Open Vault...")
@@ -347,7 +354,9 @@ pub static COMMANDS: &[Row] = &[
         .at(Bar::File, 1, "Open Recent Vault")
         .when(When::Always)
         .list(List::Recent),
-    row("Close vault", act!(CloseVault)).at(Bar::File, 1, "Close Vault"),
+    row("Close vault", act!(CloseVault))
+        .at(Bar::File, 1, "Close Vault")
+        .script("close-vault"),
     row("Close tab", act!(CloseTab))
         .keys(&["secondary-w"])
         .at(Bar::File, 2, "Close Tab")
@@ -361,20 +370,24 @@ pub static COMMANDS: &[Row] = &[
     row("Rename note", act!(RenameFile))
         .at(Bar::File, 3, "Rename...")
         .words("file")
-        .when(When::File),
+        .when(When::File)
+        .script("rename-note"),
     row("Move note", act!(MoveFile))
         .at(Bar::File, 3, "Move To...")
         .words("file")
-        .when(When::File),
+        .when(When::File)
+        .script("move-note"),
     row(SHOW_IN_FILES, act!(ShowInFinder))
         .at(Bar::File, 3, SHOW_IN_FILES)
         .words("reveal file folder finder")
-        .when(When::File),
+        .when(When::File)
+        .script("show-in-files"),
     row("Move file to Trash", act!(TrashFile))
         .at(Bar::File, 4, "Move to Trash...")
         .words("delete remove note")
-        .when(When::File),
-    row("Import Canvas or Excalidraw", act!(ImportBoard)),
+        .when(When::File)
+        .script("trash-note"),
+    row("Import Canvas or Excalidraw", act!(ImportBoard)).script("import-board"),
     // Edit
     edit("Undo", act!(input::Undo))
         .keys(&["secondary-z"])
@@ -399,14 +412,16 @@ pub static COMMANDS: &[Row] = &[
         .os(OsAction::Paste),
     edit("Paste as plain text", act!(PastePlain))
         .keys(&["secondary-shift-v"])
-        .at(Bar::Edit, 1, "Paste as Plain Text"),
+        .at(Bar::Edit, 1, "Paste as Plain Text")
+        .script("paste-plain"),
     edit("Select all", act!(input::SelectAll))
         .keys(&["secondary-a"])
         .at(Bar::Edit, 1, "Select All")
         .os(OsAction::SelectAll),
     edit("Find in note", act!(input::Search))
         .keys(&["secondary-f"])
-        .at(Bar::Edit, 2, "Find in Note..."),
+        .at(Bar::Edit, 2, "Find in Note...")
+        .script("find-in-note"),
     row("Search in Vault", act!(OpenSearch))
         .keys(&["secondary-shift-f"])
         .at(Bar::Edit, 2, "Find in All Notes...")
@@ -430,10 +445,12 @@ pub static COMMANDS: &[Row] = &[
         .script("highlight"),
     edit("Code", act!(Format::Code))
         .keys(&["secondary-e"])
-        .at(Bar::Format, 0, "Code"),
+        .at(Bar::Format, 0, "Code")
+        .script("code"),
     edit("Link", act!(Format::Link))
         .keys(&["secondary-shift-k"])
-        .at(Bar::Format, 0, "Link..."),
+        .at(Bar::Format, 0, "Link...")
+        .script("link"),
     heading("Heading 1", act!(Format::Heading(1))),
     heading("Heading 2", act!(Format::Heading(2))),
     heading("Heading 3", act!(Format::Heading(3))),
@@ -451,7 +468,8 @@ pub static COMMANDS: &[Row] = &[
         .listed(Listed::Nowhere),
     edit("Task", act!(Format::Task))
         .keys(&["secondary-enter"])
-        .at(Bar::Format, 1, "Task"),
+        .at(Bar::Format, 1, "Task")
+        .script("task"),
     edit("Quote", act!(Format::Quote))
         .at(Bar::Format, 1, "Quote")
         .listed(Listed::Nowhere),
@@ -467,7 +485,8 @@ pub static COMMANDS: &[Row] = &[
     block("Divider", act!(Format::Block("divider"))),
     row("Make secret", act!(MakeSecret))
         .at(Bar::Format, 2, "Make Part Secret")
-        .when(When::Secretable),
+        .when(When::Secretable)
+        .script("make-secret"),
     // View
     row("Toggle Sidebar", act!(ToggleSidebar))
         .keys(&["secondary-shift-s"])
@@ -497,12 +516,14 @@ pub static COMMANDS: &[Row] = &[
         .script("open-tasks"),
     row("Open Note History", act!(OpenHistory))
         .at(Bar::View, 1, "Note History")
-        .when(When::Note),
+        .when(When::Note)
+        .script("open-history"),
     row("Open pages", act!(OpenPages))
         .keys(&["secondary-shift-p"])
         .at(Bar::File, 3, "Pages and PDF...")
         .words("pdf export print paper")
-        .when(When::Note),
+        .when(When::Note)
+        .script("open-pages"),
     row("Back", act!(GoBack))
         .keys(&["secondary-["])
         .elsewhere(&["alt-left"])
@@ -527,17 +548,20 @@ pub static COMMANDS: &[Row] = &[
         .keys(&["secondary-+", "secondary-="])
         .at(Bar::View, 4, "Bigger Text")
         .words("zoom in font size")
-        .when(When::Always),
+        .when(When::Always)
+        .script("bigger-text"),
     row("Smaller text", act!(SmallerText))
         .keys(&["secondary--"])
         .at(Bar::View, 4, "Smaller Text")
         .words("zoom out font size")
-        .when(When::Always),
+        .when(When::Always)
+        .script("smaller-text"),
     row("Actual text size", act!(ActualSize))
         .keys(&["secondary-0"])
         .at(Bar::View, 4, "Actual Size")
         .words("reset zoom font")
-        .when(When::Always),
+        .when(When::Always)
+        .script("actual-text-size"),
     row("Turn the skin off or on", act!(ToggleSkin))
         .at(Bar::View, 4, "Turn Off Skin")
         .while_on(Toggle::NoSkin, "Turn On Skin")
@@ -546,13 +570,15 @@ pub static COMMANDS: &[Row] = &[
         .script("toggle-skin"),
     row("Lock secret notes", act!(LockSecretNotes))
         .at(Bar::View, 5, "Lock Secret Notes")
-        .when(When::CanLock),
+        .when(When::CanLock)
+        .script("lock-secret-notes"),
     row("Full screen", act!(ToggleFullScreen))
         .keys(&["ctrl-secondary-f"])
         .elsewhere(&["f11"])
         .at(Bar::View, 5, "Enter Full Screen")
         .while_on(Toggle::FullScreen, "Exit Full Screen")
-        .when(When::Always),
+        .when(When::Always)
+        .script("full-screen"),
     // Window
     row("Minimize window", act!(MinimizeWindow))
         .keys(&["secondary-m"])
@@ -566,27 +592,39 @@ pub static COMMANDS: &[Row] = &[
         .script("zoom-window"),
     row("Next tab", act!(NextTab))
         .at(Bar::Window, 1, "Next Tab")
-        .when(When::Tabs),
+        .when(When::Tabs)
+        .script("next-tab"),
     row("Previous tab", act!(PreviousTab))
         .at(Bar::Window, 1, "Previous Tab")
-        .when(When::Tabs),
+        .when(When::Tabs)
+        .script("previous-tab"),
     #[cfg(target_os = "macos")]
     row("Bring all windows to front", act!(BringAllToFront))
         .at(Bar::Window, 2, "Bring All to Front")
         .when(When::Always)
         .listed(Listed::Nowhere),
     // No menu
-    row("Move tab to new window", act!(MoveTabToWindow)).when(When::Tab),
+    row("Move tab to new window", act!(MoveTabToWindow))
+        .when(When::Tab)
+        .script("move-tab-to-window"),
     row("Apply Agent Suggestion", act!(ApplyHeldEdit))
         .keys(&["secondary-alt-j"])
         .when(When::Suggestion),
-    row("Insert Template", act!(InsertTemplate)).when(When::Editor),
-    row("Encrypt note", act!(NotePassword)).when(When::Plain),
+    row("Insert Template", act!(InsertTemplate))
+        .when(When::Editor)
+        .script("insert-template"),
+    row("Encrypt note", act!(NotePassword))
+        .when(When::Plain)
+        .script("encrypt-note"),
     row("Change note password", act!(NotePassword)).when(When::Unlocked),
-    row("Change main password", act!(ChangeMainPassword)).when(When::Encryption),
-    row("Refresh paper notes", act!(RefreshPaperNotes)),
-    row("Copy paper's PDF into the vault", act!(CopyPaperPdf)),
-    row("Toggle Vault Rail", act!(ToggleVaultRail)).when(When::Always),
+    row("Change main password", act!(ChangeMainPassword))
+        .when(When::Encryption)
+        .script("change-main-password"),
+    row("Refresh paper notes", act!(RefreshPaperNotes)).script("refresh-paper-notes"),
+    row("Copy paper's PDF into the vault", act!(CopyPaperPdf)).script("copy-paper-pdf"),
+    row("Toggle Vault Rail", act!(ToggleVaultRail))
+        .when(When::Always)
+        .script("toggle-vault-bar"),
     row("Toggle Bottom Panel", act!(ToggleBottomPanel))
         .when(When::Drawer)
         .script("toggle-bottom-panel"),
@@ -599,7 +637,8 @@ pub static COMMANDS: &[Row] = &[
     row("Check for updates", act!(CheckUpdates))
         .at(Bar::Rnote, 0, "Check for Updates...")
         .words("version newer upgrade")
-        .when(When::Always),
+        .when(When::Always)
+        .script("check-for-updates"),
     row("Settings", act!(ToggleSettings))
         .keys(&["secondary-,"])
         .at(Bar::Rnote, 1, "Settings...")
@@ -608,7 +647,8 @@ pub static COMMANDS: &[Row] = &[
         .script("toggle-settings"),
     row("Open Config", act!(OpenVaultConfig))
         .at(Bar::Rnote, 1, "Open Configuration")
-        .words("config.ts"),
+        .words("config.ts")
+        .script("open-config"),
     #[cfg(target_os = "macos")]
     row("Services", act!(NoAction))
         .at(Bar::Rnote, 2, "Services")
@@ -639,48 +679,60 @@ pub static COMMANDS: &[Row] = &[
     row("Help", act!(OpenHelp))
         .at(Bar::Help, 0, "rnote Help")
         .words("docs documentation")
-        .when(When::Always),
+        .when(When::Always)
+        .script("open-help"),
     row("Keyboard shortcuts", act!(KeyboardShortcuts))
         .at(Bar::Help, 0, "Keyboard Shortcuts")
         .words("keys")
-        .when(When::Always),
+        .when(When::Always)
+        .script("keyboard-shortcuts"),
     row("What's new", act!(WhatsNew))
         .at(Bar::Help, 0, "What's New")
         .words("releases changelog version")
-        .when(When::Always),
+        .when(When::Always)
+        .script("whats-new"),
     row("Report a problem", act!(ReportProblem))
         .at(Bar::Help, 1, "Report a Problem...")
         .words("bug issue")
-        .when(When::Always),
+        .when(When::Always)
+        .script("report-problem"),
     // The keyboard in the window
     row("Go to the sidebar", act!(FocusSidebar))
         .keys(&["secondary-alt-1"])
-        .listed(Listed::Keys),
+        .listed(Listed::Keys)
+        .script("focus-sidebar"),
     row("Go to the note", act!(FocusEditor))
         .keys(&["secondary-alt-2"])
-        .listed(Listed::Keys),
+        .listed(Listed::Keys)
+        .script("focus-note"),
     row("Go to the right panel", act!(FocusRightPanel))
         .keys(&["secondary-alt-3"])
-        .listed(Listed::Keys),
+        .listed(Listed::Keys)
+        .script("focus-right-panel"),
     row("Go to the pane on the left", act!(FocusLeft))
         .keys(&["secondary-alt-left"])
         .elsewhere(&["alt-shift-left"])
-        .listed(Listed::Keys),
+        .listed(Listed::Keys)
+        .script("focus-left"),
     row("Go to the pane on the right", act!(FocusRight))
         .keys(&["secondary-alt-right"])
         .elsewhere(&["alt-shift-right"])
-        .listed(Listed::Keys),
+        .listed(Listed::Keys)
+        .script("focus-right"),
     row("Go to the pane above", act!(FocusUp))
         .keys(&["secondary-alt-up"])
         .elsewhere(&["alt-shift-up"])
-        .listed(Listed::Keys),
+        .listed(Listed::Keys)
+        .script("focus-up"),
     row("Go to the pane below", act!(FocusDown))
         .keys(&["secondary-alt-down"])
         .elsewhere(&["alt-shift-down"])
-        .listed(Listed::Keys),
+        .listed(Listed::Keys)
+        .script("focus-down"),
     row("First tab", act!(SelectTab(1)))
         .keys(&["secondary-1"])
-        .listed(Listed::Keys),
+        .listed(Listed::Keys)
+        .script("first-tab"),
     tab("Tab 2", act!(SelectTab(2))).keys(&["secondary-2"]),
     tab("Tab 3", act!(SelectTab(3))).keys(&["secondary-3"]),
     tab("Tab 4", act!(SelectTab(4))).keys(&["secondary-4"]),
@@ -690,7 +742,8 @@ pub static COMMANDS: &[Row] = &[
     tab("Tab 8", act!(SelectTab(8))).keys(&["secondary-8"]),
     row("Last tab", act!(SelectTab(9)))
         .keys(&["secondary-9"])
-        .listed(Listed::Keys),
+        .listed(Listed::Keys)
+        .script("last-tab"),
     row("Quit", act!(Quit))
         .keys(&["secondary-q"])
         .at(Bar::Rnote, 4, "Quit rnote")
@@ -782,9 +835,13 @@ pub fn bind(
     context: Option<&'static str>,
     cx: &App,
 ) -> KeyBinding {
-    let context = context.map(|name| KeyBindingContextPredicate::parse(name).expect("a context"));
     let key = &as_typed(key, cx);
-    KeyBinding::load(key, action, context.map(Into::into), false, None, cx).expect("a key")
+    KeyBinding::load(key, action, context.map(self::context), false, None, cx).expect("a key")
+}
+
+pub fn context(name: &str) -> Rc<KeyBindingContextPredicate> {
+    let context = KeyBindingContextPredicate::parse(name);
+    context.expect("a context").into()
 }
 
 /// `key` of `config.ts` for this system: `cmd` is the main key, so one config fits each system.
@@ -812,9 +869,27 @@ fn other_symbol(key: &str, from: usize) -> Option<char> {
 
 /// `key` as the system sends it. Linux sends `ctrl-|` for `ctrl-shift-\`.
 pub fn as_typed(key: &str, cx: &App) -> String {
-    if cx.platform_info().os != OperatingSystem::Linux {
-        return key.to_string();
+    match cx.platform_info().os {
+        OperatingSystem::Linux => with_symbols(key),
+        _ => key.to_string(),
     }
+}
+
+/// The spellings of `key` that a binding needs. macOS sends `cmd-(` for `cmd-shift-9`, and the
+/// menu bar shows the first one.
+pub fn typed_forms(key: &str, cx: &App) -> Vec<String> {
+    let mut all = vec![as_typed(key, cx), with_symbols(key)];
+    all.dedup();
+    all
+}
+
+/// The symbol that Shift and `key` give on a US keyboard.
+pub fn shifted(key: &str) -> Option<char> {
+    other_symbol(key, 0)
+}
+
+/// `key` with `(` for `shift-9`.
+fn with_symbols(key: &str) -> String {
     let stroke = |stroke: &str| {
         let (mods, name) = parts(stroke);
         let mut mods: Vec<&str> = mods.split('-').filter(|part| !part.is_empty()).collect();
@@ -831,11 +906,38 @@ pub fn as_typed(key: &str, cx: &App) -> String {
     strokes.collect::<Vec<_>>().join(" ")
 }
 
-/// The key to press with Shift for `key` of `as_typed`. Plus has a key of its own on a number pad.
-pub fn with_shift(key: &str, cx: &App) -> Option<String> {
-    let is_linux = cx.platform_info().os == OperatingSystem::Linux;
-    let symbol = other_symbol(key, 1).filter(|_| is_linux && key != "+")?;
-    Some(symbol.into())
+/// `stroke` as `config.ts` writes it, so that one config fits each system.
+pub fn key_of(stroke: &Keystroke, cx: &App) -> String {
+    let mods = stroke.modifiers;
+    // Plus has a key of its own on a number pad.
+    let symbol = other_symbol(&stroke.key, 1).filter(|_| stroke.key != "+" && has_us_keys(cx));
+    let is_mac = cx.platform_info().is_mac();
+    let names = [
+        (if is_mac { "cmd" } else { "super" }, mods.platform),
+        (if is_mac { "ctrl" } else { "cmd" }, mods.control),
+        ("alt", mods.alt),
+        ("shift", mods.shift || symbol.is_some()),
+    ];
+    let mut key: String = names
+        .into_iter()
+        .filter(|(_, is_down)| *is_down)
+        .map(|(name, _)| format!("{name}-"))
+        .collect();
+    match symbol {
+        Some(symbol) => key.push(symbol),
+        None => key.push_str(&stroke.key),
+    }
+    key
+}
+
+/// The symbols are on the same keys as on a US keyboard.
+fn has_us_keys(cx: &App) -> bool {
+    let layout = cx.keyboard_layout();
+    let is_us = |name: &str| {
+        let name = name.to_ascii_lowercase();
+        name == "us" || name.ends_with(".us") || name.ends_with(".abc") || name.contains("(us)")
+    };
+    is_us(layout.id()) || is_us(layout.name())
 }
 
 /// The modifiers of one stroke and its key.

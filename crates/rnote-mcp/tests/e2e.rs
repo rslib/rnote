@@ -213,7 +213,7 @@ async fn programs_rnote(a: &Agent) {
     };
     let config = block("```ts\n// .rnote/config.ts\n");
     let import = "import { paper } from \"./skins/paper\";\n";
-    let with_skin = config.replace("yield* key(", "yield* paper();\n  yield* key(");
+    let with_skin = config.replace("yield* keys(", "yield* paper();\n  yield* keys(");
     let mut files = json!({
         "config.ts": format!("{import}{with_skin}"),
         "skins/paper.ts": block("```ts\n// .rnote/skins/paper.ts\n"),

@@ -18,6 +18,7 @@ use crate::workspace::in_process;
 use crate::workspace::windows::{draw, setup, type_in};
 use crate::workspace::wiring_tests::{Dir, answer_with, dir_vault, wait};
 
+mod keyboard;
 mod remember;
 mod updates;
 
@@ -31,7 +32,7 @@ fn write_config(dir: &Path, calls: &str) {
     std::fs::create_dir_all(dir).unwrap();
     let cmd = if calls.contains("cmd(") { "cmd, " } else { "" };
     let text = format!(
-        "import {{ attachments, {cmd}config, daily, encryption, hide, key, templates, theme }} from \"rnote\";\n\nexport default config(function* () {{\n{calls}}});\n"
+        "import {{ attachments, {cmd}config, daily, encryption, hide, keys, templates, theme }} from \"rnote\";\n\nexport default config(function* () {{\n{calls}}});\n"
     );
     std::fs::write(dir.join("config.ts"), text).unwrap();
 }
@@ -203,7 +204,6 @@ fn says(view: &Entity<SettingsView>, id: &str, cx: &TestAppContext) -> String {
                 text.to_string()
             }
             Control::State(state, ..) => state.to_string(),
-            Control::Keys(keys) => keys.join(" "),
             Control::None => String::new(),
         };
         format!("{control}{}", if row.changed { "*" } else { "" })
@@ -1023,47 +1023,6 @@ fn a_change_from_outside_shows_while_the_settings_are_open(cx: &mut TestAppConte
     cx.executor().advance_clock(READ_EVERY);
     cx.run_until_parked();
     assert!(shows(d.w, "settings-problem", cx));
-}
-
-#[gpui_kit::test]
-fn the_keyboard_page_shows_the_keys_of_now(cx: &mut TestAppContext) {
-    let (d, view) = open("  yield* key(\"cmd-shift-9\", \"new-note\");\n", "", cx);
-    d.w.update(cx, |_, window, _| window.activate_window())
-        .unwrap();
-    wait(&d, cx, "the keys", |cx| {
-        view.read_with(cx, |v, _| !v.facts.keys.is_empty())
-    });
-    click(d.w, "nav-Keyboard", cx);
-    let line = |name: &str, cx: &TestAppContext| {
-        view.read_with(cx, |v, _| {
-            v.items.iter().find_map(|item| match item {
-                Item::Row(row) if row.name == name => match &row.control {
-                    Control::Keys(keys) => Some((keys.len(), row.changed)),
-                    _ => Some((0, row.changed)),
-                },
-                _ => None,
-            })
-        })
-    };
-    let first = view.read_with(cx, |v, _| {
-        let rows = v.items.iter().filter_map(|item| match item {
-            Item::Row(row) => Some(row.name.clone()),
-            _ => None,
-        });
-        rows.take(2).collect::<Vec<_>>()
-    });
-    assert_eq!(
-        first,
-        ["Open anything", "New note"],
-        "the common ones first"
-    );
-    assert_eq!(line("Settings", cx), Some((1, false)));
-    assert_eq!(line("New Board", cx), Some((0, false)));
-    assert!(line("New note", cx).unwrap().1, "the config set a key");
-    assert!(
-        !shows(d.w, "settings-This vault", cx),
-        "nothing to pick here"
-    );
 }
 
 #[gpui_kit::test]

@@ -258,10 +258,9 @@ fn cmd_k_lists_search_in_vault_and_toggle_right_panel(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn cmd_k_shows_a_key_of_the_config_on_its_command_alone(cx: &mut TestAppContext) {
-    let set = [rnote_client::script::KeyBindingSpec {
-        key: "secondary-n".into(),
+    let set = [rnote_client::script::CommandKeys {
         command: "open-graph".into(),
-        when: None,
+        keys: vec!["secondary-n".into()],
     }];
     let mut list = cx.read(|cx| commands(false, &[], cx));
     let key = cx.read(|cx| crate::commands::spell("cmd-n", cx));

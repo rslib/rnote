@@ -604,7 +604,7 @@ fn read_gives_each_call_with_its_line_and_its_values() {
     assert_eq!(config.get("theme.dark.text"), Current::Unset);
     assert_eq!(config.get("templates"), Current::Code { line: 10 });
 
-    let src = "import { hide, key } from \"rnote\";\nexport default function* () {\n  yield* hide(\"a/**\", [\"b\", { c: null, },]);\n  yield* key(\"cmd-k\", name);\n  yield* other(\"x\");\n}\n";
+    let src = "import { hide, keys } from \"rnote\";\nexport default function* () {\n  yield* hide(\"a/**\", [\"b\", { c: null, },]);\n  yield* keys(name);\n  yield* other(\"x\");\n}\n";
     let calls = read(src).calls;
     let want = [
         call(
@@ -612,7 +612,7 @@ fn read_gives_each_call_with_its_line_and_its_values() {
             3,
             Found::Values(vec![json!("a/**"), json!(["b", { "c": null }])]),
         ),
-        call("key", 4, Found::Code),
+        call("keys", 4, Found::Code),
     ];
     assert_eq!(calls, want);
     assert!(read("export default (").refused.is_some());
@@ -818,7 +818,7 @@ fn build(rng: &mut Rng) -> (String, Vec<(String, Value)>) {
         }
         body += &format!("{unit}yield* {setting}({args}){mark}{eol}");
     }
-    let names = "attachments, block, config, daily, encryption, hide, key, templates, theme";
+    let names = "attachments, block, config, daily, encryption, hide, keys, templates, theme";
     let start = *rng.pick(&["", "\u{feff}"]);
     let text = format!(
         "{start}import {{ {names} }} from 'rnote'{mark}{eol}// mark{eol}export default config(function* () {{{eol}{body}}}){mark}{eol}"
@@ -1020,4 +1020,32 @@ fn many_exits_in_one_inner_function_finish_in_seconds() {
     let start = std::time::Instant::now();
     assert!(read(&src).refused.is_none());
     assert!(start.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn the_keys_of_one_command_change_alone() {
+    let start = "import { config } from \"rnote\";\n\nexport default config(function* () {\n});\n";
+    let one = set(start, "keys.new-note", &json!("cmd-j")).unwrap();
+    assert!(one.contains("import { config, keys }"), "{one}");
+    assert!(
+        one.contains("yield* keys({ \"new-note\": \"cmd-j\" });"),
+        "{one}"
+    );
+    let two = set(&one, "keys.ext:a b", &json!(["cmd-b", "f5"])).unwrap();
+    assert!(
+        two.contains("{ \"new-note\": \"cmd-j\", \"ext:a b\": [\"cmd-b\", \"f5\"] }"),
+        "{two}"
+    );
+    let value = |src: &str, path: &str| match read(src).get(path) {
+        Current::Plain { value, .. } => Some(value),
+        _ => None,
+    };
+    assert_eq!(value(&two, "keys.ext:a b"), Some(json!(["cmd-b", "f5"])));
+    let none = set(&two, "keys.new-note", &json!([])).unwrap();
+    assert_eq!(value(&none, "keys.new-note"), Some(json!([])));
+    let back = unset(&none, "keys.new-note").unwrap();
+    assert!(back.contains("keys({ \"ext:a b\""), "{back}");
+    let back = unset(&back, "keys.ext:a b").unwrap();
+    assert!(!back.contains("yield*"), "{back}");
+    assert!(set(start, "keys", &json!({})).is_err());
 }

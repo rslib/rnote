@@ -6,6 +6,7 @@ use rnote_core::VaultConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::CommandKeys;
 use crate::proto::Ask;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,14 +64,6 @@ pub struct HttpResponse {
     pub headers: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub body: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KeyBindingSpec {
-    pub key: String,
-    pub command: String,
-    #[serde(default)]
-    pub when: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,7 +344,7 @@ pub struct ExtManifest {
     #[serde(default)]
     pub has_attachments_dir: bool,
     #[serde(default)]
-    pub keys: Vec<KeyBindingSpec>,
+    pub keys: Vec<CommandKeys>,
     /// The folders and names that need no script to run.
     #[serde(default)]
     pub settings: VaultConfig,
