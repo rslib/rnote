@@ -204,6 +204,7 @@ function run(name, options, setup, given) {
   const parts = Object.fromEntries(Object.entries(ui).filter(([id]) => nameOf(id) === id));
   parts.margin = (side, ...all) => {
     if (!Object.hasOwn(SIDES, side)) throw new TypeError('ui.margin needs "left" or "right" first');
+    if (typeof all.at(-1) !== "function") throw new TypeError("ui.margin needs a function that draws");
     return ui[SIDES[side]](...all);
   };
   const before = running;

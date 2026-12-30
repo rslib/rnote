@@ -645,7 +645,18 @@ fn wide_rooms() {
         ("piggy", "{ look: \"lab\" }", "piggy-lab"),
     ];
     for (name, call, shot) in looks {
-        example(name, call, (1720., 960.)).shot(shot);
+        let mut it = example(name, call, (1720., 960.));
+        it.shot(shot);
+        let sides = |w: &Workspace, cx: &App| {
+            let sides = [Part::MarginLeft, Part::MarginRight];
+            sides.map(|side| w.drawn.read(cx).draws(side, cx))
+        };
+        let want = match shot {
+            "piggy-lab" => [true, true],
+            "xp" | "game" => [false, false],
+            _ => [false, true],
+        };
+        assert_eq!(it.ws.read_with(&it.cx, sides), want, "{shot}");
     }
 }
 
@@ -1210,8 +1221,9 @@ fn is_red(it: &mut Drawn, x: u32, y: u32) -> bool {
 #[test]
 fn a_drawing_beside_the_words_shows_only_where_it_fits() {
     let parts = "yield* ui.window((w) => row(w.files({ width: 200 }), w.note)); \
+         yield* ui.margin('left', { width: 100 }, () => box({ fill: '#00ff00' })); \
          yield* ui.margin('left', { width: 100 }, (note) => \
-         box({ fill: note.title === 'Voyage plan' && note.tasks.total > 0 ? '#ff0000' : undefined })); \
+         box({ at: { left: 0, top: 0, bottom: 0 }, width: 500, fill: note.title === 'Voyage plan' && note.tasks.total > 0 ? '#ff0000' : undefined })); \
          yield* ui.margin('right', { width: 200 }, (note) => { const lamp = note.toggle('lamp'); \
          return box({ press: lamp, fill: lamp.isOn ? '#ff0000' : undefined }); });";
     let start = |width: f32| {

@@ -91,6 +91,14 @@ impl DrawnPart {
         }
     }
 
+    /// The call of a skin that draws it, such as `margin`.
+    pub fn call(self) -> &'static str {
+        match self {
+            DrawnPart::MarginLeft | DrawnPart::MarginRight => "margin",
+            _ => self.name(),
+        }
+    }
+
     /// True when its boxes can have `press`. rnote has the clicks of the others.
     pub fn takes_clicks(self) -> bool {
         matches!(

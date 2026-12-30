@@ -209,6 +209,15 @@ impl Drawn {
         cx.emit(SkinOpens(path));
     }
 
+    pub fn has_closed(&self, is_open: impl Fn(PaneId) -> bool) -> bool {
+        self.checkboxes.keys().any(|pane| !is_open(*pane))
+    }
+
+    /// Drops the numbers of the panes that are closed.
+    pub fn forget_closed(&mut self, is_open: impl Fn(PaneId) -> bool) {
+        self.checkboxes.retain(|pane, _| is_open(*pane));
+    }
+
     /// The checkboxes in the note `key` of a pane, whose text is `copy`: the done ones and all of
     /// them. A long note and one with a new edit have the old numbers until a count off the main
     /// thread is done. A secret note has none.

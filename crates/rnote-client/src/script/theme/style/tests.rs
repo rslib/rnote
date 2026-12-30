@@ -329,6 +329,18 @@ fn plots_have_colors() {
 }
 
 #[test]
+fn a_margin_needs_a_width() {
+    for style in [json!({}), json!({ "width": 20 }), json!({ "width": "90" })] {
+        let (values, problems) = styled("marginLeft", style);
+        assert!(
+            problems[0].contains("ui.margin: width needs"),
+            "{problems:?}"
+        );
+        assert_eq!(values.styles().margins, [None, None]);
+    }
+}
+
+#[test]
 fn a_part_that_only_a_function_draws_takes_no_style() {
     for part in ["window", "note", "settings", "popup"] {
         let (_, problems) = styled(part, json!({ "fill": "#112233" }));

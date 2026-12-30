@@ -278,9 +278,9 @@ async fn try_look(rt: &ExtRuntime, out: &mut Checked) -> Result<(), ExtError> {
                 .filter_map(|tree| part.read(tree).err())
                 .collect();
             if trees.len() != count {
-                out.no(format!("ui.{} gave no box", part.name()));
-            } else if failed.is_empty() && !out.drawn.contains(&part.name()) {
-                out.drawn.push(part.name());
+                out.no(format!("ui.{} gave no box", part.call()));
+            } else if failed.is_empty() && !out.drawn.contains(&part.call()) {
+                out.drawn.push(part.call());
             }
             failed.iter().for_each(|why| out.no(why));
         }

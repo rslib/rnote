@@ -3238,6 +3238,7 @@ impl Workspace {
                     .bottom_0()
                     .left(px(left))
                     .w(px(width))
+                    .overflow_hidden()
                     .flex()
                     .child(painter.paint(&tree, cx).size_full());
                 Some(el)
@@ -4058,6 +4059,10 @@ impl Render for Workspace {
         self.pdf_embeds.retain(is_open);
         self.collab.retain(|id, _| is_open(id));
         self.checks.retain(|id, _| is_open(id));
+        let is_pane = |id| panes.iter().any(|v| v.id == id);
+        if self.drawn.read(cx).has_closed(is_pane) {
+            self.drawn.update(cx, |d, _| d.forget_closed(is_pane));
+        }
         self.props_cache
             .retain(|p, _| open.iter().any(|(_, path)| path == p));
         self.reconcile_title_rename(&panes, cx);

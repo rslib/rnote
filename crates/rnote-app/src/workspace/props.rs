@@ -396,8 +396,7 @@ impl Workspace {
             let props = self.cached_props(path, text, hash);
             return props.is_ok_and(|props| asks_for_full_width(&props));
         }
-        let text = self.secret_front_matter(&(v.id, path.clone()), cx);
-        text.is_some_and(|text| asks_for_full_width(&rnote_core::parse_front_matter_tree(&text)))
+        self.is_secret_full_width(&(v.id, path.clone()), cx)
     }
 
     pub(super) fn task_input_focused(&self, window: &Window, cx: &App) -> bool {
@@ -459,7 +458,7 @@ impl Workspace {
     }
 }
 
-fn asks_for_full_width(props: &[(String, PropNode)]) -> bool {
+pub(super) fn asks_for_full_width(props: &[(String, PropNode)]) -> bool {
     let width = props.iter().find(|(name, _)| name == "width");
     matches!(width, Some((_, PropNode::Scalar(PropScalar::Text(text)))) if text == FULL)
 }

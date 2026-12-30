@@ -2597,6 +2597,22 @@ export default function* () { yield* own(); }"#;
     rt.reload_from_source(config, Some(dir.path()))
         .await
         .unwrap();
+    for (call, why) in [
+        (
+            "'top', { width: 90 }, () => box()",
+            "needs \"left\" or \"right\" first",
+        ),
+        ("'left', { width: 90 }", "needs a function that draws"),
+    ] {
+        let skin = format!(
+            "import {{ box, skin }} from 'rnote/skin';\nexport const own = skin('Own', {{ *setup(ui) {{\n\
+             yield* ui.margin({call}); }} }});"
+        );
+        let calls = skin_calls(USES_SKIN, &skin).await.unwrap();
+        let problem = calls[0].problem.as_deref().unwrap();
+        assert!(problem.contains(why), "{problem}");
+        assert_eq!(calls[0].at, "skin.ts:3");
+    }
     let unused = r#"import { own } from "./skin"; export default function* () { own(); }"#;
     let skin =
         r#"import { skin } from "rnote/skin"; export const own = skin("Own", { *setup() {} });"#;
