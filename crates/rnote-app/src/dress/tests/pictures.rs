@@ -695,7 +695,7 @@ fn click_list_switch(name: &str, call: &str, open: (f32, f32), shut: (f32, f32))
 
 #[test]
 fn the_scroll_hides_its_list() {
-    click_list_switch("scroll", "", (99., 20.), (99., 20.));
+    click_list_switch("scroll", "", (119., 20.), (119., 20.));
 }
 
 #[test]
@@ -1012,6 +1012,25 @@ fn a_question_brings_the_buttons_of_the_window_back() {
 }
 
 #[test]
+fn the_sidebar_over_a_skin_brings_the_buttons_of_the_window_back() {
+    let parts = "yield* ui.window((w) => col({ align: 'stretch' }, \
+         row({ height: 40 }, box({ width: 40, height: 40, press: 'close-window' })), \
+         w.hasSidebar && w.files({ height: 100 }), w.note({ grow: true })));";
+    let mut it = Drawn::new(&own(parts), "", (900., 620.));
+    it.until_drawn();
+    let hides = |it: &Drawn| it.w.read_with(&it.cx, |s, _| s.hides_lights()).unwrap();
+    assert!(hides(&it));
+    for is_over in [true, false] {
+        it.w.update(&mut it.cx, |shell, window, cx| {
+            shell.toggle_sidebar(window, cx);
+        })
+        .unwrap();
+        it.until_drawn();
+        assert_eq!(hides(&it), !is_over);
+    }
+}
+
+#[test]
 fn the_parts_of_a_drawn_window_work() {
     let parts = "yield* ui.window((w) => row({ align: 'stretch' }, \
          col({ width: 200 }, w.newNote({ height: 40 }, 'New'), w.files({ grow: true })), \
@@ -1037,7 +1056,7 @@ fn the_parts_of_a_drawn_window_work() {
 fn the_menus_of_rnote() {
     let mut it = Drawn::new(&own(""), "", (1000., 620.));
     it.draw();
-    let (x, y) = crate::style::first_tab_point(true);
+    let (x, y) = crate::style::first_tab_point(true, 0.);
     it.right_click(x, y, 50.);
     it.shot("menu-tab");
     it.click(700., 500.);

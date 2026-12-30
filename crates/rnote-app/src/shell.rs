@@ -35,8 +35,7 @@ use crate::sidebar::{Bare, Sidebar};
 use crate::smoke;
 use crate::state::{Saved, SavedWindow};
 use crate::style::{
-    BANNER_H, HEADER_H, MEDIUM, SIDEBAR_W, TAB_PAD, TRAFFIC_LIGHTS, UNDERLINE, first_tab_point,
-    sidebar_docked,
+    BANNER_H, HEADER_H, MEDIUM, SIDEBAR_W, TAB_PAD, TRAFFIC_LIGHTS, UNDERLINE, sidebar_docked,
 };
 use crate::theme::{self, Color, Look, Skin, fill, tint, window_font};
 use crate::vault::{self, EngineHandle, Vault};
@@ -245,18 +244,19 @@ pub fn move_tab_to_window(
 }
 
 /// Moves tab `key` of `source` to a new window of `size` with its tab strip under
-/// `at`, where a drag of the tab let go. `at` counts from the source window's
-/// `display`, as gpui places windows; the new window opens on that display, moved in
+/// `at`, where a drag of the tab let go. `grip` is a point on that tab in the new window.
+/// `at` counts from the source window's `display`, as gpui places windows; the new window opens on that display, moved in
 /// to stay on it.
 pub fn drop_tab_to_window(
     source: Entity<Workspace>,
     key: EdKey,
     at: Point<Pixels>,
+    grip: Point<Pixels>,
     size: Size<Pixels>,
     display: Option<(DisplayId, Bounds<Pixels>)>,
     cx: &mut App,
 ) {
-    let bounds = dropped_bounds(size, at, display.map(|d| d.1));
+    let bounds = dropped_bounds(size, at, grip, display.map(|d| d.1));
     move_tab_into(source, Some(key), bounds, display.map(|d| d.0), cx);
 }
 
@@ -361,15 +361,15 @@ fn moved_bounds(at: Bounds<Pixels>, display: Option<Bounds<Pixels>>) -> Bounds<P
     if fits { moved } else { at }
 }
 
-/// The window of a dropped tab: `size`, with the pointer `at` over its one tab,
+/// The window of a dropped tab: `size`, with the pointer `at` over the `grip` of its tab,
 /// moved in to stay on `display`.
 fn dropped_bounds(
     size: Size<Pixels>,
     at: Point<Pixels>,
+    grip: Point<Pixels>,
     display: Option<Bounds<Pixels>>,
 ) -> Bounds<Pixels> {
-    let (x, y) = first_tab_point(false);
-    let mut origin = at - point(px(x), px(y));
+    let mut origin = at - grip;
     if let Some(d) = display {
         origin.x = origin.x.min(d.right() - size.width).max(d.left());
         origin.y = origin.y.min(d.bottom() - size.height).max(d.top());
@@ -1781,7 +1781,9 @@ impl Shell {
             None => skin,
         };
         let asks = |o: &Open| o.workspace.read(cx).drawn.read(cx).has_question;
-        let is_covered = self.flame().is_some() || self.open.as_ref().is_some_and(asks);
+        // The sidebar of rnote lies over the skin in a narrow window.
+        let is_over = self.overlay && !skin.is_some_and(|tree| tree.has_piece("files"));
+        let is_covered = self.flame().is_some() || is_over || self.open.as_ref().is_some_and(asks);
         let has_own = front.is_some_and(|tree| tree.has_command("close-window"));
         let hides = has_own && !is_covered && !window.is_fullscreen();
         #[cfg(target_os = "macos")]

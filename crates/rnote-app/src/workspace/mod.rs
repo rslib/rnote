@@ -66,7 +66,8 @@ use crate::sidebar;
 use crate::style::{
     BANNER_GAP, BANNER_H, BUTTON_GAP, FOCUS_DOT, HEADER_H, HINT, LATE_DOT, LATE_DOT_GAP, MEDIUM,
     Page, SEARCH_FILL, SEARCH_H, SIDEBAR_W, TAB_BOX_PAD, TAB_GAP, TAB_LINE_UNFOCUSED, TAB_MAX_W,
-    TAB_MIN_W, TAB_PAD, TOGGLE_HIT, TOGGLE_ICON, UNDERLINE, sidebar_docked, toggle_x,
+    TAB_MIN_W, TAB_PAD, TOGGLE_HIT, TOGGLE_ICON, UNDERLINE, first_tab_point, sidebar_docked,
+    toggle_x,
 };
 use crate::theme::{Look, Skin, fill, tint};
 use crate::vault::{NOTICE_FOR, NoteBody, PathChange, PropOp, Save, Vault, VaultEvent, text_hash};
@@ -786,7 +787,11 @@ impl Workspace {
             window.bounds().size,
         );
         let display = window.display(cx).map(|d| (d.id(), d.bounds()));
-        cx.defer(move |cx| crate::shell::drop_tab_to_window(me, key, screen, size, display, cx));
+        let (x, y) = first_tab_point(false, frame::room(window, cx).left);
+        let grip = Point::new(px(x + self.left_inset), px(y));
+        cx.defer(move |cx| {
+            crate::shell::drop_tab_to_window(me, key, screen, grip, size, display, cx)
+        });
     }
 
     /// The panes and tabs of this window.

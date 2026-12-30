@@ -118,7 +118,7 @@ If you switched vaults, the message appears in the new vault.
 Each pane stays at least 480 px wide and 280 px high.
 A split to the right that leaves less room splits down, and a split with no room in either way shows "No room for another split".
 When the window gets narrower, panes side by side show stacked.
-Under 975 px the sidebar hides, and its button opens it over the note.
+In a window of less than about 1,000 px the sidebar hides, and its button opens it over the note.
 When there is no room to stack them, the pane with the focus fills the window, and Cmd+Option+arrows show the other one.
 The window keeps the side by side panes, so they come back when it gets wider.
 A split shows the same note in both panes.
