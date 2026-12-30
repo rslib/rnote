@@ -402,8 +402,16 @@ fn give_words(text: &str, attr: &mut [Attr], style: &EditorStyle) -> Vec<WordBox
     }
     // The address of a link that shows as typed, such as one to a file.
     for (at, _) in text.match_indices("](") {
-        if let Some(end) = text[at..].find(')') {
-            set(attr, at + 2..at + end, &|a| a.apart = true);
+        let (mut depth, mut escaped) = (0, false);
+        let end = text[at + 1..].find(|c| {
+            let counts = !escaped;
+            escaped = counts && c == '\\';
+            depth += i32::from(counts && c == '(') - i32::from(counts && c == ')');
+            depth == 0
+        });
+        let is_link = text[..at].contains('[') && !attr[at].is_masked();
+        if let Some(end) = end.filter(|_| is_link) {
+            set(attr, at + 2..at + 1 + end, &|a| a.apart = true);
         }
     }
     let mut line = String::with_capacity(text.len());
@@ -1721,10 +1729,11 @@ impl LaidLine {
             let rows = self.row_of(word.at.start)..=self.row_of(word.at.end);
             let in_row = |row: usize| {
                 let start = word.at.start.max(self.starts[row]);
-                let end = self.starts.get(row + 1).copied().unwrap_or(self.len);
+                let next = self.starts.get(row + 1).copied();
+                let end = next.unwrap_or(self.len);
                 let words = text.get(start..end.min(word.at.end)).unwrap_or_default();
                 // The space where a row wraps has no box.
-                let words = match end < word.at.end {
+                let words = match next.is_some_and(|next| next <= word.at.end) {
                     true => words.trim_end(),
                     false => words,
                 };
@@ -2101,6 +2110,10 @@ mod tests {
             ("[@TODO] x", 0),
             ("![a](https://a.b/TODO.png)", 0),
             ("[a](notes/TODO.md) TODO", 1),
+            ("[a](dir(1)/TODO.md) TODO", 1),
+            ("[a](notes\\)/TODO.md) TODO", 1),
+            ("`a](` TODO) TODO", 2),
+            ("see a](the TODO) TODO", 2),
             ("a\u{e9}TODO TODO", 1),
         ] {
             for show in [Show::Preview, Show::Marks] {

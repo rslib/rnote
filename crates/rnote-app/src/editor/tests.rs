@@ -195,26 +195,29 @@ fn a_box_behind_words_has_one_part_for_each_row() {
     let mut cx = text_cx();
     let words = "one two three four five six seven eight nine ten";
     let line = format!("Before {words} after");
-    let call = HighlightCall {
-        text: Some(words.into()),
-        look: serde_json::json!({ "fill": "#ff0000" }),
-        ..HighlightCall::default()
-    };
     let (_, cx) = open(&mut cx, &line);
-    let laid = cx.update(|window, _| {
-        let look = crate::theme::Look::default();
-        let rules = Arc::new(WordRules::read(&[call]).0);
-        let style = EditorStyle::new(&look).with_words(&rules, look.skin());
-        LaidLine::shape(
-            &line,
-            false,
-            None,
-            &layout::Show::Preview,
-            px(150.),
-            &style,
-            window,
-        )
-    });
+    let mut shape = |words: &str| {
+        let call = HighlightCall {
+            text: Some(words.into()),
+            look: serde_json::json!({ "fill": "#ff0000" }),
+            ..HighlightCall::default()
+        };
+        cx.update(|window, _| {
+            let look = crate::theme::Look::default();
+            let rules = Arc::new(WordRules::read(&[call]).0);
+            let style = EditorStyle::new(&look).with_words(&rules, look.skin());
+            LaidLine::shape(
+                &line,
+                false,
+                None,
+                &layout::Show::Preview,
+                px(150.),
+                &style,
+                window,
+            )
+        })
+    };
+    let laid = shape(words);
     let boxes = laid.word_boxes();
     assert!(laid.rows() > 2 && boxes.len() == laid.rows(), "{boxes:?}");
     for (row, at) in boxes.iter().enumerate() {
@@ -225,6 +228,11 @@ fn a_box_behind_words_has_one_part_for_each_row() {
         assert_eq!(edge(at.left(), start), px(2.0), "{row}");
         assert_eq!(edge(at.right(), end), px(2.0), "{row}");
     }
+    let next = laid.starts[1];
+    let boxes = shape(&line[7..next]).word_boxes();
+    let end = laid.x_in_row(line[..next].trim_end().len(), 0);
+    assert_eq!(boxes.len(), 1, "{boxes:?}");
+    assert_eq!((boxes[0].right() - end).abs(), px(2.0));
 }
 
 #[test]

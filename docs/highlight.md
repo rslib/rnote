@@ -49,7 +49,7 @@ rnote reads each one as with the flag `u`, so `\p{Lu}` is a capital letter.
 |---|---|
 | Look-ahead and look-behind, such as `(?=a)` | Find the whole text |
 | A group again, such as `\1` | Write each text with `\|` between them |
-| `-` after `\w` in `[]`, such as `[\w-.]` | Put it last, as in `[\w.-]` |
+| `-` after a class such as `\w` in `[]`, such as `[\w-.]` | Put it last, as in `[\w.-]` |
 | `\B` and the flags `v`, `y` and `d` | None |
 
 A mark such as `- ` or `**`, and text that has no look, count as spaces.
