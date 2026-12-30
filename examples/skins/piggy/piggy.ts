@@ -141,36 +141,22 @@ export const piggy = skin("Piggy", {
     };
     const words = ({ done, total }: Tasks) => (done === total ? "All done!" : `${done} of ${total} tasks`);
 
-    /** What lives at the right of the note. */
-    const friend = (tasks: Tasks): Drawing =>
-      isMoon
-        ? box(
-            { width: 330 },
-            icon("mobile", 180, 190, { at: { top: 0, right: 40 } }),
-            icon("moon", 74, 76, { at: { bottom: 262, right: 62 } }),
-            icon("sparkles", 330, 118, { at: { bottom: 170, right: 0 } }),
-            icon("nap", 300, 190, { at: { bottom: tasks.total > 0 ? 62 : 24, right: 26 } }),
-            tasks.total > 0 &&
-              row({ at: { bottom: 26, right: 20 }, width: 312, spread: "center", gap: 10 }, count(tasks, tasks.total > 6 ? 20 : 24), round(words(tasks), 17, { color: "#51406b" })),
-          )
-        : col(
-            { width: 340, spread: tasks.total > 0 ? "center" : "end" },
-            tasks.total > 0
-              ? box(
-                  { width: 316, height: 420 },
-                  icon("confetti", 315, 204, { at: { left: 0, top: 0 } }),
-                  icon(tasks.done > 0 ? "star" : "hello", 286, 286, { at: { left: 14, top: 22 } }),
-                  box(
-                    { at: { left: 20, top: 306 }, width: 276, height: 106, round: 40, fill: "#d6baf7", pad: [0, 0, 5, 0] },
-                    col(
-                      { round: 40, border: WHITE, fill: fade(["#f3e8ff", "#e6d3fe"]), spread: "center", align: "center", gap: 9 },
-                      count(tasks, 30),
-                      round(words(tasks), 20),
-                    ),
-                  ),
-                )
-              : icon("sleep", 236, 170, { at: { right: 62, bottom: 0 } }),
-          );
+    /** What lives beside the note, in a box `width` wide. */
+    const friend = (tasks: Tasks, width: number): Drawing => {
+      const n = (size: number) => Math.round((size * width) / 330);
+      if (isMoon)
+        return box(
+          icon("mobile", n(180), n(190), { at: { top: 0, right: n(40) } }),
+          icon("moon", n(74), n(76), { at: { bottom: n(262), right: n(62) } }),
+          icon("sparkles", width, n(118), { at: { bottom: n(170), right: 0 } }),
+          icon("nap", n(300), n(190), { at: { bottom: 24, right: n(26) } }),
+        );
+      if (tasks.total === 0) return col({ spread: "end", align: "center" }, icon("sleep", n(300), n(216)));
+      return col(
+        { spread: "center", align: "center" },
+        box({ width, height: n(320) }, icon("confetti", width, n(213)), icon(tasks.done > 0 ? "star" : "hello", n(300), n(300), { at: { left: n(15), top: n(22) } })),
+      );
+    };
 
     yield* ui.theme({
       base: "Paper",
@@ -185,7 +171,6 @@ export const piggy = skin("Piggy", {
       radius: 12,
     });
     yield* ui.noteText({
-      align: "left",
       gap: 24,
       folds: "hover",
       title: { size: 48 },
@@ -256,14 +241,12 @@ export const piggy = skin("Piggy", {
             col(
               row(
                 { grow: true, align: "stretch" },
-                w.note({ grow: true, pad: [isMoon ? 24 : 30, 0, 0, w.isWide ? 44 : 0] }),
-                w.hasPanel
-                  ? col({ width: w.isWide ? 330 : 270, pad: [28, 28, 0, 0] }, box({ grow: true, round: 24, pad: 16, fill: "#faf7ff", border: LINE }, w.panel))
-                  : w.isWide && friend(w.tasks),
+                w.note({ grow: true, pad: [isMoon ? 24 : 30, 0, 0, 0] }),
+                w.hasPanel && col({ width: w.isWide ? 330 : 270, pad: [28, 28, 0, 0] }, box({ grow: true, round: 24, pad: 16, fill: "#faf7ff", border: LINE }, w.panel)),
               ),
-              (!isMoon || !w.isWide || w.hasPanel) &&
+              (!isMoon || w.tasks.total > 0) &&
                 seam(
-                  ...((w.hasPanel || !w.isWide) && w.tasks.total > 0
+                  ...(w.tasks.total > 0
                     ? [count(w.tasks, 22), round(words(w.tasks), 16, { color: MUTED }), !isMoon && box({ width: 26, height: 3, fill: stitch })]
                     : []),
                 ),
@@ -275,10 +258,12 @@ export const piggy = skin("Piggy", {
 
     yield* ui.note((note) =>
       box(
-        note.body({ pad: [0, 40, 0, 46] }),
-        box({ at: { top: 24, right: 14, bottom: 14 }, width: 8 }, note.scroll({ round: 4, color: "#cbb3ee" })),
+        note.body(),
+        box({ at: { top: 24, right: 8, bottom: 14 }, width: 8 }, note.scroll({ round: 4, color: "#cbb3ee" })),
       ),
     );
+
+    yield* ui.margin("right", { width: 148 }, (note) => friend(note.tasks, 148));
 
     yield* ui.file({ height: 49, size: 18, color: WHITE }, (file) => {
       const inside = row(
@@ -344,7 +329,7 @@ export const piggy = skin("Piggy", {
                 ),
                 s.isWide &&
                   (isMoon
-                    ? friend({ done: 0, total: 0 })
+                    ? box({ width: 330 }, friend({ done: 0, total: 0 }, 330))
                     : col({ width: 330, spread: "center" }, box({ width: 316, height: 320 }, icon("confetti", 315, 204, { at: { left: 0, top: 0 } }), icon("paint", 286, 286, { at: { left: 14, top: 22 } })))),
               ),
               !isMoon && seam(),

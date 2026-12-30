@@ -237,7 +237,6 @@ export const xp = skin("Windows XP", {
       radius: 3,
     });
     yield* ui.noteText({
-      align: "left",
       gap: 20,
       folds: "hover",
       title: { size: 36, border: "#b9c8ea" },
@@ -303,10 +302,9 @@ export const xp = skin("Windows XP", {
     });
 
     yield* ui.note((note) =>
-      row(
-        { align: "stretch" },
-        note.body({ grow: true, pad: [22, 30, 0, 50] }),
-        box({ width: 17, fill: "#f3f2ec" }, note.scroll({ round: 2, color: "#b9cdf8" })),
+      box(
+        note.body({ pad: [22, 0, 0, 0] }),
+        box({ at: { top: 0, right: 0, bottom: 0 }, width: 17, fill: "#f3f2ec" }, note.scroll({ round: 2, color: "#b9cdf8" })),
       ),
     );
 

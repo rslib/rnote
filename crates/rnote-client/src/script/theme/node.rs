@@ -15,6 +15,8 @@ const MAX_LETTERS: usize = 2000;
 pub enum DrawnPart {
     Window,
     Note,
+    MarginLeft,
+    MarginRight,
     File,
     Tab,
     Settings,
@@ -23,9 +25,11 @@ pub enum DrawnPart {
 }
 
 impl DrawnPart {
-    pub const ALL: [DrawnPart; 7] = [
+    pub const ALL: [DrawnPart; 9] = [
         DrawnPart::Window,
         DrawnPart::Note,
+        DrawnPart::MarginLeft,
+        DrawnPart::MarginRight,
         DrawnPart::File,
         DrawnPart::Tab,
         DrawnPart::Settings,
@@ -37,6 +41,8 @@ impl DrawnPart {
         match self {
             DrawnPart::Window => "window",
             DrawnPart::Note => "note",
+            DrawnPart::MarginLeft => "marginLeft",
+            DrawnPart::MarginRight => "marginRight",
             DrawnPart::File => "file",
             DrawnPart::Tab => "tab",
             DrawnPart::Settings => "settings",
@@ -60,7 +66,10 @@ impl DrawnPart {
                 "panel",
             ],
             DrawnPart::Note => &["body", "scroll"],
-            DrawnPart::File | DrawnPart::SettingsPage => &[],
+            DrawnPart::MarginLeft
+            | DrawnPart::MarginRight
+            | DrawnPart::File
+            | DrawnPart::SettingsPage => &[],
             DrawnPart::Settings => &["pages", "page", "search", "scopes", "back"],
             DrawnPart::Popup => &["body", "close"],
             DrawnPart::Tab => &["close"],
@@ -74,7 +83,11 @@ impl DrawnPart {
             DrawnPart::Note => Some(("body", "note.body")),
             DrawnPart::Settings => Some(("page", "settings.page")),
             DrawnPart::Popup => Some(("body", "popup.body")),
-            DrawnPart::File | DrawnPart::Tab | DrawnPart::SettingsPage => None,
+            DrawnPart::MarginLeft
+            | DrawnPart::MarginRight
+            | DrawnPart::File
+            | DrawnPart::Tab
+            | DrawnPart::SettingsPage => None,
         }
     }
 
@@ -82,7 +95,11 @@ impl DrawnPart {
     pub fn takes_clicks(self) -> bool {
         matches!(
             self,
-            DrawnPart::Window | DrawnPart::Note | DrawnPart::Settings
+            DrawnPart::Window
+                | DrawnPart::Note
+                | DrawnPart::MarginLeft
+                | DrawnPart::MarginRight
+                | DrawnPart::Settings
         )
     }
 

@@ -5,6 +5,8 @@ use std::rc::Rc;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Context, Entity, Focusable, SharedString, Subscription, Window};
+use rnote_client::script::theme::FULL;
+use rnote_core::{PropNode, PropScalar};
 
 use super::layout::PaneId;
 use super::{PaneView, Workspace, is_note_path};
@@ -385,6 +387,19 @@ impl Workspace {
         props
     }
 
+    /// The note in `v` asks for all the room of its pane, with `width: full` in its front matter.
+    pub(super) fn is_full_width(&mut self, v: &PaneView, cx: &App) -> bool {
+        let Some(path) = v.tabs.get(v.active) else {
+            return false;
+        };
+        if let Some(NoteBody::Text(text, hash)) = &v.body {
+            let props = self.cached_props(path, text, hash);
+            return props.is_ok_and(|props| asks_for_full_width(&props));
+        }
+        let text = self.secret_front_matter(&(v.id, path.clone()), cx);
+        text.is_some_and(|text| asks_for_full_width(&rnote_core::parse_front_matter_tree(&text)))
+    }
+
     pub(super) fn task_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.task_input
             .as_ref()
@@ -441,5 +456,28 @@ impl Workspace {
             cancel,
             raw: toggle,
         })
+    }
+}
+
+fn asks_for_full_width(props: &[(String, PropNode)]) -> bool {
+    let width = props.iter().find(|(name, _)| name == "width");
+    matches!(width, Some((_, PropNode::Scalar(PropScalar::Text(text)))) if text == FULL)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_word_full_asks_for_all_the_room() {
+        let asks = |text: &str| asks_for_full_width(&rnote_core::parse_front_matter_tree(text));
+        assert!(asks("---\ntitle: A\nwidth: full\n---\nText"));
+        for other in [
+            "---\nwidth: 800\n---\n",
+            "---\nwidth: [full]\n---\n",
+            "width: full\n",
+        ] {
+            assert!(!asks(other), "{other}");
+        }
     }
 }

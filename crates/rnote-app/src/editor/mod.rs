@@ -716,6 +716,14 @@ impl EditorView {
         }
     }
 
+    /// The front matter with both of its lines of dashes, or an empty text.
+    pub fn front_matter(&self) -> String {
+        let end = self.front_matter_end_line();
+        (0..end).fold(String::new(), |all, line| {
+            all + &self.line_text(line) + "\n"
+        })
+    }
+
     /// The first line shown in the editor, skipping hidden front matter when a body follows it.
     pub fn first_visible_line(&self) -> usize {
         if !self.hide_front_matter || self.source_mode {

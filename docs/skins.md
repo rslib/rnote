@@ -172,7 +172,6 @@ The menus at the top of the screen have the look of your computer, and `ui.menu`
 
 ```ts
 yield* ui.noteText({
-  align: "left",
   title: { size: 76 },
   quote: { italic: true, border: "#accent", indent: 28 },
   task: { color: "#accent", mark: "brush", size: 18, indent: 39 },
@@ -181,7 +180,6 @@ yield* ui.noteText({
 
 | Name | What it is | Values |
 |---|---|---|
-| `align` | Where the text starts in a wide note | `center` or `left` |
 | `gap` | The height of an empty line, in px | 8 to 100 |
 | `folds` | When the arrows that fold a heading show | `always` or `hover` |
 | `title` | The first heading, when it is the name of the note | `color`, `font`, `size`, `bold`, `italic`, `border` |

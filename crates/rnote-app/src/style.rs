@@ -128,6 +128,10 @@ pub const COLUMN_BODY: f32 = 17.0;
 /// The least space left and right of the column, alone and in a split.
 pub const SIDE_MIN: f32 = 32.0;
 pub const SIDE_MIN_SPLIT: f32 = 24.0;
+/// The widest that the rows of the start page and of a task list get.
+const LIST_W: f32 = 960.0;
+/// The least space between the words and a drawing of a skin beside them.
+pub const MARGIN_GAP: f32 = 32.0;
 pub const PAGE_TOP: f32 = 48.0;
 /// The start page's column starts this far down.
 pub const START_TOP: f32 = 64.0;
@@ -191,15 +195,20 @@ impl Page {
     /// The column in a pane `pane_w` px wide, centered, at most the line width of `sizes`
     /// scaled to its text, with at least `SIDE_MIN` (`SIDE_MIN_SPLIT` in a split) on each side.
     /// A wider pane only widens the sides.
-    /// With `is_left` it starts at the left side.
-    pub fn new(pane_w: f32, sizes: Sizes, split: bool, is_left: bool) -> Page {
+    pub fn new(pane_w: f32, sizes: Sizes, split: bool) -> Page {
         let side = if split { SIDE_MIN_SPLIT } else { SIDE_MIN };
         let text_w = sizes.column().min(pane_w - 2.0 * side).max(0.0);
         Page {
-            text_x: match is_left {
-                true => side,
-                false => ((pane_w - text_w) / 2.0).max(0.0),
-            },
+            text_x: ((pane_w - text_w) / 2.0).max(0.0),
+            text_w,
+        }
+    }
+
+    /// The same page with rows of at most `LIST_W`, for lists that a full width would tear apart.
+    pub fn of_list(self) -> Page {
+        let text_w = self.text_w.min(LIST_W);
+        Page {
+            text_x: self.text_x + (self.text_w - text_w) / 2.0,
             text_w,
         }
     }
@@ -228,24 +237,32 @@ mod tests {
     #[test]
     fn the_column_is_centered_in_its_pane() {
         let sizes = Look::default().sizes;
-        let p = Page::new(1020.0, sizes, false, false);
+        let p = Page::new(1020.0, sizes, false);
         assert_eq!((p.text_x, p.text_w), (180.0, 660.0));
-        let p = Page::new(594.0, sizes, false, false);
+        let p = Page::new(594.0, sizes, false);
         assert_eq!((p.text_x, p.text_w), (32.0, 530.0));
-        let p = Page::new(594.0, sizes, true, false);
+        let p = Page::new(594.0, sizes, true);
         assert_eq!((p.text_x, p.text_w), (24.0, 546.0));
-        let p = Page::new(520.0, sizes, true, false);
+        let p = Page::new(520.0, sizes, true);
         assert_eq!((p.text_x, p.text_w), (24.0, 472.0));
         let small = Sizes {
             text_size: 16.0,
             ..sizes
         };
         // 16 px text scales the column; a wider pane only widens the sides.
-        let p = Page::new(1020.0, small, false, false);
+        let p = Page::new(1020.0, small, false);
         assert!((p.text_w - 660.0 * 16.0 / 17.0).abs() < 1e-3);
         assert!((p.text_x * 2.0 + p.text_w - 1020.0).abs() < 1e-3);
-        assert_eq!(Page::new(2000.0, sizes, false, false).text_w, 660.0);
-        assert_eq!(Page::new(40.0, sizes, false, false).text_w, 0.0);
+        assert_eq!(Page::new(2000.0, sizes, false).text_w, 660.0);
+        assert_eq!(Page::new(40.0, sizes, false).text_w, 0.0);
+        let full = Sizes {
+            line_width: f32::INFINITY,
+            ..sizes
+        };
+        let p = Page::new(2000.0, full, false);
+        assert_eq!((p.text_x, p.text_w), (32.0, 1936.0));
+        let list = p.of_list();
+        assert_eq!((list.text_x, list.text_w), (520.0, 960.0));
     }
 
     #[cfg(target_os = "macos")]

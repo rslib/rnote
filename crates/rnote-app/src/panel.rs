@@ -24,7 +24,7 @@ use crate::pdf_view::{PdfView, swatch};
 use crate::style::{HEADER_H, MEDIUM, UI_LINE, UNDERLINE};
 use crate::theme::{Look, Skin, fill, tint, window_font};
 use crate::vault::{EngineHandle, NoteBody, Vault};
-use crate::workspace::Workspace;
+use crate::workspace::{NoteKey, Workspace};
 
 /// The tabs of the panel with no extension, and the room at their left. A PDF has wider ones.
 const TABS_W: f32 = 200.0;
@@ -190,9 +190,6 @@ pub struct RightPanel {
 
 /// The files the outgoing links go to, with the tree revision and links they came from.
 type Resolved = (u64, Vec<OutgoingLink>, Vec<String>);
-
-/// A note path, its editor and its edit stamp.
-type NoteKey = (String, Option<EntityId>, u64);
 
 /// The outline and outgoing links of one note state, keyed by path, editor entity, and edit stamp.
 type Parsed = (

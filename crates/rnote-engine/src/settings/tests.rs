@@ -189,6 +189,8 @@ fn a_read_gives_the_value_with_its_limits_and_who_set_it() {
             "default": 17, "value": 20, "set_by": "vault", "can_suggest": true,
         })
     );
+    let width = row(&facts, "theme.lineWidth", &[]);
+    assert_eq!((&width["max"], &width["or"]), (&json!(900), &json!("full")));
     let text = row(&facts, "theme.light.text", &[]);
     assert_eq!(
         (&text["value"], &text["set_by"]),

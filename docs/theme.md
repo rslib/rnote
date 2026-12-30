@@ -42,10 +42,28 @@ On a Mac, `Georgia`, `Baskerville`, `Helvetica Neue` and `Menlo` are always ther
 | `textSize` | The text size of notes, in px. Headings and the line width grow with it. | 14 to 22 | 17 |
 | `lineHeight` | The space of a line, as a factor of the text size. | 1.3 to 2 | 1.6 |
 | `titleSize` | The size of the title, in px. | 24 to 44 | 32 |
-| `lineWidth` | The longest line at a text size of 17, in px. | 520 to 900 | 660 |
+| `lineWidth` | The longest line at a text size of 17, in px, or `full` for the whole pane. | 520 to 900 | 660 |
 | `uiSize` | The text size of the sidebar, tabs and menus, in px. | 12 to 16 | 13 |
 | `rowHeight` | The height of a sidebar row, in px. It grows when the text needs it. | 24 to 36 | 28 |
 | `radius` | How round corners are, in px. | 0 to 12 | 6 |
+
+## The width of the words
+
+The words of a note are in the middle of their pane, and `lineWidth` says how wide they get.
+**Text width** on the [Appearance page](settings.md#the-appearance-page) is the same setting, with **Full** at its end.
+A skin can bring a `lineWidth` too, and yours wins.
+
+One note can have all the room, such as a note with a wide table.
+Put `width: full` in its front matter.
+
+```yaml
+---
+width: full
+---
+```
+
+Another value of `width` changes nothing, so it stays yours.
+Tables and plots are as wide as the words.
 
 ## Colors
 

@@ -2270,8 +2270,12 @@ impl Shell {
         let ws = o.workspace.read(cx);
         let is_drawn = ws.drawn.read(cx).draws(Part::Window, cx) && !ws.makes_password();
         let tree = is_drawn.then(|| {
-            let drawn = o.workspace.read(cx).drawn.clone();
-            let (done, total) = drawn.update(cx, |d, cx| d.checkboxes(&o.workspace, cx));
+            let ws = o.workspace.read(cx);
+            let drawn = ws.drawn.clone();
+            let key = ws.active_note_key(cx);
+            let copy = |cx: &App| o.workspace.read(cx).active_note_copy(cx);
+            let (pane, me) = (ws.focused_pane(), o.workspace.downgrade());
+            let (done, total) = drawn.update(cx, |d, cx| d.checkboxes(pane, key, &copy, me, cx));
             let ws = o.workspace.read(cx);
             let path = ws.current().unwrap_or_default();
             let v = o.vault.read(cx);

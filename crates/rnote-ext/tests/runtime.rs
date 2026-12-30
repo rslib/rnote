@@ -2781,7 +2781,11 @@ fn the_types_and_the_docs_have_every_name_of_the_theme() {
                 limits = format!(" From {min} to {max}. The default is {default}.");
                 let row = format!("| `{name}` | {doc} | {min} to {max} | {default} |\n");
                 assert!(docs.contains(&row), "docs/theme.md has no {row}");
-                (&mut patch, "number".into())
+                let or = match name {
+                    "lineWidth" => " | \"full\"",
+                    _ => "",
+                };
+                (&mut patch, format!("number{or}"))
             }
             Kind::Color(..) => (&mut colors, "string".into()),
         };

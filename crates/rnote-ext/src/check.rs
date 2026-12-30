@@ -311,6 +311,16 @@ fn samples(part: DrawnPart) -> Vec<Value> {
             json!({ "title": "Harbor", "path": "Sea/Harbor.md", "index": 0, "count": 3, "isSecret": false }),
             json!({ "title": "Key", "path": "Key.md.enc", "index": 2, "count": 3, "isSecret": true }),
         ],
+        DrawnPart::MarginLeft | DrawnPart::MarginRight => vec![
+            json!({
+                "title": "Harbor", "path": "Sea/Harbor.md", "index": 0, "count": 3,
+                "isSecret": false, "tasks": { "done": 2, "total": 4 },
+            }),
+            json!({
+                "title": "Key", "path": "Key.md.enc", "index": 2, "count": 3,
+                "isSecret": true, "tasks": { "done": 0, "total": 0 },
+            }),
+        ],
         DrawnPart::File => vec![
             json!({
                 "title": "Sea", "path": "Sea", "index": 0, "depth": 0, "isOpen": false,

@@ -635,6 +635,12 @@ impl Workspace {
         }
     }
 
+    /// The front matter of the secret note that is open at `key`.
+    pub(super) fn secret_front_matter(&self, key: &EdKey, cx: &App) -> Option<String> {
+        let note = self.secrets.open.get(key)?;
+        Some(note.view.read(cx).front_matter())
+    }
+
     pub(super) fn secret_page(
         &mut self,
         key: EdKey,
@@ -680,7 +686,7 @@ impl Workspace {
                 window.focus(&view.focus_handle(cx), cx);
                 self.focus_note = false;
             }
-            return note_view::render(
+            let note = note_view::render(
                 &NoteBody::Loading,
                 f.p,
                 page,
@@ -691,6 +697,7 @@ impl Workspace {
                         .into_any_element(),
                 ),
             );
+            return self.with_margins(v, page, note, f.p, cx);
         }
         self.password_prompt(&key, window, cx);
         if !self.secrets.finishing.values().any(|(p, _)| *p == key.1)

@@ -363,8 +363,6 @@ pub const NOTE_TEXT: &str = "noteText";
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NoteText {
     looks: [StyleLook; WORDS.len()],
-    /// The text starts at the left edge, not in the middle.
-    pub is_left: bool,
     /// The height of a line with no words, in px.
     pub gap: Option<f32>,
     /// The fold buttons show only while the pointer is in the note.
@@ -385,14 +383,6 @@ impl NoteText {
         const WHAT: &str = "ui.noteText";
         const GAPS: (f32, f32) = (8.0, 100.0);
         for (name, value) in values {
-            if name == "align" {
-                match value.as_str() {
-                    Some("left") => self.is_left = true,
-                    Some("center") => self.is_left = false,
-                    _ => problem(wrong(WHAT, name, "\"left\" or \"center\"", value)),
-                }
-                continue;
-            }
             if name == "folds" {
                 match value.as_str() {
                     Some("always") => self.hides_folds = false,
@@ -408,7 +398,7 @@ impl NoteText {
                 continue;
             }
             let Some((_, words, known)) = WORDS.iter().find(|(words, ..)| words == name) else {
-                let names = WORDS.iter().map(|w| w.0).chain(["align", "gap", "folds"]);
+                let names = WORDS.iter().map(|w| w.0).chain(["gap", "folds"]);
                 problem(format!("{WHAT} has no {name:?}.{}", nearest(name, names)));
                 continue;
             };
@@ -462,6 +452,8 @@ pub struct Styles {
     parts: [Style; STYLED_COUNT],
     pub note: NoteText,
     pub plot: PlotStyle,
+    /// The room that the drawings at the left and the right of a note need, in px.
+    pub margins: [Option<f32>; 2],
 }
 
 /// The most colors that a skin gives to the names in a plot.
@@ -519,6 +511,9 @@ impl PlotStyle {
     }
 }
 
+/// The drawings beside a note, which need a width too.
+const MARGINS: [&str; 2] = ["marginLeft", "marginRight"];
+const MARGIN_WIDTHS: (f32, f32) = (40.0, 600.0);
 /// The parts that only a function draws.
 const DRAWN: [&str; 4] = ["window", "note", "settings", "popup"];
 
@@ -544,6 +539,16 @@ impl Styles {
         if DRAWN.contains(&part) {
             if values.as_object().is_none_or(|values| !values.is_empty()) {
                 problem(format!("ui.{part} needs a function"));
+            }
+            return;
+        }
+        if let Some(side) = MARGINS.iter().position(|name| *name == part) {
+            match number(&values["width"], MARGIN_WIDTHS) {
+                Some(width) => self.margins[side] = Some(width),
+                None => {
+                    let need = between(MARGIN_WIDTHS);
+                    problem(wrong("ui.margin", "width", &need, &values["width"]));
+                }
             }
             return;
         }

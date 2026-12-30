@@ -162,7 +162,6 @@ export const game = skin("Game", {
       radius: 3,
     });
     yield* ui.noteText({
-      align: "left",
       gap: 24,
       folds: "hover",
       title: { size: 52, border: "#956233" },
@@ -224,7 +223,7 @@ export const game = skin("Game", {
               col(
                 { fill: vellum, color: INK },
                 box({ at: { left: 16, top: 16, right: 16, bottom: 16 }, border: "#946a34", round: 2 }),
-                w.note({ grow: true, pad: [20, 0, w.isNarrow ? 17 : 0, w.isWide ? 40 : 0] }),
+                w.note({ grow: true, pad: [20, 0, w.isNarrow ? 17 : 0, 0] }),
                 !w.isNarrow && row({ height: 88, spread: "center", pad: [0, 0, 20, 0] }, icon("ship", 340, 68)),
               ),
             ),
@@ -254,8 +253,8 @@ export const game = skin("Game", {
 
     yield* ui.note((note) =>
       box(
-        note.body({ pad: [0, 40, 0, 36] }),
-        box({ at: { top: 54, right: 22, bottom: 54 }, width: 7 }, note.scroll({ round: 3, color: "#a87f45" })),
+        note.body(),
+        box({ at: { top: 54, right: 13, bottom: 54 }, width: 7 }, note.scroll({ round: 3, color: "#a87f45" })),
       ),
     );
 

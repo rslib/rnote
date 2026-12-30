@@ -32,16 +32,11 @@ const scene = {
   sleep: picture("scene-sleep"),
   thesis: picture("scene-thesis"),
 };
-/** The small things of the lab, by the middle of each from the left or the right and the top. */
-const things = [
-  { fill: picture("scene-paper"), left: 75, top: 310 },
-  { fill: picture("scene-vessel"), left: 58, top: 669 },
-  { fill: picture("scene-tip"), left: 469, top: 48 },
-  { fill: picture("scene-helix"), left: 600, top: 70 },
-  { fill: picture("scene-cell"), right: 44, top: 208 },
-  { fill: picture("scene-tube"), left: 649, top: 470 },
-  { fill: picture("scene-dish"), right: 168, top: 741 },
-];
+/** The small things of the lab, which lie between the pigs. */
+const things = {
+  left: [picture("scene-paper"), picture("scene-tip"), picture("scene-vessel")],
+  right: [picture("scene-cell"), picture("scene-helix"), picture("scene-tube"), picture("scene-dish")],
+};
 
 const ROUND = "Arial Rounded MT Bold";
 const two = (light: `#${string}`, dark: `#${string}`): Color => ({ light, dark });
@@ -70,19 +65,16 @@ const listSwitch = () =>
 /** A lamb is claude and a bunny is codex. The others are pigs. */
 const face = ({ name }: Agent) => (name.startsWith("claude") ? art.claude : name.startsWith("codex") ? art.codex : art.done);
 
-/** The pigs at work, behind the words. Each note has its own mix of them. */
-const lab = (path: string, isWide: boolean): Child[] => {
+/** The pigs at work beside the words. Each note has its own mix of them. */
+const lab = (side: keyof typeof things, path: string) => {
   const mix = [...path].reduce((sum, letter) => (sum * 31 + letter.charCodeAt(0)) % 9973, 0);
-  const pig = (name: keyof typeof scene, at: BoxStyle["at"]) => box({ at, width: 180, height: 140, fill: scene[name] });
-  return [
-    pig(mix % 2 ? "flask" : "pipette", { right: isWide ? 70 : 24, top: isWide ? 45 : 14 }),
-    pig(mix % 3 ? "sleep" : "degree", { ...(isWide ? { left: 612 } : { right: 24 }), bottom: 14 }),
-    isWide && pig(mix % 5 < 3 ? "scope" : "poster", { left: 712, top: 230 }),
-    isWide && pig("thesis", { right: 30, top: 395 }),
-    ...(isWide ? things : []).map(({ fill, left, right, top }) =>
-      box({ at: { top: top - 22, ...(left ? { left: left - 22 } : { right: right! - 22 }) }, width: 44, height: 44, fill }),
-    ),
-  ];
+  const pig = (name: keyof typeof scene) => box({ width: 148, height: 115, fill: scene[name] });
+  const pigs =
+    side === "left"
+      ? [pig(mix % 5 < 3 ? "scope" : "poster"), pig(mix % 3 ? "sleep" : "degree")]
+      : [pig(mix % 2 ? "flask" : "pipette"), pig("thesis")];
+  const small = things[side].map((fill, i) => box({ width: 44, height: 44, fill, at: { top: i * 58, left: i % 2 ? 78 : 24 } }));
+  return col({ spread: "between", pad: [40, 0, 14, 0] }, pigs[0], box({ width: 148, height: 218 }, ...small), pigs[1]);
 };
 
 /** A snout for each task, or a bar when there are many. */
@@ -113,7 +105,6 @@ export function* labLook(ui: SkinUi) {
     radius: 11,
   });
   yield* ui.noteText({
-    align: "left",
     gap: 24,
     folds: "hover",
     title: { size: 48 },
@@ -150,7 +141,6 @@ export function* labLook(ui: SkinUi) {
 
   yield* ui.window((w) => {
     const more = w.agents.length - 3;
-    const hasRoom = w.isWide && !w.hasPanel;
     const line = () => box({ grow: true, height: 1, fill: "#line" });
     return row(
       { fill: "#sidebar", align: "stretch" },
@@ -196,12 +186,11 @@ export function* labLook(ui: SkinUi) {
           { grow: true, align: "stretch", fill: "#page" },
           box(
             { grow: true },
-            ...lab(w.path, hasRoom),
             col(
-              w.note({ grow: true, pad: [hasRoom ? 18 : 0, 0, 0, hasRoom ? 100 : 0] }),
+              w.note({ grow: true }),
               w.path !== "" &&
                 row(
-                  { height: 60, gap: 14, width: hasRoom ? 586 : undefined, pad: [0, hasRoom ? 0 : 214, 0, hasRoom ? 148 : 48] },
+                  { height: 60, gap: 14, pad: [0, 48] },
                   line(),
                   w.tasks.total > 0 && count(w.tasks),
                   icon("tail", 22),
@@ -217,10 +206,13 @@ export function* labLook(ui: SkinUi) {
 
   yield* ui.note((note) =>
     box(
-      note.body({ pad: [0, 40, 0, 16] }),
+      note.body(),
       box({ at: { top: 8, right: 8, bottom: 0 }, width: 7 }, note.scroll({ round: 4, color: PILL })),
     ),
   );
+
+  yield* ui.margin("left", { width: 148 }, (note) => lab("left", note.path));
+  yield* ui.margin("right", { width: 148 }, (note) => lab("right", note.path));
 
   yield* ui.file({ height: 46, size: 17 }, (file) =>
     row(

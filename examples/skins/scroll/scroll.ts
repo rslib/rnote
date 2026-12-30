@@ -1,7 +1,8 @@
 import { box, col, image, label, row, skin } from "rnote/skin";
 
 const paper = image("paper.jpg");
-const coast = image("coast.png");
+const hills = image("hills.png", { fit: "contain" });
+const boat = image("boat.png", { fit: "contain" });
 
 const two = (n: number) => String(n).padStart(2, "0");
 
@@ -23,7 +24,6 @@ export const scroll = skin("Scroll", {
       radius: 1,
     });
     yield* ui.noteText({
-      align: "left",
       gap: 30,
       folds: "hover",
       title: { size: 76 },
@@ -44,7 +44,7 @@ export const scroll = skin("Scroll", {
     yield* ui.window((w) =>
       box(
         { fill: paper },
-        options.coast && box({ fill: coast, at: { left: 0, bottom: 0 }, width: 860, height: 285 }),
+        options.coast && w.hasSidebar && box({ fill: hills, at: { left: 0, bottom: 0 }, width: 323, height: 285 }),
         row(
           { align: "stretch" },
           w.hasSidebar &&
@@ -71,7 +71,7 @@ export const scroll = skin("Scroll", {
           col(
             { grow: true, align: "stretch" },
             w.tabs({ height: 85, gap: 40, pad: [44, w.hasSidebar ? 260 : 160, 0, w.hasSidebar ? 163 : 52] }),
-            w.note({ grow: true, pad: [0, 0, 0, w.hasSidebar ? 133 : 22] }),
+            w.note({ grow: true }),
           ),
         ),
         row(
@@ -84,7 +84,7 @@ export const scroll = skin("Scroll", {
     yield* ui.settings((s) =>
       box(
         { fill: paper, border: s.isPanel ? "#9d8f73" : undefined },
-        options.coast && box({ fill: coast, at: { left: 0, bottom: 0 }, width: 460, height: 152 }),
+        options.coast && box({ fill: hills, at: { left: 0, bottom: 0 }, width: 172, height: 152 }),
         row(
           { align: "stretch" },
           col(
@@ -124,7 +124,7 @@ export const scroll = skin("Scroll", {
 
     yield* ui.note((note) =>
       box(
-        note.body({ pad: [0, 96, 0, 0] }),
+        note.body(),
         note.count > 0 &&
           label(`${two(note.index + 1)}   /   ${two(note.count)}`, {
             at: { top: -31, right: 112 },
@@ -134,12 +134,14 @@ export const scroll = skin("Scroll", {
             color: "#muted",
           }),
         box(
-          { at: { top: 63, right: 62, bottom: 149 }, width: 3 },
+          { at: { top: 63, right: 14, bottom: 63 }, width: 3 },
           box({ at: { top: 0, bottom: 0, left: 1 }, width: 1, fill: "#c6bdab" }),
           note.scroll({ at: { top: 0, bottom: 0, left: 0 }, width: 3, round: 1, color: "#8d8574" }),
         ),
       ),
     );
+
+    if (options.coast) yield* ui.margin("right", { width: 180 }, () => box(box({ fill: boat, at: { right: 0, bottom: 0 }, width: 180, height: 214 })));
 
     yield* ui.file({ height: 52, size: 22, selected: { color: "#accent" }, hover: { color: "#accent" } }, (file) =>
       row(
