@@ -194,6 +194,21 @@ fn the_empty_part_of_a_header_row_moves_the_window(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_header_row_moves_a_window_with_the_buttons_of_the_mac(cx: &mut TestAppContext) {
+    let w = framed(cx);
+    cx.simulate_window_decorations_change(w.into(), Decorations::Server);
+    draw(w, cx);
+    let row = at("strip-tabs-0", w, cx);
+    let empty = point(row.right() - px(20.), row.center().y);
+    drag(empty, (MOVE_FROM + 1., 0.), w, cx);
+    press(MouseButton::Left, 2, empty, w, cx);
+    press(MouseButton::Right, 1, empty, w, cx);
+    assert_eq!(asked(cx), [Ask::Move, Ask::Zoom]);
+    drag(at("tab-0-A.md", w, cx).center(), (30., 0.), w, cx);
+    assert_eq!(asked(cx), [], "a tab keeps its presses");
+}
+
+#[gpui_kit::test]
 fn a_press_ends_with_the_button(cx: &mut TestAppContext) {
     let w = framed(cx);
     let row = at("window-minimize", w, cx);

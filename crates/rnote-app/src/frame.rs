@@ -198,6 +198,8 @@ enum Ask {
 fn ask(ask: Ask, window: &mut Window, _: &mut App) {
     match ask {
         Ask::Move => window.start_window_move(),
+        // What a double click does is a setting of macOS.
+        Ask::Zoom if cfg!(target_os = "macos") => window.titlebar_double_click(),
         Ask::Zoom => window.zoom_window(),
         Ask::Menu(at) => window.show_window_menu(at),
     }
@@ -263,11 +265,11 @@ pub fn follow() -> impl IntoElement {
 
 /// Makes `row` a header row, which moves the window.
 pub fn drag_row<E: InteractiveElement>(row: E, window: &Window) -> E {
-    let row = row.window_control_area(WindowControlArea::Drag);
+    let row = moves(row.window_control_area(WindowControlArea::Drag));
     if !is_own(window) {
         return row;
     }
-    moves(row).on_mouse_down(MouseButton::Right, |event, window, cx| {
+    row.on_mouse_down(MouseButton::Right, |event, window, cx| {
         let press = cx.default_global::<Press>();
         if !std::mem::replace(&mut press.is_taken, true) && window.window_controls().window_menu {
             ask(Ask::Menu(event.position), window, cx);

@@ -17,9 +17,8 @@ use gpui_kit::component::h_flex;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Bounds, BoxShadow, Context, Corners, DevicePixels, Div, Entity, EntityId,
-    EventEmitter, Global, MouseButton, MouseDownEvent, ObjectFit, Pixels, RenderImage,
-    SharedString, Size, Stateful, Task, WeakEntity, Window, WindowControlArea, canvas, div, point,
-    px, size,
+    EventEmitter, Global, MouseButton, ObjectFit, Pixels, RenderImage, SharedString, Size,
+    Stateful, Task, WeakEntity, Window, canvas, div, point, px, size,
 };
 use rnote_client::safe_fs::read_limited;
 use rnote_client::script::skins::MAX_PICTURE_BYTES;
@@ -37,7 +36,6 @@ use crate::dress::wear;
 use crate::frame;
 use crate::paths::Paths;
 use crate::sidebar::recent;
-use crate::style::HEADER_H;
 use crate::theme::{self, Color, Skin, tint};
 use crate::workspace::Workspace;
 
@@ -637,7 +635,7 @@ impl<'a> Painter<'a> {
         });
         let el = self.paint_in(node, in_col, cx);
         let el = if node.style.moves_window {
-            mover(el)
+            frame::moves(el)
         } else {
             el
         };
@@ -884,26 +882,6 @@ fn height_around_body(node: &SkinNode) -> Option<f32> {
             .sum::<f32>();
     }
     Some(height)
-}
-
-/// The mouse moves the window by `el`.
-fn mover(el: Div) -> Div {
-    if !cfg!(target_os = "macos") {
-        return frame::moves(el);
-    }
-    let press = |event: &MouseDownEvent, window: &mut Window, _: &mut App| {
-        // AppKit does this itself at the top of the window.
-        let is_native = event.position.y < px(HEADER_H);
-        if window.default_prevented() || is_native {
-            return;
-        }
-        match event.click_count {
-            2 => window.titlebar_double_click(),
-            _ => window.start_window_move(),
-        }
-    };
-    el.window_control_area(WindowControlArea::Drag)
-        .on_mouse_down(MouseButton::Left, press)
 }
 
 /// `image` with sides up to `most`. A clear pixel does not change the color of the others.
