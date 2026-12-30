@@ -245,8 +245,8 @@ impl EditorView {
         }
     }
 
-    /// Unfolds each of the lines `picked`, in order, of the list from `first` that takes new lines when it
-    /// goes a level up: the ones after it under the same item.
+    /// Unfolds each of the sorted lines `picked` of the list from `first` that takes new lines
+    /// when it goes a level up: the ones after it under the same item.
     pub(super) fn unfold_for_new(&mut self, first: usize, list: &Outline, picked: &[usize]) {
         if self.folded.is_empty() {
             return;
