@@ -1366,6 +1366,63 @@ fn a_vault_with_an_edit_that_cannot_save_stays_open(cx: &mut TestAppContext) {
     assert_eq!(open, Some(d.root.clone()));
     let (said, _) = d.ws.read_with(cx, |w, cx| w.notice(cx)).unwrap();
     assert!(said.ends_with("The vault stays open."), "{said}");
+
+    // The edit it keeps does not hold the next vault.
+    let next = crate::test_dir().canonicalize().unwrap();
+    let path = next.to_string_lossy().into_owned();
+    d.w.update(cx, |shell, window, cx| {
+        shell.open_vault(path.clone(), None, window, cx);
+        shell.close_vault(path.clone(), window, cx);
+    })
+    .unwrap();
+    draw(d.w, cx);
+    let open = d.w.read_with(cx, |shell, cx| shell.vault_root(cx)).unwrap();
+    assert_eq!(open, Some(d.root.clone()));
+    let recent = cx.read(|cx| cx.global::<Saved>().app.recent.clone());
+    assert!(!recent.contains(&path), "{recent:?}");
+}
+
+#[gpui_kit::test]
+fn a_vault_closes_in_all_windows(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "x")], cx);
+    let first = d.root.to_string_lossy().into_owned();
+    let (other, _) = crate::workspace::windows::window_at(&first, cx);
+    let next = crate::test_dir().canonicalize().unwrap();
+    cx.update(|cx| {
+        let next = next.to_string_lossy().into_owned();
+        cx.global_mut::<Saved>().app.recent = vec![first.clone(), next];
+    });
+    d.w.update(cx, |shell, window, cx| shell.close_vault(first, window, cx))
+        .unwrap();
+    draw(d.w, cx);
+    for w in [d.w, other] {
+        let open = w.read_with(cx, |shell, cx| shell.vault_root(cx)).unwrap();
+        assert_eq!(open, Some(next.clone()));
+    }
+    let recent = cx.read(|cx| cx.global::<Saved>().app.recent.clone());
+    assert_eq!(recent, [next.to_string_lossy()]);
+}
+
+#[gpui_kit::test]
+fn the_settings_close_the_menu_of_a_vault(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "x")], cx);
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    vcx.dispatch_action(crate::actions::ToggleVaultRail);
+    draw(d.w, cx);
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    let before = vcx.update(|window, cx| window.focused(cx));
+    let at = vcx.debug_bounds("vault-rail-item-0").unwrap().center();
+    vcx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+    draw(d.w, cx);
+    for has_settings in [true, false] {
+        d.w.update(cx, |shell, window, cx| shell.toggle_settings(window, cx))
+            .unwrap();
+        draw(d.w, cx);
+        let state = |s: &Shell, _: &App| (s.settings().is_some(), s.menu.is_none());
+        assert_eq!(d.w.read_with(cx, state).unwrap(), (has_settings, true));
+    }
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    assert_eq!(vcx.update(|window, cx| window.focused(cx)), before);
 }
 
 #[test]

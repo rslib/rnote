@@ -1099,19 +1099,27 @@ impl Shell {
 
     fn drafts(&self, cx: &App) -> Vec<Draft> {
         let notes = self.workspaces().flat_map(|w| w.read(cx).drafts(cx));
-        let settings = self.panes().filter_map(|pane| {
+        let settings = self.settings_drafts(cx);
+        notes.chain(settings).chain(self.unsaved_code(cx)).collect()
+    }
+
+    fn settings_drafts(&self, cx: &App) -> impl Iterator<Item = Draft> {
+        self.panes().filter_map(|pane| {
             let left = pane.read(cx).edits_left() as u64;
             (left > 0).then(|| Draft {
                 id: (pane.entity_id(), left),
                 name: "the settings".into(),
             })
-        });
-        notes.chain(settings).chain(self.unsaved_code(cx)).collect()
+        })
     }
 
     /// Names what has unsaved edits in this window's notice line.
     pub(crate) fn warn_unsaved(&mut self, then: &str, cx: &mut Context<Self>) {
-        let mut names: Vec<String> = self.drafts(cx).into_iter().map(|d| d.name).collect();
+        self.tell_unsaved(self.drafts(cx), then, cx);
+    }
+
+    fn tell_unsaved(&mut self, drafts: Vec<Draft>, then: &str, cx: &mut Context<Self>) {
+        let mut names: Vec<String> = drafts.into_iter().map(|d| d.name).collect();
         names.sort();
         names.dedup();
         if names.is_empty() {
@@ -1392,7 +1400,7 @@ impl Shell {
         let is_under = LIGHTS_END.max(frame::room(window, cx).left) > VAULT_RAIL_W;
         let top = match is_under && !self.hides_lights {
             false => p.popup,
-            true if self.shows_sidebar(window, cx) => p.sidebar,
+            true if self.open.is_some() && self.shows_sidebar(window, cx) => p.sidebar,
             true => p.page,
         };
         let line = |d: Div| d.border_r_1().border_color(fill(p.line));
@@ -1419,7 +1427,7 @@ impl Shell {
                         .w_full()
                         .flex_1()
                         .min_h_0()
-                        .when(top != p.popup, |d| d.pt(px(RAIL_GAP)))
+                        .when(top != p.popup, |d| d.border_t_1().pt(px(RAIL_GAP)))
                         .pb(px(RAIL_PAD_B))
                         .items_center()
                         .gap(px(RAIL_GAP))
@@ -1974,6 +1982,7 @@ impl Shell {
     pub(crate) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_finder(window, cx);
         self.close_flame(window, cx);
+        self.close_menu(window, cx);
         if self.settings.is_some() {
             return self.leave_settings(window, cx);
         }
@@ -2423,8 +2432,11 @@ impl Render for Shell {
         let p = look.skin();
         let settings = self.settings.as_ref().map(|s| s.0.clone());
         let notes = settings.is_none() || !settings_view::fills(window);
-        let rail = self.vault_rail(p, window, cx).filter(|_| notes);
-        let rail_w = if rail.is_some() { VAULT_RAIL_W } else { 0.0 };
+        let rail_w = if notes {
+            self.vault_rail_width(cx)
+        } else {
+            0.0
+        };
         let avail_w = frame::inside(window).size.width.as_f32() - rail_w;
         let docked = sidebar_beside(avail_w, self.sidebar_hidden(cx));
         if docked {
@@ -2433,6 +2445,7 @@ impl Render for Shell {
         self.sync_skin(window, cx);
         let skin = self.window_skin(docked, notes, avail_w, cx);
         self.sync_lights(skin.as_deref(), window, cx);
+        let rail = self.vault_rail(p, window, cx).filter(|_| notes);
         let places = |name| skin.as_ref().is_some_and(|tree| tree.has_piece(name));
         let room = avail_w - if docked { SIDEBAR_W } else { 0.0 };
         let own_panel = self.right_panel_open && !places("panel");
