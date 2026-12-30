@@ -310,6 +310,27 @@ fn a_quit_warns_about_a_text_that_cannot_be_saved(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_vault_stays_open_with_a_text_that_cannot_be_saved(cx: &mut TestAppContext) {
+    let (d, view) = code("", "", cx);
+    save_bad(&d, &view, cx);
+    let path = d.root.to_string_lossy().into_owned();
+    d.w.update(cx, |shell, window, cx| shell.close_vault(path, window, cx))
+        .unwrap();
+    wait(&d, cx, "the answer", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        toast(&view, cx).is_some_and(|(said, _)| said.ends_with("The vault stays open."))
+    });
+    assert_eq!(
+        toast(&view, cx).unwrap().0,
+        "Edits in config.ts are not saved. The vault stays open."
+    );
+    assert_eq!(kept(cx), 0);
+    assert!(text(&view, cx).contains("nope nope"));
+    let has_vault = |shell: &Shell, _: &gpui_kit::App| shell.workspace().is_some();
+    assert!(d.w.read_with(cx, has_vault).unwrap());
+}
+
+#[gpui_kit::test]
 fn a_change_outside_shows_when_nobody_typed(cx: &mut TestAppContext) {
     let (d, view) = code("", "", cx);
     change_outside(&d, &view, COLORS, cx);

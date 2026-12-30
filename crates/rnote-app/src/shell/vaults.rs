@@ -21,6 +21,15 @@ fn forget(path: &str, cx: &mut App) {
     saved.app.windows.retain(|w| is_other(&w.vault));
     saved.save_app();
     cx.refresh_windows();
+    // The menu bar names a recent vault by its place in the list.
+    let all = cx.global::<Shells>().0.clone();
+    for shell in all.iter().filter_map(WeakEntity::upgrade) {
+        let window = shell.read(cx).window;
+        let sync = |_, window: &mut Window, cx: &mut App| {
+            shell.update(cx, |s, cx| s.sync_menus(window, cx));
+        };
+        window.update(cx, sync).ok();
+    }
 }
 
 fn windows_on(path: &str, cx: &App) -> impl Iterator<Item = Entity<Shell>> {
@@ -108,11 +117,13 @@ impl Shell {
         });
         cx.spawn_in(window, async move |this, cx| {
             let edits = |cx: &App| {
-                let settings = this
-                    .upgrade()
-                    .is_some_and(|s| s.read(cx).saves_settings(cx));
+                let shell = this.upgrade();
+                let shell = shell.as_ref().map(|s| s.read(cx));
+                let has_code = shell.is_some_and(|s| s.typed_code(cx).next().is_some());
+                let saves = shell.is_some_and(|s| s.saves_settings(cx));
                 let w = ws.read(cx);
-                (settings || w.has_drafts(cx), settings || w.saving(cx))
+                let has_drafts = saves || has_code || w.has_drafts(cx);
+                (has_drafts, saves || w.saving(cx))
             };
             let saved = settle(cx, edits).await;
             this.update_in(cx, |shell, window, cx| {
@@ -123,7 +134,7 @@ impl Shell {
                 }
                 if !saved {
                     let mut drafts = ws.read(cx).drafts(cx);
-                    drafts.extend(shell.settings_drafts(cx));
+                    drafts.extend(shell.settings_drafts(cx).chain(shell.typed_code(cx)));
                     return shell.tell_unsaved(drafts, "The vault stays open.", cx);
                 }
                 if shell.shows_vault(&path, cx) {

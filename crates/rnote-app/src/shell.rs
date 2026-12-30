@@ -1068,11 +1068,16 @@ impl Shell {
             id,
             name: vault_of(path).map_or("config.ts".into(), |v| format!("config.ts of {v}")),
         });
+        kept.chain(self.typed_code(cx))
+    }
+
+    /// The texts of `config.ts` in the settings of this window that are not in their file.
+    fn typed_code(&self, cx: &App) -> impl Iterator<Item = Draft> {
         let typed = self.panes().flat_map(|pane| pane.read(cx).unsaved_code());
-        kept.chain(typed.map(|id| Draft {
+        typed.map(|id| Draft {
             id,
             name: "config.ts".into(),
-        }))
+        })
     }
 
     fn saves_settings(&self, cx: &App) -> bool {
@@ -1397,9 +1402,9 @@ impl Shell {
             })
             .child("+");
         // The buttons of the window are wider than the bar, so the bar starts under them.
-        let is_under = LIGHTS_END.max(frame::room(window, cx).left) > VAULT_RAIL_W;
-        let has_buttons = !self.hides_lights && !window.is_fullscreen();
-        let top = match is_under && has_buttons {
+        let is_wider = LIGHTS_END.max(frame::room(window, cx).left) > VAULT_RAIL_W;
+        let is_under = is_wider && !self.hides_lights && !window.is_fullscreen();
+        let top = match is_under {
             false => p.popup,
             true if self.open.is_some() && self.shows_sidebar(window, cx) => p.sidebar,
             true => p.page,
@@ -1420,7 +1425,7 @@ impl Shell {
                         .h(px(TRAFFIC_TOP))
                         .bg(fill(top))
                         .map(|d| frame::round(d, [true, false, false, false], window, cx))
-                        .when(top == p.popup, line),
+                        .when(!is_under, line),
                     window,
                 ))
                 .child(
@@ -1428,7 +1433,7 @@ impl Shell {
                         .w_full()
                         .flex_1()
                         .min_h_0()
-                        .when(top != p.popup, |d| d.border_t_1().pt(px(RAIL_GAP)))
+                        .when(is_under, |d| d.border_t_1().pt(px(RAIL_GAP)))
                         .pb(px(RAIL_PAD_B))
                         .items_center()
                         .gap(px(RAIL_GAP))
