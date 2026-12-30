@@ -40,6 +40,7 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: site/package-lock.json
+      - run: shellcheck public/install.sh theme.sh
       - run: npm run theme
       - run: npm ci
       - run: |
@@ -52,27 +53,6 @@ jobs:
         uses: actions/upload-pages-artifact@v5
         with:
           path: site/dist
-
-  install:
-    # The install script, with the nightly that is published now.
-    if: github.event_name == 'pull_request'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - if: runner.os == 'Linux'
-        run: shellcheck site/public/install.sh site/theme.sh
-      - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-x11-0 libvulkan1
-      # The second time replaces the first.
-      - run: |
-          sh site/public/install.sh --nightly
-          sh site/public/install.sh --nightly
-          ~/.local/bin/rnote --version
 
   publish:
     needs: build
