@@ -14,9 +14,10 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # The newest trunk wins. A run that publishes nothing, such as after a failed release, stops no other.
-  group: ${{ github.workflow }}-${{ github.event.workflow_run.conclusion != 'failure' && github.event.workflow_run.conclusion != 'cancelled' && github.ref || github.run_id }}
-  cancel-in-progress: true
+  # Runs of trunk wait for each other, so the newest one publishes last. A run after a failed
+  # release publishes nothing and must not take the place of one that waits.
+  group: ${{ github.workflow }}-${{ (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -78,10 +79,6 @@ jobs:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/trunk'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    concurrency:
-      # A publish that started goes to its end.
-      group: github-pages
-      cancel-in-progress: false
     permissions:
       pages: write
       id-token: write
