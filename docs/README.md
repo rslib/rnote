@@ -10,7 +10,7 @@ Pick the thing you want to do.
 
 | Guide | What it shows |
 |---|---|
-| [Install a nightly package](install.md) | The Mac app, the AppImage and the `.tar.gz` file |
+| [Install rnote](install.md) | The packages, the command line tools and newer versions |
 | [Keys in the app](keys.md) | Keys, clicks, the menu bar and `rnote ctl` |
 | [Tables in a note](note-tables.md) | Type in the cells of a Markdown table, add rows and columns |
 | [Live tables](tables.md) | Lists of notes and files that you edit in place, also as lanes |

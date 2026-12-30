@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha512};
 
+use crate::download::download;
+
 /// The path of an own `tsc`, for a machine with no internet. It is the native program, because
 /// the check of a draft gives it no environment.
 const OWN: &str = "RNOTE_TSC";
@@ -97,7 +99,8 @@ fn find_in(
     }
     tell();
     let left = end.saturating_duration_since(Instant::now());
-    let bytes = download(&package.url, left)
+    let bytes = download(&package.url, left, MAX_PACKAGE)
+        .and_then(|bytes| bytes.ok_or_else(|| "the server does not have it".into()))
         .map_err(|e| format!("cannot download the type checker: {e}"))?;
     let hash: String = Sha512::digest(&bytes)
         .iter()
@@ -129,30 +132,6 @@ fn remove_others(folder: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn download(url: &str, time: Duration) -> Result<Vec<u8>, String> {
-    let reason = |e: reqwest::Error| match e.is_timeout() {
-        true => "it took too long".to_string(),
-        false if e.is_connect() => "there is no connection to registry.npmjs.org".into(),
-        false => e.without_url().to_string(),
-    };
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(time)
-        .build()
-        .map_err(reason)?;
-    let answer = client.get(url).send().await.map_err(reason)?;
-    let mut answer = answer.error_for_status().map_err(reason)?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = answer.chunk().await.map_err(reason)? {
-        if bytes.len() + chunk.len() > MAX_PACKAGE {
-            return Err("it is too large".into());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
-}
-
 fn unpack(bytes: &[u8], to: &Path) -> io::Result<()> {
     fs::create_dir(to)?;
     let mut folders = BTreeSet::new();
@@ -174,7 +153,6 @@ fn unpack(bytes: &[u8], to: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
 
@@ -195,26 +173,13 @@ mod tests {
         tar.into_inner().unwrap().finish().unwrap()
     }
 
-    /// Answers one request with `bytes`.
-    fn serve(bytes: Vec<u8>) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/tsc.tgz", listener.local_addr().unwrap());
-        std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let _ = stream.read(&mut [0; 4096]);
-            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", bytes.len());
-            let _ = stream.write_all(&[head.as_bytes(), &bytes].concat());
-        });
-        url
-    }
-
     fn package_of(bytes: Vec<u8>) -> Package {
         let hash: String = Sha512::digest(&bytes)
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
         Package {
-            url: serve(bytes),
+            url: crate::download::serve("200 OK", bytes),
             sha512: hash.leak(),
         }
     }

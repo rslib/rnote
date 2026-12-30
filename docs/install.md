@@ -2,28 +2,27 @@
 page-type: howto
 ---
 
-# Install a nightly package
+# Install rnote
 
-A nightly is a package of the newest code, for a Mac or a Linux PC with no Rust on it.
-It can have faults, and a new one comes each night when the code changed.
+Install a package on a Mac or a Linux PC.
+There are two channels.
 
-Get the file for your computer from the [nightly release](https://github.com/rslib/rnote/releases/tag/nightly).
+| Channel | What it is | Where |
+|---|---|---|
+| Stable | Each version with a number, such as `0.2.0` | [The latest release](https://github.com/rslib/rnote/releases/latest) |
+| Nightly | The newest code, built each night when it changed. It can have faults. | [The nightly release](https://github.com/rslib/rnote/releases/tag/nightly) |
+
+Get the file for your computer, where `<label>` is the version number or `nightly`.
 
 | Computer | File |
 |---|---|
-| Mac with Apple silicon | `rnote-nightly-macos-arm64.dmg` |
-| Linux on Intel or AMD | `rnote-nightly-linux-x86_64.AppImage` or `.tar.gz` |
-| Linux on ARM | `rnote-nightly-linux-aarch64.AppImage` or `.tar.gz` |
+| Mac with Apple silicon | `rnote-<label>-macos-arm64.dmg` |
+| Linux on Intel or AMD | `rnote-<label>-linux-x86_64.AppImage` or `.tar.gz` |
+| Linux on ARM | `rnote-<label>-linux-aarch64.AppImage` or `.tar.gz` |
 
 ## Before you begin
 
-- On Linux, have glibc 2.35 or newer, as in Ubuntu 22.04, and a Vulkan driver.
-- To start rnote in a terminal, have `~/.local/bin` on your `PATH`.
-  Put this line in `~/.zprofile` on a Mac or in `~/.profile` on Linux, then open a new terminal or log in again:
-
-  ```bash
-  export PATH="$HOME/.local/bin:$PATH"
-  ```
+On Linux, have glibc 2.35 or newer, as in Ubuntu 22.04, and a Vulkan driver.
 
 ## Install on a Mac
 
@@ -33,45 +32,55 @@ Get the file for your computer from the [nightly release](https://github.com/rsl
 3. Open System Settings, then Privacy & Security, and press **Open Anyway** next to the line about rnote.
    The button is there for about an hour after you tried to open the app.
 
-The other programs are in the app too.
-Link the ones you use in a terminal:
-
-```bash
-mkdir -p ~/.local/bin
-ln -sf /Applications/rnote.app/Contents/MacOS/rnote ~/.local/bin/rnote
-ln -sf /Applications/rnote.app/Contents/MacOS/rnote-mcp ~/.local/bin/rnote-mcp
-```
-
 ## Install on Linux
 
 The AppImage is one file that runs as it is:
 
 ```bash
-mkdir -p ~/.local/bin
-install -m 755 rnote-nightly-linux-x86_64.AppImage ~/.local/bin/rnote
-ln -sf rnote ~/.local/bin/rnote-mcp
-rnote ~/Notes
+chmod +x rnote-nightly-linux-x86_64.AppImage
+./rnote-nightly-linux-x86_64.AppImage ~/Notes
 ```
 
-The link starts the MCP server for agents, because the AppImage looks at the name you call it by.
+Use the name of your own file here and below.
+Keep the file in a folder where it can stay, because the command line tools link to it.
 
-The `.tar.gz` file also gives rnote an icon and a place in the menu of the desktop:
+The `.tar.gz` file puts the programs in `~/.local/bin`, and rnote in the menu of the desktop:
 
 ```bash
 mkdir -p ~/.local
 tar -C ~/.local --strip-components=1 -xzf rnote-nightly-linux-x86_64.tar.gz
 ```
 
-## Get a newer nightly
+## Get the command line tools
 
-Quit rnote, install the new file over the old one, then end the old engine:
+The `.tar.gz` file already has them in `~/.local/bin`.
+For the other packages, open Settings, go to **About** and press **Install** next to Command line tools.
+rnote puts two links in `~/.local/bin`:
 
-```bash
-pkill -x rnote-engine
-```
+- `rnote` opens a vault, and [runs commands](keys.md) such as `rnote ctl` and `rnote check`.
+- `rnote-mcp` lets [an AI agent](mcp.md) work in a vault.
 
-The engine keeps running after you close the app, so without this step the new app talks to the old engine.
-`rnote --version` shows the day and the commit of the build.
+When the terminal does not find `rnote`, press **Copy the line** in the same place.
+Put the line in `~/.zprofile` on a Mac or in `~/.profile` on Linux, then log in again.
+
+## Get a newer version
+
+In **About**, press **Check now**, or turn on **Look once a day**.
+rnote gets one small file from GitHub and sends nothing about you or your notes.
+GitHub sees your IP address, as each website does.
+
+When a newer version is ready, a dot shows on the gear.
+rnote never installs anything by itself, so do this:
+
+1. Press **Get it** to open the page with the packages, and get the new file.
+2. Quit rnote.
+3. Install the new file as you did the first time.
+   On a Mac, let Finder replace the old app.
+4. Open **About**, and press **Install** next to Command line tools if the button is there.
+   A Stable AppImage has the version in its name, so the links must go to the new file.
+
+**Channel** says which of the two rnote looks at.
+rnote does not offer a version that is older than yours.
 
 ## Edge cases
 
@@ -81,9 +90,10 @@ The engine keeps running after you close the app, so without this step the new a
 | You want to check a download | Compare `shasum -a 256 <file>` with its line in `SHA256SUMS` of the same release. |
 | The Mac has an Intel processor | [Build from source](../README.md#build-from-source). |
 | No window opens on Linux | Install the Vulkan driver of your graphics card, such as `mesa-vulkan-drivers`. |
+| About says that this rnote is not a package from GitHub | You built it, or your Linux distribution did. Get a newer one in the same way. |
 
 ## What's next
 
-- [Connect an AI agent to a vault](mcp.md) with the `rnote-mcp` you linked.
+- [Connect an AI agent to a vault](mcp.md)
 - [Keys in the app](keys.md)
 - [Settings](settings.md)

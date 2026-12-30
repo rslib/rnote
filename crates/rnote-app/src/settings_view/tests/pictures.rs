@@ -243,6 +243,53 @@ fn take_all(theme: &'static str) {
     icons.take("search-640");
 }
 
+/// The About page of a package, with what it can say, and the gear in the window of the notes.
+fn take_updates(theme: &'static str) {
+    use crate::updates::{Now, Updates, tests as updates};
+    use rnote_client::release::Channel::*;
+    let mut pic = Pictures::new(theme, (1100., 620.));
+    pic.cx
+        .update(|cx| updates::begin(Some(updates::release(Nightly, 20)), cx));
+    // The view looks at the update state from its start.
+    pic.change(|_, _, cx| cx.emit(super::super::SettingsEvent::Close));
+    let view = pic.w.update(&mut pic.cx, |shell, window, cx| {
+        shell.toggle_settings(window, cx);
+        shell.settings().unwrap().clone()
+    });
+    pic.view = view.unwrap();
+    pic.settle();
+    pic.change(|view, window, cx| view.go_to(Page::About, window, cx));
+    pic.take("updates-first");
+    let known = [
+        ("current", Some(updates::release(Nightly, 20))),
+        ("newer", Some(updates::release(Nightly, 21))),
+        ("none", None),
+    ];
+    for (name, latest) in known {
+        pic.cx.update(|cx| updates::know(latest, cx));
+        pic.settle();
+        pic.take(&format!("updates-{name}"));
+    }
+    pic.cx
+        .update(|cx| cx.update_global::<Updates, _>(|u, _| u.now = Now::Failed));
+    pic.settle();
+    pic.take("updates-failed");
+    pic.cx
+        .update(|cx| updates::know(Some(updates::release(Nightly, 21)), cx));
+    pic.change(|_, _, cx| cx.emit(super::super::SettingsEvent::Close));
+    pic.take("updates-gear");
+}
+
+#[test]
+fn light_updates() {
+    take_updates("light");
+}
+
+#[test]
+fn dark_updates() {
+    take_updates("dark");
+}
+
 const LOOK: &str = r##"import { config, theme } from "rnote";
 
 export default config(function* () {

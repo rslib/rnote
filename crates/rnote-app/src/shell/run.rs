@@ -427,6 +427,15 @@ impl Shell {
             )
             .on_command(
                 &can,
+                cx.listener(|this, _: &CheckUpdates, window, cx| {
+                    this.show_settings(window, cx, |view, window, cx| {
+                        view.go_to(Page::About, window, cx);
+                    });
+                    crate::updates::check(cx);
+                }),
+            )
+            .on_command(
+                &can,
                 cx.listener(|this, _: &ToggleSettings, window, cx| {
                     this.toggle_settings(window, cx);
                 }),

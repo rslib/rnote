@@ -133,7 +133,7 @@ Format works on a note alone.
 
 | Menu | Items |
 |---|---|
-| rnote | About rnote, Settings, Open Configuration, Services, Hide rnote, Hide Others, Show All, Quit rnote |
+| rnote | About rnote, Check for Updates, Settings, Open Configuration, Services, Hide rnote, Hide Others, Show All, Quit rnote |
 | File, to make | New Note, New Secret Note, New Board, New from Template, Today's Note |
 | File, to open and close | New Window, Open Vault, Open Recent Vault, Close Tab, Close Window |
 | File, on the open file | Rename, Move To, Show in Finder, Pages and PDF, Move to Trash... |

@@ -2,6 +2,8 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -21,6 +23,10 @@ const SPAWN_WAIT: Duration = Duration::from_secs(5);
 
 /// How long a starter waits for a stale engine to leave before it gives up.
 const STOP_WAIT: Duration = SPAWN_WAIT;
+
+/// The oldest package whose engine this process takes. It is 0 after this process started
+/// an engine, so an old `rnote-engine` on the disk is not started again and again.
+static OLDEST: LazyLock<AtomicU64> = LazyLock::new(|| AtomicU64::new(crate::release::time()));
 
 /// How long a starter waits for `Status` or `Shutdown` on an existing engine.
 const HANDSHAKE_WAIT: Duration = Duration::from_secs(2);
@@ -130,52 +136,59 @@ impl Client {
     }
 
     /// Connects, starting the engine when none answers: waits up to 5 s for its
-    /// socket, then tries once more. An engine with an older protocol is asked to
-    /// stop and is replaced, once.
+    /// socket, then tries once more. An engine with an older protocol, or of an older
+    /// package than this program, is asked to stop and is replaced, once.
     pub async fn connect_or_spawn() -> io::Result<Client> {
         let sock = socket_path(&ensure_runtime_dir()?);
-        Self::connect_or_spawn_at(&sock, spawn_engine).await
+        Self::connect_or_spawn_at(&sock, &OLDEST, spawn_engine).await
     }
 
-    /// Like `connect_or_spawn` for the socket `sock`, starting an engine with `spawn`.
+    /// Like `connect_or_spawn` for the socket `sock` and engines of the time `oldest` or
+    /// later, starting an engine with `spawn`.
     pub async fn connect_or_spawn_at(
-        sock: &std::path::Path,
+        sock: &Path,
+        oldest: &AtomicU64,
         spawn: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<Client> {
+        let time = oldest.load(Ordering::Relaxed);
+        let is_new = |s: &StatusReply| s.protocol >= PROTOCOL_VERSION && s.time >= time;
         if let Ok(mut c) = Self::connect_to(sock).await {
-            let proto = tokio::time::timeout(HANDSHAKE_WAIT, c.protocol())
+            let status = tokio::time::timeout(HANDSHAKE_WAIT, c.status())
                 .await
                 .map_err(|_| {
                     io::Error::new(io::ErrorKind::TimedOut, "engine status timed out")
                 })??;
-            if proto >= PROTOCOL_VERSION {
+            if is_new(&status) {
                 return Ok(c);
             }
             let _ = tokio::time::timeout(HANDSHAKE_WAIT, c.call(None, None, &Op::Shutdown)).await;
             drop(c);
             let until = Instant::now() + STOP_WAIT;
             loop {
+                let is_late = Instant::now() >= until;
                 match Self::connect_to(sock).await {
                     Err(_) => break,
                     Ok(mut live) => {
-                        if let Ok(Ok(p)) =
-                            tokio::time::timeout(HANDSHAKE_WAIT, live.protocol()).await
-                            && p >= PROTOCOL_VERSION
+                        if let Ok(Ok(status)) =
+                            tokio::time::timeout(HANDSHAKE_WAIT, live.status()).await
+                            // An engine that only comes from an older package still works.
+                            && (is_new(&status) || is_late && status.protocol >= PROTOCOL_VERSION)
                         {
                             return Ok(live);
                         }
                         drop(live);
                     }
                 }
-                if Instant::now() >= until {
+                if is_late {
                     return Err(io::Error::other(
-                        "an engine with an older protocol is running and did not stop",
+                        "an older engine is running and did not stop",
                     ));
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         }
         spawn()?;
+        oldest.store(0, Ordering::Relaxed);
         let until = Instant::now() + SPAWN_WAIT;
         while Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -186,12 +199,10 @@ impl Client {
         Self::connect_to(sock).await
     }
 
-    async fn protocol(&mut self) -> io::Result<u32> {
-        let s: StatusReply = self
-            .call_as(None, None, &Op::Status)
+    async fn status(&mut self) -> io::Result<StatusReply> {
+        self.call_as(None, None, &Op::Status)
             .await
-            .map_err(io::Error::other)?;
-        Ok(s.protocol)
+            .map_err(io::Error::other)
     }
 
     /// Sends one request and returns the raw JSON text of its result. The text

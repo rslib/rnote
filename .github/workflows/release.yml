@@ -1,0 +1,92 @@
+name: release
+
+# A tag such as v0.2.0 makes a release with the packages of its commit.
+on:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A stop in the middle of a publish would leave a draft.
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      version: ${{ steps.plan.outputs.version }}
+      since: ${{ steps.plan.outputs.since }}
+      newest: ${{ steps.plan.outputs.newest }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - id: plan
+        run: |
+          release=$(packaging/release.sh stable)
+          version=$(jq -r .version <<< "$release")
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml has the version $version."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD origin/trunk; then
+            echo "::error::The commit of the tag is not on trunk."
+            exit 1
+          fi
+          {
+            echo "release=$release"
+            echo "version=$version"
+            echo "since=$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2> /dev/null || true)"
+            echo "newest=$(git tag --list 'v*' | grep -v '[-]' | sort -V | tail -1)"
+          } >> "$GITHUB_OUTPUT"
+
+  package:
+    needs: plan
+    uses: ./.github/workflows/packages.yml
+    with:
+      release: ${{ needs.plan.outputs.release }}
+      label: ${{ needs.plan.outputs.version }}
+
+  publish:
+    needs: [plan, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Make the release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE: ${{ needs.plan.outputs.release }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          SINCE: ${{ needs.plan.outputs.since }}
+          NEWEST: ${{ needs.plan.outputs.newest }}
+        run: |
+          echo "$RELEASE" > latest.json
+          sha256sum rnote-* latest.json > SHA256SUMS
+          flags=(--verify-tag --title "rnote $VERSION" --generate-notes)
+          [ -z "$SINCE" ] || flags+=(--notes-start-tag "$SINCE")
+          # The Stable channel does not offer a version such as 1.0.0-beta.1.
+          if [[ $VERSION == *-* ]]; then
+            flags+=(--prerelease)
+          elif [ "v$VERSION" != "$NEWEST" ]; then
+            # GitHub makes each new release the latest one, also a late tag of an old version.
+            flags+=(--latest=false)
+          fi
+          # A run that was stopped can leave a draft.
+          if [ "$(gh release view "v$VERSION" --json isDraft --jq .isDraft)" = true ]; then
+            gh release delete "v$VERSION" --yes
+          fi
+          gh release create "v$VERSION" "${flags[@]}" rnote-* latest.json SHA256SUMS

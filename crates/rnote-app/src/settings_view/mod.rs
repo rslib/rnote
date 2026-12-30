@@ -7,13 +7,16 @@ use std::time::Duration;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, Global, KeyDownEvent, ScrollHandle,
-    Subscription, Task, Window,
+    App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, Global,
+    KeyDownEvent, ScrollHandle, Subscription, Task, Window,
 };
+use rnote_client::release::Channel;
 use rnote_client::script::ConfigScope;
 use rnote_client::script::settings::{Kind, Page, SETTINGS, Setting};
 use serde_json::Value;
 
+use crate::tools::{self, Tools};
+use crate::updates;
 use crate::vault::Vault;
 use crate::workspace::{ScriptFacts, Workspace, WorkspaceEvent};
 use appearance::Appearance;
@@ -28,7 +31,7 @@ pub(crate) use tests::OwnDir;
 mod appearance;
 mod code;
 mod draw;
-pub(crate) use draw::{Tones, boxed, segment, segments};
+pub(crate) use draw::{Tones, boxed, news, segment, segments};
 mod files;
 mod remember;
 mod rows;
@@ -177,6 +180,15 @@ impl SettingsView {
                 this.read(false, window, cx);
             }
         }));
+        if cx.has_global::<updates::Updates>() {
+            events.push(
+                cx.observe_global_in::<updates::Updates>(window, |this, window, cx| {
+                    if this.page == Page::About || !this.query.is_empty() {
+                        this.show(window, cx);
+                    }
+                }),
+            );
+        }
         if let Some(open) = &open {
             events.push(cx.subscribe_in(&open.workspace, window, Self::on_workspace));
             let drawn = open.workspace.read(cx).drawn.clone();
@@ -584,6 +596,20 @@ impl SettingsView {
             Act::Internet(true) => self.answer(window, cx, |w, cx| w.trust_vault_network(cx)),
             Act::Internet(false) => self.answer(window, cx, |w, cx| w.untrust_vault_network(cx)),
             Act::Docs => cx.open_url(DOCS),
+            Act::Check => updates::check(cx),
+            Act::Daily(on) => updates::set_daily(*on, cx),
+            Act::Get => cx.open_url(updates::channel(cx).page()),
+            Act::InstallTools => {
+                match Tools::here().map(|tools| tools.install()) {
+                    Some(Err(e)) => self.say(format!("Cannot make the links: {e}"), true, cx),
+                    _ => self.say("Installed".into(), false, cx),
+                }
+                self.show(window, cx);
+            }
+            Act::CopyPath => {
+                cx.write_to_clipboard(ClipboardItem::new_string(tools::PATH_LINE.into()));
+                self.say("Copied".into(), false, cx);
+            }
         }
     }
 
@@ -748,7 +774,7 @@ impl SettingsView {
         let Some(Item::Row(row)) = self.items.get(menu.item) else {
             return false;
         };
-        let Some((setting, values)) = row.choice() else {
+        let Some((pick, values)) = row.choice() else {
             return false;
         };
         match key {
@@ -756,7 +782,7 @@ impl SettingsView {
             "down" => menu.at = (menu.at + 1).min(values.len() - 1),
             "enter" | "space" => {
                 let value = values[menu.at].clone();
-                self.pick(setting, &value, window, cx);
+                self.pick(pick, &value, window, cx);
             }
             "escape" => self.menu = None,
             _ => {
@@ -770,14 +796,18 @@ impl SettingsView {
     }
 
     /// Takes a value of a choice.
-    fn pick(
-        &mut self,
-        setting: &'static Setting,
-        value: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn pick(&mut self, pick: rows::Pick, value: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
+        let setting = match pick {
+            rows::Pick::Setting(setting) => setting,
+            rows::Pick::Channel => {
+                let channel = Channel::ALL.into_iter().find(|c| c.name() == value);
+                if let Some(channel) = channel.filter(|c| *c != updates::channel(cx)) {
+                    updates::set_channel(channel, cx);
+                }
+                return cx.notify();
+            }
+        };
         if let Shown::Text { text, own, base } = self.shown(setting)
             && text != value
         {

@@ -8,7 +8,7 @@ The app edits notes with live preview, so Markdown marks hide on every line exce
 
 ## Install
 
-[A nightly package](docs/install.md) runs on a Mac with Apple silicon and on Linux, with no Rust.
+[A package](docs/install.md) runs on a Mac with Apple silicon and on Linux, with no Rust.
 
 ### Build from source
 

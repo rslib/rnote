@@ -43,6 +43,8 @@ mod state;
 mod style;
 mod tasks_view;
 mod theme;
+mod tools;
+mod updates;
 mod vault;
 mod workspace;
 
@@ -98,16 +100,13 @@ fn test_dir() -> PathBuf {
 
 const USAGE: &str = "usage: rnote [--version] [--no-skin] [--smoke | --smoke-edit | --smoke-restore | --bench --report <file> | --shot <one|end|tasks|menu|preview|split|split3|narrow|peek|pages|moved|start>] [<vault folder>]\n       rnote ctl <vault> <open <path> [--split right|down] | close [path] | split <right|down> | focus <left|right|up|down> | sidebar [on|off|toggle] | right-panel [on|off|toggle] | drawer [on|off|toggle] | pane <id> [--split right|down] | reload | run <command> | notice <message...>>\n       rnote rules check <vault folder>\n       rnote check [<vault folder>]\n       rnote bots <list | add <name> | remove <name>>\n       rnote skills <list | install | remove> [<tool>... | --dir <folder>]";
 
-/// The day and the commit of a nightly, such as `nightly 2026-12-30 (5181e31)`.
-const NIGHTLY: Option<&str> = option_env!("RNOTE_NIGHTLY");
-
 /// The name and the version of this build.
 fn version() -> String {
-    let name = concat!("rnote ", env!("CARGO_PKG_VERSION"));
-    match NIGHTLY.filter(|nightly| !nightly.is_empty()) {
-        Some(nightly) => format!("{name}, {nightly}"),
-        None => name.into(),
-    }
+    let release = rnote_client::release::this().map(rnote_client::release::Release::name);
+    format!(
+        "rnote {}",
+        release.as_deref().unwrap_or(env!("CARGO_PKG_VERSION"))
+    )
 }
 
 #[derive(Default)]
@@ -538,6 +537,10 @@ fn main() -> ExitCode {
         let recent = saved.app.recent.clone();
         cx.set_global(saved);
         cx.set_global(EngineHandle(engine.clone()));
+        updates::install(rnote_client::release::this().cloned(), cx);
+        if preview.is_none() && run.is_none() {
+            updates::watch(cx);
+        }
         if let Some(run) = preview {
             cx.set_global(run);
         }
