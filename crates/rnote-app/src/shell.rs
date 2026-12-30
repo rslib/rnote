@@ -158,6 +158,8 @@ fn window_options(
             appears_transparent: true,
             traffic_light_position: Some(point(px(TRAFFIC_LIGHTS.0), px(TRAFFIC_LIGHTS.1))),
         }),
+        // Else macOS keeps the clicks in the header, to move the window.
+        app_owns_titlebar_drag: true,
         window_min_size: Some(size(px(MIN_W), px(MIN_H))),
         // A scripted run must not take the keyboard from whatever the user types in.
         focus: !scripted,
@@ -1376,10 +1378,13 @@ impl Shell {
                 .map(|d| frame::round(d, self.at_left(cx), window, cx))
                 .border_r_1()
                 .border_color(fill(p.line))
-                .pt(px(TRAFFIC_TOP))
                 .pb(px(RAIL_PAD_B))
                 .items_center()
                 .gap(px(RAIL_GAP))
+                .child(frame::drag_row(
+                    div().w_full().flex_none().h(px(TRAFFIC_TOP - RAIL_GAP)),
+                    window,
+                ))
                 .child(
                     v_flex()
                         .id("vault-rail-list")
@@ -2565,9 +2570,7 @@ impl Render for Shell {
         });
         let root = root.children(flame);
         root.when_some(self.finder.as_ref(), |d, (f, _, _)| d.child(f.clone()))
-            .when(cfg!(any(test, not(target_os = "macos"))), |d| {
-                d.child(frame::follow())
-            })
+            .child(frame::follow())
             .when(!self.hides_lights, |d| {
                 d.children(frame::controls(p, window, cx))
             })

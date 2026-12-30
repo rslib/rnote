@@ -181,6 +181,12 @@ fn the_empty_part_of_a_header_row_moves_the_window(cx: &mut TestAppContext) {
     assert_eq!(asked(cx), [Ask::Move]);
     drag(empty, (0., HEADER_H * 3.), w, cx);
     assert_eq!(asked(cx), [Ask::Move], "a step out of the row");
+    cx.dispatch_action(w.into(), crate::actions::ToggleVaultRail);
+    cx.run_until_parked();
+    draw(w, cx);
+    let rail = at("vault-rail", w, cx);
+    drag(rail.origin + point(px(9.), px(9.)), (0., 9.), w, cx);
+    assert_eq!(asked(cx), [Ask::Move], "over the vaults");
     press(MouseButton::Left, 2, empty, w, cx);
     assert_eq!(asked(cx), [Ask::Zoom]);
     press(MouseButton::Right, 1, empty, w, cx);
@@ -190,6 +196,22 @@ fn the_empty_part_of_a_header_row_moves_the_window(cx: &mut TestAppContext) {
     drag(tab, (30., 0.), w, cx);
     press(MouseButton::Left, 2, tab, w, cx);
     press(MouseButton::Right, 1, tab, w, cx);
+    assert_eq!(asked(cx), [], "a tab keeps its presses");
+}
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn a_header_row_moves_a_window_with_the_buttons_of_the_mac(cx: &mut TestAppContext) {
+    let w = framed(cx);
+    cx.simulate_window_decorations_change(w.into(), Decorations::Server);
+    draw(w, cx);
+    let row = at("strip-tabs-0", w, cx);
+    let empty = point(row.right() - px(20.), row.center().y);
+    drag(empty, (MOVE_FROM + 1., 0.), w, cx);
+    press(MouseButton::Left, 2, empty, w, cx);
+    press(MouseButton::Right, 1, empty, w, cx);
+    assert_eq!(asked(cx), [Ask::Move, Ask::Zoom]);
+    drag(at("tab-0-A.md", w, cx).center(), (30., 0.), w, cx);
     assert_eq!(asked(cx), [], "a tab keeps its presses");
 }
 

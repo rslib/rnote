@@ -967,6 +967,8 @@ fn a_question_brings_the_buttons_of_the_window_back() {
         it.cx.run_until_parked();
         assert_eq!(hides(&it), hides_now);
     }
+    it.click_only(20., 20.);
+    assert!(it.w.read_with(&it.cx, |_, _| ()).is_err(), "it closes");
 }
 
 #[test]

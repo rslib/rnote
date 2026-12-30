@@ -196,8 +196,13 @@ enum Ask {
 
 #[cfg(not(test))]
 fn ask(ask: Ask, window: &mut Window, _: &mut App) {
+    if cfg!(target_os = "macos") && window.is_fullscreen() {
+        return;
+    }
     match ask {
         Ask::Move => window.start_window_move(),
+        // What a double click does is a setting of macOS.
+        Ask::Zoom if cfg!(target_os = "macos") => window.titlebar_double_click(),
         Ask::Zoom => window.zoom_window(),
         Ask::Menu(at) => window.show_window_menu(at),
     }
@@ -265,7 +270,11 @@ pub fn follow() -> impl IntoElement {
 pub fn drag_row<E: InteractiveElement>(row: E, window: &Window) -> E {
     let row = row.window_control_area(WindowControlArea::Drag);
     if !is_own(window) {
-        return row;
+        // Another desktop that draws the frame has its own title bar over this row.
+        return match cfg!(target_os = "macos") {
+            true => moves(row),
+            false => row,
+        };
     }
     moves(row).on_mouse_down(MouseButton::Right, |event, window, cx| {
         let press = cx.default_global::<Press>();
