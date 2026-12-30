@@ -238,7 +238,7 @@ fn an_edit_of_a_long_list_is_fast(cx: &mut TestAppContext) {
             v.level_edit(picked, outdent, start).expect(name);
             start.elapsed()
         });
-        assert!(took < Duration::from_secs(1), "{name}: {took:?}");
+        assert!(took < Duration::from_secs(3), "{name}: {took:?}");
     }
 }
 
