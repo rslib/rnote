@@ -14,7 +14,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  # The newest trunk wins. A run that publishes nothing, such as after a failed release, stops no other.
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.conclusion != 'failure' && github.event.workflow_run.conclusion != 'cancelled' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 permissions:

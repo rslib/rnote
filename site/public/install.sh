@@ -50,11 +50,13 @@ is_open() {
 is_ours() {
   if [ -L "$1" ]; then
     case $(readlink "$1") in
-      */rnote.app/Contents/MacOS/* | *.AppImage) return 0 ;;
+      */rnote.app/Contents/MacOS/* | */rnote*.AppImage) return 0 ;;
       *) return 1 ;;
     esac
   fi
-  [ ! -e "$1" ] || [ -e "$HOME/.local/share/licenses/rnote/LICENSE" ]
+  [ -e "$1" ] || return 0
+  # A script there is from the user.
+  [ -e "$HOME/.local/share/licenses/rnote/LICENSE" ] && [ "$(head -c 4 "$1" | tail -c 3)" = ELF ]
 }
 
 install_mac() {
@@ -70,9 +72,10 @@ install_mac() {
   fi
   app=$apps/rnote.app
   ! is_open "$app/Contents/MacOS/rnote" || fail "Quit rnote first, then run this again."
+  [ ! -e "$app" ] || [ -w "$app/Contents/MacOS" ] || fail "You cannot replace $app. Delete it first."
 
   mkdir "$work/disk"
-  hdiutil attach -quiet -nobrowse -readonly -mountpoint "$work/disk" "$1"
+  hdiutil attach -quiet -nobrowse -readonly -mountpoint "$work/disk" "$1" || fail "The package does not open."
   mounted=$work/disk
   codesign --verify --deep --strict "$mounted/rnote.app" || fail "The app in the package is damaged."
   try "$mounted/rnote.app/Contents/MacOS/rnote"
@@ -120,7 +123,7 @@ clean_up() {
   [ -z "$mounted" ] || hdiutil detach -quiet -force "$mounted" || echo "Eject $mounted yourself." >&2
   if [ -n "$app" ]; then
     [ -e "$app" ] || [ ! -e "$app.old" ] || mv "$app.old" "$app"
-    rm -rf "$app.new" "$app.old"
+    rm -rf "$app.new" "$app.old" || echo "Delete $app.old yourself." >&2
   fi
   if [ -e "$work/files" ]; then
     while read -r file; do rm -f "$HOME/.local/${file#./}.new"; done < "$work/files"
