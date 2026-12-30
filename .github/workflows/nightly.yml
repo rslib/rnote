@@ -63,6 +63,12 @@ jobs:
       release: ${{ needs.plan.outputs.release }}
       label: ${{ needs.plan.outputs.label }}
 
+  bench:
+    # A slow bench turns the night red, and the packages still go out.
+    needs: plan
+    if: github.event_name != 'pull_request' && needs.plan.outputs.build == 'true'
+    uses: ./.github/workflows/bench.yml
+
   publish:
     needs: [plan, package]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/trunk'
