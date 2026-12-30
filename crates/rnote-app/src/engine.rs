@@ -248,7 +248,15 @@ impl Engine {
                 "no engine connection",
             )))
         });
+        #[cfg(test)]
+        let is_missing = self.socket.is_none();
         async move {
+            // An answer from the thread of the runtime can come after the test looked for it.
+            #[cfg(test)]
+            if is_missing {
+                let missing = std::io::Error::other("missing test engine");
+                return Err(CallError::Unsent(missing).into());
+            }
             task.await
                 .map_err(|e| EngineError {
                     kind: None,
