@@ -179,9 +179,11 @@ Heading, List and Quote apply to each selected line, but not to code.
 | Cmd+Shift+H | Toggle highlight (`==`) |
 | Cmd+Shift+K | Wrap the selection in a Markdown link |
 | Cmd+Return | Turn a line into a task or toggle its checkbox |
-| Cmd+Option+[ | Fold the heading section at the caret |
-| Cmd+Option+] | Unfold the heading section at the caret |
-| Cmd+A | Select the entire note |
+| Cmd+Option+[ | Fold the list item or the heading section at the caret |
+| Cmd+Option+] | Unfold the list item or the heading section at the caret |
+| Cmd+. | [Zoom in](lists.md#zoom-in-to-an-item) to the list item at the caret |
+| Cmd+Shift+. | Zoom out by one item, then to the whole note |
+| Cmd+A | Select the entire note, or the item you zoomed in to |
 | Cmd+C, Cmd+X, Cmd+V | Copy, cut and paste |
 | Cmd+Shift+V | Paste only text, without files or images |
 | Cmd+Z | Undo |
@@ -245,7 +247,9 @@ A query without matches shows "No matching notes".
 | Hold Cmd and point at a wiki link | Preview the start of the linked note after 300 ms |
 | Click on a task checkbox | Toggle the checkbox |
 | Click on a note title | Rename the note inline |
-| Click on a fold button, fold dots or note embed | Fold or unfold the heading, or open the embedded note |
+| Click on a fold button, fold dots or note embed | Fold or unfold the heading or list item, or open the embedded note |
+| Click on the dot or number of a list item | Zoom in to that item |
+| Click on a vertical line of a list | Fold the item that the line belongs to |
 | Click on an agent's badge in the margin | Open the note's history at that change |
 | Click on Accept or Dismiss above the note | Apply or discard the agent's requested change |
 | Click on Open above the note | Open the other note the agent wants to change |
