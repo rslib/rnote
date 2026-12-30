@@ -62,6 +62,8 @@ fn the_buttons_are_in_the_corner_and_the_rows_leave_room(cx: &mut TestAppContext
     let gap = panel.left() - at("strip-tabs-0", w, cx).right();
     assert!(gap < px(TOGGLE_HIT), "the tabs get the room back");
     assert!(panel.contains(&first.center()));
+    let tabs = at("right-panel-tabs", w, cx);
+    assert!(!tabs.intersects(&first), "{tabs:?} {first:?}");
 }
 
 #[gpui_kit::test]
@@ -155,6 +157,21 @@ fn the_empty_part_of_a_header_row_moves_the_window(cx: &mut TestAppContext) {
     press(MouseButton::Left, 2, tab, w, cx);
     press(MouseButton::Right, 1, tab, w, cx);
     assert_eq!(asked(cx), [], "a tab keeps its presses");
+}
+
+#[gpui_kit::test]
+fn a_press_ends_with_the_button(cx: &mut TestAppContext) {
+    let w = framed(cx);
+    let row = at("window-minimize", w, cx);
+    let empty = point(row.left() - px(60.), row.center().y);
+    press(MouseButton::Left, 1, empty, w, cx);
+    let mut vcx = VisualTestContext::from_window(w.into(), cx);
+    vcx.simulate_event(MouseMoveEvent {
+        position: empty + point(px(0.), px(200.)),
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::none(),
+    });
+    assert_eq!(asked(cx), [], "that button went down over the page");
 }
 
 #[gpui_kit::test]

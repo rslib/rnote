@@ -591,7 +591,8 @@ pub(in crate::editor) fn element(
 pub(super) fn tip_el(at: Point<Pixels>, tip: Tip, window: &Window, cx: &App) -> AnyElement {
     let dress = Dress::new(SkinPart::Tip, cx);
     let p = dress.inside(false);
-    let is_low = at.y > window.viewport_size().height * 0.6;
+    let inside = crate::frame::inside(window);
+    let is_low = at.y > inside.top() + inside.size.height * 0.6;
     let (anchor, by) = match is_low {
         true => (Anchor::BottomLeft, point(px(14.), px(-10.))),
         false => (Anchor::TopLeft, point(px(14.), px(16.))),

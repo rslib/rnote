@@ -769,7 +769,8 @@ impl<'a> Painter<'a> {
                 let children = self.children(node, cx);
                 let fills = self.fills.contains(&name.as_str());
                 let along = if in_col { style.height } else { style.width };
-                el.flex()
+                // A strip that moves the window can be under it.
+                frame::takes_press(el.flex())
                     .when(self.in_mover, |el| el.occlude())
                     .when(fills, |el| el.self_stretch())
                     .when(fills && along.is_none(), |el| {

@@ -8,9 +8,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, Bounds, Decorations, DispatchPhase, Div, Global, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point,
-    Stateful, StatefulInteractiveElement, Styled, Window, WindowButton, WindowControlArea, canvas,
-    div, point, px, size,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    Point, Stateful, StatefulInteractiveElement, Styled, Window, WindowButton, WindowControlArea,
+    canvas, div, point, px, size,
 };
 
 use crate::actions::CloseWindow;
@@ -58,6 +58,7 @@ pub type At = [bool; 4];
 pub const ALL: At = [true; 4];
 pub const LEFT: At = [true, false, false, true];
 pub const RIGHT: At = [false, true, true, false];
+pub const BOTTOM: At = [false, false, true, true];
 
 /// Rounds `el` as the window is. GPUI clips to a box, so each ground in a corner needs it.
 pub fn round<E: Styled>(el: E, at: At, window: &Window, cx: &App) -> E {
@@ -217,6 +218,8 @@ pub fn moves<E: InteractiveElement>(el: E) -> E {
             if press.is_taken || window.default_prevented() {
                 return;
             }
+            // Another row can be under this one.
+            press.is_taken = true;
             match event.click_count {
                 2 => ask(Ask::Zoom, window, cx),
                 _ => press.from = Some(event.position),
@@ -230,6 +233,11 @@ pub fn follow() -> impl IntoElement {
     canvas(
         |_, _, _| (),
         |_, (), window, _| {
+            window.on_mouse_event(|_: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture && cx.has_global::<Press>() {
+                    cx.set_global(Press::default());
+                }
+            });
             window.on_mouse_event(|event: &MouseMoveEvent, phase, window, cx| {
                 if phase != DispatchPhase::Capture {
                     return;
@@ -260,8 +268,8 @@ pub fn drag_row<E: InteractiveElement>(row: E, window: &Window) -> E {
         return row;
     }
     moves(row).on_mouse_down(MouseButton::Right, |event, window, cx| {
-        let is_taken = cx.try_global::<Press>().is_some_and(|p| p.is_taken);
-        if !is_taken && window.window_controls().window_menu {
+        let press = cx.default_global::<Press>();
+        if !std::mem::replace(&mut press.is_taken, true) && window.window_controls().window_menu {
             ask(Ask::Menu(event.position), window, cx);
         }
     })

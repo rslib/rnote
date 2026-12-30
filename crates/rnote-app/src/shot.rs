@@ -248,8 +248,9 @@ pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, cx: &mut App) {
             Layout::Menu => cx.update(|cx| {
                 for w in cx.windows() {
                     w.update(cx, |_, window, cx| {
-                        let (x, y) = first_tab_point(window.viewport_size().width.as_f32());
-                        let at = point(px(x), px(y));
+                        let inside = crate::frame::inside(window);
+                        let (x, y) = first_tab_point(inside.size.width.as_f32());
+                        let at = inside.origin + point(px(x), px(y));
                         click(window, at, MouseButton::Right, Modifiers::default(), cx)
                     })
                     .ok();

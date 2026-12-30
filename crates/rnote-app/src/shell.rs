@@ -94,7 +94,6 @@ pub struct Shell {
     /// The right panel shows beside the panes: closed until Cmd+Option+\ or Cmd+Option+3.
     right_panel_open: bool,
     /// A skin draws the buttons of the window itself.
-    /// The skin draws the window buttons.
     hides_lights: bool,
     /// The drawer of the bottom panels shows under the panes.
     bottom_panel_open: bool,
@@ -1628,7 +1627,12 @@ impl Shell {
     }
 
     /// The drawer under the panes, when it is open and has a panel.
-    fn bottom_drawer(&self, p: Skin, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn bottom_drawer(
+        &self,
+        p: Skin,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let o = self.open.as_ref().filter(|_| self.bottom_panel_open)?;
         let panels = o.workspace.read(cx).ext_panels(PanelSide::Bottom);
         let shown = panels
@@ -1675,7 +1679,7 @@ impl Shell {
                 .h(px(DRAWER_H))
                 .flex_none()
                 .bg(fill(p.page))
-                .map(|d| frame::round_page(d, cx))
+                .map(|d| frame::round(d, frame::BOTTOM, window, cx))
                 .border_t_1()
                 .border_color(fill(p.line))
                 .child(
@@ -1753,7 +1757,7 @@ impl Shell {
                 .border_t_1()
                 .border_color(fill(p.line))
                 .bg(fill(p.page))
-                .map(|d| frame::round(d, [false, false, true, true], window, cx))
+                .map(|d| frame::round(d, frame::BOTTOM, window, cx))
                 .into_any_element(),
         )
     }
@@ -2379,7 +2383,7 @@ impl Render for Shell {
         let own_panel = self.right_panel_open && !places("panel");
         let panel_beside = own_panel && room - PANEL_W >= PANE_MIN_W;
         let panel_over = own_panel && !panel_beside;
-        let drawer = self.bottom_drawer(p, cx).filter(|_| notes);
+        let drawer = self.bottom_drawer(p, window, cx).filter(|_| notes);
         let status = self.status_bar(p, window, cx);
         let status = status.filter(|_| notes && !places("status"));
         if let Some(o) = self.open.as_ref().filter(|_| notes) {
@@ -2463,9 +2467,10 @@ impl Render for Shell {
             None => o.workspace.clone().into_any_element(),
         };
         let row = h_flex().flex_1().w_full().min_h_0().children(rail);
-        let at_left = match rail_w > 0. {
-            true => [false; 4],
-            false => self.at_left(cx),
+        // The sidebar over the page is over the status bar too.
+        let (at_left, over_at) = match rail_w > 0. {
+            true => ([false; 4], [false; 4]),
+            false => (self.at_left(cx), frame::LEFT),
         };
         let over = |o: &Open| {
             div()
@@ -2475,7 +2480,7 @@ impl Render for Shell {
                 .h_full()
                 .w(px(SIDEBAR_W))
                 .bg(fill(p.sidebar))
-                .map(|d| frame::round(d, at_left, window, cx))
+                .map(|d| frame::round(d, over_at, window, cx))
                 .occlude()
                 .shadow(vec![gpui_kit::BoxShadow {
                     color: tint(Color(0x000000), 0.18),
