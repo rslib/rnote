@@ -149,6 +149,12 @@ pub fn blocks_note() -> String {
     text
 }
 
+/// One list of `items` items, five levels deep.
+pub fn list_note(items: usize) -> String {
+    let item = |i: usize| format!("{}- Item {i} with [[Link {i}]]\n", "  ".repeat(i % 5));
+    (0..items).map(item).collect()
+}
+
 /// [`long_note`] with one secret part in the middle, which nothing opens.
 pub fn secret_note(lines: usize) -> String {
     let armor = include_str!("../../rnote-seal/tests/armor_scrypt.txt");

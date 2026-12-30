@@ -3,7 +3,7 @@
 //!
 //! With `--app` it also runs the app in its bench mode on macOS: start time, memory,
 //! idle CPU, key to drawn frame and an agent edit of the open note. Then come cases with
-//! no limit: keys with the right panel, blocks, a secret part or agent marks, saves and
+//! no limit: keys with the right panel, blocks, a long list, a secret part or agent marks, saves and
 //! peak memory.
 //!
 //! `cargo run --release -p rnote-bench -- --notes 100000 [--idle-secs 10] [--clients 32] [--app] [--slow-machine]`
@@ -32,6 +32,7 @@ const PLOT_NOTE: &str = "plots.md";
 const LONG_LINES: usize = 10_000;
 /// The notes of the cases with no limit, written after the checks.
 const BLOCKS_NOTE: &str = "blocks.md";
+const LIST_NOTE: &str = "list.md";
 const SECRET_NOTE: &str = "secret.md";
 const MARK_NOTE: &str = "mark.md";
 /// A busy Mac can hold file events back for many seconds.
@@ -587,7 +588,7 @@ fn main() {
         rnote_bench::gen_vault(&env.vault, a.notes).unwrap();
     }
     // A run before this one in the same `--dir` may have left them.
-    for note in [BLOCKS_NOTE, SECRET_NOTE, MARK_NOTE] {
+    for note in [BLOCKS_NOTE, LIST_NOTE, SECRET_NOTE, MARK_NOTE] {
         let _ = std::fs::remove_file(env.vault.join(note));
     }
     let long = env.vault.join(LONG_NOTE);

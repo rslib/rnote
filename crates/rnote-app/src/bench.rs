@@ -377,6 +377,7 @@ impl Cases {
             "panel" => self.panel_keys(cx).await,
             "blocks" => self.blocks_keys(arg, cx).await,
             "secret" => self.secret_keys(arg, cx).await,
+            "list" => self.list_keys(arg, cx).await,
             "settle" => self.settled(cx).await.map(|_| Vec::new()),
             "marks" => self.marks_keys(arg, cx).await,
             "save" => {
@@ -650,6 +651,17 @@ impl Cases {
             Ok(())
         })
         .await?;
+        self.clean(&ed, cx).await?;
+        Ok(out)
+    }
+
+    /// Keys in a note that is one list, with a folded item.
+    async fn list_keys(&self, path: &str, cx: &mut AsyncWindowContext) -> Result<Vec<f64>, String> {
+        let ed = self.open(path, cx).await?;
+        cx.update(|_, cx| ed.update(cx, |e, cx| e.toggle_fold(0, cx)))
+            .map_err(|e| e.to_string())?;
+        let at = self.lines_of(&ed, WARM_KEYS + TIMED_KEYS, cx);
+        let out = type_keys(&ed, at, cx, |_| self.in_time()).await?;
         self.clean(&ed, cx).await?;
         Ok(out)
     }
