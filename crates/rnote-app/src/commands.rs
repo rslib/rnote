@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 
 use crate::actions::*;
-use crate::editor::{EDITOR_CONTEXT, Format, PastePlain};
+use crate::editor::{EDITOR_CONTEXT, Format, MoveItem, PastePlain};
 
 /// The key context of the Files tree.
 pub const TREE: &str = "Tree";
@@ -466,6 +466,18 @@ pub static COMMANDS: &[Row] = &[
         .at(Bar::Format, 1, "Numbered List")
         .under("List")
         .listed(Listed::Nowhere),
+    edit("Move list item up", act!(MoveItem::Up))
+        .keys(&["ctrl-cmd-up"])
+        .elsewhere(&["ctrl-shift-up"])
+        .at(Bar::Format, 1, "Move Item Up")
+        .under("List")
+        .script("move-item-up"),
+    edit("Move list item down", act!(MoveItem::Down))
+        .keys(&["ctrl-cmd-down"])
+        .elsewhere(&["ctrl-shift-down"])
+        .at(Bar::Format, 1, "Move Item Down")
+        .under("List")
+        .script("move-item-down"),
     edit("Task", act!(Format::Task))
         .keys(&["secondary-enter"])
         .at(Bar::Format, 1, "Task")

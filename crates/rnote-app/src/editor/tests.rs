@@ -18,6 +18,7 @@ use super::*;
 
 mod commands;
 mod grid;
+mod lists;
 
 const WIDTH: f32 = 640.0;
 
@@ -3341,14 +3342,19 @@ fn tab_and_shift_tab_move_list_lines(cx: &mut TestAppContext) {
 
     select(&view, 0, 7, cx);
     cx.simulate_keystrokes("tab");
-    assert_eq!(text(&view, cx), "  - a\n  - b");
-    assert_eq!(sel(&view, cx), 2..11);
+    assert_eq!(text(&view, cx), "- a\n- b", "nothing is over the first one");
+
+    let (view, cx) = open(cx, "- z\n- a\n- b");
+    select(&view, 4, 11, cx);
+    cx.simulate_keystrokes("tab");
+    assert_eq!(text(&view, cx), "- z\n  - a\n  - b");
+    assert_eq!(sel(&view, cx), 6..15);
     cx.simulate_keystrokes("shift-tab");
-    assert_eq!(text(&view, cx), "- a\n- b");
+    assert_eq!(text(&view, cx), "- z\n- a\n- b");
     cx.simulate_keystrokes("secondary-z");
     assert_eq!(
         text(&view, cx),
-        "  - a\n  - b",
+        "- z\n  - a\n  - b",
         "one undo step for both lines"
     );
 

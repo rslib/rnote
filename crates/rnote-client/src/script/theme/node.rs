@@ -308,6 +308,8 @@ pub const COMMANDS: [&str; 72] = [
     "link",
     "lock-secret-notes",
     "make-secret",
+    "move-item-down",
+    "move-item-up",
     "minimize-window",
     "move-note",
     "move-tab-to-window",
