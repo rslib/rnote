@@ -5,7 +5,9 @@ GitHub builds a dmg, an AppImage and a `.tar.gz`, and starts each one before it 
 ## Make a stable release
 
 1. Set `version` under `[workspace.package]` in `Cargo.toml`, run `cargo check` so that `Cargo.lock` follows, and merge that to `trunk`.
-2. Tag the merged commit and push the tag:
+2. Run the Mac benches on that commit with `gh workflow run bench.yml`, because most pull requests do not run them.
+   They take about 15 minutes.
+3. Tag the merged commit and push the tag:
 
    ```bash
    git switch trunk && git pull
@@ -13,7 +15,7 @@ GitHub builds a dmg, an AppImage and a `.tar.gz`, and starts each one before it 
    git push origin v0.2.0
    ```
 
-3. Wait for the `release` workflow, which takes about 25 minutes, and read the notes that GitHub wrote.
+4. Wait for the `release` workflow, which takes about 25 minutes, and read the notes that GitHub wrote.
 
 The workflow stops when the tag is not the version in `Cargo.toml`, or when its commit is not on `trunk`.
 Then delete the tag with `git push --delete origin v0.2.0` and `git tag -d v0.2.0`.
@@ -28,6 +30,9 @@ To get one now:
 ```bash
 gh workflow run nightly.yml
 ```
+
+It also runs the Mac benches of `bench.yml`, after the packages.
+A slow bench turns the run red, but the packages are up, and the benches run again each night until they pass.
 
 ## How rnote knows that a newer one is ready
 
