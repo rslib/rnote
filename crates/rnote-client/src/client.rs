@@ -1,7 +1,7 @@
 //! A client of the engine socket, for `rnote-mcp`, the benchmark and tests.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -74,9 +74,18 @@ pub fn program(var: &str, name: &str) -> PathBuf {
     }
     std::env::current_exe()
         .ok()
-        .and_then(|e| e.parent().map(|d| d.join(name)))
-        .filter(|p| p.is_file())
+        .and_then(|exe| beside(&exe, name))
         .unwrap_or_else(|| name.into())
+}
+
+/// The file `name` next to `exe`, or next to the file that `exe` links to.
+fn beside(exe: &Path, name: &str) -> Option<PathBuf> {
+    let real = exe.canonicalize().ok();
+    [Some(exe), real.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|exe| Some(exe.parent()?.join(name)))
+        .find(|path| path.is_file())
 }
 
 fn spawn_engine() -> io::Result<()> {
@@ -285,5 +294,29 @@ impl Subscription {
             self.line.shrink_to(KEEP_BUF);
         }
         ev.map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::beside;
+
+    #[test]
+    fn a_link_to_a_program_finds_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, bin) = (dir.path().join("app"), dir.path().join("bin"));
+        for folder in [&app, &bin] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        for name in ["rnote", "rnote-engine"] {
+            std::fs::write(app.join(name), "").unwrap();
+        }
+        let engine = app.join("rnote-engine").canonicalize().unwrap();
+        std::os::unix::fs::symlink(app.join("rnote"), bin.join("rnote")).unwrap();
+        assert_eq!(beside(&bin.join("rnote"), "rnote-engine"), Some(engine));
+        assert_eq!(beside(&bin.join("rnote"), "rnote-pages"), None);
+        std::fs::write(bin.join("rnote-engine"), "").unwrap();
+        let near = bin.join("rnote-engine");
+        assert_eq!(beside(&bin.join("rnote"), "rnote-engine"), Some(near));
     }
 }
