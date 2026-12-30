@@ -91,7 +91,9 @@ use pdfs::PdfEntry;
 pub(crate) use pdfs::{find_highlight, resolve_vault_pdf};
 use props::{PropEdit, PropTree, TitleRename};
 pub(crate) use query::{FileStamp, read_stamped};
-use rnote_client::script::theme::{NodeStyle, PartState, SkinPart, ThemeRun, ThemeValues};
+use rnote_client::script::theme::{
+    NodeStyle, PartState, SkinPart, ThemeRun, ThemeValues, WordRules,
+};
 use rnote_client::script::{
     CommandAsk, CommandKeys, ConfigHashes, ExtError, ExtManifest, ExtUiCommand, Script, ToScript,
     WorkspaceAction, has_command, key_problems, shared_keys, validate_vault_path,
@@ -497,6 +499,8 @@ struct ExtState {
     canvas_stops: u64,
     /// The `slash` names, shared with the editors.
     slashes: Arc<[String]>,
+    /// The rules of `highlight`.
+    words: Arc<WordRules>,
     /// The window appearance the theme function last ran for.
     theme_dark: bool,
     /// The window left its vault, so late answers of the scripts are dropped.
@@ -2062,6 +2066,11 @@ impl Workspace {
     fn take_manifest(&mut self, mut manifest: ExtManifest, cx: &mut Context<Self>) {
         let mut problems = key_problems(&manifest);
         problems.extend(shared_keys(&manifest));
+        let (words, wrong) = WordRules::read(&manifest.highlights);
+        problems.extend(wrong);
+        if words != *self.ext.words {
+            self.ext.words = Arc::new(words);
+        }
         let own = &manifest.commands;
         manifest
             .keys
@@ -4010,6 +4019,19 @@ pub fn click(
     );
 }
 
+impl Workspace {
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn word_rules(&self) -> usize {
+        self.ext.words.looks().count()
+    }
+
+    /// How the editors of this window set their text.
+    fn editor_style(&self, cx: &App) -> EditorStyle {
+        EditorStyle::new(cx.global::<Look>())
+            .with_words(&self.ext.words, cx.global::<Look>().skin())
+    }
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.query.drawn = true;
@@ -4021,7 +4043,7 @@ impl Render for Workspace {
         if let Some(all) = &self.ext.blocks.canvases {
             all.next_frame(p);
         }
-        let style = EditorStyle::new(look);
+        let style = self.editor_style(cx);
         let inside = frame::inside(window);
         let window_w = (inside.size.width.as_f32() - self.left_inset).max(0.0);
         let view_h = inside.size.height;

@@ -498,6 +498,7 @@ const keymap = slot("keys", (all) => {
   }
   return [...out.values()];
 });
+const highlights = slot("highlight");
 const dailies = slot("daily");
 const templateDirs = slot("templates");
 const attachmentDirs = slot("attachments");
@@ -566,6 +567,20 @@ export function keys(map) {
     return [command, list];
   });
   return keymap.add(Object.fromEntries(lists));
+}
+
+/** Takes any value, as `theme` does. The app checks it. */
+export function highlight(what, look) {
+  const call = { look: look ?? null, at: scriptLine() };
+  if (typeof what === "string") return highlights.add({ ...call, text: what });
+  if (!(what instanceof RegExp)) return highlights.add(call);
+  const { source, flags } = what;
+  try {
+    if (!/[uv]/.test(flags)) new RegExp(source, `${flags}u`);
+  } catch (e) {
+    return highlights.add({ ...call, problem: `/${source}/ does not work with the flag u: ${e.message}` });
+  }
+  return highlights.add({ ...call, pattern: source, flags });
 }
 
 export const daily = (values) => dailies.add(ensureValues("daily", values, ["dir", "format", "template"]));
@@ -827,6 +842,7 @@ function buildManifest() {
     })),
     statuses: specs(statuses, ({ id, align }) => ({ id, align })),
     keys: readActive(keymap),
+    highlights: readActive(highlights),
     hasTheme: readActive(themes).length > 0,
     hasDailyNote: lastFn(readActive(dailies)) !== null,
     hasAttachmentsDir: lastFn(readActive(attachmentDirs)) !== null,

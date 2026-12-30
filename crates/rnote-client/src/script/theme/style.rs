@@ -112,6 +112,10 @@ impl SkinPart {
     }
 }
 
+/// What a color can be, for a person.
+pub(super) const COLOR: &str =
+    "a color such as \"#1b6ca8\", \"#accent\" or { light: \"#1b6ca8\", dark: \"#9cc7ec\" }";
+
 /// A color of a skin: its own, or one of the theme in use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ink {
@@ -668,8 +672,6 @@ impl StyleLook {
         const SIZES: (f32, f32) = (9.0, 96.0);
         const SPACES: (f32, f32) = (0.0, 200.0);
         const OPACITY: (f32, f32) = (0.0, 1.0);
-        const COLOR: &str =
-            "a color such as \"#1b6ca8\", \"#accent\" or { light: \"#1b6ca8\", dark: \"#9cc7ec\" }";
         const FADE: &str =
             "2 to 8 colors in fade([...]), each one a color or [color, 0 to 1] in order";
         let ink = || Ink::read(value);

@@ -441,6 +441,22 @@ declare module "rnote" {
    * The name of your own command starts with `ext:`.
    */
   export function keys(keys: { readonly [name in Command]?: string | readonly string[] }): Part;
+  /**
+   * Gives words in the notes a look, such as `highlight("#later", { color: "#muted" })`. A text
+   * is a whole word in the same case. A RegExp looks at one line at a time. Of two calls that fit
+   * the same words, the later one wins for each name of the look.
+   */
+  export function highlight(what: string | RegExp, look: WordLook): Part;
+  export interface WordLook {
+    /** The words. The other colors are behind them and around them. */
+    readonly color?: import("rnote/skin").Color;
+    readonly fill?: import("rnote/skin").Color;
+    readonly border?: import("rnote/skin").Color;
+    /** The corners of the fill and the border, from 0 to 40 px. */
+    readonly round?: number;
+    readonly bold?: boolean;
+    readonly italic?: boolean;
+  }
   /** The daily note: its folder, name and template, or a function that gives its path. */
   export function daily(
     values:

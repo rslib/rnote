@@ -51,6 +51,7 @@ To change rnote with scripts, read `config` and `types` first. `types` has each 
 - a plot in a note: `canvas`, `canvas-reference`
 - a fence of your own or shared code: `extensions`
 - colors, fonts and sizes: `theme`
+- a look for words such as `#TODO`: `highlight`
 - the look of the app: `skins`, `draw-skins`, `skin-buttons`, `skin-agents`, `skin-types`, \
 `example-skin`, `example-skin-xp`, `example-skin-game`, `example-skin-piggy`, \
 `example-skin-piggy-lab`

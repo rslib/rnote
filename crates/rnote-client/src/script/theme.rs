@@ -13,11 +13,13 @@ mod node;
 mod parts;
 mod style;
 mod suggest;
+mod words;
 pub use in_use::*;
 pub use node::*;
 pub use parts::*;
 pub use style::*;
 pub use suggest::*;
+pub use words::*;
 
 /// The code font of the system.
 #[cfg(target_os = "macos")]

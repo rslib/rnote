@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::CommandKeys;
+use super::theme::HighlightCall;
 use crate::proto::Ask;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,6 +346,8 @@ pub struct ExtManifest {
     pub has_attachments_dir: bool,
     #[serde(default)]
     pub keys: Vec<CommandKeys>,
+    #[serde(default)]
+    pub highlights: Vec<HighlightCall>,
     /// The folders and names that need no script to run.
     #[serde(default)]
     pub settings: VaultConfig,

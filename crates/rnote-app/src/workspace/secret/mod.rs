@@ -469,8 +469,7 @@ impl Workspace {
                     }
                 };
                 w.secrets.prompts.remove(&key);
-                let look = cx.global::<Look>();
-                let (style, column) = (EditorStyle::new(look), look.sizes.column());
+                let (style, column) = (w.editor_style(cx), cx.global::<Look>().sizes.column());
                 let view = cx.new(|cx| {
                     let mut e =
                         EditorView::new(&text, hash.to_string(), style, px(column), window, cx);

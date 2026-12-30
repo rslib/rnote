@@ -12,7 +12,7 @@ use rnote_ext::{
     WorkspaceAction, config_edit, strip_typescript_module,
     theme::{
         BASES, Color, ColorName, Kind, STYLE_NAMES, Setting, SizeName, SkinNode, SkinNodeKind,
-        SkinPart, TABLE, ThemeCall, ThemeValues,
+        SkinPart, TABLE, ThemeCall, ThemeValues, WordRules,
     },
 };
 use serde_json::{Value, json};
@@ -232,6 +232,38 @@ fn theme_call(line: u32, values: serde_json::Value) -> ThemeCall {
         part: None,
         draw: None,
     }
+}
+
+#[tokio::test]
+async fn highlight_gives_its_rules_in_order() {
+    let config = r##"import { config, highlight } from "rnote";
+export default config(function* () {
+  yield* highlight("#TODO", { color: "#warning" });
+  yield* highlight(/\bfix/gi, { fill: { light: "#ffee00", dark: "#554400" }, round: 3 });
+  yield* highlight(7 as never, undefined as never);
+});"##;
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let loaded = rt.reload_from_source(config, None).await.unwrap();
+    let calls = serde_json::to_value(&loaded.highlights).unwrap();
+    assert_eq!(
+        calls,
+        json!([
+            { "text": "#TODO", "look": { "color": "#warning" }, "at": "__entry__.ts:3" },
+            {
+                "pattern": "\\bfix",
+                "flags": "gi",
+                "look": { "fill": { "light": "#ffee00", "dark": "#554400" }, "round": 3 },
+                "at": "__entry__.ts:4"
+            },
+            { "look": null, "at": "__entry__.ts:5" },
+        ])
+    );
+    let (rules, problems) = WordRules::read(&loaded.highlights);
+    assert_eq!(rules.looks().count(), 2);
+    assert_eq!(
+        problems,
+        ["__entry__.ts:5: highlight needs a text or a RegExp first"]
+    );
 }
 
 #[tokio::test]

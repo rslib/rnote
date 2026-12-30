@@ -1,7 +1,9 @@
 use super::blocks::CalloutKind;
 use super::layout::QUOTE_INDENT;
+use std::sync::Arc;
+
 use gpui_kit::{FontWeight, Hsla, Pixels, SharedString, px};
-use rnote_client::script::theme::{Fit, Ink, Picture, PictureFile, StyleLook, Words};
+use rnote_client::script::theme::{Fit, Ink, Picture, PictureFile, StyleLook, WordRules, Words};
 
 use crate::style::{HEADING_BODY, HEADING_LINE, HEADING_SPACE, HEADINGS, TITLE_LINE};
 use crate::theme::{Look, Skin, family, fill, tint};
@@ -85,6 +87,25 @@ pub struct EditorStyle {
     pub task_open: Option<TaskPicture>,
     pub task_done: Option<TaskPicture>,
     pub code: CodeLook,
+    /// The words that `highlight` in the config gives a look.
+    pub words: WordStyle,
+}
+
+/// The rules of `highlight` and the look of each one.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WordStyle {
+    pub rules: Arc<WordRules>,
+    pub looks: Vec<WordPaint>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WordPaint {
+    pub color: Option<Hsla>,
+    pub fill: Option<Hsla>,
+    pub border: Option<Hsla>,
+    pub round: Option<Pixels>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
 }
 
 /// A code block.
@@ -287,7 +308,26 @@ impl EditorStyle {
                 round: px(code.corner().unwrap_or(sizes.radius)),
                 indent: px(code.indent.unwrap_or(code_room)),
             },
+            words: WordStyle::default(),
         }
+    }
+
+    /// This style with the rules of `highlight`, in the colors of `skin`.
+    pub fn with_words(mut self, rules: &Arc<WordRules>, skin: Skin) -> Self {
+        let ink = |ink: Option<Ink>| ink.map(|ink| fill(skin.ink(ink)));
+        let looks = rules.looks().map(|look| WordPaint {
+            color: ink(look.color),
+            fill: ink(look.fill),
+            border: ink(look.border),
+            round: look.round.map(px),
+            bold: look.bold,
+            italic: look.italic,
+        });
+        self.words = WordStyle {
+            rules: rules.clone(),
+            looks: looks.collect(),
+        };
+        self
     }
 
     /// The default colors with small, round sizes.

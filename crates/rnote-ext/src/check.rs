@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rnote_client::safe_fs::RNOTE_DIR;
-use rnote_client::script::theme::{DrawnPart, ThemeValues, default_palette};
+use rnote_client::script::theme::{DrawnPart, ThemeValues, WordRules, default_palette};
 use rnote_client::script::{
     CanvasEvent, Draft, DrawAsk, EXT_CONFIG_FILE, ExtError, LogLevel, SkinAsk, key_problems,
     shared_keys,
@@ -208,6 +208,8 @@ async fn try_scripts(
     key_problems(&loaded)
         .into_iter()
         .for_each(|why| out.no(why));
+    let (_, wrong) = WordRules::read(&loaded.highlights);
+    wrong.into_iter().for_each(|why| out.no(why));
     let shared = shared_keys(&loaded).into_iter();
     out.log.extend(shared.map(|why| format!("warning: {why}")));
     out.loaded = serde_json::to_value(&loaded).unwrap_or_default();

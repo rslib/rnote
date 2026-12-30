@@ -248,6 +248,7 @@ impl Workspace {
         };
         self.ext_manifest = ExtManifest::default();
         self.ext.slashes = Arc::default();
+        self.ext.words = Arc::default();
         self.ext_gen = self.ext_gen.wrapping_add(1);
         let root = self.vault_root(cx);
         crate::theme::clear_theme(cx, &root);
