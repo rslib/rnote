@@ -2112,7 +2112,7 @@ mod tests {
             ("[a](notes/TODO.md) TODO", 1),
             ("[a](dir(1)/TODO.md) TODO", 1),
             ("[a](notes\\)/TODO.md) TODO", 1),
-            ("`a](` TODO) TODO", 2),
+            ("[b] `](` TODO) TODO", 2),
             ("see a](the TODO) TODO", 2),
             ("a\u{e9}TODO TODO", 1),
         ] {

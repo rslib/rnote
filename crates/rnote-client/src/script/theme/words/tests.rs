@@ -53,6 +53,7 @@ fn a_text_is_a_whole_word_in_the_same_case() {
         ("\u{4eca}\u{65e5}", "\u{6211}\u{4eca}\u{65e5}\u{53bb}", 1),
         ("TODO", "\u{6211}TODO\u{53bb}", 1),
         ("\u{4eca}", "#\u{4eca}\u{65e5} \u{4eca}", 1),
+        ("!!", "#urgent!! TODO!!", 2),
     ] {
         assert_eq!(found(what, false, line).len(), count, "{what} in {line}");
     }

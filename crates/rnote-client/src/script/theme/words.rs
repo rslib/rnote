@@ -234,7 +234,8 @@ fn is_whole(line: &str, at: &Range<usize>) -> bool {
     let tag = token.and_then(|token| token.strip_prefix('#'));
     let is_led = before == Some('@') || tag.is_some_and(|tag| tag.chars().all(in_tag));
     let first = text.chars().next();
-    let opens = (first == Some('#') || !is_led) && (!needs(first) || !before.is_some_and(joins));
+    let is_led = is_led && first.is_some_and(|c| in_tag(c) || c == '@');
+    let opens = !is_led && (!needs(first) || !before.is_some_and(joins));
     let closes = !text.chars().next_back().is_some_and(joins) || !after.is_some_and(joins);
     opens && closes
 }

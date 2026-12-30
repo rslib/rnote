@@ -62,8 +62,10 @@ fn click_until(
     has: bool,
     cx: &mut TestAppContext,
 ) {
-    wait(d, cx, "the scripts", |cx| {
-        view.read_with(cx, |v, _| v.knows_vault_facts())
+    // A skin that draws the settings moves what is in them.
+    wait(d, cx, "the scripts and the skin", |cx| {
+        let is_asking = d.ws.read_with(cx, |w, cx| w.drawn.read(cx).is_asking());
+        view.read_with(cx, |v, _| v.knows_vault_facts()) && !is_asking
     });
     click(d.w, what, cx);
     wait(d, cx, text, |cx| {
