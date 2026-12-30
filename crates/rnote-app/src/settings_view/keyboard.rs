@@ -810,7 +810,8 @@ impl SettingsView {
             let name = format!("key-{command}-{at}");
             let el = el.debug_selector(move || name);
             let el = match at {
-                0 => el.track_focus(&handle),
+                // The box that waits has this handle then.
+                0 if ask.is_none() => el.track_focus(&handle),
                 _ => el.tab_stop(true).focusable(),
             };
             let el = el

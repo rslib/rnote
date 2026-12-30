@@ -116,7 +116,7 @@ pub fn key_problems(loaded: &ExtManifest) -> Vec<String> {
         match command.strip_prefix("ext:") {
             Some(own) if !has_command(command, &loaded.commands) => {
                 out.push(format!(
-                    "keys: there is no command {own:?} here, so the owner must have it"
+                    "keys: there is no command {own:?} here, so its keys do nothing"
                 ));
             }
             None if !has_command(command, &[]) => {

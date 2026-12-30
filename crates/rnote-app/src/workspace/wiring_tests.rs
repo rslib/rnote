@@ -4058,6 +4058,7 @@ fn closing_a_vault_keeps_the_extension_look_of_another(cx: &mut TestAppContext) 
     let setup = |page: &str, command: &str| {
         format!(
             r#"yield* theme(() => ({{ light: {{ page: "{page}" }} }}));
+            yield* command("{command}", function* () {{}});
             yield* keys({{ "ext:{command}": "cmd-alt-y" }});"#
         )
     };
