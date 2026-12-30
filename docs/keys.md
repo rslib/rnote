@@ -6,7 +6,7 @@ page-type: reference
 
 The keys and clicks of the rnote app, as they are on macOS.
 Linux has the same keys with Ctrl in place of Cmd, and [a few of its own](#on-linux).
-The list of commands in `crates/rnote-app/src/commands.rs` has their keys and their places in the menus.
+The [**Keyboard** page of the settings](settings.md#the-keyboard-page) lists each command and changes its keys.
 Tables, whiteboards, PDFs and the settings have [pages of their own](#keys-in-other-places).
 
 ## From a terminal
@@ -131,7 +131,7 @@ The copy in the new pane is a preview tab with an italic title, and the next not
 ## The menu bar
 
 Only macOS has the menu bar.
-Each item shows its key, also a key from `key(...)` in `.rnote/config.ts`.
+Each item shows its key, also one that you changed.
 An item is gray while it has nothing to do, such as Redo with nothing to redo.
 Edit works on what has the keyboard: a note, a field, a board, a PDF, the file tree or the settings.
 Format works on a note alone.

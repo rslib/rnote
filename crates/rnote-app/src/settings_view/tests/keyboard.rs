@@ -1,0 +1,217 @@
+use super::*;
+use crate::key_list::key_text;
+
+/// The settings on the Keyboard page.
+fn open_keys(calls: &str, global: &str, cx: &mut TestAppContext) -> (Dir, Entity<SettingsView>) {
+    let (d, view) = open(calls, global, cx);
+    d.w.update(cx, |_, window, _| window.activate_window())
+        .unwrap();
+    click(d.w, "nav-Keyboard", cx);
+    (d, view)
+}
+
+/// The keys of a command. A `*` marks changed ones.
+fn line(view: &Entity<SettingsView>, name: &str, cx: &TestAppContext) -> String {
+    let said = view.read_with(cx, |v, _| {
+        v.items.iter().find_map(|item| match item {
+            Item::Key(row) if row.name() == name => Some(row.says()),
+            _ => None,
+        })
+    });
+    said.unwrap_or_else(|| "no row".into())
+}
+
+fn text(key: &str, cx: &TestAppContext) -> String {
+    cx.read(|cx| key_text(key, cx).to_string())
+}
+
+/// The names in the list, with the titles.
+fn list(view: &Entity<SettingsView>, cx: &TestAppContext) -> Vec<String> {
+    view.read_with(cx, |v, _| {
+        let names = v.items.iter().filter_map(|item| match item {
+            Item::Title(title) => Some(format!("# {title}")),
+            Item::Key(row) => Some(row.name().to_string()),
+            _ => None,
+        });
+        names.collect()
+    })
+}
+
+#[gpui_kit::test]
+fn the_page_shows_each_command_with_its_keys(cx: &mut TestAppContext) {
+    let calls = "  yield* keys({ \"new-note\": \"cmd-shift-9\", \"open-tasks\": \"cmd-k\" });\n";
+    let (d, view) = open_keys(calls, "", cx);
+    let names = list(&view, cx);
+    assert_eq!(names[..3], ["# File", "New note", "New secret note"]);
+    let view_group = names.iter().position(|name| name == "# View").unwrap();
+    assert_eq!(names[view_group + 1], "Open anything");
+    assert_eq!(line(&view, "New note", cx), text("cmd-shift-9", cx) + "*");
+    assert_eq!(line(&view, "Settings", cx), text("cmd-,", cx));
+    assert_eq!(line(&view, "New Board", cx), "");
+    let taken = format!("({} Open Tasks)", text("cmd-k", cx));
+    assert_eq!(line(&view, "Open anything", cx), taken);
+    assert!(shows(d.w, "row-fixed", cx), "the keys of Copy stay");
+    assert!(!names.contains(&"Tab 2".into()));
+}
+
+#[gpui_kit::test]
+fn pressed_keys_replace_the_old_ones_at_once(cx: &mut TestAppContext) {
+    let (d, view) = open_keys("", "", cx);
+    click(d.w, "key-new-note-0", cx);
+    assert!(shows(d.w, "keys-press", cx));
+    keys(d.w, "secondary-j", cx);
+    assert!(!shows(d.w, "keys-press", cx));
+    assert_eq!(line(&view, "New note", cx), text("cmd-j", cx) + "*");
+    written(&d, &view, cx);
+    let said = config(&d);
+    assert!(
+        said.contains("yield* keys({ \"new-note\": \"cmd-j\" });"),
+        "{said}"
+    );
+
+    click(d.w, "key-new-note-add", cx);
+    keys(d.w, "f5", cx);
+    written(&d, &view, cx);
+    let both = format!("{} F5*", text("cmd-j", cx));
+    assert_eq!(line(&view, "New note", cx), both);
+    assert!(config(&d).contains("\"new-note\": [\"cmd-j\", \"f5\"]"));
+
+    click(d.w, "keys-back", cx);
+    written(&d, &view, cx);
+    assert_eq!(line(&view, "New note", cx), text("cmd-n", cx));
+    assert!(!config(&d).contains("yield*"));
+    click(d.w, "undo", cx);
+    written(&d, &view, cx);
+    assert_eq!(line(&view, "New note", cx), both);
+}
+
+#[gpui_kit::test]
+fn the_new_keys_run_the_command_when_the_settings_close(cx: &mut TestAppContext) {
+    let (d, view) = open_keys("", "", cx);
+    let split = |cx: &mut TestAppContext| d.ws.read_with(cx, |w, _| w.ext_keys().len());
+    click(d.w, "key-toggle-settings-0", cx);
+    keys(d.w, "secondary-alt-9", cx);
+    written(&d, &view, cx);
+    wait(&d, cx, "the keys", |cx| split(cx) == 1);
+    keys(d.w, "secondary-,", cx);
+    assert!(pane(d.w, cx).is_some(), "the old keys do nothing");
+    keys(d.w, "secondary-alt-9", cx);
+    assert!(pane(d.w, cx).is_none());
+}
+
+#[gpui_kit::test]
+fn keys_of_another_command_ask_first(cx: &mut TestAppContext) {
+    let (d, view) = open_keys("", "", cx);
+    let (n, k) = (text("cmd-n", cx), text("cmd-k", cx));
+    click(d.w, "key-open-finder-0", cx);
+    keys(d.w, "secondary-n", cx);
+    assert!(shows(d.w, "keys-note", cx));
+    assert_eq!(line(&view, "New note", cx), n, "nothing changed yet");
+    click(d.w, "keys-swap", cx);
+    written(&d, &view, cx);
+    assert_eq!(line(&view, "New note", cx), format!("{k}*"));
+    assert_eq!(line(&view, "Open anything", cx), format!("{n}*"));
+
+    view.update(cx, |v, _| v.scroll.set_offset(Default::default()));
+    click(d.w, "key-new-note-0", cx);
+    keys(d.w, "secondary-o", cx);
+    click(d.w, "keys-take", cx);
+    written(&d, &view, cx);
+    assert_eq!(line(&view, "New note", cx), text("cmd-o", cx) + "*");
+    assert_eq!(line(&view, "Open vault", cx), "*", "it has no keys now");
+    assert!(config(&d).contains("\"open-vault\": []"));
+
+    click(d.w, "key-new-board-add", cx);
+    keys(d.w, "secondary-o", cx);
+    assert!(!shows(d.w, "keys-swap", cx), "there is nothing to swap");
+    keys(d.w, "escape", cx);
+    assert!(!shows(d.w, "keys-press", cx));
+    assert!(pane(d.w, cx).is_some(), "Escape stops only the wait");
+}
+
+#[gpui_kit::test]
+fn some_keys_are_refused_with_the_reason(cx: &mut TestAppContext) {
+    let (d, view) = open_keys("", "", cx);
+    let why = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.refused_keys());
+    click(d.w, "key-new-note-0", cx);
+    for (pressed, part) in [
+        ("secondary-c", "Copy always has"),
+        ("secondary-q", "Quit always has"),
+        ("j", "types in a note"),
+        ("shift-j", "types in a note"),
+        ("secondary-2", "Tab 2 always has"),
+    ] {
+        keys(d.w, pressed, cx);
+        let said = why(cx).unwrap_or_default();
+        assert!(said.contains(part), "{pressed}: {said}");
+        assert!(!shows(d.w, "keys-take", cx));
+    }
+    click(d.w, "keys-remove", cx);
+    written(&d, &view, cx);
+    assert!(config(&d).contains("keys({ \"new-note\": [] })"));
+    assert_eq!(line(&view, "New note", cx), "*");
+}
+
+#[gpui_kit::test]
+fn a_command_is_found_by_its_name_and_by_its_keys(cx: &mut TestAppContext) {
+    let (d, view) = open_keys("  yield* keys({ \"new-board\": \"f6\" });\n", "", cx);
+    click(d.w, "keys-find", cx);
+    keys(d.w, "secondary-k", cx);
+    assert_eq!(list(&view, cx), ["# View", "Open anything"]);
+    assert!(pane(d.w, cx).is_some_and(|_| shows(d.w, "settings", cx)));
+    keys(d.w, "escape", cx);
+    assert!(list(&view, cx).len() > 50);
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    vcx.simulate_input("daily");
+    assert_eq!(list(&view, cx), ["# File", "Open Daily Note"]);
+    keys(d.w, "escape", cx);
+    click(d.w, "keys-changed", cx);
+    assert_eq!(list(&view, cx), ["# File", "New Board"]);
+    click(d.w, "keys-back", cx);
+    written(&d, &view, cx);
+    assert!(shows(d.w, "settings-nothing", cx));
+}
+
+#[gpui_kit::test]
+fn a_vault_goes_over_all_vaults(cx: &mut TestAppContext) {
+    let global = "  yield* keys({ \"new-note\": \"cmd-j\" });\n";
+    let (d, view) = open_keys("", global, cx);
+    let j = text("cmd-j", cx);
+    assert_eq!(line(&view, "New note", cx), j);
+    click(d.w, "key-new-note-0", cx);
+    keys(d.w, "secondary-u", cx);
+    written(&d, &view, cx);
+    assert_eq!(line(&view, "New note", cx), text("cmd-u", cx) + "*");
+    click(d.w, "settings-All vaults", cx);
+    assert_eq!(line(&view, "New note", cx), format!("{j}*"));
+    click(d.w, "settings-This vault", cx);
+    click(d.w, "key-new-note-0", cx);
+    keys(d.w, "secondary-j", cx);
+    written(&d, &view, cx);
+    assert_eq!(line(&view, "New note", cx), j);
+    assert!(
+        !config(&d).contains("yield*"),
+        "the line of all vaults is enough"
+    );
+    // The usual keys of rnote are a change here.
+    click(d.w, "key-new-note-0", cx);
+    keys(d.w, "secondary-n", cx);
+    written(&d, &view, cx);
+    assert!(config(&d).contains("\"new-note\": \"cmd-n\""));
+}
+
+#[gpui_kit::test]
+fn keys_from_code_have_a_link_to_the_code(cx: &mut TestAppContext) {
+    let calls = "  const mine = \"cmd-j\";\n  yield* keys({ \"new-note\": mine });\n";
+    let (d, view) = open_keys(calls, "", cx);
+    let said = line(&view, "New note", cx);
+    assert_eq!(said, text("cmd-j", cx) + "Set by code, line 5");
+    assert!(!shows(d.w, "key-new-note-0", cx));
+    click(d.w, "key-new-board-add", cx);
+    keys(d.w, "secondary-j", cx);
+    let why = view.read_with(cx, |v, _| v.refused_keys()).unwrap();
+    assert!(why.starts_with("New note has"), "{why}");
+    keys(d.w, "escape", cx);
+    click(d.w, "keys-link", cx);
+    assert!(view.read_with(cx, |v, _| v.page == Page::Code));
+}

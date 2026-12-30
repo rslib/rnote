@@ -11,8 +11,7 @@ use std::time::Duration;
 use rnote_client::safe_fs::RNOTE_DIR;
 use rnote_client::script::theme::{DrawnPart, ThemeValues, default_palette};
 use rnote_client::script::{
-    CanvasEvent, Draft, DrawAsk, EXT_CONFIG_FILE, ExtError, ExtManifest, KeyBindingSpec, LogLevel,
-    SkinAsk,
+    CanvasEvent, Draft, DrawAsk, EXT_CONFIG_FILE, ExtError, LogLevel, SkinAsk, key_problems,
 };
 use rnote_core::VaultConfig;
 use rnote_core::plot::{Plot, PlotLook, layout_plot};
@@ -40,7 +39,7 @@ const PLOT_ROOM: f32 = 640.0;
 /// The errors of a script that needs what a draft does not get.
 const LIMITS: [&str; 5] = [
     "denied: vault write disabled",
-    "key: there is no command",
+    "keys: there is no command",
     "note not found: ",
     "denied: network access disabled",
     "no command can run here",
@@ -205,10 +204,9 @@ async fn try_scripts(
         .map(line_of)
         .collect();
     let loaded = loaded?;
-    loaded
-        .keys
-        .iter()
-        .for_each(|key| try_key(key, &loaded, out));
+    key_problems(&loaded)
+        .into_iter()
+        .for_each(|why| out.no(why));
     out.loaded = serde_json::to_value(&loaded).unwrap_or_default();
     let usual = serde_json::to_value(VaultConfig::default()).unwrap_or_default();
     if let Some(settings) = out.loaded["settings"].as_object_mut() {
@@ -216,46 +214,6 @@ async fn try_scripts(
     }
     out.loaded = named(out.loaded.take());
     tried
-}
-
-/// The app leaves out a key that it cannot read, and says nothing.
-fn try_key(key: &KeyBindingSpec, loaded: &ExtManifest, out: &mut Checked) {
-    if !key.key.split_whitespace().all(is_stroke) {
-        let key = &key.key;
-        out.no(format!(
-            "key: {key:?} is not a key; write it such as cmd-shift-y"
-        ));
-    }
-    if let Some(name) = key.command.strip_prefix("ext:")
-        && !loaded.commands.iter().any(|command| command == name)
-    {
-        let why = format!("key: there is no command {name:?} here, so the owner must have it");
-        out.no(why);
-    }
-}
-
-fn is_stroke(stroke: &str) -> bool {
-    // The last key can be `-` itself.
-    let (modifiers, key) = match stroke.strip_suffix("--") {
-        Some(modifiers) => (Some(modifiers), "-"),
-        None => stroke
-            .rsplit_once('-')
-            .map_or((None, stroke), |(m, key)| (Some(m), key)),
-    };
-    let all = [
-        "cmd",
-        "ctrl",
-        "alt",
-        "shift",
-        "fn",
-        "secondary",
-        "super",
-        "win",
-    ];
-    let is_modifier = |m: &str| all.iter().any(|name| name.eq_ignore_ascii_case(m));
-    let modifiers_fit = modifiers.is_none_or(|m| m.split('-').all(is_modifier));
-    let is_name = !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric());
-    stroke == "-" || modifiers_fit && (is_name || key.chars().count() == 1)
 }
 
 fn line_of(entry: &rnote_client::script::LogEntry) -> String {

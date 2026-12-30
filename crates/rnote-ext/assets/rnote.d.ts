@@ -1,5 +1,6 @@
 declare module "rnote" {
   import type { Context, Duration, Effect, SubscriptionRef } from "effect";
+  import type { Command } from "rnote/skin";
 
   export type Handler<Args extends readonly unknown[], R> = (
     ...args: Args
@@ -435,10 +436,11 @@ declare module "rnote" {
     values: ThemePatch | Handler<[input: ThemeInput], ThemePatch | null | void>,
   ): Part;
   /**
-   * Binds a key to `ext:<command>` or to a built-in command, such as `new-note`. The key comes last,
-   * after `cmd`, `ctrl`, `alt` and `shift`, such as `cmd-shift-y`. On Linux `cmd` is Ctrl.
+   * All keys of each command, such as `{ "new-note": "cmd-j", bold: ["cmd-b", "f5"] }`. `[]` is for
+   * no key. The letter comes last, after `cmd`, `ctrl`, `alt` and `shift`. On Linux `cmd` is Ctrl.
+   * The name of your own command starts with `ext:`.
    */
-  export function key(stroke: string, command: string, options?: { when?: string }): Part;
+  export function keys(keys: { readonly [name in Command]?: string | readonly string[] }): Part;
   /** The daily note: its folder, name and template, or a function that gives its path. */
   export function daily(
     values:
@@ -1069,31 +1071,78 @@ declare module "rnote/skin" {
   }
   /** A command of rnote, or `ext:` and the name of one of yours. */
   export type Command =
+    | "actual-text-size"
+    | "apply-suggestion"
+    | "bigger-text"
     | "bold"
+    | "change-main-password"
+    | "check-for-updates"
     | "close-tab"
+    | "close-vault"
     | "close-window"
+    | "code"
+    | "copy-paper-pdf"
+    | "encrypt-note"
+    | "find-in-note"
+    | "first-tab"
+    | "focus-down"
+    | "focus-left"
+    | "focus-note"
+    | "focus-right"
+    | "focus-right-panel"
+    | "focus-sidebar"
+    | "focus-up"
+    | "full-screen"
     | "go-back"
     | "go-forward"
     | "highlight"
+    | "import-board"
+    | "insert-template"
     | "italic"
+    | "keyboard-shortcuts"
+    | "last-tab"
+    | "link"
+    | "lock-secret-notes"
+    | "make-secret"
     | "minimize-window"
+    | "move-note"
+    | "move-tab-to-window"
+    | "new-board"
     | "new-note"
+    | "new-secret-note"
+    | "new-window"
+    | "next-tab"
+    | "open-config"
     | "open-daily-note"
     | "open-finder"
     | "open-graph"
+    | "open-help"
+    | "open-history"
+    | "open-pages"
     | "open-search"
     | "open-tasks"
     | "open-vault"
+    | "paste-plain"
+    | "previous-tab"
+    | "refresh-paper-notes"
     | "reload-extensions"
+    | "rename-note"
+    | "report-problem"
+    | "show-in-files"
+    | "smaller-text"
     | "split-down"
     | "split-right"
     | "strikethrough"
+    | "task"
     | "toggle-bottom-panel"
     | "toggle-right-panel"
     | "toggle-settings"
     | "toggle-sidebar"
     | "toggle-skin"
     | "toggle-source-mode"
+    | "toggle-vault-bar"
+    | "trash-note"
+    | "whats-new"
     | "zoom-window"
     | `ext:${string}`;
   /** A switch of the window. A click on a box with it in `press` turns it. */

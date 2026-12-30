@@ -24,6 +24,7 @@ use code::Code;
 pub use code::{kept_texts, vault_of};
 pub(crate) use files::own_config_dir;
 use files::{Edit, EditKind, Files};
+use keyboard::Keys;
 use rows::{Act, Control, Item, Shown};
 #[cfg(test)]
 pub(crate) use tests::OwnDir;
@@ -33,6 +34,7 @@ mod code;
 mod draw;
 pub(crate) use draw::{Tones, boxed, fills, news, segment, segments};
 mod files;
+mod keyboard;
 mod remember;
 mod rows;
 #[cfg(test)]
@@ -108,6 +110,7 @@ pub struct SettingsView {
     query: String,
     look: Appearance,
     code: Code,
+    keys: Keys,
     files: Option<Files>,
     facts: ScriptFacts,
     agents: Vec<String>,
@@ -216,6 +219,8 @@ impl SettingsView {
                 }
             }));
         }
+        let keys = Keys::new(window, cx);
+        events.extend(Self::key_events(&keys, window, cx));
         let fields = SETTINGS.iter().filter_map(|setting| {
             let Kind::Text { hint } = setting.kind else {
                 return None;
@@ -264,6 +269,7 @@ impl SettingsView {
             query: String::new(),
             look: Appearance::new(cx),
             code: Code::default(),
+            keys,
             files: None,
             facts: ScriptFacts::default(),
             agents: Vec::new(),
@@ -524,6 +530,8 @@ impl SettingsView {
         self.commit_all(window, cx);
         self.menu = None;
         self.page = page;
+        self.keys.forget();
+        self.clear_find(window, cx);
         cx.set_global(LastPage(page));
         self.drop_saved();
         self.clear_search(window, cx);
@@ -541,6 +549,7 @@ impl SettingsView {
         self.code.asks = false;
         self.commit_all(window, cx);
         self.menu = None;
+        self.keys.forget();
         self.scope = scope;
         self.drop_saved();
         self.show(window, cx);
@@ -565,6 +574,7 @@ impl SettingsView {
         self.read_theme();
         self.sync_offer(cx);
         let items = self.make_items(cx);
+        self.keep_ask(&items);
         let old = std::mem::replace(&mut self.items, items);
         self.keep_menu(&old);
         while self.handles.len() < self.items.len() {
@@ -664,7 +674,7 @@ impl SettingsView {
         let inputs = self.fields.iter().map(|f| &f.input);
         inputs
             .chain(self.password.iter().map(|p| &p.input))
-            .chain([&self.search])
+            .chain([&self.search, &self.keys.find])
             .chain(self.look.inputs())
             .any(|input| input.focus_handle(cx).is_focused(window))
             || self.look.searches_fonts(window, cx)
@@ -674,6 +684,9 @@ impl SettingsView {
     /// The focus of the item `i`. `None` for a title.
     fn handle(&self, i: usize, cx: &App) -> Option<FocusHandle> {
         let item = self.items.get(i)?;
+        if matches!(item, Item::KeyTools) {
+            return Some(self.keys.find.focus_handle(cx));
+        }
         let Item::Row(row) = item else {
             let own = self.look.handle(item, cx);
             let plain = || self.handles[i].clone().tab_stop(true);

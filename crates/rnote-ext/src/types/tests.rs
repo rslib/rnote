@@ -88,8 +88,8 @@ fn real_types() {
     };
     place("lib/one.js", "export const one = 1;\n");
     place("lib/rows.ts", "export const rows = [{ a: 1, b: 2 }];\n");
-    let config = "import { config, key } from \"rnote\";\nimport { rows } from \"lib/rows\"; import { one } from \"lib/one.js\";\n\
-                  export default config(function* () {\n  yield* key(\"cmd-1\", rows[0].a + one);\n});\n";
+    let config = "import { config, keys } from \"rnote\";\nimport { rows } from \"lib/rows\"; import { one } from \"lib/one.js\";\n\
+                  export default config(function* () {\n  yield* keys({ bold: rows[0].a + one });\n});\n";
     place("config.ts", config);
     // A draft can bring its own copy of what rnote writes.
     place("tsconfig.json", "{ \"extends\": \"/none.json\" }");

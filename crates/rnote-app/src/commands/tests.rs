@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use gpui_kit::{Keystroke, OperatingSystem, PlatformInfo, TestAppContext};
+use gpui_kit::{OperatingSystem, PlatformInfo, TestAppContext};
 
 use super::*;
 
@@ -121,8 +121,6 @@ fn shift_with_a_symbol_is_the_key_that_linux_sends(cx: &mut TestAppContext) {
         assert_eq!(cx.read(|cx| as_typed(key, cx)), sent);
     }
     cx.read(|cx| {
-        assert_eq!(with_shift("|", cx).as_deref(), Some("\\"));
-        assert_eq!(with_shift("+", cx), None);
         let split = bindings(cx)
             .into_iter()
             .find(|key| key.action().partial_eq(&SplitDown));
@@ -135,33 +133,25 @@ fn a_symbol_of_the_config_shows_as_the_user_wrote_it(cx: &mut TestAppContext) {
     on(OperatingSystem::Linux, cx);
     cx.update(|cx| {
         crate::actions::bind_keys(cx);
-        let spec = |key: &str| rnote_client::script::KeyBindingSpec {
-            key: key.into(),
+        let spec = |key: &str| rnote_client::script::CommandKeys {
             command: "new-note".into(),
-            when: None,
+            keys: vec![key.into()],
         };
         for (key, has_shift) in [("cmd-)", false), ("cmd-shift-9", true), ("cmd-|", false)] {
             let set = [spec(key)];
             crate::actions::apply_ext_keymap(cx, "/vault".into(), &set);
-            let list = crate::actions::key_list(&[], &set, cx);
+            let list = crate::key_list::key_list(&[], &set, cx);
             let line = list.iter().find(|line| line.name == "New note").unwrap();
-            let shown = line
-                .keys
-                .iter()
-                .any(|k| k.contains(key.chars().last().unwrap()));
-            assert!(shown, "{key}: {:?}", line.keys);
-            let shift =
-                gpui_kit::component::kbd::Kbd::format(&Keystroke::parse("shift-a").unwrap());
-            let shift = shift.trim_end_matches('A');
+            let shown = &line.keys[0].text;
+            assert!(shown.contains(key.chars().last().unwrap()), "{shown}");
+            let shift = crate::key_list::key_text("shift-a", cx);
             assert_eq!(
-                line.keys.iter().any(|k| k.contains(shift)),
+                shown.contains(shift.trim_end_matches('A')),
                 has_shift,
                 "{key}"
             );
-            assert_eq!(
-                crate::actions::takes_key(&SplitDown, &set, cx),
-                key == "cmd-|"
-            );
+            let split = crate::actions::changed_key(&SplitDown, &set, cx);
+            assert_eq!(split.is_some(), key == "cmd-|");
         }
     });
 }

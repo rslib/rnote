@@ -489,7 +489,15 @@ const fields = (all) => Object.assign({}, ...all.filter((v) => typeof v !== "fun
 const lastFn = (all) => (typeof all.at(-1) === "function" ? all.at(-1) : null);
 
 const themes = slot("theme");
-const keys = slot("key", (all) => [...new Map(all.map((k) => [k.key, k])).values()]);
+/** The last call that names a command gives all its keys, and its place in the order. */
+const keymap = slot("keys", (all) => {
+  const out = new Map();
+  for (const [command, strokes] of all.flatMap(Object.entries)) {
+    out.delete(command);
+    out.set(command, { command, keys: strokes });
+  }
+  return [...out.values()];
+});
 const dailies = slot("daily");
 const templateDirs = slot("templates");
 const attachmentDirs = slot("attachments");
@@ -548,9 +556,16 @@ const callerModule = () => /rnote-mod:\/([^/\s]+\/[^():\n]+):\d+/.exec(new Error
 
 connect({ line: scriptLine, module: callerModule, inConfig, add: (skin, run) => addTheme({ skin, run }) });
 
-export function key(stroke, command, options = {}) {
-  const at = ensureName("key", stroke);
-  return keys.add({ key: at, command: ensureName(`key(${at}) command`, command), when: options.when });
+export function keys(map) {
+  ensureSpecObject("keys", map);
+  const lists = Object.entries(map).map(([command, given]) => {
+    const list = Array.isArray(given) ? given : [given];
+    if (list.some((key) => typeof key !== "string")) {
+      throw new TypeError(`keys: ${command} needs a key such as "cmd-shift-y", a list of them or [] for none`);
+    }
+    return [command, list];
+  });
+  return keymap.add(Object.fromEntries(lists));
 }
 
 export const daily = (values) => dailies.add(ensureValues("daily", values, ["dir", "format", "template"]));
@@ -811,7 +826,7 @@ function buildManifest() {
       tickMs,
     })),
     statuses: specs(statuses, ({ id, align }) => ({ id, align })),
-    keys: readActive(keys),
+    keys: readActive(keymap),
     hasTheme: readActive(themes).length > 0,
     hasDailyNote: lastFn(readActive(dailies)) !== null,
     hasAttachmentsDir: lastFn(readActive(attachmentDirs)) !== null,

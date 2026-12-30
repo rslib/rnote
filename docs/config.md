@@ -8,7 +8,7 @@ page-type: reference
 It exports one `function*` that adds each part with `yield*`.
 
 ```ts
-import { command, config, daily, key, theme, Ui } from "rnote";
+import { command, config, daily, keys, theme, Ui } from "rnote";
 
 export default config(function* () {
   yield* theme({ base: "Forest", textSize: 18 });
@@ -17,7 +17,7 @@ export default config(function* () {
     const ui = yield* Ui;
     yield* ui.notice("Hello");
   });
-  yield* key("cmd-alt-y", "ext:hello");
+  yield* keys({ "ext:hello": "cmd-alt-y", "new-note": ["cmd-n", "cmd-j"] });
 });
 ```
 
@@ -38,7 +38,7 @@ A part made in the `function*` without `yield*` is an error that names its line.
 | `hide`, `allow`, `check` and `guard` | Set the [rules for agents](rules.md) |
 | `variable(name, fn)` | Gives the value of `{{name}}` in a template |
 | `command(name, fn)` | Cmd+K lists `name`, such as `"random note"`, and runs it; it can [run a program](commands.md) |
-| `key(stroke, command)` | Binds a [key](#keys) to `ext:<name>` or a [built-in](skin-buttons.md#commands) such as `open-finder` or `new-note` |
+| `keys({ command: key })` | Sets the [keys](#keys) of `ext:<name>` or of a [built-in](skin-buttons.md#commands) such as `new-note` |
 | `slash(name, fn)` | Adds a command to the `/` menu that types what `fn` returns |
 | `block(name, fn)` | Draws the [fences of that name](extensions.md#a-fence-of-your-own) |
 | `panel(id, spec)`, `pane(id, spec)`, `status(id, spec)` | Add a panel, a tab and an item of the status bar, with [keys and clicks](extensions.md#keys-and-clicks-in-a-pane) of their own |
@@ -47,11 +47,24 @@ A part made in the `function*` without `yield*` is an error that names its line.
 | `stamp(query, fn)` | Sets properties of a note after a save |
 | `every(time, fn)` | Runs when the config loads and then after each `time`, such as `"5 minutes"` |
 
-When two places set the same color, key or `daily` field, the last one wins.
+When two places set the same color, the keys of one command or the same `daily` field, the last one wins.
 The same goes for a folder and a function, so `attachments("media")` turns off an `attachments(fn)` before it.
 Two commands, blocks or other parts with one name are an error that shows both lines.
 
 ## Keys
+
+`keys` gives a command all its keys, so the usual ones of that command go away.
+The **Keyboard** page of the [settings](settings.md#the-keyboard-page) writes it for you.
+
+| Value | Keys of the command |
+|---|---|
+| `"cmd-j"` | One key |
+| `["cmd-n", "cmd-j"]` | Each key of the list |
+| `[]` | None |
+
+Your keys win over [a key of rnote](keys.md), and of two commands with one key the later one has it.
+When rnote can read none of the keys of a command, the command keeps its usual ones.
+A few keys stay as they are, such as those for Copy, Paste, Undo and Quit.
 
 A key has its modifiers first and one key last, with `-` between them.
 
@@ -63,10 +76,8 @@ A key has its modifiers first and one key last, with `-` between them.
 | `super-k` | The Super key of Linux, which is Cmd on macOS |
 
 `cmd` is Ctrl on Linux, so one config has the usual keys on each system.
-For `shift` and a symbol, such as `cmd-shift-9`, rnote on Linux expects a US keyboard.
+For `shift` and a symbol, such as `cmd-shift-9`, rnote expects a US keyboard.
 On another keyboard, write the symbol that the two keys make, such as `cmd-)`.
-
-Yours wins over [a key of rnote](keys.md), and a key that rnote cannot read does nothing.
 
 ## Properties set on save
 

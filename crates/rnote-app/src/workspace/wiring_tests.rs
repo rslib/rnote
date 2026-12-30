@@ -3711,7 +3711,7 @@ fn write_ext_config(root: &Path, setup: &str) {
     std::fs::create_dir_all(root.join(".rnote")).unwrap();
     let config = format!(
         r#"import {{ Effect }} from "effect";
-        import {{ ask, attachments, block, check, cmd, command, config, daily, Editor, key, on, pane, slash, state, status, theme, Ui, variable }} from "rnote";
+        import {{ ask, attachments, block, check, cmd, command, config, daily, Editor, keys, on, pane, slash, state, status, theme, Ui, variable }} from "rnote";
         export default config(function* () {{
             {setup}
         }});"#
@@ -3887,8 +3887,7 @@ export default function* () { yield* own(); yield* theme({ radius: 2 }); }"#;
 fn an_extension_keymap_runs_a_command_and_skips_bad_keys(cx: &mut TestAppContext) {
     let setup = format!(
         r#"{STAMP}
-        yield* key("cmd-a-b", "new-note");
-        yield* key("cmd-alt-y", "ext:stamp");"#
+        yield* keys({{ "new-note": "cmd-a-b", "ext:stamp": "cmd-alt-y" }});"#
     );
     let d = ext_vault(&[("A.md", "# A\n")], &setup, cx);
     let ed = editor(&d, 0, "A.md", cx);
@@ -4059,7 +4058,7 @@ fn closing_a_vault_keeps_the_extension_look_of_another(cx: &mut TestAppContext) 
     let setup = |page: &str, command: &str| {
         format!(
             r#"yield* theme(() => ({{ light: {{ page: "{page}" }} }}));
-            yield* key("cmd-alt-y", "ext:{command}");"#
+            yield* keys({{ "ext:{command}": "cmd-alt-y" }});"#
         )
     };
     let page = |cx: &mut TestAppContext| cx.read(|cx| cx.global::<Look>().palette.page);

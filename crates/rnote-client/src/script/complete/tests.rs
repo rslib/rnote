@@ -65,7 +65,7 @@ fn an_import_lists_the_names_that_it_does_not_have() {
 #[test]
 fn a_yield_lists_the_calls() {
     let all = labels(&body("yield* |"));
-    for name in ["theme", "daily", "encryption", "hide", "key", "command"] {
+    for name in ["theme", "daily", "encryption", "hide", "keys", "command"] {
         assert!(all.contains(&name.into()), "{name}");
     }
     assert!(!all.contains(&"config".into()) && !all.contains(&"Ui".into()));
@@ -90,8 +90,8 @@ fn a_taken_call_has_its_arguments_and_its_import() {
     assert!(out.contains("\n  yield* theme({ | });\n"), "{out}");
     let out = taken(&body("yield* enc|"), "encryption");
     assert!(out.contains("yield* encryption();|\n"), "{out}");
-    let out = taken(&body("yield* key|"), "key");
-    assert!(out.contains("yield* key(\"|\", \"\");\n"), "{out}");
+    let out = taken(&body("yield* key|"), "keys");
+    assert!(out.contains("yield* keys({ | });\n"), "{out}");
     let out = taken(&body("yield* hid|"), "hide");
     assert!(out.contains("yield* hide(\"|\");\n"), "{out}");
     let out = taken(&body("yield* comm|"), "command");
@@ -151,10 +151,10 @@ fn the_fields_of_a_call_show_once() {
     assert_eq!(dir.items[0].help, "Where a new daily note goes.");
     assert_eq!(labels(&body("yield* encryption({ l| });")), ["lockAfter"]);
     assert_eq!(labels(&body("yield* encryption({ p| });")), ["password"]);
-    assert_eq!(
-        labels(&body("yield* key(\"cmd-1\", \"x\", { | });")),
-        ["when"]
-    );
+    let names = labels(&body("yield* keys({ bold: \"f5\", | });"));
+    assert!(names.contains(&"new-note".into()) && !names.contains(&"bold".into()));
+    let out = taken(&body("yield* keys({ new| });"), "new-note");
+    assert!(out.contains("keys({ \"new-note\": \"|\" })"), "{out}");
 
     let out = taken(&body("yield* theme({ mo| });"), "mode");
     assert!(out.contains("theme({ mode: \"|\" })"), "{out}");

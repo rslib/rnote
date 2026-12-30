@@ -66,7 +66,7 @@ pub struct Call {
 pub enum Found {
     /// The arguments, all plain.
     Values(Vec<Value>),
-    /// The fields of `theme`, `daily` and `encryption`.
+    /// The fields of `theme`, `daily`, `encryption` and `keys`.
     Fields(Vec<Field>),
     Function,
     Code,
@@ -102,15 +102,17 @@ enum Setting {
     Theme,
     Daily,
     Encryption,
+    Keys,
     Templates,
     Attachments,
 }
 
 impl Setting {
-    const ALL: [Setting; 5] = [
+    const ALL: [Setting; 6] = [
         Self::Theme,
         Self::Daily,
         Self::Encryption,
+        Self::Keys,
         Self::Templates,
         Self::Attachments,
     ];
@@ -120,6 +122,7 @@ impl Setting {
             Self::Theme => "theme",
             Self::Daily => "daily",
             Self::Encryption => "encryption",
+            Self::Keys => "keys",
             Self::Templates => "templates",
             Self::Attachments => "attachments",
         }
@@ -131,7 +134,7 @@ impl Setting {
 
     /// All calls count together, field by field. Of the others only the last call counts.
     fn merges(self) -> bool {
-        matches!(self, Self::Theme | Self::Daily)
+        matches!(self, Self::Theme | Self::Daily | Self::Keys)
     }
 
     fn has_fields(self) -> bool {
@@ -425,7 +428,7 @@ pub(super) fn literal(value: &Value) -> String {
     }
 }
 
-fn property(key: &str, value: &str) -> String {
+pub(super) fn property(key: &str, value: &str) -> String {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
     if !key.is_empty() && !key.starts_with(|c: char| c.is_ascii_digit()) && key.chars().all(word) {
         return format!("{key}: {value}");

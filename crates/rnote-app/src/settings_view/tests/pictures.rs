@@ -619,3 +619,42 @@ fn light_skins_small() {
 fn dark_skins_wide() {
     take_skins("dark", (1100., 800.));
 }
+
+const MY_KEYS: &str = r#"import { config, keys } from "rnote";
+
+export default config(function* () {
+  yield* keys({ "new-note": "cmd-shift-j", "open-graph": ["cmd-g", "cmd-p"], "open-tasks": "cmd-k" });
+});
+"#;
+
+fn take_keys(theme: &'static str, size: (f32, f32)) {
+    let mut p = Pictures::with(MY_KEYS, theme, size);
+    p.change(|view, window, cx| view.go_to(Page::Keyboard, window, cx));
+    let take = |p: &mut Pictures, name: &str| p.take(&format!("keys-{name}-{}", size.0));
+    take(&mut p, "top");
+    p.change(|view, window, cx| view.press_for("open-daily-note", None, window, cx));
+    take(&mut p, "asks");
+    p.change(|view, window, cx| {
+        view.press_for("open-daily-note", Some("cmd-shift-n"), window, cx);
+    });
+    take(&mut p, "taken");
+    p.change(|view, window, cx| view.press_for("open-daily-note", Some("cmd-q"), window, cx));
+    take(&mut p, "refused");
+    p.change(|view, window, cx| {
+        view.go_to(Page::Keyboard, window, cx);
+        view.scroll.set_offset(point(px(0.), px(-1300.)));
+        cx.notify();
+    });
+    take(&mut p, "view");
+}
+
+#[test]
+fn light_keys() {
+    take_keys("light", (1240., 860.));
+    take_keys("light", (640., 600.));
+}
+
+#[test]
+fn dark_keys() {
+    take_keys("dark", (1240., 860.));
+}

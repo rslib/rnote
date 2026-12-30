@@ -23,12 +23,12 @@ async fn check(files: &[(&str, &str)], canvas: &[&str]) -> Checked {
 
 #[tokio::test]
 async fn a_good_draft_says_what_it_adds() {
-    let config = r#"import { command, config, guard, deny, key, Ui } from "rnote";
+    let config = r#"import { command, config, guard, deny, keys, Ui } from "rnote";
 import { hello } from "lib/words";
 export default config(function* () {
   console.log("loading");
   yield* command("hello", function* () { const ui = yield* Ui; yield* ui.notice(hello); });
-  yield* key("cmd-alt-y", "ext:hello");
+  yield* keys({ "ext:hello": "cmd-alt-y" });
   yield* guard("path:Journal/", function* () { yield* deny("no"); });
 });"#;
     // An agent can also name the files from the root of the vault.
@@ -39,7 +39,10 @@ export default config(function* () {
     let checked = check(&files, &[]).await;
     assert!(checked.ok, "{:?}", checked.problems);
     assert_eq!(checked.loaded["commands"], json!(["hello"]));
-    assert_eq!(checked.loaded["keys"][0]["key"], json!("cmd-alt-y"));
+    assert_eq!(
+        checked.loaded["keys"],
+        json!([{ "command": "ext:hello", "keys": ["cmd-alt-y"] }])
+    );
     assert_eq!(checked.loaded["rules"]["guards"], json!(["path:Journal/"]));
     assert!(checked.loaded.get("blocks").is_none() && checked.drawn.is_empty());
     assert_eq!(checked.log, ["loading"]);
@@ -47,7 +50,7 @@ export default config(function* () {
 
 #[tokio::test]
 async fn a_bad_draft_names_the_file_and_the_line() {
-    let start = "import { command, config, key, theme } from \"rnote\";\nexport default config(function* () {\n";
+    let start = "import { command, config, keys, theme } from \"rnote\";\nexport default config(function* () {\n";
     let long = format!("{start}while (true) {{}}\n}});");
     for (config, why) in [
         (
@@ -67,8 +70,8 @@ async fn a_bad_draft_names_the_file_and_the_line() {
             "config.ts:3: unexpected token in expression: ';'",
         ),
         (
-            "yield* key('cmd+y', 'new-note');",
-            "key: \"cmd+y\" is not a key; write it such as cmd-shift-y",
+            "yield* keys({ 'new-note': 'cmd+y' });",
+            "keys: \"cmd+y\" is not a key; write it such as cmd-shift-y",
         ),
     ] {
         let config = format!("{start}{config}\n}});");
@@ -204,27 +207,8 @@ fn the_folder_of_a_draft_is_private_and_goes_away() {
     assert!(!path.exists());
 }
 
-#[test]
-fn a_stroke_has_modifiers_and_one_key() {
-    for good in [
-        "cmd-shift-y",
-        "ctrl-up",
-        "f5",
-        "cmd--",
-        "-",
-        "cmd-,",
-        "Cmd-Shift-Y",
-        "secondary-k",
-    ] {
-        assert!(is_stroke(good), "{good}");
-    }
-    for bad in ["cmd+y", "y-cmd", "-a", "--", "cmd--a", "meh-y", "cmd-", ""] {
-        assert!(!is_stroke(bad), "{bad}");
-    }
-}
-
 const START: &str =
-    "import { cmd, config, key } from 'rnote';\nexport default config(function* () { ";
+    "import { cmd, config, keys } from 'rnote';\nexport default config(function* () { ";
 
 #[tokio::test]
 async fn what_a_draft_does_not_get_is_no_problem() {
@@ -246,7 +230,7 @@ async fn what_a_draft_does_not_get_is_no_problem() {
     for (why, limit) in checked.unchecked.iter().zip(limits) {
         assert!(why.contains(limit), "{why}");
     }
-    let config = format!("{START} yield* key('cmd-y', 'ext:typo'); }});");
+    let config = format!("{START} yield* keys({{ 'ext:typo': 'cmd-y' }}); }});");
     let checked = check(&[("config.ts", &config)], &[]).await;
     assert!(checked.ok && checked.unchecked[0].contains("\"typo\""));
     // The usual folders are not of the draft.

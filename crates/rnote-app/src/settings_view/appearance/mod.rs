@@ -558,7 +558,7 @@ impl SettingsView {
     pub(super) fn takes_undo(&self, window: &Window, cx: &App) -> bool {
         self.look.popup.is_none()
             && !self.typing(window, cx)
-            && self.items.iter().any(Item::is_theme)
+            && (self.page == Page::Keyboard || self.items.iter().any(Item::is_theme))
     }
 
     /// True when the page took the key.

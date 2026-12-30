@@ -93,8 +93,8 @@ use props::{PropEdit, PropTree, TitleRename};
 pub(crate) use query::{FileStamp, read_stamped};
 use rnote_client::script::theme::{NodeStyle, PartState, SkinPart, ThemeRun, ThemeValues};
 use rnote_client::script::{
-    CommandAsk, ConfigHashes, ExtError, ExtManifest, ExtUiCommand, KeyBindingSpec, Script,
-    ToScript, WorkspaceAction, validate_vault_path,
+    CommandAsk, CommandKeys, ConfigHashes, ExtError, ExtManifest, ExtUiCommand, Script, ToScript,
+    WorkspaceAction, key_problems, validate_vault_path,
 };
 use rnote_client::trust::{CodeTrust, CommandTrust, TrustStore};
 use rnote_core::{TemplateContext, VaultConfig};
@@ -1971,7 +1971,7 @@ impl Workspace {
     }
 
     /// The keys that the scripts set.
-    pub fn ext_keys(&self) -> &[KeyBindingSpec] {
+    pub fn ext_keys(&self) -> &[CommandKeys] {
         &self.ext_manifest.keys
     }
 
@@ -2050,6 +2050,9 @@ impl Workspace {
         let before = std::mem::replace(&mut self.ext_manifest, manifest);
         self.ext_gen += 1;
         self.ext.theme_problems.clear();
+        if let Some(why) = key_problems(&self.ext_manifest).into_iter().next() {
+            self.set_notice(why, cx);
+        }
         let (send, mut requests) = mpsc::unbounded_channel();
         let gen_now = self.ext_gen;
         let names = self.ext_manifest.blocks.iter().map(|n| n.to_lowercase());

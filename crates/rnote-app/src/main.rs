@@ -20,6 +20,7 @@ mod fonts;
 mod frame;
 mod graph_view;
 mod history_view;
+mod key_list;
 mod menus;
 mod note_tabs;
 mod note_view;

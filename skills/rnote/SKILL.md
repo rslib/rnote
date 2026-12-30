@@ -45,14 +45,14 @@ The tools of `rnote-mcp` have the guide and the check, so do not guess a name.
 
 ```ts
 // .rnote/config.ts
-import { command, config, key, Ui } from "rnote";
+import { command, config, keys, Ui } from "rnote";
 
 export default config(function* () {
   yield* command("hello", function* () {
     const ui = yield* Ui;
     yield* ui.notice("Hello");
   });
-  yield* key("cmd-alt-y", "ext:hello");
+  yield* keys({ "ext:hello": "cmd-alt-y" });
 });
 ```
 

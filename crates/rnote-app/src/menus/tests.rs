@@ -1,5 +1,5 @@
 use gpui_kit::{Action, OwnedMenu, OwnedMenuItem, TestAppContext, WindowHandle};
-use rnote_client::script::KeyBindingSpec;
+use rnote_client::script::CommandKeys;
 use rnote_client::script::theme::SkinPart;
 
 use super::*;
@@ -264,11 +264,10 @@ fn the_menu_bar_is_made_again_only_when_it_changes(cx: &mut TestAppContext) {
     );
 }
 
-fn key(key: &str, command: &str) -> KeyBindingSpec {
-    KeyBindingSpec {
-        key: key.into(),
+fn key(key: &str, command: &str) -> CommandKeys {
+    CommandKeys {
         command: command.into(),
-        when: None,
+        keys: vec![key.into()],
     }
 }
 
@@ -313,6 +312,32 @@ fn the_keys_of_the_config_show_in_the_menu(cx: &mut TestAppContext) {
     cx.update(|cx| clear_ext_keymap_for(cx, std::path::Path::new("/vault")));
     assert_eq!(shown_key(&NewNote, cx).as_deref(), Some("cmd-n"));
     assert!(shown_key(&crate::editor::Format::Bold, cx).is_some());
+}
+
+#[gpui_kit::test]
+fn a_list_of_keys_replaces_the_usual_ones(cx: &mut TestAppContext) {
+    app(cx);
+    let of = |command: &str, keys: &[&str]| CommandKeys {
+        command: command.into(),
+        keys: keys.iter().map(ToString::to_string).collect(),
+    };
+    let mut shown = |keys: &[CommandKeys], action: &dyn Action| {
+        cx.update(|cx| apply_ext_keymap(cx, "/vault".into(), keys));
+        shown_key(action, cx)
+    };
+    assert_eq!(shown(&[of("new-note", &[])], &NewNote), None);
+    let usual = shown(&[of("new-note", &["cmd-"])], &NewNote);
+    assert_eq!(usual.as_deref(), Some("cmd-n"), "it has no key to use");
+    let one = shown(&[of("new-note", &["cmd-", "cmd-j"])], &NewNote);
+    assert_eq!(one.as_deref(), Some("cmd-j"));
+
+    let both = [
+        of("new-note", &["cmd-j", "cmd-shift-j"]),
+        of("toggle-sidebar", &["cmd-j"]),
+    ];
+    assert_eq!(shown(&both, &ToggleSidebar).as_deref(), Some("cmd-j"));
+    let left = shown(&both, &NewNote);
+    assert_eq!(left.as_deref(), Some("cmd-shift-j"), "the later one has it");
 }
 
 #[gpui_kit::test]

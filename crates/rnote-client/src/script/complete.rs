@@ -358,8 +358,9 @@ impl<'a> Place<'a> {
             let mut item = Item::new(field.name, &field.shape, help(&path, &field.help));
             if !has_value {
                 let (value, caret) = blank(&field.kind);
-                let caret = field.name.len() + 2 + caret;
-                item.insert(format!("{}: {value}", field.name), caret);
+                let text = config_edit::property(field.name, value);
+                let caret = text.len() - value.len() + caret;
+                item.insert(text, caret);
             }
             items.push(item);
         }
