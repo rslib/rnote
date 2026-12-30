@@ -1,6 +1,7 @@
 name: bench
 
-# The benches that need a Mac. The nightly calls this file when the code changed.
+# The benches that need a Mac: in the nightly, by hand on any branch, and when a pull request
+# changes the benches.
 on:
   workflow_call:
   workflow_dispatch:

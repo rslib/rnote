@@ -1,6 +1,7 @@
 name: nightly
 
-# Packages of the newest trunk, in the release `nightly`. A night with no change makes none.
+# Packages of the newest trunk, in the release `nightly`, and the Mac benches of bench.yml.
+# A night with no change makes none. A bench that failed runs again the next night.
 on:
   schedule:
     - cron: "23 7 * * *"
@@ -26,8 +27,12 @@ jobs:
   plan:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
       build: ${{ steps.plan.outputs.build }}
+      bench: ${{ steps.plan.outputs.bench }}
       release: ${{ steps.plan.outputs.release }}
       label: ${{ steps.plan.outputs.label }}
     steps:
@@ -51,6 +56,15 @@ jobs:
             echo "No change since the last nightly." >> "$GITHUB_STEP_SUMMARY"
           fi
           echo "build=$build" >> "$GITHUB_OUTPUT"
+          # The tag moves also when a bench failed, so this compares with the last night that was all green.
+          bench=true
+          green=$(gh run list --workflow nightly.yml --branch trunk --status success --limit 1 \
+            --json headSha --jq '.[].headSha')
+          if [ "$FORCE" != true ] && [ -n "$green" ] &&
+            git diff --quiet "$green" HEAD -- crates Cargo.toml Cargo.lock .github/workflows/bench.yml; then
+            bench=false
+          fi
+          echo "bench=$bench" >> "$GITHUB_OUTPUT"
           release=$(packaging/release.sh nightly)
           echo "release=$release" >> "$GITHUB_OUTPUT"
           jq -r '"label=nightly-\(.date)-\(.commit)"' <<< "$release" >> "$GITHUB_OUTPUT"
@@ -64,9 +78,10 @@ jobs:
       label: ${{ needs.plan.outputs.label }}
 
   bench:
-    # A slow bench turns the night red, and the packages still go out.
-    needs: plan
-    if: github.event_name != 'pull_request' && needs.plan.outputs.build == 'true'
+    # After the packages, which need a Mac runner too. A slow bench turns the night red, and the
+    # packages still go out.
+    needs: [plan, package]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.bench == 'true' }}
     uses: ./.github/workflows/bench.yml
 
   publish:
