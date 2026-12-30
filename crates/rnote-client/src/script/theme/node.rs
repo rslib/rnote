@@ -275,7 +275,7 @@ impl Press {
 }
 
 /// The commands of rnote that a script can name.
-pub const COMMANDS: [&str; 74] = [
+pub const COMMANDS: [&str; 76] = [
     "actual-text-size",
     "bigger-text",
     "bold",
@@ -349,6 +349,8 @@ pub const COMMANDS: [&str; 74] = [
     "toggle-vault-bar",
     "trash-note",
     "whats-new",
+    "zoom-in-item",
+    "zoom-out-item",
     "zoom-window",
 ];
 

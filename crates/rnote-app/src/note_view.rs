@@ -392,6 +392,54 @@ pub fn head(
     })
 }
 
+/// The path to the item of a list that the note is zoomed in to: the note, the items above it and
+/// the item itself. A click shows that part.
+pub fn zoom_head(
+    note: SharedString,
+    path: Vec<(usize, SharedString)>,
+    p: Skin,
+    go: impl Fn(Option<usize>, &mut App) + Clone + 'static,
+) -> Decor {
+    let steps: Vec<_> = std::iter::once((None, note))
+        .chain(path.into_iter().map(|(line, words)| (Some(line), words)))
+        .collect();
+    Rc::new(move |_, _| {
+        let last = steps.len() - 1;
+        let step = |(i, (to, words)): (usize, &(Option<usize>, SharedString))| {
+            let (to, go) = (*to, go.clone());
+            let name = div()
+                .id(("zoom-step", i))
+                .debug_selector(move || format!("zoom-step-{i}"))
+                .min_w_0()
+                .truncate()
+                .child(words.clone());
+            let name = if i == last {
+                name.text_color(fill(p.text))
+            } else {
+                name.cursor_pointer()
+                    .block_mouse_except_scroll()
+                    .hover(|d| d.text_color(fill(p.text)).underline())
+                    .on_click(move |_, _, cx| go(to, cx))
+            };
+            let divider = (i > 0).then(|| div().flex_none().child("/").into_any_element());
+            divider.into_iter().chain(Some(name.into_any_element()))
+        };
+        v_flex()
+            .w_full()
+            .pt(px(PAGE_TOP))
+            .child(
+                h_flex()
+                    .h(px(p.sizes.ui_size * BODY_LINE))
+                    .gap(px(6.))
+                    .text_size(px(p.sizes.ui_size))
+                    .text_color(fill(p.muted))
+                    .children(steps.iter().enumerate().flat_map(step)),
+            )
+            .child(div().h(px(CRUMB_GAP)))
+            .into_any_element()
+    })
+}
+
 /// The link above raw YAML that folds it back into the properties strip.
 fn properties_link(fold: TitleAction, p: Skin) -> AnyElement {
     div()

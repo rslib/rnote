@@ -2440,7 +2440,11 @@ impl Workspace {
         let view = cx
             .new(|cx| EditorView::new(text, hash.to_string(), style.clone(), px(wrap), window, cx));
         let host = cx.weak_entity();
-        view.update(cx, |e, _| e.part_host = Some(host));
+        let folds = self.vault.read(cx).state.folds.get(&key.1).cloned();
+        view.update(cx, |e, _| {
+            e.part_host = Some(host);
+            e.fold_again(&folds.unwrap_or_default());
+        });
         let events = cx.subscribe(&view, |this, view, ev, cx| {
             if let Some(key) = this.key_of(&view) {
                 this.on_editor_event(&key, view, ev, cx);
@@ -2573,6 +2577,12 @@ impl Workspace {
         view.into_any_element()
     }
 
+    /// An edit can move the folded lines, so this also runs on each save.
+    fn keep_folds(&self, path: &str, view: &Entity<EditorView>, cx: &mut Context<Self>) {
+        let folds = view.read(cx).kept_folds();
+        self.vault.update(cx, |v, cx| v.keep_folds(path, folds, cx));
+    }
+
     fn on_editor_event(
         &mut self,
         key: &EdKey,
@@ -2591,6 +2601,7 @@ impl Workspace {
                 self.hold_editor_save(view, cx);
             }
             EditorEvent::SaveRequested { text, base } => {
+                self.keep_folds(&key.1, &view, cx);
                 let path = key.1.clone();
                 let save = self.vault.read(cx).save(&path, text.clone(), base.clone());
                 cx.spawn(async move |this, cx| {
@@ -2600,6 +2611,7 @@ impl Workspace {
                 })
                 .detach();
             }
+            EditorEvent::Folded => self.keep_folds(&key.1, &view, cx),
             EditorEvent::HoverLink => {
                 let hover = view.read(cx).hover_link();
                 self.hover_link(hover, cx);

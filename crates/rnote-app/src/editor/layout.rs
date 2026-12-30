@@ -492,6 +492,8 @@ pub const QUOTE_BAR: Pixels = px(2.0);
 pub const QUOTE_INDENT: Pixels = px(12.0);
 /// The room for the line under a heading, which is in its middle.
 pub const HEAD_LINE_ROOM: Pixels = px(7.0);
+/// The room under the title of an item in view.
+const TITLE_ROOM: Pixels = px(12.0);
 
 /// A mark at the start of a line, after the indent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -568,7 +570,7 @@ pub fn task_mark(text: &str) -> Option<usize> {
 
 /// What a line shows when its marks hide, and the byte maps both ways.
 pub struct Shown {
-    text: String,
+    pub text: String,
     attr: Vec<Attr>,
     /// For each source byte and the end, its display byte.
     to_disp: Vec<u32>,
@@ -662,6 +664,8 @@ pub struct Place {
     pub left: u32,
     /// The bytes of white space in front, which hide.
     pub lead: usize,
+    /// The line is the title of the page: the item that the note is zoomed in to.
+    pub is_title: bool,
 }
 
 impl Show {
@@ -952,15 +956,15 @@ fn link_attrs(text: &str, m: &LineMarks, attr: &mut [Attr]) {
 }
 
 /// Styles one line. In `Show::Preview` its marks hide and a list or quote mark turns
-/// into a sign; the runs then cover the text that `shown` gives. The first `lead_len` bytes
-/// always hide.
+/// into a sign; the runs then cover the text that `shown` gives. The first bytes always hide,
+/// as `place` says.
 pub fn runs(
     text: &str,
     first: bool,
     m: &LineMarks,
     marked: Option<Range<usize>>,
     show: &Show,
-    lead_len: usize,
+    place: Place,
     style: &EditorStyle,
 ) -> Styled {
     let reveal = !show.previews();
@@ -976,6 +980,11 @@ pub fn runs(
             let (f, ink) = head_font(&style.heads[i + 1]);
             let size = style.heading_sizes[i];
             (size, size * style.heading_line_heights[i], f, ink)
+        }
+        _ if place.is_title => {
+            let (f, ink) = head_font(&style.heads[0]);
+            let size = style.title_size;
+            (size, size * style.title_line_height, f, ink)
         }
         _ if matches!(show, Show::Code(_)) => {
             let size = style.code_size();
@@ -1058,6 +1067,7 @@ pub fn runs(
     let lead = (!rule && parsed && m.kind == LineKind::Body)
         .then(|| lead(text))
         .flatten()
+        .filter(|_| !place.is_title)
         .filter(|(_, k)| !reveal || matches!(k, Lead::Task | Lead::Ordered));
     if let Some((r, k)) = &lead {
         let quote = !reveal && *k == Lead::Quote;
@@ -1120,6 +1130,7 @@ pub fn runs(
             .filter(|_| !reveal)
             .and_then(|(r, k)| k.sign().map(|s| (r.clone(), s.to_string(), muted_sign))),
     };
+    let lead_len = place.lead;
     if lead_len > 0 {
         if reveal {
             set(&mut attr, 0..text.len(), &|a| a.hide = false);
@@ -1497,8 +1508,8 @@ impl LaidLine {
             }
             return blank;
         }
-        let st = runs(text, first, &m, marked, show, place.lead, style);
-        let pad_top = if show.parses() {
+        let st = runs(text, first, &m, marked, show, place, style);
+        let pad_top = if show.parses() && !place.is_title {
             space_above(text, first, &m, style)
         } else {
             px(0.0)
@@ -1532,7 +1543,7 @@ impl LaidLine {
         let shown = SharedString::from(shown);
         let width = width - left - sides;
         let (mut wrapped, mut shown_starts) = wrap(shown.clone(), st.size, &st.runs, width, window);
-        let mark = lead(text).filter(|(_, k)| parses && *k != Lead::Quote);
+        let mark = lead(text).filter(|(_, k)| parses && *k != Lead::Quote && !place.is_title);
         let hang = mark.map_or(px(0.0), |(mark, _)| {
             let end = to_disp.get(mark.end).map_or(mark.end, |&d| d as usize);
             wrapped.unwrapped_layout.x_for_index(end)
@@ -1555,7 +1566,7 @@ impl LaidLine {
             hang,
             task: None,
             callout: st.callout,
-            extra: show.extra(),
+            extra: show.extra() + if place.is_title { TITLE_ROOM } else { px(0.0) },
             len: text.len(),
             shown_starts,
             to_disp,
@@ -2118,7 +2129,7 @@ mod tests {
     fn lay(text: &str, show: Show) -> (String, Vec<TextRun>) {
         let style = EditorStyle::sample();
         let m = line_marks(text, &show);
-        let st = runs(text, false, &m, None, &show, 0, &style);
+        let st = runs(text, false, &m, None, &show, Place::default(), &style);
         (
             st.shown.map_or_else(|| text.to_string(), |s| s.text),
             st.runs,
@@ -2147,7 +2158,7 @@ mod tests {
     /// The words of `text` that have a color of a rule, and those with a box behind them.
     fn worn(text: &str, show: &Show, style: &EditorStyle) -> (Vec<String>, Vec<String>) {
         let m = line_marks(text, show);
-        let st = runs(text, false, &m, None, show, 0, style);
+        let st = runs(text, false, &m, None, show, Place::default(), style);
         let colors: Vec<Hsla> = style.words.looks.iter().filter_map(|l| l.color).collect();
         let shown = st.shown.map_or_else(|| text.to_string(), |s| s.text);
         let (mut at, mut words) = (0, Vec::new());
@@ -2233,7 +2244,7 @@ mod tests {
         let text = "x `\u{e9}`";
         for show in [Show::Preview, Show::Marks] {
             let m = line_marks(text, &show);
-            let st = runs(text, false, &m, None, &show, 0, &style);
+            let st = runs(text, false, &m, None, &show, Place::default(), &style);
             let shown = st.shown.map_or_else(|| text.to_string(), |s| s.text);
             let mut at = 0;
             for run in &st.runs {
@@ -2251,7 +2262,15 @@ mod tests {
             ("TODO", json!({ "fill": "#00ff00" })),
         ]);
         let m = line_marks("TODO a", &Show::Preview);
-        let st = runs("TODO a", false, &m, None, &Show::Preview, 0, &style);
+        let st = runs(
+            "TODO a",
+            false,
+            &m,
+            None,
+            &Show::Preview,
+            Place::default(),
+            &style,
+        );
         let boxes: Vec<_> = st.boxes.iter().map(|b| (b.at.clone(), b.fill)).collect();
         let looks = &style.words.looks;
         assert_eq!(boxes, [(0..6, looks[1].fill), (0..4, looks[2].fill)]);
@@ -2272,7 +2291,15 @@ mod tests {
         ]);
         let text = "a TODO";
         let m = line_marks(text, &Show::Preview);
-        let st = runs(text, false, &m, None, &Show::Preview, 0, &style);
+        let st = runs(
+            text,
+            false,
+            &m,
+            None,
+            &Show::Preview,
+            Place::default(),
+            &style,
+        );
         let run = &st.runs[1];
         assert_eq!(Some(run.color), style.words.looks[1].color);
         assert_eq!(run.font.weight, style.strong_weight);
@@ -2286,7 +2313,15 @@ mod tests {
     fn a_rule_can_take_bold_away() {
         let style = worded(&[("TODO", json!({ "color": "#ff0000", "bold": false }))]);
         let m = line_marks("**TODO a**", &Show::Preview);
-        let st = runs("**TODO a**", false, &m, None, &Show::Preview, 0, &style);
+        let st = runs(
+            "**TODO a**",
+            false,
+            &m,
+            None,
+            &Show::Preview,
+            Place::default(),
+            &style,
+        );
         assert_eq!(st.runs[0].font.weight, FontWeight::NORMAL);
         assert_eq!(st.runs[1].font.weight, style.strong_weight);
     }
@@ -2369,7 +2404,7 @@ mod tests {
         for level in 1..=6 {
             let text = format!("{} Plan", "#".repeat(level));
             let m = line_marks(&text, &Show::Preview);
-            let styled = runs(&text, false, &m, None, &Show::Preview, 0, &s);
+            let styled = runs(&text, false, &m, None, &Show::Preview, Place::default(), &s);
             assert_eq!(styled.runs[0].font.family, "Georgia", "H{level}");
         }
     }
@@ -2531,7 +2566,7 @@ mod tests {
         let s = EditorStyle::sample();
         let text = "As [see @smith2024, p. 3; -@{a--b}] says.";
         let m = marks(text);
-        let shown = runs(text, false, &m, None, &Show::Preview, 0, &s);
+        let shown = runs(text, false, &m, None, &Show::Preview, Place::default(), &s);
         assert_eq!(
             shown.shown.expect("marks hide").text,
             "As [see smith2024, p. 3; -a--b] says."
@@ -2554,7 +2589,7 @@ mod tests {
             "[; ]".len(),
             "only the brackets and what splits the keys"
         );
-        let raw = runs(text, false, &m, None, &Show::Marks, 0, &s);
+        let raw = runs(text, false, &m, None, &Show::Marks, Place::default(), &s);
         assert!(raw.shown.is_none(), "the caret line shows the source");
     }
 
@@ -2562,7 +2597,15 @@ mod tests {
     fn an_emphasis_mark_inside_a_key_stays_part_of_the_key() {
         let s = EditorStyle::sample();
         let text = "[@_a_] *b*";
-        let shown = runs(text, false, &marks(text), None, &Show::Preview, 0, &s);
+        let shown = runs(
+            text,
+            false,
+            &marks(text),
+            None,
+            &Show::Preview,
+            Place::default(),
+            &s,
+        );
         assert_eq!(shown.shown.expect("marks hide").text, "[_a_] b");
     }
 

@@ -6814,3 +6814,37 @@ fn heading_popup_follows_a_better_match_after_the_file_list_arrives(cx: &mut Tes
         assert_eq!(text(&ed, cx), "[[B#New]]", "{path}");
     }
 }
+
+#[gpui_kit::test]
+fn folded_lines_stay_folded_when_the_note_opens_again(cx: &mut TestAppContext) {
+    let note = "- a\n  - b\n- c\n  - d\n";
+    let d = dir_vault(&[("A.md", note)], cx);
+    let folds = |cx: &TestAppContext, path: &str| {
+        d.vault
+            .read_with(cx, |v, _| v.state.folds.get(path).cloned())
+    };
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    ed.update(cx, |e, cx| e.toggle_fold(2, cx));
+    cx.run_until_parked();
+    let kept = Some(vec![(2, "c".to_string())]);
+    assert_eq!(folds(cx, "A.md"), kept);
+
+    d.ws.update(cx, |w, cx| w.close_tab(cx));
+    draw(d.w, cx);
+    drop(ed);
+    d.vault.update(cx, |v, _| {
+        let body = NoteBody::Text(note.into(), text_hash(note).into());
+        v.notes.insert("A.md".into(), body);
+    });
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    let pane = d.ws.read_with(cx, |w, _| w.layout.focused_pane().id);
+    let ed = editor(&d, pane, "A.md", cx);
+    assert_eq!(Some(ed.read_with(cx, |e, _| e.kept_folds())), kept);
+
+    ed.update(cx, |e, cx| e.toggle_fold(2, cx));
+    cx.run_until_parked();
+    assert_eq!(folds(cx, "A.md"), None);
+}

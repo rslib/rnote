@@ -23,6 +23,8 @@ pub struct VaultState {
     pub open_folders: BTreeSet<String>,
     pub layout: Layout,
     pub last_note: Option<String>,
+    /// Per note, the line and the words of each folded list item and heading.
+    pub folds: BTreeMap<String, Vec<(usize, String)>>,
     /// How the pages of a note look.
     pub pages: rnote_pages::Setup,
 }

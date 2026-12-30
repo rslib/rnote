@@ -552,6 +552,9 @@ impl EditorView {
                     block,
                 });
             }
+            if self.is_zoomed_item(l.ix) {
+                continue;
+            }
             let folded = self.is_folded(l.ix);
             let mut items = None;
             let foldable = if let Some(level) = blocks::heading_level(&text) {

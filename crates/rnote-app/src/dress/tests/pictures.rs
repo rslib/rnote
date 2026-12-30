@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Entity, HeadlessAppContext, MouseButton, MouseDownEvent, MouseMoveEvent, PlatformInput,
-    ScrollDelta, ScrollEvent, Window, WindowHandle, point, px, size,
+    App, Context, Entity, HeadlessAppContext, MouseButton, MouseDownEvent, MouseMoveEvent,
+    PlatformInput, ScrollDelta, ScrollEvent, Window, WindowHandle, point, px, size,
 };
 use rnote_client::proto::{Event, Presence};
 use rnote_client::script::settings::Page;
@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use super::skin;
 use crate::drawn::Part;
+use crate::editor::EditorView;
 use crate::engine::Engine;
 use crate::shell::Shell;
 use crate::state::Saved;
@@ -216,12 +217,32 @@ const PLANS: &str = "# Plans
 - Garden
 ";
 
+const LIST_LINE: (f32, f32) = (299., 440.);
+const LIST_DOT: (f32, f32) = (323., 304.);
+
 #[test]
 fn a_list_of_a_note() {
     for mode in ["light", "dark"] {
         let mut it = plain(mode, &[], PLANS);
         point_at(&mut it, (600., 300.), &[]);
         shoot(&mut it, &format!("list-{mode}"));
+        let editor =
+            |(cx, w): &mut Plain, run: &dyn Fn(&mut EditorView, &mut Context<EditorView>)| {
+                let view = w.update(cx, |shell, _, cx| {
+                    let ws = shell.workspace().unwrap().read(cx);
+                    ws.focused_editor().unwrap()
+                });
+                view.unwrap().update(cx, |v, cx| run(v, cx));
+            };
+        // The mouse is over the line along the items of `Trip to the reef`.
+        point_at(&mut it, LIST_LINE, &[]);
+        shoot(&mut it, &format!("list-line-{mode}"));
+        editor(&mut it, &|v, cx| v.toggle_fold(3, cx));
+        point_at(&mut it, LIST_DOT, &[]);
+        shoot(&mut it, &format!("list-folded-{mode}"));
+        editor(&mut it, &|v, cx| v.zoom_to(Some(6), cx));
+        point_at(&mut it, (600., 500.), &[]);
+        shoot(&mut it, &format!("list-zoomed-{mode}"));
     }
 }
 

@@ -84,6 +84,15 @@ impl EditorView {
             }
             return;
         }
+        self.pressed_dot = None;
+        if !e.modifiers.shift
+            && let Some(item) = self.dot_at(e.position)
+        {
+            if !self.frame.stale && e.click_count <= 1 {
+                self.pressed_dot = Some(item);
+            }
+            return;
+        }
         if !e.modifiers.shift
             && let Some(item) = self.guide_at(e.position)
         {
@@ -236,14 +245,21 @@ impl EditorView {
             Some(line.ix)
         });
         let guide = at.and_then(|at| self.guide_at(at));
-        if (line, guide) != (self.hover_line, self.hover_guide) {
-            (self.hover_line, self.hover_guide) = (line, guide);
+        let dot = at.and_then(|at| self.dot_at(at));
+        let new = (line, guide.filter(|_| dot.is_none()), dot);
+        if new != (self.hover_line, self.hover_guide, self.hover_dot) {
+            (self.hover_line, self.hover_guide, self.hover_dot) = new;
             cx.notify();
         }
     }
 
-    pub(super) fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    pub(super) fn on_mouse_up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.dragging = false;
+        let pressed = self.pressed_dot.take();
+        if pressed.is_some() && !self.frame.stale && self.dot_at(e.position) == pressed {
+            self.hover_list(None, cx);
+            self.zoom_to(pressed, cx);
+        }
     }
 
     pub(super) fn on_scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {

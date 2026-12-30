@@ -36,6 +36,7 @@ pub(crate) mod svg;
 mod table;
 #[cfg(test)]
 mod tests;
+mod zoom;
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
@@ -68,7 +69,7 @@ use crate::style::{
 };
 use crate::theme::{self, Look, Skin};
 use blocks::{CalloutKind, EmbedKind};
-pub use commands::{Format, MoveItem, PastePlain};
+pub use commands::{Format, MoveItem, PastePlain, Zoom};
 pub(crate) use completion::NoteChoice;
 use completion::{CompletionItem, CompletionState};
 use custom_blocks::{BlockCache, BlockConfig, BlockContext, BlockRegistry, RenderedBlock};
@@ -225,6 +226,8 @@ pub enum EditorEvent {
     },
     /// The `slash` command of this name was taken from the `/` popup.
     RunExtSlash(String),
+    /// A list item or a heading was folded or unfolded: `kept_folds` has them all.
+    Folded,
     /// The badge of a change mark was clicked: open review at `change_id`.
     ClickMarginMark {
         change_id: i64,
@@ -399,12 +402,17 @@ pub struct EditorView {
     /// The line ranges of `$$` blocks; None after the text changed.
     math: Option<Vec<Range<usize>>>,
     folded: Vec<folds::Fold>,
+    /// The item that shows in place of the whole note.
+    zoom: Option<folds::Fold>,
     /// What `folded` hides; None after a change.
     folds: Option<folds::Hidden>,
     /// The line under the pointer.
     hover_line: Option<usize>,
     /// The item whose line of the list is under the pointer.
     hover_guide: Option<usize>,
+    /// The item whose dot is under the pointer, and the one whose dot the mouse went down on.
+    hover_dot: Option<usize>,
+    pressed_dot: Option<usize>,
     /// The lists that were in view since the last change, each with its first line.
     lists: RefCell<Vec<(usize, Rc<Outline>)>>,
     /// The marks in the left margin; an edit clears the change marks over its lines.
@@ -556,8 +564,11 @@ impl EditorView {
             verbatim: OnceCell::new(),
             math: None,
             folded: Vec::new(),
+            zoom: None,
             hover_line: None,
             hover_guide: None,
+            hover_dot: None,
+            pressed_dot: None,
             folds: None,
             lists: RefCell::default(),
             margin_marks: Vec::new(),
@@ -749,8 +760,15 @@ impl EditorView {
         })
     }
 
-    /// The first line shown in the editor, skipping hidden front matter when a body follows it.
+    /// The first line shown in the editor: after hidden front matter, or the item that the note
+    /// is zoomed in to.
     pub fn first_visible_line(&self) -> usize {
+        let zoomed = self.zoom.as_ref().and_then(|_| self.zoomed());
+        zoomed.map_or_else(|| self.first_line(), |lines| lines.start)
+    }
+
+    /// The first line of the note, skipping hidden front matter when a body follows it.
+    fn first_line(&self) -> usize {
         if !self.hide_front_matter || self.source_mode {
             return 0;
         }
@@ -762,8 +780,13 @@ impl EditorView {
         self.editor.buffer().line_to_byte(self.first_visible_line())
     }
 
+    fn first_byte(&self) -> usize {
+        self.editor.buffer().line_to_byte(self.first_line())
+    }
+
     /// Puts each selection where an edit may be: in the text that shows, and in the cells.
     fn clamp_selections(&mut self) {
+        self.settle_zoom();
         self.fit_selections();
         self.clamp_to_shown();
         self.settle_carets();
@@ -771,26 +794,19 @@ impl EditorView {
     }
 
     fn clamp_to_shown(&mut self) {
-        if !self.hide_front_matter {
+        if !self.hide_front_matter && self.zoom.is_none() {
             return;
         }
-        let min = self.first_visible_byte();
-        if min == 0
-            || self
-                .editor
-                .selections()
-                .iter()
-                .all(|s| s.anchor >= min && s.head >= min)
-        {
+        let (min, max) = (self.first_shown_byte(), self.end_visible_byte());
+        let is_in = |s: &Selection| min <= s.start() && s.end() <= max;
+        if self.editor.selections().iter().all(is_in) {
             return;
         }
-        let list = self
-            .editor
-            .selections()
-            .iter()
-            .map(|s| Selection::new(s.anchor.max(min), s.head.max(min)))
-            .collect();
-        self.editor.set_selections(Selections::new(list));
+        let clamp = |at: usize| at.clamp(min, max.max(min));
+        let list = self.editor.selections().iter();
+        let list = list.map(|s| Selection::new(clamp(s.anchor), clamp(s.head)));
+        let list = Selections::new(list.collect());
+        self.editor.set_selections(list);
     }
 
     /// Scrolls so `line` is at the top; the first visible line shows the head too.
@@ -886,7 +902,7 @@ impl EditorView {
 
     /// Puts the caret at the start of `line` (0-based) and scrolls it into view.
     pub fn go_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
-        let line = line.max(self.first_visible_line());
+        let line = line.max(self.first_line());
         let at = self.editor.buffer().line_to_byte(line);
         self.go_to_byte(at, cx);
     }
@@ -895,7 +911,7 @@ impl EditorView {
     /// hidden, and scrolls to it.
     pub fn go_to_byte(&mut self, at: usize, cx: &mut Context<Self>) {
         let buf = self.editor.buffer();
-        let first = self.first_visible_line();
+        let first = self.first_line();
         let mut at = at.min(buf.len());
         let mut line = buf.byte_to_line(at);
         if line < first {
@@ -1050,7 +1066,7 @@ impl EditorView {
             s.select_all(window, cx);
         });
         self.find_open = true;
-        let min = self.first_visible_byte();
+        let min = self.first_byte();
         self.find_origin = sel.start.max(min);
         self.find
             .search_min(&self.editor.text(), &query, self.find_origin, min);
@@ -1069,7 +1085,7 @@ impl EditorView {
 
     /// The query changed: select the first match from where the field opened.
     fn find_typed(&mut self, query: &str, cx: &mut Context<Self>) {
-        let min = self.first_visible_byte();
+        let min = self.first_byte();
         self.find
             .search_min(&self.editor.text(), query, self.find_origin.max(min), min);
         if let Some(r) = self.find.current_range() {
@@ -1080,7 +1096,7 @@ impl EditorView {
 
     /// Selects the next (or previous) match of the last query, wrapping.
     fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let min = self.first_visible_byte();
+        let min = self.first_byte();
         let sel = self.selection_range().unwrap_or(min..min);
         if !self.find_open {
             self.find
@@ -1093,7 +1109,7 @@ impl EditorView {
     }
 
     fn select_match(&mut self, r: Range<usize>, cx: &mut Context<Self>) {
-        let min = self.first_visible_byte();
+        let min = self.first_byte();
         let start = r.start.max(min);
         let end = r.end.max(start);
         self.reveal_line(self.editor.buffer().byte_to_line(start));
@@ -1113,7 +1129,7 @@ impl EditorView {
         self.grids.forget();
         self.completion = None;
         if self.find_open {
-            let min = self.first_visible_byte();
+            let min = self.first_byte();
             let from = self.selection_range().map_or(min, |r| r.start.max(min));
             self.find.refresh_min(&self.editor.text(), from, min);
         }
@@ -1133,7 +1149,7 @@ impl EditorView {
     /// height of a line that is not in view do not count.
     pub fn shown_part(&self) -> (f32, f32) {
         let first = self.first_visible_line();
-        let count = self.editor.buffer().line_count().saturating_sub(first);
+        let count = self.end_visible_line().saturating_sub(first);
         let lines = &self.frame.lines;
         // The lines at the top and at the bottom count only for what shows of them.
         let part_of = |line: &FrameLine, hidden: Pixels| {
@@ -1159,7 +1175,7 @@ impl EditorView {
     /// Scrolls so the line at `part` of the note, from 0 to 1, is at the top.
     pub fn scroll_to_part(&mut self, part: f32, cx: &mut Context<Self>) {
         let first = self.first_visible_line();
-        let count = self.editor.buffer().line_count().saturating_sub(first);
+        let count = self.end_visible_line().saturating_sub(first);
         self.scroll_to_line(first + (count as f32 * part.clamp(0.0, 1.0)) as usize, cx);
     }
 
@@ -1715,7 +1731,7 @@ impl EditorView {
             self.laid_width = width;
         }
         self.cache.begin_frame();
-        let count = self.editor.buffer().line_count();
+        let count = self.end_visible_line();
         let min_line = self.first_visible_line();
         self.top_line = self.top_line.max(min_line).min(count.saturating_sub(1));
         let view_h = bounds.size.height;
@@ -2154,6 +2170,8 @@ impl EditorView {
         self.text_changed();
         self.upstream = false;
         self.map_marks(edits);
+        self.settle_zoom();
+        self.follow_caret();
         self.last_head = self.head();
         self.clear_edited_marks(edits);
         self.clamp_selections();
@@ -2593,6 +2611,7 @@ impl EditorView {
                 self.paint_quote_boxes(look, bounds, window);
             }
             self.paint_guides(window);
+            self.paint_dot(window);
             // Under the selection, so a selected highlight still shows as selected.
             for l in &self.frame.lines {
                 self.in_grid(l, window, |window| {
@@ -2958,8 +2977,11 @@ impl Render for EditorView {
         let paint_view = view.clone();
         let field = self.render_find(cx);
         let popup = self.render_completion(cx);
-        let head = self.head.clone().map(|f| f(window, cx));
-        let foot = self.foot.clone().map(|f| f(window, cx));
+        let zoomed = self.zoom_decor(cx);
+        let foot = self.foot.clone().filter(|_| zoomed.is_none());
+        let head = zoomed.or_else(|| self.head.clone());
+        let head = head.map(|f| f(window, cx));
+        let foot = foot.map(|f| f(window, cx));
         let body = div()
             .id("rnote-editor")
             .track_focus(&self.focus)
@@ -3052,6 +3074,8 @@ impl Render for EditorView {
                                 this.layout(bounds, window);
                                 let boxes = this.task_rects().map(|(b, ..)| b);
                                 let boxes: Vec<_> = boxes.chain(this.guide_rects()).collect();
+                                let dots = this.dot_rects().map(|(b, _)| b);
+                                let boxes: Vec<_> = boxes.into_iter().chain(dots).collect();
                                 (
                                     this.frame.head_y,
                                     this.frame.foot_y,

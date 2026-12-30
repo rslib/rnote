@@ -41,6 +41,14 @@ pub enum MoveItem {
     Down,
 }
 
+/// Shows only the list item at the caret and what is under it, or goes back one level.
+#[derive(Debug, Clone, PartialEq, Action)]
+#[action(namespace = rnote_editor, no_json)]
+pub enum Zoom {
+    In,
+    Out,
+}
+
 type Edits = Option<Vec<Replace>>;
 
 impl EditorView {
@@ -91,10 +99,10 @@ impl EditorView {
         }))
         .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
             this.command(cx, |this, _, _| {
-                match this.first_visible_byte() {
-                    0 => this.editor.select_all(),
-                    first => {
-                        let all = Selection::new(first, this.editor.buffer().len());
+                match (this.first_shown_byte(), this.end_visible_byte()) {
+                    (0, end) if end == this.editor.buffer().len() => this.editor.select_all(),
+                    (first, end) => {
+                        let all = Selection::new(first, end);
                         this.editor.set_selections(Selections::new(vec![all]));
                     }
                 }
@@ -104,6 +112,10 @@ impl EditorView {
         .on_action(cx.listener(|this, to: &MoveItem, _, cx| {
             let down = *to == MoveItem::Down;
             this.command(cx, |this, now, _| this.move_items(down, now));
+        }))
+        .on_action(cx.listener(|this, to: &Zoom, _, cx| {
+            this.hover_at(None, false, cx);
+            this.zoom_step(*to == Zoom::In, cx);
         }))
         .on_action(cx.listener(|this, format: &Format, window, cx| {
             if *format == Format::Task && this.submits_part(window, cx) {

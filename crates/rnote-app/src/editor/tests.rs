@@ -801,7 +801,7 @@ fn styled_as(
 ) -> Vec<(gpui_kit::Hsla, Option<gpui_kit::Hsla>, gpui_kit::Font)> {
     let style = EditorStyle::sample();
     let m = super::layout::line_marks(text, &show);
-    let runs = super::layout::runs(text, false, &m, marked, &show, 0, &style).runs;
+    let runs = super::layout::runs(text, false, &m, marked, &show, Default::default(), &style).runs;
     runs.iter()
         .flat_map(|r| {
             std::iter::repeat_n(
@@ -2163,7 +2163,7 @@ fn the_caret_line_keeps_all_marks() {
 }
 
 #[test]
-fn a_list_line_shows_a_bullet_and_a_click_on_it_lands_after_the_mark() {
+fn a_list_line_shows_a_bullet_and_a_click_after_it_lands_there() {
     let mut cx = text_cx();
     let (view, cx) = open(&mut cx, "x\n- item\n  * deep\n- [ ] task\n- [x] done");
     assert_eq!(shown(&view, 1, cx), "\u{2022} item");
@@ -2183,7 +2183,7 @@ fn a_list_line_shows_a_bullet_and_a_click_on_it_lands_after_the_mark() {
         let v = view.read(cx);
         let l = v.frame.lines.iter().find(|l| l.ix == 1).expect("line 1");
         point(
-            v.frame.bounds.origin.x + px(1.0),
+            v.frame.bounds.origin.x + l.laid.hang + px(1.0),
             v.frame.bounds.origin.y + l.y + l.laid.row_h / 2.0,
         )
     });

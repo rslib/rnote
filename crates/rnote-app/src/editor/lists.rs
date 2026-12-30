@@ -43,10 +43,7 @@ impl EditorView {
             is_in.then_some((text, code))
         };
         let middle = read(line)?;
-        let mut lines: Vec<_> = (self.first_visible_line()..line)
-            .rev()
-            .map_while(read)
-            .collect();
+        let mut lines: Vec<_> = (self.first_line()..line).rev().map_while(read).collect();
         let first = line - lines.len();
         lines.reverse();
         lines.push(middle);
@@ -71,7 +68,14 @@ impl EditorView {
     /// The byte after the hidden white space in front of line `ix`, when it is under an item.
     fn lead_end(&self, ix: usize) -> Option<usize> {
         let start = self.editor.buffer().line_to_byte(ix);
-        if self.source_mode || !self.line_text(ix).starts_with([' ', '\t']) {
+        if self.source_mode {
+            return None;
+        }
+        let text = self.line_text(ix);
+        if self.is_zoomed_item(ix) {
+            return Some(start + parse_line_prefix(&text)?.len);
+        }
+        if !text.starts_with([' ', '\t']) {
             return None;
         }
         let (first, list) = self.list_of(ix)?;
@@ -113,12 +117,39 @@ impl EditorView {
         true
     }
 
-    /// Backspace in front of an item under another one puts it one level up.
+    /// Backspace in front of an item under another one puts it one level up. After
+    /// the mark of an item with no words it takes the item away.
     pub(super) fn backspace_in_list(&mut self, now: Instant) -> Option<Edits> {
+        if let Some((at, ix, start, line)) = self.caret_in_prose()
+            && at == start + line.len()
+            && parse_line_prefix(&line).is_some_and(|mark| mark.len == line.len())
+            && ix > self.first_visible_line()
+            && let Some((first, list)) = self.list_of(ix)
+            && ix > first
+            && list.is_item(ix - first)
+            && list.end(ix - first) == ix - first + 1
+        {
+            let above = start - 1;
+            return Some(self.replace_select(above..at, "", above..above, now));
+        }
         let ix = self.line_led()?;
         let (first, list) = self.list_of(ix)?;
-        let is_item = list.is_item(ix - first);
-        is_item.then(|| self.level_edit(&[ix], true, now))
+        if !list.is_item(ix - first) {
+            return None;
+        }
+        if let Some(zoomed) = self.zoomed() {
+            if zoomed.start == ix {
+                return Some(None);
+            }
+            if list.parent(ix - first) == Some(zoomed.start - first) {
+                // One level up is out of view, so its words go to the line above.
+                let buf = self.editor.buffer();
+                let above = buf.line_to_byte(ix - 1) + self.line_text(ix - 1).len();
+                let words = buf.line_to_byte(ix) + parse_line_prefix(&self.line_text(ix))?.len;
+                return Some(self.replace_select(above..words, "", above..above, now));
+            }
+        }
+        Some(self.level_edit(&[ix], true, now))
     }
 
     /// The line of each item that holds other ones, along `lines`, which are in view.
@@ -136,9 +167,14 @@ impl EditorView {
             let Some((first, list)) = self.list_of(start) else {
                 continue;
             };
+            let above = self.levels_above();
             let mut holder = list.parent(start - first);
             while let Some(i) = holder {
                 holder = list.parent(i);
+                let level = list.level(i);
+                if level < above {
+                    break;
+                }
                 let bottom = line.y + line.laid.height();
                 let item = first + i;
                 if let Some(guide) = guides.iter_mut().find(|guide| guide.item == item) {
@@ -146,7 +182,7 @@ impl EditorView {
                 } else if list.has_items(i) {
                     guides.push(Guide {
                         item,
-                        x: px(list.level(i) as f32 * LEVEL_W as f32 + DOT_X),
+                        x: px((level - above) as f32 * LEVEL_W as f32 + DOT_X),
                         top: line.y,
                         bottom,
                     });
@@ -213,6 +249,13 @@ impl EditorView {
     ) -> Place {
         let is_code = matches!(show, Show::Code(_));
         let is_text = matches!(show, Show::Preview | Show::Marks | Show::Embed(_));
+        if is_text && self.is_zoomed_item(ix) {
+            return Place {
+                lead: parse_line_prefix(text).map_or(0, |mark| mark.len),
+                is_title: true,
+                left: 0,
+            };
+        }
         let is_led = text.starts_with([' ', '\t']) || is_code;
         if !is_led || self.source_mode || !(is_code || is_text) {
             return Place::default();
@@ -227,12 +270,20 @@ impl EditorView {
         };
         let lead = list.lead(ix - first).min(text.len());
         if list.is_item(ix - first) {
-            let left = LEVEL_W * list.level(ix - first) as u32;
-            return Place { left, lead };
+            let level = list.level(ix - first).saturating_sub(self.levels_above());
+            return Place {
+                left: LEVEL_W * level as u32,
+                lead,
+                is_title: false,
+            };
         }
         let holder = self.laid(first + parent, window);
         let left = f32::from(holder.indent + holder.hang).round() as u32;
-        Place { left, lead }
+        Place {
+            left,
+            lead,
+            is_title: false,
+        }
     }
 
     /// Moves the items of `lines` one level in or out.
@@ -244,7 +295,12 @@ impl EditorView {
             let end = first + list.len();
             let (here, after) = rest.split_at(rest.partition_point(|&l| l < end));
             rest = after;
-            let picked: Vec<usize> = here.iter().map(|l| l - first).collect();
+            let zoomed = self.zoomed().map(|lines| lines.start - first);
+            let stays = |i: &usize| {
+                zoomed.is_some_and(|z| *i == z || outdent && list.parent(*i) == Some(z))
+            };
+            let picked = here.iter().map(|l| l - first).filter(|i| !stays(i));
+            let picked: Vec<usize> = picked.collect();
             let changed = match outdent {
                 true => list.outdented(&picked),
                 false => list.indented(&picked),
@@ -286,7 +342,25 @@ impl EditorView {
         }
         let (first, list) = self.outline_at(*ix)?;
         let item = ix - first;
+        let zoomed = self.zoomed().map(|lines| lines.start - first);
+        if zoomed == Some(item) {
+            let mut changed = list.opened(item, column)?;
+            let mut new = changed.lines.remove(item + 1);
+            new.truncate(new.len() - (line.len() - column));
+            changed.lines[item].push_str(&line[column..]);
+            let mut edits = vec![(at..at, format!("\n{new}"))];
+            edits.extend(self.line_changes(first, &changed));
+            edits.sort_by_key(|(at, _)| at.start);
+            // The words before the caret stay in view as the title.
+            if let Some(zoom) = &mut self.zoom {
+                zoom.end_at(at);
+            }
+            return Some(self.apply_line_edits(edits, now));
+        }
         if line[prefix.len..].trim().is_empty() {
+            if zoomed.is_some_and(|z| list.parent(item) == Some(z)) {
+                return Some(None);
+            }
             let edits = self.line_changes(first, &list.left(item)?);
             return Some(self.apply_line_edits(edits, now));
         }
@@ -328,6 +402,9 @@ impl EditorView {
         let (&line, &last) = (lines.first()?, lines.last()?);
         let (first, list) = self.outline_at(line)?;
         if last >= first + list.len() {
+            return None;
+        }
+        if self.is_zoomed_item(line) {
             return None;
         }
         let picked: Vec<usize> = lines.iter().map(|l| l - first).collect();

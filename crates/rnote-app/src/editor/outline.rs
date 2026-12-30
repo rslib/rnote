@@ -411,6 +411,29 @@ impl Outline {
         self.finish(plan)
     }
 
+    /// Puts the text of item `i` from the byte `at` on in a new item, the first one under it.
+    pub fn opened(&self, i: usize, at: usize) -> Option<Changed> {
+        let line = &self.lines[i];
+        let next = (i + 1..self.ends[i]).find(|&j| self.lines[j].is_item());
+        let like = next.map_or(line, |j| &self.lines[j]);
+        let mark = like.mark(&parse_line_prefix(&like.text)?);
+        let new = self.lines.len();
+        let mut plan = self.plan();
+        plan.lines.push(Line {
+            text: format!("{mark}{}", &line.text[at..]),
+            kind: kind_of(&format!("{mark}x")),
+            parent: Some(i),
+            ..like.clone()
+        });
+        plan.lines[i].text.truncate(at);
+        plan.order.insert(i + 1, new);
+        if next.is_none() {
+            plan.placed.insert(new);
+            plan.fitted.insert(i);
+        }
+        self.finish(plan)
+    }
+
     /// Puts a new item with no text after item `i` and all under it.
     pub fn followed(&self, i: usize) -> Option<Changed> {
         let line = &self.lines[i];
