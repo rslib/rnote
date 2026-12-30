@@ -347,6 +347,7 @@ pub static COMMANDS: &[Row] = &[
         .at(Bar::File, 1, "Open Recent Vault")
         .when(When::Always)
         .list(List::Recent),
+    row("Close vault", act!(CloseVault)).at(Bar::File, 1, "Close Vault"),
     row("Close tab", act!(CloseTab))
         .keys(&["secondary-w"])
         .at(Bar::File, 2, "Close Tab")

@@ -140,7 +140,7 @@ fn the_menu_bar_is_the_one_of_the_drawing(cx: &mut TestAppContext) {
         ),
         (
             "File",
-            "New Note|New Secret Note|New Board|New from Template >|Today's Note|-|New Window|Open Vault...|Open Recent Vault >|-|Close Tab|Close Window|-|Rename...|Move To...|Show in Finder|Pages and PDF...|-|Move to Trash...",
+            "New Note|New Secret Note|New Board|New from Template >|Today's Note|-|New Window|Open Vault...|Open Recent Vault >|Close Vault|-|Close Tab|Close Window|-|Rename...|Move To...|Show in Finder|Pages and PDF...|-|Move to Trash...",
         ),
         (
             "Edit",

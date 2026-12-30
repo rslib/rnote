@@ -22,6 +22,7 @@ use crate::actions::{
     ToggleSettings,
 };
 use crate::commands::{self, When};
+use crate::context_menu::ContextMenu;
 use crate::drawn::{Painter, Part, SkinOpens};
 use crate::dress::hint;
 use crate::editor::flame::{FlameEvent, FlamePlot};
@@ -35,7 +36,8 @@ use crate::sidebar::{Bare, Sidebar};
 use crate::smoke;
 use crate::state::{Saved, SavedWindow};
 use crate::style::{
-    BANNER_H, HEADER_H, MEDIUM, SIDEBAR_W, TAB_PAD, TRAFFIC_LIGHTS, UNDERLINE, sidebar_docked,
+    BANNER_H, HEADER_H, LIGHTS_END, MEDIUM, SIDEBAR_W, TAB_PAD, TRAFFIC_LIGHTS, UNDERLINE,
+    sidebar_docked,
 };
 use crate::theme::{self, Color, Look, Skin, fill, tint, window_font};
 use crate::vault::{self, EngineHandle, Vault};
@@ -45,6 +47,7 @@ use rnote_client::script::theme::{NodeStyle, SkinNode};
 use rnote_client::script::{KeyBindingSpec, PaneSpec, PanelSide, StatusAlign, ToScript};
 
 mod run;
+mod vaults;
 
 pub use run::on_actions;
 use run::templates;
@@ -80,6 +83,8 @@ pub struct Shell {
     open: Option<Open>,
     /// The Cmd+K box while it is open, and where the keyboard was before it.
     finder: Option<(Entity<Finder>, Subscription, Option<FocusHandle>)>,
+    /// The menu of a vault in the bar.
+    menu: Option<(Entity<ContextMenu>, Subscription)>,
     /// The settings while they show over the notes, and where the keyboard was.
     settings: Option<(Entity<SettingsView>, Subscription, Option<FocusHandle>)>,
     /// Settings that closed, until their last write is done.
@@ -961,6 +966,7 @@ impl Shell {
             window: window.window_handle(),
             open: None,
             finder: None,
+            menu: None,
             settings: None,
             leaving: Vec::new(),
             closing: Vec::new(),
@@ -1126,21 +1132,13 @@ impl Shell {
         self.with_workspace(cx, |w, cx| w.set_notice(msg, cx));
     }
 
-    /// Shows the vault at `path` in this window: the vault another window shows on
-    /// that folder, else a new one. A new window shows `note` as its one tab with the
-    /// sidebar hidden, else the vault's first note when another window is the main one.
-    pub fn open_vault(
-        &mut self,
-        path: String,
-        note: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.close_settings(window, cx);
-        let mut hidden = note.is_some();
+    /// Takes the open vault from the window. Its edits still save behind it. Returns whether its
+    /// sidebar was hidden, and why a PDF refused an edit.
+    fn leave_open(&mut self, cx: &mut Context<Self>) -> (Option<bool>, Option<String>) {
+        let mut hidden = None;
         let mut refusal = None;
         if let Some(old) = self.open.take() {
-            hidden = old.workspace.read(cx).sidebar_hidden();
+            hidden = Some(old.workspace.read(cx).sidebar_hidden());
             old.workspace.update(cx, |w, cx| {
                 if !self.close.busy && !cx.try_global::<QuitAttempt>().is_some_and(|q| q.0.busy) {
                     w.pdf_refusal = None;
@@ -1165,6 +1163,22 @@ impl Shell {
                 self.closing.push((old.workspace, sub));
             }
         }
+        (hidden, refusal)
+    }
+
+    /// Shows the vault at `path` in this window: the vault another window shows on
+    /// that folder, else a new one. A new window shows `note` as its one tab with the
+    /// sidebar hidden, else the vault's first note when another window is the main one.
+    pub fn open_vault(
+        &mut self,
+        path: String,
+        note: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_settings(window, cx);
+        let (hidden, refusal) = self.leave_open(cx);
+        let hidden = hidden.unwrap_or(note.is_some());
         let left = self.closing.iter().position(|(w, _)| {
             vault::folder_key(&w.read(cx).vault().read(cx).path) == vault::folder_key(&path)
         });
@@ -1306,7 +1320,7 @@ impl Shell {
                 let raw = path.to_string_lossy().into_owned();
                 let is_active = active_key.as_deref() == Some(vault::folder_key(&raw).as_str());
                 let label = vault_monogram(&path);
-                let tip = raw.clone();
+                let (tip, menu_of) = (raw.clone(), raw.clone());
                 let btn = div()
                     .id(("vault-rail-item", i))
                     .debug_selector(move || format!("vault-rail-item-{i}"))
@@ -1319,6 +1333,12 @@ impl Shell {
                     .text_size(px(p.sizes.small()))
                     .cursor_pointer()
                     .tooltip(move |window, cx| hint(tip.clone(), window, cx))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, press, window, cx| {
+                            this.vault_menu(menu_of.clone(), press, window, cx);
+                        }),
+                    )
                     .when(is_active, |d| {
                         d.bg(fill(p.page))
                             .border_1()
@@ -1368,6 +1388,14 @@ impl Shell {
                 window.dispatch_action(Box::new(OpenVault), cx);
             })
             .child("+");
+        // The buttons of the window are wider than the bar, so the bar starts under them.
+        let is_under = LIGHTS_END.max(frame::room(window, cx).left) > VAULT_RAIL_W;
+        let top = match is_under && !self.hides_lights {
+            false => p.popup,
+            true if self.shows_sidebar(window, cx) => p.sidebar,
+            true => p.page,
+        };
+        let line = |d: Div| d.border_r_1().border_color(fill(p.line));
         Some(
             v_flex()
                 .debug_selector(|| "vault-rail".into())
@@ -1376,27 +1404,38 @@ impl Shell {
                 .flex_none()
                 .bg(fill(p.popup))
                 .map(|d| frame::round(d, self.at_left(cx), window, cx))
-                .border_r_1()
-                .border_color(fill(p.line))
-                .pb(px(RAIL_PAD_B))
-                .items_center()
-                .gap(px(RAIL_GAP))
                 .child(frame::drag_row(
-                    div().w_full().flex_none().h(px(TRAFFIC_TOP - RAIL_GAP)),
+                    div()
+                        .w_full()
+                        .flex_none()
+                        .h(px(TRAFFIC_TOP))
+                        .bg(fill(top))
+                        .map(|d| frame::round(d, [true, false, false, false], window, cx))
+                        .when(top == p.popup, line),
                     window,
                 ))
                 .child(
-                    v_flex()
-                        .id("vault-rail-list")
+                    line(v_flex())
                         .w_full()
                         .flex_1()
                         .min_h_0()
-                        .overflow_y_scroll()
+                        .when(top != p.popup, |d| d.pt(px(RAIL_GAP)))
+                        .pb(px(RAIL_PAD_B))
                         .items_center()
                         .gap(px(RAIL_GAP))
-                        .children(items),
+                        .child(
+                            v_flex()
+                                .id("vault-rail-list")
+                                .w_full()
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .items_center()
+                                .gap(px(RAIL_GAP))
+                                .children(items),
+                        )
+                        .child(add),
                 )
-                .child(add)
                 .into_any_element(),
         )
     }
@@ -2584,6 +2623,7 @@ impl Render for Shell {
         let under = (self.settings.is_some() && self.finder.is_some()).then_some(under);
         let root = root.children(under);
         root.when_some(self.finder.as_ref(), |d, (f, _, _)| d.child(f.clone()))
+            .children(self.menu.as_ref().map(|(menu, _)| menu.clone()))
             .child(frame::follow())
             .when(!self.hides_lights, |d| {
                 d.children(frame::controls(p, window, cx))
