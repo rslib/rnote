@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use super::blocks::heading_level;
+use super::layout::is_break;
 use super::markdown_edit::{LinePrefix, PrefixKind, parse_line_prefix};
 
 /// How far a tab goes at most.
@@ -137,6 +138,9 @@ fn kind_of(text: &str) -> Kind {
     if text.trim().is_empty() {
         return Kind::Blank;
     }
+    if is_break(text) {
+        return Kind::Text;
+    }
     let text = &text[indent_len(text)..];
     let (mark, number) = match parse_line_prefix(text).map(|p| (p.len, p.kind)) {
         // Of the prefix only the dot and the space are no digits.
@@ -165,8 +169,7 @@ pub fn content_column(line: &str) -> Option<usize> {
 /// True for a line that goes on with the paragraph above it, wherever it starts.
 fn is_wrapped(text: &str) -> bool {
     let text = text.trim();
-    let is_rule = text.len() > 2 && text.bytes().all(|b| matches!(b, b'-' | b'*' | b'_' | b' '));
-    heading_level(text).is_none() && !text.starts_with(['>', '|']) && !is_rule
+    heading_level(text).is_none() && !text.starts_with(['>', '|']) && !is_break(text)
 }
 
 impl Outline {
@@ -234,6 +237,25 @@ impl Outline {
     /// The column where `text` starts.
     pub fn column(text: &str) -> usize {
         width_of(&text[..indent_len(text)])
+    }
+
+    pub fn is_item(&self, i: usize) -> bool {
+        self.lines[i].is_item()
+    }
+
+    /// The item that holds line `i`.
+    pub fn parent(&self, i: usize) -> Option<usize> {
+        self.lines[i].parent
+    }
+
+    /// How many items hold line `i`.
+    pub fn level(&self, i: usize) -> usize {
+        std::iter::successors(self.parent(i), |&i| self.parent(i)).count()
+    }
+
+    /// The bytes in front of line `i` that say which item holds it.
+    pub fn lead(&self, i: usize) -> usize {
+        self.lines[i].indent
     }
 
     pub fn len(&self) -> usize {

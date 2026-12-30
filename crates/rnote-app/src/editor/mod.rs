@@ -59,6 +59,7 @@ use rnote_editor::motion::{self, Motion};
 use rnote_editor::{Buffer, Conflict, Editor, Replace, Selection, Selections, changed_range};
 use rnote_pdf::PdfService;
 
+use self::outline::Outline;
 use crate::context_menu::{Items, open_menu};
 use crate::drawn::{object_fit, paint_picture, picture_of};
 use crate::style::{
@@ -391,6 +392,8 @@ pub struct EditorView {
     folded_lines: usize,
     /// Each folded heading with its folded lines; None after a change.
     folds: Option<Vec<(usize, Range<usize>)>>,
+    /// The lists that were in view since the last change, each with its first line.
+    lists: RefCell<Vec<(usize, Rc<Outline>)>>,
     /// The marks in the left margin; an edit clears the change marks over its lines.
     margin_marks: Vec<MarginMark>,
     embed: EmbedContext,
@@ -542,6 +545,7 @@ impl EditorView {
             folded_headings: HashSet::new(),
             folded_lines: 0,
             folds: None,
+            lists: RefCell::default(),
             margin_marks: Vec::new(),
             embed: EmbedContext::default(),
             embed_images: HashMap::new(),
@@ -749,6 +753,7 @@ impl EditorView {
         self.fit_selections();
         self.clamp_to_shown();
         self.settle_carets();
+        self.settle_in_lists();
     }
 
     fn clamp_to_shown(&mut self) {
@@ -1090,6 +1095,7 @@ impl EditorView {
         self.verbatim.take();
         self.math = None;
         self.folds = None;
+        self.lists.take();
         self.grids.forget();
         if self.editor.buffer().line_count() != self.folded_lines {
             self.folded_headings.clear();
@@ -1316,10 +1322,13 @@ impl EditorView {
             Some(row) => row,
             None => self.show_of(ix, &text, start..end),
         };
+        let place = self.place_in_list(ix, &text, &show, window);
         let (width, style) = (self.laid_width, &self.style);
-        self.cache.get(text, marked, ix == 0, show.clone(), |t, m| {
-            LaidLine::shape(t, ix == 0, m, &show, width, style, window)
-        })
+        let first = ix == 0;
+        self.cache
+            .get(text, marked, first, show.clone(), place, |t, m| {
+                LaidLine::shape(t, first, m, &show, place, width, style, window)
+            })
     }
 
     /// How line `ix`, whose text is `text` and whose bytes are `line`, draws.
@@ -2272,6 +2281,7 @@ impl EditorView {
     fn after_move(&mut self, cx: &mut Context<Self>) {
         self.skip_parts();
         self.settle_carets();
+        self.settle_in_lists();
         self.reveal_caret();
         self.refresh_completion(false, cx);
         self.upstream = false;
@@ -2603,7 +2613,9 @@ impl EditorView {
             };
             let top = bounds.origin.y + first.y - above;
             let height = last.y + last.laid.height() - first.y + above + below;
-            let at = Bounds::new(point(bounds.origin.x, top), size(self.laid_width, height));
+            let left = first.laid.left;
+            let at = point(bounds.origin.x + left, top);
+            let at = Bounds::new(at, size(self.laid_width - left, height));
             let edge = if look.border.is_some() {
                 px(1.0)
             } else {
@@ -2711,7 +2723,8 @@ impl EditorView {
                 }
                 if l.laid.quote && (l.bar.is_some() || style.quote_box.is_none()) {
                     let h = l.laid.row_h * l.laid.rows() as f32;
-                    let bar = Bounds::new(point(o.x, top), size(layout::QUOTE_BAR, h));
+                    let at = point(o.x + l.laid.left, top);
+                    let bar = Bounds::new(at, size(layout::QUOTE_BAR, h));
                     let color = l.bar.map_or(style.quote_bar, |k| style.callout_color(k));
                     window.paint_quad(fill(bar, color));
                 }

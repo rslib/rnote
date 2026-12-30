@@ -172,6 +172,7 @@ fn a_long_line_wraps_to_the_width() {
             false,
             None,
             &layout::Show::Marks,
+            layout::Place::default(),
             px(100_000.0),
             &style,
             window,
@@ -212,6 +213,7 @@ fn a_box_behind_words_has_one_part_for_each_row() {
                 false,
                 None,
                 &layout::Show::Preview,
+                layout::Place::default(),
                 px(150.),
                 &style,
                 window,
@@ -799,7 +801,7 @@ fn styled_as(
 ) -> Vec<(gpui_kit::Hsla, Option<gpui_kit::Hsla>, gpui_kit::Font)> {
     let style = EditorStyle::sample();
     let m = super::layout::line_marks(text, &show);
-    let runs = super::layout::runs(text, false, &m, marked, &show, &style).runs;
+    let runs = super::layout::runs(text, false, &m, marked, &show, 0, &style).runs;
     runs.iter()
         .flat_map(|r| {
             std::iter::repeat_n(
@@ -2165,7 +2167,7 @@ fn a_list_line_shows_a_bullet_and_a_click_on_it_lands_after_the_mark() {
     let mut cx = text_cx();
     let (view, cx) = open(&mut cx, "x\n- item\n  * deep\n- [ ] task\n- [x] done");
     assert_eq!(shown(&view, 1, cx), "\u{2022} item");
-    assert_eq!(shown(&view, 2, cx), "  \u{2022} deep");
+    assert_eq!(shown(&view, 2, cx), "\u{2022} deep");
     assert_eq!(
         shown(&view, 3, cx),
         "\u{2003}task",
@@ -2623,7 +2625,7 @@ fn a_hidden_task_line_draws_a_box_for_its_mark() {
     let (view, cx) = open(&mut cx, "x\n- [ ] buy\n+ [x] done\n  * [X] deep");
     assert_eq!(shown(&view, 1, cx), "\u{2003}buy");
     assert_eq!(shown(&view, 2, cx), "\u{2003}done");
-    assert_eq!(shown(&view, 3, cx), "  \u{2003}deep");
+    assert_eq!(shown(&view, 3, cx), "\u{2003}deep");
     assert_eq!(checked(&view, 1, cx), Some(false));
     assert_eq!(checked(&view, 2, cx), Some(true));
     assert_eq!(checked(&view, 3, cx), Some(true));

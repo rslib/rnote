@@ -321,8 +321,9 @@ impl EditorView {
             return true;
         }
         if let Some(mo) = motion {
-            if self.move_in_grid(mo, shift) {
-                // The caret went from cell to cell.
+            let is_left = matches!(mo, Motion::CharLeft | Motion::WordLeft) && !shift;
+            if self.move_in_grid(mo, shift) || is_left && self.left_in_list() {
+                // The caret went from cell to cell, or past white space that hides.
             } else if shift {
                 self.editor.extend_by(mo);
             } else {
@@ -415,6 +416,7 @@ impl EditorView {
             "backspace" if by_word => backspace(self, Motion::WordLeft, Editor::backspace_word),
             "backspace" => self
                 .pair_backspace(now)
+                .or_else(|| self.backspace_in_list(now).flatten())
                 .or_else(|| backspace(self, Motion::CharLeft, Editor::backspace)),
             "delete" if by_word => delete(self, Motion::WordRight, Editor::delete_word_forward),
             "delete" => delete(self, Motion::CharRight, Editor::delete_forward),

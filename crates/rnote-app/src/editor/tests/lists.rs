@@ -234,3 +234,52 @@ fn an_edit_of_a_long_list_is_fast(cx: &mut TestAppContext) {
         assert!(took < Duration::from_secs(1), "{name}: {took:?}");
     }
 }
+
+#[gpui_kit::test]
+fn a_level_of_a_list_is_as_wide_as_the_others(cx: &mut TestAppContext) {
+    let long = "word ".repeat(60);
+    let note =
+        format!("- a\n\t- b {long}\n\t  more\n\t\t- c\n10. d\n    ```\n    x\n    ```\n    - e");
+    let (view, cx) = open(cx, &note);
+    let laid = |ix: usize, cx: &mut VisualTestContext| laid_of(&view, ix, cx);
+    let lefts: Vec<f32> = [0, 1, 3, 4, 8].map(|ix| laid(ix, cx).left.as_f32()).into();
+    assert_eq!(lefts, [0.0, 24.0, 48.0, 0.0, 24.0]);
+    let b = laid(1, cx);
+    assert!(b.rows() > 1 && b.hang > px(0.0));
+    let words = b.position(3);
+    assert_eq!(
+        b.position(b.starts[1]).x,
+        words.x,
+        "a wrapped row starts at the words"
+    );
+    let end = b.starts[1] - 1;
+    assert_eq!(
+        b.hit(b.position(b.starts[1]) + point(px(0.1), px(3.0)), false)
+            .0,
+        b.starts[1]
+    );
+    assert!(b.position(end).x <= px(WIDTH));
+    assert_eq!(
+        laid(2, cx).left,
+        words.x.round(),
+        "text under an item starts at its words"
+    );
+    let (d, code) = (laid(4, cx), laid(6, cx));
+    assert_eq!(code.left, (d.indent + d.hang).round(), "code too");
+    assert_eq!(shown(&view, 6, cx), "x");
+}
+
+#[gpui_kit::test]
+fn the_caret_skips_the_white_space_that_hides(cx: &mut TestAppContext) {
+    for (old, keys, new) in [
+        ("- a\n  - |b", "left left", "- a\n  |- b"),
+        ("- a\n  |- b", "left", "- a|\n  - b"),
+        ("- a|\n  - b", "right", "- a\n  |- b"),
+        ("|- a\n  - b", "down", "- a\n  |- b"),
+        ("- a\n  - b|", "home", "- a\n  |- b"),
+        ("- a\n  |- b\n  - c", "backspace", "- a\n|- b\n  - c"),
+        ("- a\n|- b", "backspace", "- a|- b"),
+    ] {
+        assert_eq!(after(old, keys, cx), new, "{old:?} {keys}");
+    }
+}

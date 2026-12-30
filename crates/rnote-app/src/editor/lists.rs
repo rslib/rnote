@@ -1,13 +1,20 @@
 //! The keys of a list: they change an item together with the ones under it.
 
 use std::ops::Range;
+use std::rc::Rc;
 use std::time::Instant;
+
+use gpui_kit::Window;
 
 use rnote_editor::{Replace, Selection, Selections, changed_range};
 
 use super::EditorView;
+use super::layout::{Place, Show};
 use super::markdown_edit::{is_list_line, parse_line_prefix};
 use super::outline::{Changed, Outline};
+
+/// The px from one level of a list to the next.
+pub(super) const LEVEL_W: u32 = 24;
 
 type Edits = Option<Vec<Replace>>;
 
@@ -39,6 +46,105 @@ impl EditorView {
         lines.push(middle);
         lines.extend((line + 1..self.editor.buffer().line_count()).map_while(read));
         Some((first, Outline::new(lines)))
+    }
+
+    /// The list that line `ix` is in, with its first line. It keeps the list until the text
+    /// changes.
+    pub(super) fn list_of(&self, ix: usize) -> Option<(usize, Rc<Outline>)> {
+        let holds =
+            |(first, list): &&(usize, Rc<Outline>)| (*first..first + list.len()).contains(&ix);
+        if let Some(known) = self.lists.borrow().iter().find(holds) {
+            return Some(known.clone());
+        }
+        let (first, list) = self.outline_at(ix)?;
+        let list = (first, Rc::new(list));
+        self.lists.borrow_mut().push(list.clone());
+        Some(list)
+    }
+
+    /// The byte after the hidden white space in front of line `ix`, when it is under an item.
+    fn lead_end(&self, ix: usize) -> Option<usize> {
+        let start = self.editor.buffer().line_to_byte(ix);
+        if self.source_mode || !self.line_text(ix).starts_with([' ', '\t']) {
+            return None;
+        }
+        let (first, list) = self.list_of(ix)?;
+        list.parent(ix - first)?;
+        Some(start + list.lead(ix - first))
+    }
+
+    /// Puts each caret that is in hidden white space after it.
+    pub(super) fn settle_in_lists(&mut self) {
+        let buf = self.editor.buffer();
+        let settle = |s: &Selection| {
+            let end = s
+                .is_empty()
+                .then(|| self.lead_end(buf.byte_to_line(s.head)))??;
+            (s.head < end).then_some(Selection::cursor(end))
+        };
+        let sels = self.editor.selections();
+        if sels.iter().any(|s| settle(s).is_some()) {
+            let list = sels.iter().map(|s| settle(s).unwrap_or(*s)).collect();
+            self.editor.set_selections(Selections::new(list));
+        }
+    }
+
+    /// The line of the caret when it is right after the hidden white space.
+    fn line_led(&self) -> Option<usize> {
+        let at = self.single_caret()?;
+        let ix = self.editor.buffer().byte_to_line(at);
+        (self.lead_end(ix)? == at).then_some(ix)
+    }
+
+    /// Left from the start of the words of a line under an item goes to the line above.
+    pub(super) fn left_in_list(&mut self) -> bool {
+        let Some(ix) = self.line_led().filter(|ix| *ix > self.first_visible_line()) else {
+            return false;
+        };
+        let above = self.editor.buffer().line_to_byte(ix - 1) + self.line_text(ix - 1).len();
+        let above = Selections::new(vec![Selection::cursor(above)]);
+        self.editor.set_selections(above);
+        true
+    }
+
+    /// Backspace in front of an item under another one puts it one level up.
+    pub(super) fn backspace_in_list(&mut self, now: Instant) -> Option<Edits> {
+        let ix = self.line_led()?;
+        let (first, list) = self.list_of(ix)?;
+        let is_item = list.is_item(ix - first);
+        is_item.then(|| self.level_edit(&[ix], true, now))
+    }
+
+    /// Where line `ix` goes, whose text is `text`: each level of a list is as wide as the others.
+    pub(super) fn place_in_list(
+        &mut self,
+        ix: usize,
+        text: &str,
+        show: &Show,
+        window: &Window,
+    ) -> Place {
+        let is_code = matches!(show, Show::Code(_));
+        let is_text = matches!(show, Show::Preview | Show::Marks | Show::Embed(_));
+        let is_led = text.starts_with([' ', '\t']) || is_code;
+        if !is_led || self.source_mode || !(is_code || is_text) {
+            return Place::default();
+        }
+        // An empty line of code is where its block is.
+        let start = self.verbatim_range(ix).map_or(ix, |code| code.start);
+        let Some((first, list)) = self.list_of(start) else {
+            return Place::default();
+        };
+        let Some(parent) = list.parent(start - first) else {
+            return Place::default();
+        };
+        let lead = list.lead(ix - first).min(text.len());
+        if list.is_item(ix - first) {
+            let left = LEVEL_W * list.level(ix - first) as u32;
+            return Place { left, lead };
+        }
+        let holder = self.laid(first + parent, window);
+        let left = f32::from(holder.indent + holder.hang).round() as u32;
+        Place { left, lead }
     }
 
     /// Moves the items of `lines` one level in or out.
