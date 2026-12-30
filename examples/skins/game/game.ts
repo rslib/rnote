@@ -96,6 +96,13 @@ const stud = (press: Command, fill: Color) =>
   box({ width: 13, height: 13, round: 7, border: "#e1ad5a", fill, press, hover: { fill: LIT }, pressed: { opacity: 0.6 } });
 const studsOfWindow = () => row({ gap: 8, height: 13 }, stud("close-window", "#9d3623"), stud("minimize-window", "#a77a2e"), stud("zoom-window", "#2f8571"));
 
+/** Hides or shows the list of notes. */
+const listSwitch = () =>
+  row(
+    { width: 30, height: 24, spread: "center", round: 4, press: "toggle-sidebar", hover: { fill: "#0c1719" }, pressed: { opacity: 0.6 } },
+    box({ width: 18, height: 14, round: 4, border: "#e1ad5a" }, box({ at: { left: 5, top: 0, bottom: 0 }, width: 1, fill: "#e1ad5a" })),
+  );
+
 const progress = (done: number, total: number, width: number) =>
   total <= 10
     ? row(
@@ -181,7 +188,7 @@ export const game = skin("Game", {
         w.hasSidebar &&
           col(
             { width: side.width, pad: [18, 24, 24, side.left] },
-            row({ height: 24, movesWindow: true }, studsOfWindow()),
+            row({ height: 24, spread: "between", movesWindow: true }, studsOfWindow(), listSwitch()),
             title("Quest Log", 28, { height: 44 }),
             rule({ height: 30 }),
             w.search(
@@ -208,7 +215,7 @@ export const game = skin("Game", {
           { grow: true, pad: [20, w.isNarrow ? 14 : 16, 18, w.hasSidebar ? 10 : 18] },
           row(
             { height: 50, align: "end", gap: 8, pad: [0, 24] },
-            !w.hasSidebar && box({ pad: [0, 10, 16, 6] }, studsOfWindow()),
+            !w.hasSidebar && box({ pad: [0, 10, 10, 6] }, row({ height: 24, gap: 12 }, studsOfWindow(), listSwitch())),
             w.tabs({ grow: true, height: 50, gap: 6, align: "end" }),
           ),
           box(

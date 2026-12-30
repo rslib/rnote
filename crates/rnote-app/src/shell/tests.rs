@@ -160,11 +160,8 @@ fn a_dropped_tab_opens_its_window_under_the_pointer_and_on_the_display() {
         point(px(0.), px(0.)),
         size(px(1920.), px(1080.)),
     ));
-    let at = |x: f32, y: f32| dropped_bounds(win, point(px(x), px(y)), display).origin;
-    let grip_x = crate::style::LIGHTS_END + 122.;
-    assert_eq!(crate::style::first_tab_point(800.), (grip_x, 20.), "narrow");
-    assert_eq!(crate::style::first_tab_point(1280.), (298., 20.), "docked");
-    let grip = point(px(grip_x), px(20.));
+    let grip = point(px(200.), px(20.));
+    let at = |x: f32, y: f32| dropped_bounds(win, point(px(x), px(y)), grip, display).origin;
     assert_eq!(at(500., 300.), point(px(500.), px(300.)) - grip);
     assert_eq!(
         at(1900., 1070.),
@@ -181,7 +178,7 @@ fn a_dropped_tab_opens_its_window_under_the_pointer_and_on_the_display() {
         px(0.),
         "a drop above the display stays on it"
     );
-    let free = dropped_bounds(win, point(px(-300.), px(50.)), None);
+    let free = dropped_bounds(win, point(px(-300.), px(50.)), grip, None);
     assert_eq!(free.origin, point(px(-300.), px(50.)) - grip);
 }
 

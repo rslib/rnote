@@ -90,9 +90,10 @@ Each color can have a place, such as `["#3a93ff", 0.1]`.
 | `open` has a path that is not in the vault | The box is `disabled` |
 | The drawing has a box for `close-window` | The buttons of the Mac or of rnote on Linux go away |
 | The drawing has no box for it | Those buttons lie over the drawing, at the left on a Mac and mostly at the right on Linux |
-| The window is full screen, or it asks a question | Those buttons are back |
+| The window is full screen, it asks a question or the sidebar of rnote lies over the drawing | Those buttons are back |
 | A box with `press` holds another one, a part of rnote or `movesWindow` | A notice says so |
 | A fade has more than 2 colors | It works in `fill` of a box, not in a style or a state |
+| The drawing has `files` and no box for `toggle-sidebar` | The user needs Cmd+Shift+S, or the View menu on a Mac, to hide the list |
 | A switch closed the box with `files` | rnote does not put its own sidebar there |
 | You save a change of the skin | Each switch starts again as the skin says |
 

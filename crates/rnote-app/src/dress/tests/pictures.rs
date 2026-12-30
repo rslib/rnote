@@ -678,6 +678,46 @@ fn a_game() {
     take_example("game", "{ party: false }", (700., 620.));
 }
 
+/// Clicks the switch of the list at `open`, then the one at `shut`.
+fn click_list_switch(name: &str, call: &str, open: (f32, f32), shut: (f32, f32)) {
+    let mut it = example(name, call, (1440., 900.));
+    let is_hidden = |it: &Drawn| it.ws.read_with(&it.cx, |w, _| w.sidebar_hidden());
+    assert!(!is_hidden(&it));
+    it.click(open.0, open.1);
+    it.until_drawn();
+    it.shot(&format!("{name}{}-shut", call.len()));
+    assert!(is_hidden(&it), "{name} hides the list");
+    it.click(shut.0, shut.1);
+    it.until_drawn();
+    it.shot(&format!("{name}{}-open", call.len()));
+    assert!(!is_hidden(&it), "{name} shows the list");
+}
+
+#[test]
+fn the_scroll_hides_its_list() {
+    click_list_switch("scroll", "", (119., 20.), (119., 20.));
+}
+
+#[test]
+fn a_window_of_2001_hides_its_list() {
+    click_list_switch("xp", "", (330., 50.), (330., 50.));
+}
+
+#[test]
+fn a_piggy_hides_its_list() {
+    click_list_switch("piggy", "", (267., 32.), (140., 44.));
+}
+
+#[test]
+fn a_small_piggy_hides_its_list() {
+    click_list_switch("piggy", "{ look: \"lab\" }", (274., 32.), (106., 32.));
+}
+
+#[test]
+fn a_game_hides_its_list() {
+    click_list_switch("game", "", (295., 48.), (148., 66.));
+}
+
 /// A picture of one color.
 fn png(color: [u8; 3]) -> Vec<u8> {
     let mut out = std::io::Cursor::new(Vec::new());
@@ -972,6 +1012,34 @@ fn a_question_brings_the_buttons_of_the_window_back() {
 }
 
 #[test]
+fn the_sidebar_over_a_skin_brings_the_buttons_of_the_window_back() {
+    let parts = "yield* ui.window((w) => col({ align: 'stretch' }, \
+         row({ height: 40 }, box({ width: 40, height: 40, press: 'close-window' })), \
+         w.hasSidebar && w.files({ height: 100 }), w.note({ grow: true }))); \
+         yield* ui.settings((s) => col({ align: 'stretch' }, \
+         box({ width: 40, height: 40, press: 'close-window' }), s.page));";
+    let mut it = Drawn::new(&own(parts), "", (900., 620.));
+    it.until_drawn();
+    let hides = |it: &Drawn| it.w.read_with(&it.cx, |s, _| s.hides_lights()).unwrap();
+    assert!(hides(&it));
+    for is_over in [true, false] {
+        it.w.update(&mut it.cx, |shell, window, cx| {
+            shell.toggle_sidebar(window, cx);
+        })
+        .unwrap();
+        it.until_drawn();
+        assert_eq!(hides(&it), !is_over);
+        open_settings(&mut it);
+        assert!(hides(&it), "the settings have their own");
+        it.w.update(&mut it.cx, |shell, window, cx| {
+            shell.toggle_settings(window, cx);
+        })
+        .unwrap();
+        it.until_drawn();
+    }
+}
+
+#[test]
 fn the_parts_of_a_drawn_window_work() {
     let parts = "yield* ui.window((w) => row({ align: 'stretch' }, \
          col({ width: 200 }, w.newNote({ height: 40 }, 'New'), w.files({ grow: true })), \
@@ -997,7 +1065,7 @@ fn the_parts_of_a_drawn_window_work() {
 fn the_menus_of_rnote() {
     let mut it = Drawn::new(&own(""), "", (1000., 620.));
     it.draw();
-    let (x, y) = crate::style::first_tab_point(1000.);
+    let (x, y) = crate::style::first_tab_point(true, 0.);
     it.right_click(x, y, 50.);
     it.shot("menu-tab");
     it.click(700., 500.);

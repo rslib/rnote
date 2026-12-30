@@ -249,7 +249,10 @@ pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, cx: &mut App) {
                 for w in cx.windows() {
                     w.update(cx, |_, window, cx| {
                         let inside = crate::frame::inside(window);
-                        let (x, y) = first_tab_point(inside.size.width.as_f32());
+                        let (x, y) = first_tab_point(
+                            crate::style::sidebar_docked(inside.size.width.as_f32()),
+                            crate::frame::room(window, cx).left,
+                        );
                         let at = inside.origin + point(px(x), px(y));
                         click(window, at, MouseButton::Right, Modifiers::default(), cx)
                     })

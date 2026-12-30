@@ -201,6 +201,7 @@ const toolbar = () =>
     line(),
     tool("write", "New note", "new-note"),
     tool("search", "Search", "open-finder"),
+    tool("folder", "Folders", "toggle-sidebar"),
     line(),
     letter("B", { bold: true }, "bold"),
     letter("I", { italic: true }, "italic"),
