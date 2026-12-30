@@ -435,8 +435,9 @@ impl SettingsView {
     pub(super) fn follow_system(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dark = cx.global::<Look>().dark_window;
         let is_new = std::mem::replace(&mut self.look.seen_dark, dark) != dark;
-        if is_new && self.look.now.values.mode == Mode::System {
-            self.follow_mode(window, cx);
+        // `now` is only of this page, and another one can show.
+        if is_new && dark != self.look.dark && self.theme(None).values.mode == Mode::System {
+            self.show_mode(dark, window, cx);
         }
     }
 

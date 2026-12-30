@@ -399,6 +399,26 @@ fn the_colors_follow_the_system_and_not_the_vault_in_front(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn a_fixed_mode_stays_when_the_system_changes_behind_another_page(cx: &mut TestAppContext) {
+    let (d, view) = open_look("  yield* theme({ mode: \"dark\" });\n", "", cx);
+    wait(&d, cx, "the dark window", |cx| {
+        cx.read(|cx| cx.global::<Look>().is_dark())
+    });
+    keys(d.w, "secondary-,", cx);
+    cx.update(|cx| cx.set_global(LastPage(Page::Notes)));
+    drop(view);
+    let view = open_pane(d.w, cx);
+    for to in [
+        gpui_kit::WindowAppearance::Dark,
+        gpui_kit::WindowAppearance::Light,
+    ] {
+        cx.update(|cx| crate::theme::window_appearance_changed(to, cx));
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |v, _| v.look.dark));
+    }
+}
+
+#[gpui_kit::test]
 fn a_color_field_takes_a_code_and_says_when_it_is_none(cx: &mut TestAppContext) {
     let (d, view) = open_look("", "", cx);
     let before = config(&d);
