@@ -8,7 +8,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Bounds, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, Global,
-    KeyDownEvent, Pixels, ScrollHandle, Subscription, Task, Window,
+    KeyDownEvent, Pixels, ScrollHandle, SharedString, Subscription, Task, Window,
 };
 use rnote_client::release::Channel;
 use rnote_client::script::ConfigScope;
@@ -24,7 +24,7 @@ use code::Code;
 pub use code::{kept_texts, vault_of};
 pub(crate) use files::own_config_dir;
 use files::{Edit, EditKind, Files};
-use rows::{Act, Item, Shown};
+use rows::{Act, Control, Item, Shown};
 #[cfg(test)]
 pub(crate) use tests::OwnDir;
 
@@ -521,6 +521,7 @@ impl SettingsView {
     pub fn go_to(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.code.asks = false;
         self.commit_all(window, cx);
+        self.menu = None;
         self.page = page;
         cx.set_global(LastPage(page));
         self.drop_saved();
@@ -538,6 +539,7 @@ impl SettingsView {
     fn set_scope(&mut self, scope: ConfigScope, window: &mut Window, cx: &mut Context<Self>) {
         self.code.asks = false;
         self.commit_all(window, cx);
+        self.menu = None;
         self.scope = scope;
         self.drop_saved();
         self.show(window, cx);
@@ -561,11 +563,12 @@ impl SettingsView {
         }
         self.read_theme();
         self.sync_offer(cx);
-        self.items = self.make_items(cx);
+        let items = self.make_items(cx);
+        let old = std::mem::replace(&mut self.items, items);
+        self.keep_menu(&old);
         while self.handles.len() < self.items.len() {
             self.handles.push(cx.focus_handle());
         }
-        self.menu = None;
         for i in 0..self.fields.len() {
             let field = &self.fields[i];
             let Shown::Text { text, .. } = self.shown(field.setting) else {
@@ -584,6 +587,24 @@ impl SettingsView {
         self.show_controls(window, cx);
         self.show_code(window, cx);
         cx.notify();
+    }
+
+    /// The open list stays when the new rows still have it as it was.
+    fn keep_menu(&mut self, old: &[Item]) {
+        fn list(item: &Item) -> Option<(&str, &SharedString, &[SharedString])> {
+            let Item::Row(row) = item else {
+                return None;
+            };
+            match &row.control {
+                Control::Choice { value, values, .. } => Some((row.id, value, values)),
+                _ => None,
+            }
+        }
+        self.menu = self.menu.take().and_then(|menu| {
+            let was = list(old.get(menu.item)?)?;
+            let item = (self.items.iter()).position(|item| list(item) == Some(was))?;
+            Some(Menu { item, ..menu })
+        });
     }
 
     fn act(&mut self, act: &Act, window: &mut Window, cx: &mut Context<Self>) {

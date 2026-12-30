@@ -25,6 +25,7 @@ gpui_kit::actions!(
         NewBoard,
         ImportBoard,
         OpenVault,
+        CloseVault,
         CloseTab,
         SplitRight,
         SplitDown,

@@ -1095,6 +1095,37 @@ fn the_menus_of_rnote() {
 }
 
 #[test]
+fn the_vaults_of_rnote() {
+    let mut it = Drawn::new(&own(""), "", (1000., 620.));
+    let mut vaults = vec![it.vault.read_with(&it.cx, |v, _| v.path.clone())];
+    for name in ["Paper drafts", "Personal"] {
+        let folder = crate::test_dir().canonicalize().unwrap().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        vaults.push(folder.to_string_lossy().into_owned());
+    }
+    it.cx.update(|cx| {
+        cx.global_mut::<Saved>().app.recent = vaults;
+        cx.refresh_windows();
+    });
+    it.draw();
+    it.shot("vaults");
+    it.right_click(18., 80., 14.);
+    it.shot("vaults-menu");
+    it.click(700., 500.);
+    let dark = gpui_kit::WindowAppearance::Dark;
+    it.cx
+        .update(|cx| crate::theme::window_appearance_changed(dark, cx));
+    it.draw();
+    it.shot("vaults-dark");
+    let toggle = |shell: &mut Shell, window: &mut Window, cx: &mut gpui_kit::Context<Shell>| {
+        shell.toggle_sidebar(window, cx);
+    };
+    it.w.update(&mut it.cx, toggle).unwrap();
+    it.draw();
+    it.shot("vaults-dark-sidebar");
+}
+
+#[test]
 fn a_skin_can_put_a_frame_around_what_rnote_draws() {
     let parts = "yield* ui.window((w, before) => box({ fill: '#4a6fa5', pad: 20 }, before())); \
          yield* ui.note((note, before) => box({ border: '#accent' }, before())); \

@@ -140,7 +140,7 @@ fn the_menu_bar_is_the_one_of_the_drawing(cx: &mut TestAppContext) {
         ),
         (
             "File",
-            "New Note|New Secret Note|New Board|New from Template >|Today's Note|-|New Window|Open Vault...|Open Recent Vault >|-|Close Tab|Close Window|-|Rename...|Move To...|Show in Finder|Pages and PDF...|-|Move to Trash...",
+            "New Note|New Secret Note|New Board|New from Template >|Today's Note|-|New Window|Open Vault...|Open Recent Vault >|Close Vault|-|Close Tab|Close Window|-|Rename...|Move To...|Show in Finder|Pages and PDF...|-|Move to Trash...",
         ),
         (
             "Edit",
@@ -219,6 +219,26 @@ fn the_lists_follow_the_vault_and_the_saved_state(cx: &mut TestAppContext) {
     let none = all.iter().find(|(name, _)| name == "No Templates").unwrap();
     let runs = win.update(cx, |_, window, cx| window.is_action_available(&*none.1, cx));
     assert!(!runs.unwrap(), "the item is gray");
+}
+
+#[gpui_kit::test]
+fn a_closed_vault_leaves_the_menu(cx: &mut TestAppContext) {
+    let (win, _) = app(cx);
+    let other = "/nowhere/other".to_string();
+    cx.update(|cx| {
+        let saved = cx.global_mut::<crate::state::Saved>();
+        saved.app.recent.push(other.clone());
+    });
+    win.update(cx, |shell, window, cx| {
+        shell.toggle_sidebar(window, cx);
+    })
+    .unwrap();
+    draw(win, cx);
+    assert_eq!(sub("File", "Open Recent Vault", cx), "vault|other");
+    win.update(cx, |shell, window, cx| shell.close_vault(other, window, cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(sub("File", "Open Recent Vault", cx), "vault");
 }
 
 #[gpui_kit::test]

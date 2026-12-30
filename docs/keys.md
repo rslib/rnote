@@ -103,6 +103,10 @@ It tells you when it cannot show a board change.
 
 Cmd+K also lists "Open pane: <title>" for each `pane` of the extensions, and "Toggle Bottom Panel" when an extension has a bottom panel.
 Cmd+K also lists "Toggle Vault Rail" to show or hide the slim vault rail on the left (it shows automatically when 2 or more vaults exist).
+A right click on a vault there has **Close Vault**, and the one in the File menu and Cmd+K closes the open vault.
+It saves the edits first, and the vault stays open when they cannot be saved.
+Then the vault goes from the rail in all windows, and each window that had it shows the next one.
+All files stay, and **Open Vault** brings the vault back.
 Some commands of Cmd+K are in no menu, such as Insert Template, Encrypt note, Refresh paper notes and Copy paper's PDF into the vault.
 
 Each pane keeps its own list for Cmd+[ and Cmd+], up to 50 notes back.
@@ -136,7 +140,7 @@ Format works on a note alone.
 |---|---|
 | rnote | About rnote, Check for Updates, Settings, Open Configuration, Services, Hide rnote, Hide Others, Show All, Quit rnote |
 | File, to make | New Note, New Secret Note, New Board, New from Template, Today's Note |
-| File, to open and close | New Window, Open Vault, Open Recent Vault, Close Tab, Close Window |
+| File, to open and close | New Window, Open Vault, Open Recent Vault, Close Vault, Close Tab, Close Window |
 | File, on the open file | Rename, Move To, Show in Finder, Pages and PDF, Move to Trash... |
 | Edit | Undo, Redo, Cut, Copy, Paste, Paste as Plain Text, Select All, Find in Note, Find in All Notes |
 | Format | Bold, Italic, Strikethrough, Highlight, Code, Link, Heading, List, Task, Quote, Insert Table, Insert Block, Make Part Secret |

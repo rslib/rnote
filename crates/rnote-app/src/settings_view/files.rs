@@ -419,6 +419,7 @@ impl SettingsView {
                     EditKind::Undo(_) => {
                         // The change shows where it was made.
                         self.scope = edit.scope;
+                        self.menu = None;
                         "Undone".into()
                     }
                     EditKind::Code { text, id, .. } => {

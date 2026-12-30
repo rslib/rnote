@@ -144,6 +144,14 @@ impl Shell {
             .on_command(&can, cx.listener(Self::on_open_recent))
             .on_command(
                 &can,
+                cx.listener(|this, _: &CloseVault, window, cx| {
+                    if let Some(path) = this.vault_root(cx) {
+                        this.close_vault(path.to_string_lossy().into_owned(), window, cx);
+                    }
+                }),
+            )
+            .on_command(
+                &can,
                 cx.listener(|this, _: &NewNote, window, cx| {
                     this.show_notes(window, cx);
                     this.with_workspace(cx, |w, cx| w.new_note(cx));
