@@ -12,18 +12,19 @@ use super::outline::{Changed, Outline};
 type Edits = Option<Vec<Replace>>;
 
 impl EditorView {
-    /// The column of the code block that holds line `ix`.
-    fn code_column(&self, ix: usize) -> Option<usize> {
-        let code = self.verbatim_range(ix)?;
-        Some(Outline::column(&self.line_text(code.start)))
+    /// The white space in front of the code block that holds line `ix`.
+    fn code_indent(&self, ix: usize) -> Option<String> {
+        let mut fence = self.line_text(self.verbatim_range(ix)?.start);
+        fence.truncate(fence.len() - fence.trim_start().len());
+        Some(fence)
     }
 
     /// The lines around `line` that are in one list, and the list itself.
     fn outline_at(&self, line: usize) -> Option<(usize, Outline)> {
         let read = |ix: usize| {
-            let (text, code) = (self.line_text(ix), self.code_column(ix));
-            let is_in = match code {
-                Some(column) => column > 0,
+            let (text, code) = (self.line_text(ix), self.code_indent(ix));
+            let is_in = match &code {
+                Some(indent) => !indent.is_empty(),
                 None => text.trim().is_empty() || Outline::column(&text) > 0 || is_list_line(&text),
             };
             is_in.then_some((text, code))
@@ -108,6 +109,8 @@ impl EditorView {
             let plan = self.planned_edits(None, text.len());
             return Some(self.edit_with(plan, |ed| ed.insert(&text, now)));
         }
+        // The caret goes to the new place only when the edits are in order.
+        edits.sort_by_key(|(at, _)| at.start);
         Some(self.apply_line_edits(edits, now))
     }
 

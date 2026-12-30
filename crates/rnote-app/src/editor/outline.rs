@@ -3,6 +3,7 @@
 //! A change says which item holds each line. The indents and numbers follow from that, so a line
 //! never ends up too far to the left for Markdown to see it under its item.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use super::markdown_edit::{PrefixKind, parse_line_prefix};
@@ -24,7 +25,7 @@ enum Kind {
 #[derive(Debug, Clone)]
 struct Line {
     text: String,
-    /// The bytes of white space in front.
+    /// The bytes of white space in front, or in code the ones in front of its block.
     indent: usize,
     /// The column where the text starts, or the one of the block of code that it is in.
     column: usize,
@@ -49,10 +50,31 @@ impl Line {
         &self.text[..self.indent]
     }
 
+    /// The number at the start of the text, as it is written.
+    fn digits(&self) -> &str {
+        let text = &self.text[self.indent..];
+        match self.number() {
+            Some(_) => &text[..text.bytes().take_while(u8::is_ascii_digit).count()],
+            None => "",
+        }
+    }
+
+    /// `number` in the way this item writes its own one.
+    fn written(&self, number: Option<u64>) -> Cow<'_, str> {
+        let old = self.digits();
+        match number.filter(|_| number != self.number()) {
+            Some(n) if old.starts_with('0') => format!("{n:0width$}", width = old.len()).into(),
+            Some(n) => n.to_string().into(),
+            None => old.into(),
+        }
+    }
+
     /// The first column that is under this item when its number is `number`.
     fn content(&self, column: usize, number: Option<u64>) -> usize {
         match self.kind {
-            Kind::Item { width, number: old } => column + width + digits(number) - digits(old),
+            Kind::Item { width, .. } => {
+                column + width + self.written(number).len() - self.digits().len()
+            }
             _ => column,
         }
     }
@@ -87,10 +109,6 @@ struct Plan {
     fitted: HashSet<usize>,
 }
 
-fn digits(number: Option<u64>) -> usize {
-    number.map_or(0, |n| n.to_string().len())
-}
-
 fn width_of(indent: &str) -> usize {
     indent.bytes().fold(0, |column, b| match b {
         b'\t' => column + TAB_STOP - column % TAB_STOP,
@@ -123,17 +141,42 @@ fn kind_of(text: &str) -> Kind {
     }
 }
 
+/// True for a line that goes on with the paragraph above it, wherever it starts.
+fn is_wrapped(text: &str) -> bool {
+    let text = text.trim();
+    let is_rule = text.len() > 2 && text.bytes().all(|b| matches!(b, b'-' | b'*' | b'_' | b' '));
+    !text.starts_with(['#', '>', '|']) && !is_rule
+}
+
 impl Outline {
-    /// `lines` with the column of the block for each line in code, where nothing is an item.
-    pub fn new(lines: impl IntoIterator<Item = (String, Option<usize>)>) -> Self {
+    /// `lines` with the white space in front of the block for each line in code, where nothing
+    /// is an item.
+    pub fn new(lines: impl IntoIterator<Item = (String, Option<String>)>) -> Self {
         let mut all: Vec<Line> = Vec::new();
         let mut open: Vec<usize> = Vec::new();
+        // The item whose paragraph the line before is in.
+        let mut paragraph = None;
         for (text, block) in lines {
-            let kind = block.map_or_else(|| kind_of(&text), |_| Kind::Text);
-            let indent = indent_len(&text);
-            let column = block.unwrap_or_else(|| width_of(&text[..indent]));
+            let mut kind = kind_of(&text);
+            let mut indent = indent_len(&text);
+            let mut column = width_of(&text[..indent]);
+            let is_prose = block.is_none();
+            if let Some(block) = block {
+                let is_in = text.starts_with(&block);
+                if kind != Kind::Blank || is_in {
+                    kind = Kind::Text;
+                }
+                if is_in {
+                    indent = block.len();
+                }
+                column = width_of(&block);
+            }
             let mut parent = None;
-            if kind != Kind::Blank {
+            let above = paragraph.take().filter(|_| is_prose);
+            if let Some(item) = above.filter(|_| kind == Kind::Text && is_wrapped(&text)) {
+                parent = Some(item);
+                paragraph = above;
+            } else if kind != Kind::Blank {
                 while open.last().is_some_and(|&i| all[i].column >= column) {
                     open.pop();
                 }
@@ -148,6 +191,9 @@ impl Outline {
             };
             if line.is_item() {
                 open.push(all.len());
+                paragraph = Some(all.len());
+            } else if line.kind == Kind::Text && is_prose && is_wrapped(&line.text) {
+                paragraph = line.parent;
             }
             all.push(line);
         }
@@ -169,12 +215,13 @@ impl Outline {
         self.lines.len()
     }
 
-    /// The item before `i` under the same parent.
+    /// The item before `i` under the same parent, with no text of the parent between them.
     fn before(&self, i: usize) -> Option<usize> {
         let line = &self.lines[i];
         let first = line.parent.map_or(0, |parent| parent + 1);
-        let is_beside = |other: &Line| other.is_item() && other.parent == line.parent;
-        (first..i).rev().find(|&j| is_beside(&self.lines[j]))
+        let is_beside = |other: &Line| other.kind != Kind::Blank && other.parent == line.parent;
+        let before = (first..i).rev().find(|&j| is_beside(&self.lines[j]))?;
+        self.lines[before].is_item().then_some(before)
     }
 
     /// The items of `picked` that no other picked one holds.
@@ -309,9 +356,10 @@ impl Outline {
             Kind::Text => self.lines[i].parent,
             Kind::Blank => None,
         };
-        let owners: Vec<usize> = picked.iter().filter_map(owner).collect();
+        let mut owners: Vec<usize> = picked.iter().filter_map(owner).collect();
+        owners.sort_unstable();
         let column = owners.iter().map(|&i| self.lines[i].column).min()?;
-        let mut first = *owners.iter().min()?;
+        let mut first = *owners.first()?;
         while self.lines[first].column > column {
             first = self.lines[first].parent?;
         }
@@ -324,12 +372,13 @@ impl Outline {
             |i: usize| (i..self.lines.len()).find(|&i| self.lines[i].kind != Kind::Blank);
         let mut item = first;
         while item < end {
-            let under = item..self.ends[item];
+            let after = self.ends[item];
+            let picked = owners.get(owners.partition_point(|&i| i < item));
             // An item between two picked ones stays, so there is no one place to go.
-            if !is_beside(&item) || !owners.iter().any(|i| under.contains(i)) {
+            if !is_beside(&item) || picked.is_none_or(|&i| i >= after) {
                 return None;
             }
-            item = next_after(under.end).unwrap_or(end);
+            item = next_after(after).unwrap_or(end);
         }
         let (top, bottom) = if down {
             let next = next_after(end).filter(is_beside)?;
@@ -373,7 +422,7 @@ impl Outline {
             if let Some(parent) = line.parent {
                 let holder = &plan.lines[parent];
                 let content = holder.content(columns[parent], numbers[parent]);
-                let grows = digits(numbers[parent]) > digits(holder.number());
+                let grows = content > holder.content(columns[parent], holder.number());
                 let is_new = parent >= self.lines.len();
                 let is_fitted = plan.fitted.contains(&parent) || plan.kept.contains(&i);
                 is_changed[i] |= is_changed[parent];
@@ -431,7 +480,7 @@ impl Outline {
                         let rest = line.indent().strip_prefix(plan.lines[parent].indent())?;
                         Some(format!("{}{rest}", indent_of(parent)))
                     });
-                    let tabs = has_tabs && own.is_multiple_of(TAB_STOP);
+                    let tabs = line.indent().contains('\t') && own.is_multiple_of(TAB_STOP);
                     let same = same.filter(|same| width_of(same) == own);
                     indent = Some(same.unwrap_or_else(|| match tabs {
                         true => "\t".repeat(own / TAB_STOP),
@@ -446,9 +495,8 @@ impl Outline {
             if line.is_item() {
                 last.insert(line.parent, i);
             }
-            let text = &line.text[line.indent..];
-            let mark = numbers[i].map_or(String::new(), |n| n.to_string());
-            let text = &text[digits(line.number()).min(text.len())..];
+            let mark = line.written(numbers[i]);
+            let text = &line.text[line.indent + line.digits().len()..];
             lines.push(format!(
                 "{}{mark}{text}",
                 indent.as_deref().unwrap_or(line.indent())
@@ -497,12 +545,13 @@ impl Outline {
     }
 }
 
-/// The numbered lists of `lines` in `order`, each with its items.
+/// The numbered lists of `lines` in `order`, each with its items. Text between two items that is
+/// not under the first one ends the list.
 fn numbered(lines: &[Line], order: impl Iterator<Item = usize>) -> Vec<Vec<usize>> {
     let mut lists: Vec<Vec<usize>> = Vec::new();
     // The numbered list that goes on under each parent.
     let mut open: HashMap<Option<usize>, usize> = HashMap::new();
-    for i in order.filter(|&i| lines[i].is_item()) {
+    for i in order.filter(|&i| lines[i].kind != Kind::Blank) {
         let parent = lines[i].parent;
         if lines[i].number().is_none() {
             open.remove(&parent);
@@ -524,11 +573,11 @@ mod tests {
     fn outline(text: &str) -> Outline {
         let mut fence = None;
         Outline::new(text.split('\n').map(|line| {
-            let column = Outline::column(line);
             let is_fence = line.trim_start().starts_with("```");
-            let block = fence.or(is_fence.then_some(column));
+            let indent = is_fence.then(|| line[..indent_len(line)].to_string());
+            let block = fence.clone().or(indent.clone());
             if is_fence {
-                fence = fence.xor(Some(column)).filter(|_| fence.is_none());
+                fence = indent.filter(|_| fence.is_none());
             }
             (line.to_string(), block)
         }))
@@ -803,23 +852,103 @@ mod tests {
         }
     }
 
-    /// The item that holds each line, as Markdown sees it.
+    #[test]
+    fn a_change_leaves_the_rest_as_it_is() {
+        for (name, old, picked, new) in [
+            (
+                "zeros in front of a number",
+                "01. a\n02. b\n03. c",
+                vec![1],
+                "01. a\n    01. b\n02. c",
+            ),
+            (
+                "a list over the changed one",
+                "01. z\n    - a\n    - b",
+                vec![2],
+                "01. z\n    - a\n      - b",
+            ),
+            (
+                "empty lines and tabs in code",
+                "- a\n- b\n  ```\n  \tx\n\n  y\n  ```",
+                vec![1],
+                "- a\n  - b\n    ```\n    \tx\n\n    y\n    ```",
+            ),
+        ] {
+            check(name, outline(old).indented(&picked), new);
+        }
+        let makefile = "- a\n  - b\n    ```make\n    all:\n    \tcc x\n    ```";
+        check(
+            "a tab in code",
+            outline(makefile).outdented(&[1]),
+            "- a\n- b\n  ```make\n  all:\n  \tcc x\n  ```",
+        );
+        check(
+            "a wider number over a fence",
+            outline("8. a\n9. b\n   ```\n   \tx\n   ```").broken(0, 4),
+            "8. a\n9. \n10. b\n    ```\n    \tx\n    ```",
+        );
+    }
+
+    #[test]
+    fn a_paragraph_between_two_lists_keeps_them_apart() {
+        let old = outline("- p\n  1. a\n\n  then\n\n  1. x\n  2. y");
+        let new = "- p\n  1. a\n  2. \n\n  then\n\n  1. x\n  2. y";
+        check("a new item", old.broken(1, 6), new);
+        assert_eq!(old.moved(&[5], false), None);
+        assert_eq!(old.moved(&[1], true), None);
+        assert_eq!(old.indented(&[5]), None);
+        check(
+            "a wrapped line belongs to its item",
+            outline("- a\n  - z\n  - b\n  wrapped").moved(&[2], false),
+            "- a\n  - b\n  wrapped\n  - z",
+        );
+    }
+
+    /// The line that holds each line, as Markdown sees it. An empty line is under itself.
     fn holders(lines: &[String]) -> Vec<Option<usize>> {
         let mut open: Vec<(usize, usize)> = Vec::new();
         let mut holders = Vec::new();
+        let mut fence = None;
         for (i, text) in lines.iter().enumerate() {
+            if text.trim().is_empty() {
+                holders.push(Some(i));
+                continue;
+            }
+            let is_fence = text.trim_start().starts_with("```");
+            if let Some(start) = fence.filter(|_| !is_fence) {
+                holders.push(Some(start));
+                continue;
+            }
             let column = Outline::column(text);
             while open.last().is_some_and(|&(_, content)| content > column) {
                 open.pop();
             }
             let content = open.last().map_or(0, |&(_, content)| content);
-            assert!(column < content + TAB_STOP, "{lines:?}");
+            assert!(column < content + TAB_STOP, "{lines:#?}");
             holders.push(open.last().map(|&(i, _)| i));
-            if let Kind::Item { width, .. } = kind_of(text) {
+            if is_fence {
+                fence = fence.xor(Some(i)).filter(|_| fence.is_none());
+            } else if let Kind::Item { width, .. } = kind_of(text) {
                 open.push((i, column + width));
             }
         }
         holders
+    }
+
+    /// What Markdown reads as code in `lines`.
+    fn code(lines: &[String]) -> Vec<String> {
+        let mut fence = None;
+        let mut code = Vec::new();
+        for line in lines {
+            if line.trim_start().starts_with("```") {
+                let indent = &line[..indent_len(line)];
+                fence = fence.xor(Some(indent)).filter(|_| fence.is_none());
+            } else if let Some(fence) = fence {
+                code.push(line.strip_prefix(fence).unwrap_or(line).to_string());
+            }
+        }
+        code.sort_unstable();
+        code
     }
 
     #[test]
@@ -836,38 +965,61 @@ mod tests {
                 let beside = open.get(depth).map(|(_, indent)| indent.clone());
                 open.truncate(depth);
                 let (content, mut indent) = open.last().cloned().unwrap_or_default();
+                let is_tabs = content > 0 && indent.bytes().all(|b| b == b'\t');
                 if let Some(beside) = beside {
                     indent = beside;
-                } else if rng.random_bool(0.3) && content > 0 && indent.bytes().all(|b| b == b'\t')
-                {
+                } else if is_tabs && rng.random_bool(0.3) {
                     indent.push('\t');
                 } else {
                     indent.push_str(&" ".repeat(content - width_of(&indent)));
                 }
-                let mark = ["- ", "- ", "* ", "-   ", "1. ", "9. ", "99. ", "- [ ] "]
-                    [rng.random_range(0..8)];
-                let line = format!("{indent}{mark}{n}");
-                if let Kind::Item { width, .. } = kind_of(&line) {
-                    let column = width_of(&indent);
-                    if column < content || column >= content + TAB_STOP {
-                        continue;
-                    }
-                    open.push((column + width, indent));
+                let column = width_of(&indent);
+                if column < content || column >= content + TAB_STOP {
+                    continue;
                 }
-                lines.push(line);
+                match rng.random_range(0..12) {
+                    0 if depth > 0 => {
+                        lines.extend([String::new(), format!("{indent}text {n}"), String::new()]);
+                    }
+                    1 if depth > 0 => {
+                        let body = ["\tx", "x", "  - x", ""][rng.random_range(0..4)];
+                        let body = format!("{indent}{body}");
+                        let end = format!("{indent}```");
+                        lines.extend([end.clone(), body, String::new(), end]);
+                    }
+                    _ => {
+                        let mark = ["- ", "- ", "* ", "-   ", "1. ", "9. ", "99. ", "09. "]
+                            [rng.random_range(0..8)];
+                        let line = format!("{indent}{mark}{n}");
+                        if let Kind::Item { width, .. } = kind_of(&line) {
+                            open.push((column + width, indent));
+                        }
+                        lines.push(line);
+                    }
+                }
             }
-            let list = Outline::new(lines.iter().map(|line| (line.clone(), None)));
+            let items = (0..lines.len()).filter(|&i| kind_of(&lines[i]) != Kind::Blank);
+            let items: Vec<usize> = items.collect();
+            let list = outline(&lines.join("\n"));
             let old = holders(&lines);
-            let i = rng.random_range(0..lines.len());
+            let Some(&i) = items.get(rng.random_range(0..items.len().max(1))) else {
+                continue;
+            };
             let key = rng.random_range(0..4);
             let changed = match key {
                 0 => list.indented(&[i]),
                 1 => list.outdented(&[i]),
                 2 => list.moved(&[i], rng.random_bool(0.5)),
-                _ => list.broken(i, lines[i].len() - 1),
+                _ if list.lines[i].is_item() => list.broken(i, lines[i].len() - 1),
+                _ => None,
             };
             let Some(changed) = changed else { continue };
             changes[key] += 1;
+            assert_eq!(
+                code(&changed.lines),
+                code(&lines),
+                "{lines:#?} {changed:#?}"
+            );
             let new = holders(&changed.lines);
             let beside = |j: usize| old[j] == old[i];
             for (line, &from) in new.iter().zip(&changed.from) {

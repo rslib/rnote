@@ -91,6 +91,11 @@ fn enter_keeps_the_items_under_the_right_one(cx: &mut TestAppContext) {
             "1. a|\n1. b\n1. c",
             "1. a\n1. |\n1. b\n1. c",
         ),
+        (
+            "a shorter number before the caret",
+            "1. a\n10. b\n11. c|",
+            "1. a\n2. b\n3. c\n4. |",
+        ),
         ("one level up", "- a\n  - b\n  - |", "- a\n  - b\n- |"),
         ("out of the list", "- a\n- |", "- a\n|"),
         (
@@ -147,12 +152,12 @@ fn no_key_loses_text_in_a_random_list(cx: &mut TestAppContext) {
         let caret = caret[rng.random_range(0..caret.len())];
         select(&view, caret, caret, cx);
         let rest = |note: &str, at: usize| note[at..].lines().next().unwrap_or("").to_string();
-        let key = ["tab", "shift-tab", UP, DOWN][rng.random_range(0..4)];
-        let is_item = {
-            let start = note[..caret].rfind('\n').map_or(0, |i| i + 1);
-            is_list_line(note[start..].lines().next().unwrap_or(""))
-        };
-        if key == "tab" && !is_item {
+        let key = ["tab", "shift-tab", UP, DOWN, "enter"][rng.random_range(0..5)];
+        let start = note[..caret].rfind('\n').map_or(0, |i| i + 1);
+        let line = rest(&note, start);
+        let mark = parse_line_prefix(&line).filter(|_| is_list_line(&line));
+        let is_far = mark.is_some_and(|mark| caret - start >= mark.len);
+        if key == "tab" && !is_list_line(&line) || key == "enter" && !is_far {
             continue;
         }
         cx.simulate_keystrokes(key);
@@ -160,6 +165,14 @@ fn no_key_loses_text_in_a_random_list(cx: &mut TestAppContext) {
         let (mut old_words, mut new_words) = (words(&note), words(&new));
         if key.ends_with("tab") {
             assert_eq!(new_words, old_words, "{round} {key}: {note:?}");
+        }
+        if key == "enter" {
+            (old_words, new_words) = (vec![], vec![]);
+            assert_eq!(
+                words(&new).concat(),
+                words(&note).concat(),
+                "{round}: {note:?}"
+            );
         }
         old_words.sort_unstable();
         new_words.sort_unstable();
