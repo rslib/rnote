@@ -74,6 +74,10 @@ export const scroll = skin("Scroll", {
             w.note({ grow: true, pad: [0, 0, 0, w.hasSidebar ? 133 : 22] }),
           ),
         ),
+        row(
+          { at: { left: 84, top: 7 }, width: 30, height: 26, spread: "center", press: "toggle-sidebar", hover: { fill: "#e8e2d3" }, pressed: { opacity: 0.6 } },
+          box({ width: 18, height: 14, round: 2, border: "#muted" }, box({ at: { left: 5, top: 0, bottom: 0 }, width: 1, fill: "#muted" })),
+        ),
       ),
     );
 

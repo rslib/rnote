@@ -678,6 +678,46 @@ fn a_game() {
     take_example("game", "{ party: false }", (700., 620.));
 }
 
+/// Clicks the switch of the list at `open`, then the one at `shut`.
+fn click_list_switch(name: &str, call: &str, open: (f32, f32), shut: (f32, f32)) {
+    let mut it = example(name, call, (1440., 900.));
+    let is_hidden = |it: &Drawn| it.ws.read_with(&it.cx, |w, _| w.sidebar_hidden());
+    assert!(!is_hidden(&it));
+    it.click(open.0, open.1);
+    it.until_drawn();
+    it.shot(&format!("{name}{}-shut", call.len()));
+    assert!(is_hidden(&it), "{name} hides the list");
+    it.click(shut.0, shut.1);
+    it.until_drawn();
+    it.shot(&format!("{name}{}-open", call.len()));
+    assert!(!is_hidden(&it), "{name} shows the list");
+}
+
+#[test]
+fn the_scroll_hides_its_list() {
+    click_list_switch("scroll", "", (99., 20.), (99., 20.));
+}
+
+#[test]
+fn a_window_of_2001_hides_its_list() {
+    click_list_switch("xp", "", (330., 50.), (330., 50.));
+}
+
+#[test]
+fn a_piggy_hides_its_list() {
+    click_list_switch("piggy", "", (267., 32.), (140., 44.));
+}
+
+#[test]
+fn a_small_piggy_hides_its_list() {
+    click_list_switch("piggy", "{ look: \"lab\" }", (274., 32.), (106., 32.));
+}
+
+#[test]
+fn a_game_hides_its_list() {
+    click_list_switch("game", "", (295., 48.), (148., 66.));
+}
+
 /// A picture of one color.
 fn png(color: [u8; 3]) -> Vec<u8> {
     let mut out = std::io::Cursor::new(Vec::new());
@@ -997,7 +1037,7 @@ fn the_parts_of_a_drawn_window_work() {
 fn the_menus_of_rnote() {
     let mut it = Drawn::new(&own(""), "", (1000., 620.));
     it.draw();
-    let (x, y) = crate::style::first_tab_point(1000.);
+    let (x, y) = crate::style::first_tab_point(true);
     it.right_click(x, y, 50.);
     it.shot("menu-tab");
     it.click(700., 500.);

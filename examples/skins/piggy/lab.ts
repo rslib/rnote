@@ -60,6 +60,13 @@ const dot = (press: Command, fill: Color) =>
   box({ width: 13, height: 13, round: 7, fill, press, hover: { opacity: 0.8 }, pressed: { opacity: 0.6 } });
 const dots = () => row({ gap: 8, height: 13 }, dot("close-window", "#e58f94"), dot("minimize-window", "#e8c170"), dot("zoom-window", "#86bb9d"));
 
+/** Hides or shows the list of notes. */
+const listSwitch = () =>
+  row(
+    { width: 30, height: 27, spread: "center", round: 7, press: "toggle-sidebar", hover: { fill: HOVER }, pressed: { opacity: 0.6 } },
+    box({ width: 18, height: 14, round: 4, border: "#muted" }, box({ at: { left: 5, top: 0, bottom: 0 }, width: 1, fill: "#muted" })),
+  );
+
 /** A lamb is claude and a bunny is codex. The others are pigs. */
 const face = ({ name }: Agent) => (name.startsWith("claude") ? art.claude : name.startsWith("codex") ? art.codex : art.done);
 
@@ -149,8 +156,8 @@ export function* labLook(ui: SkinUi) {
       { fill: "#sidebar", align: "stretch" },
       w.hasSidebar &&
         col(
-          { width: 308, pad: [25, 19, 16, 19] },
-          row({ height: 49, align: "start", pad: [0, 6], movesWindow: true }, dots()),
+          { width: 308, pad: [18, 19, 16, 19] },
+          box({ height: 56, pad: [0, 0, 29, 6], movesWindow: true }, row({ height: 27, spread: "between" }, dots(), listSwitch())),
           w.search(
             { height: 43, round: 12, pad: [0, 12], gap: 11, fill: RAISED, border: "#line", hover: { border: "#accent" } },
             icon("look", 30),
@@ -182,7 +189,7 @@ export function* labLook(ui: SkinUi) {
         { grow: true },
         row(
           { height: 65, align: "end", gap: 16, pad: [0, 24, 0, w.hasSidebar ? 11 : 24] },
-          !w.hasSidebar && box({ pad: [0, 0, 26, 0] }, dots()),
+          !w.hasSidebar && box({ pad: [0, 0, 19, 0] }, row({ height: 27, gap: 12 }, dots(), listSwitch())),
           w.tabs({ grow: true, height: 65, align: "end" }),
         ),
         row(

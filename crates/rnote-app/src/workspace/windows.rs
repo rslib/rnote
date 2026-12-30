@@ -702,6 +702,11 @@ fn a_tab_dragged_out_of_the_window_moves_to_a_new_window(cx: &mut TestAppContext
         ["A.md"]
     );
     assert_eq!(a.read_with(cx, |w, _| w.layout.panes.len()), 1);
+    assert!(
+        b.read_with(cx, |w, _| w.sidebar_hidden()),
+        "all for the note"
+    );
+    assert!(!a.read_with(cx, |w, _| w.sidebar_hidden()));
 }
 
 #[gpui_kit::test]

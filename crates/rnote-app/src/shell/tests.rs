@@ -162,8 +162,12 @@ fn a_dropped_tab_opens_its_window_under_the_pointer_and_on_the_display() {
     ));
     let at = |x: f32, y: f32| dropped_bounds(win, point(px(x), px(y)), display).origin;
     let grip_x = crate::style::LIGHTS_END + 122.;
-    assert_eq!(crate::style::first_tab_point(800.), (grip_x, 20.), "narrow");
-    assert_eq!(crate::style::first_tab_point(1280.), (298., 20.), "docked");
+    assert_eq!(
+        crate::style::first_tab_point(false),
+        (grip_x, 20.),
+        "narrow"
+    );
+    assert_eq!(crate::style::first_tab_point(true), (298., 20.), "docked");
     let grip = point(px(grip_x), px(20.));
     assert_eq!(at(500., 300.), point(px(500.), px(300.)) - grip);
     assert_eq!(

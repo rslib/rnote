@@ -118,6 +118,7 @@ If you switched vaults, the message appears in the new vault.
 Each pane stays at least 480 px wide and 280 px high.
 A split to the right that leaves less room splits down, and a split with no room in either way shows "No room for another split".
 When the window gets narrower, panes side by side show stacked.
+Under 975 px the sidebar hides, and its button opens it over the note.
 When there is no room to stack them, the pane with the focus fills the window, and Cmd+Option+arrows show the other one.
 The window keeps the side by side panes, so they come back when it gets wider.
 A split shows the same note in both panes.
@@ -271,7 +272,8 @@ A note that you open with a key, a link or Cmd+K opens in a tab that stays.
 
 "Move tab to new window" is also a command in Cmd+K, for the open tab of the pane with the focus.
 The tab's edits save first, including PDF highlights.
-The new window shows only that tab.
+The new window shows only that tab, with the sidebar hidden.
+The sidebar button or Cmd+Shift+S shows it.
 If a save fails, the tab stays in its window and the app tells you why.
 Each window on a vault has its own panes and tabs.
 The next start opens each window that was open at the last quit, with its tabs, splits, sidebar and size.

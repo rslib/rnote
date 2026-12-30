@@ -61,10 +61,10 @@ pub fn toggle_x(room: f32) -> f32 {
     LIGHTS_END.max(room) + TOGGLE_GAP - (TOGGLE_HIT - TOGGLE_ICON) / 2.0
 }
 
-/// A point on the first tab of a window `window_w` wide: after the docked sidebar, or
-/// after the sidebar and search buttons of a narrow window.
-pub fn first_tab_point(window_w: f32) -> (f32, f32) {
-    let strip = if sidebar_docked(window_w) {
+/// A point on the first tab of a window: after the docked sidebar, or after the
+/// sidebar and search buttons of a window that hides it.
+pub fn first_tab_point(is_docked: bool) -> (f32, f32) {
+    let strip = if is_docked {
         SIDEBAR_W
     } else {
         toggle_x(0.0) + 2.0 * TOGGLE_HIT + BUTTON_GAP

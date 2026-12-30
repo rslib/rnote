@@ -73,6 +73,13 @@ const dot = (press: Command, fill: Color) =>
   box({ width: 13, height: 13, round: 7, fill, press, hover: { opacity: 0.8 }, pressed: { opacity: 0.6 } });
 const dots = () => row({ gap: 9, height: 13 }, dot("close-window", "#ff8eaa"), dot("minimize-window", "#ffda90"), dot("zoom-window", "#96e5c6"));
 
+/** Hides or shows the list of notes. */
+const listSwitch = () =>
+  row(
+    { width: 30, height: 27, spread: "center", round: 7, press: "toggle-sidebar", hover: { fill: "#7a56bb" }, pressed: { opacity: 0.6 } },
+    box({ width: 18, height: 14, round: 4, border: PALE }, box({ at: { left: 5, top: 0, bottom: 0 }, width: 1, fill: PALE })),
+  );
+
 /** A pet for each agent by its name. Two of them share one only when there are more than four. */
 const petsOf = (agents: readonly Agent[]) => {
   const taken: number[] = [];
@@ -201,8 +208,8 @@ export const piggy = skin("Piggy", {
       return sky(
         w.hasSidebar &&
           col(
-            { width: 302, pad: [26, 20, 20, 20] },
-            row({ height: 52, align: "start", pad: [0, 6], movesWindow: true }, dots()),
+            { width: 302, pad: [19, 20, 20, 20] },
+            box({ height: 59, pad: [0, 0, 32, 6], movesWindow: true }, row({ height: 27, spread: "between" }, dots(), listSwitch())),
             w.search(
               { height: 45, round: 23, pad: [0, 16], gap: 12, fill: isMoon ? "#3a2368" : "#4a2e82", border: "#876cb9", hover: { border: PALE } },
               icon("search", 24),
@@ -240,7 +247,7 @@ export const piggy = skin("Piggy", {
           { grow: true, pad: [10, 22, 20, w.hasSidebar ? 0 : 22] },
           row(
             { height: 66, align: "end", gap: 18, pad: [0, corner] },
-            !w.hasSidebar && box({ pad: [0, 0, 22, 0] }, dots()),
+            !w.hasSidebar && box({ pad: [0, 0, 15, 0] }, row({ height: 27, gap: 12 }, dots(), listSwitch())),
             w.tabs({ grow: true, height: 66, gap: 6, align: "end" }),
           ),
           paper(

@@ -130,7 +130,8 @@ yield* ui.tab((tab, before) => row({ pad: [0, 12], border: "#line" }, before()))
 | A function fails or takes too long | The last good drawing stays, and a notice says why |
 | A row is not drawn yet | It shows the name of the file |
 | The note is in a split | Each half shows with no `ui.note` around it |
-| The window is too narrow for the sidebar and `hasSidebar` is `false` | The key for the sidebar shows the one of rnote over the skin |
+| The user hid the sidebar | `hasSidebar` is `false`, so draw a box for [`toggle-sidebar`](skin-buttons.md#commands) in both cases |
+| The window is too narrow for the sidebar | `hasSidebar` is `false`, and `toggle-sidebar` shows the one of rnote over the skin |
 | A picture is over 16 MB, over 16,384 px or outside the folder of the skin | A notice says so |
 | A label has more than 2,000 letters | The rest does not show |
 

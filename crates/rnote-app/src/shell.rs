@@ -368,7 +368,7 @@ fn dropped_bounds(
     at: Point<Pixels>,
     display: Option<Bounds<Pixels>>,
 ) -> Bounds<Pixels> {
-    let (x, y) = first_tab_point(size.width.as_f32());
+    let (x, y) = first_tab_point(false);
     let mut origin = at - point(px(x), px(y));
     if let Some(d) = display {
         origin.x = origin.x.min(d.right() - size.width).max(d.left());
@@ -1127,8 +1127,8 @@ impl Shell {
     }
 
     /// Shows the vault at `path` in this window: the vault another window shows on
-    /// that folder, else a new one. A new window shows `note` as its one tab, else
-    /// the vault's first note when another window is the main one.
+    /// that folder, else a new one. A new window shows `note` as its one tab with the
+    /// sidebar hidden, else the vault's first note when another window is the main one.
     pub fn open_vault(
         &mut self,
         path: String,
@@ -1137,7 +1137,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.close_settings(window, cx);
-        let mut hidden = false;
+        let mut hidden = note.is_some();
         let mut refusal = None;
         if let Some(old) = self.open.take() {
             hidden = old.workspace.read(cx).sidebar_hidden();
