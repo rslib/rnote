@@ -1,0 +1,78 @@
+name: docs
+
+# The website, from trunk and from each release.
+on:
+  push:
+    branches: [trunk]
+    paths: ["docs/**", "site/**", ".github/workflows/docs.yml"]
+  pull_request:
+    paths: ["docs/**", "site/**", ".github/workflows/docs.yml"]
+  # A release that GitHub Actions makes starts no other workflow.
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || 'trunk' }}
+  # A publish that started goes to its end.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: site
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+      - run: npm run theme
+      - run: npm ci
+      - run: npm run build
+      - if: github.event_name != 'pull_request' && github.ref == 'refs/heads/trunk'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site/dist
+
+  install:
+    # The install script, with the nightly that is published now.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: shellcheck site/public/install.sh site/theme.sh
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-x11-0 libvulkan1
+      # The second time replaces the first.
+      - run: |
+          sh site/public/install.sh --nightly
+          sh site/public/install.sh --nightly
+          ~/.local/bin/rnote --version
+
+  publish:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/trunk'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - id: publish
+        uses: actions/deploy-pages@v5

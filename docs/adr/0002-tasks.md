@@ -21,4 +21,4 @@ rnote tracks tasks in plain Markdown files without a separate task database or p
 
 - Any note in any folder becomes a task as soon as it gets a `status` property; no `Tasks/` folder is forced.
 - `index.db` stores inline dated checkboxes in a `task_items` table alongside `properties`, keeping queries fast without scanning disk.
-- Custom user blocks and plugins (`nsh`) remain a separate design step after the core task tracker.
+- Custom user blocks and plugins remain a separate design step after the core task tracker.

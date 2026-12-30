@@ -4,13 +4,26 @@ page-type: howto
 
 # Install rnote
 
-Install a package on a Mac or a Linux PC.
+One line in the terminal installs the newest nightly on a Mac or a Linux PC:
+
+```bash
+curl -fsSL https://rslib.github.io/rnote/install.sh | sh -s -- --nightly
+```
+
+[The script](https://github.com/rslib/rnote/blob/trunk/site/public/install.sh) needs no `sudo`.
+It compares the download with its checksum and puts `rnote` and `rnote-mcp` in `~/.local/bin`.
+On a Mac, rnote goes to `/Applications`, or to `Applications` in your home folder when you cannot write there.
+On Linux, it goes to `~/.local`.
+
 There are two channels.
+Without `-s -- --nightly`, the script gets the newest stable version.
 
 | Channel | What it is | Where |
 |---|---|---|
 | Stable | Each version with a number, such as `0.2.0` | [The latest release](https://github.com/rslib/rnote/releases/latest) |
 | Nightly | The newest code, built each night when it changed. It can have faults. | [The nightly release](https://github.com/rslib/rnote/releases/tag/nightly) |
+
+## Get a package yourself
 
 Get the file for your computer, where `<label>` is the version, or `nightly` with its date and commit.
 
@@ -74,7 +87,7 @@ rnote never installs anything by itself, so do this:
 
 1. Press **Get it** to open the page with the packages, and get the new file.
 2. Quit rnote.
-3. Install the new file as you did the first time.
+3. Install the new file as you did the first time, or run the line at the top of this page again.
    On a Mac, let Finder replace the old app.
 4. Open **About**, and press **Install** next to Command line tools if the button is there.
    Each AppImage has its version or date in its name, so the links must go to the new file.
