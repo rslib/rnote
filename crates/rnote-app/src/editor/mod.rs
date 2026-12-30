@@ -402,7 +402,9 @@ pub struct EditorView {
     /// The line ranges that draw as typed; None after the text changed.
     verbatim: OnceCell<Vec<Range<usize>>>,
     /// The line ranges of `$$` blocks; None after the text changed.
-    math: Option<Vec<Range<usize>>>,
+    math: OnceCell<Vec<Range<usize>>>,
+    /// Whether `part_lines` is of the text as it is now.
+    parts_known: bool,
     folded: Vec<folds::Fold>,
     /// The item that shows in place of the whole note.
     zoom: Option<folds::Fold>,
@@ -574,7 +576,8 @@ impl EditorView {
             find_open: false,
             active: false,
             verbatim: OnceCell::new(),
-            math: None,
+            math: OnceCell::new(),
+            parts_known: false,
             folded: Vec::new(),
             zoom: None,
             hover_line: None,
@@ -1144,7 +1147,8 @@ impl EditorView {
         self.edit_gen = self.edit_gen.wrapping_add(1);
         self.frame.stale = true;
         self.verbatim.take();
-        self.math = None;
+        self.math.take();
+        self.parts_known = false;
         self.folds = None;
         self.lists.take();
         self.grids.forget();
@@ -1536,11 +1540,16 @@ impl EditorView {
     /// The lines of the display math that holds line `ix`, whose text is `text`: a `$$`
     /// block, or the line alone when it is only `$$...$$`.
     fn math_range(&self, ix: usize, text: &str) -> Option<Range<usize>> {
-        let block = self.math.as_deref().and_then(|m| {
-            let i = m.partition_point(|r| r.end <= ix);
-            m.get(i).filter(|r| r.start <= ix).cloned()
-        });
+        let block = self.math_block(ix);
         block.or_else(|| layout::display_math(text).map(|_| ix..ix + 1))
+    }
+
+    /// The lines of the `$$` block that line `ix` is in.
+    fn math_block(&self, ix: usize) -> Option<Range<usize>> {
+        let math = || layout::math_lines(self.editor.buffer(), self.verbatim_or_scan());
+        let math = self.math.get_or_init(math);
+        let i = math.partition_point(|r| r.end <= ix);
+        math.get(i).filter(|r| r.start <= ix).cloned()
     }
 
     /// The bytes of the lines `r`, without the last line break.
@@ -1727,7 +1736,8 @@ impl EditorView {
                     .find_focus
                     .as_ref()
                     .is_some_and(|f| f.is_focused(window)));
-        if self.math.is_none() {
+        if !self.parts_known {
+            self.parts_known = true;
             self.part_lines.clear();
             if !self.inside_part
                 && self.verbatim_or_scan().iter().any(|r| {
@@ -1741,8 +1751,6 @@ impl EditorView {
                         .insert(self.editor.buffer().byte_to_line(range.start), range);
                 }
             }
-            let math = layout::math_lines(self.editor.buffer(), self.verbatim_or_scan());
-            self.math = Some(math);
         }
         self.ensure_folds();
         let width = self.wrap_width.min(bounds.size.width).max(px(1.0));
@@ -2981,6 +2989,9 @@ impl EditorView {
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
+        if !cx.has_active_drag() {
+            (self.dragged, self.drag_at) = (None, None);
+        }
         self.can_make_part = self
             .part_host
             .as_ref()

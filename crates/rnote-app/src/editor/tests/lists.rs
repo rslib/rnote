@@ -795,6 +795,22 @@ fn a_dragged_item_goes_to_another_list_or_to_the_text(cx: &mut TestAppContext) {
             false,
             "one\nmore\n\n1. b\n2. a\n3. c",
         ),
+        // The math under an item stays in one block.
+        (
+            "- a\n  $$\n  + b\n  $$\n- c\n- d",
+            5,
+            0,
+            false,
+            "- a\n  $$\n  + b\n  $$\n- d\n- c",
+        ),
+        // The first line of the list goes on with the text above it.
+        (
+            "Foo\n    bar\n- a\n  - b",
+            3,
+            1,
+            false,
+            "Foo\n    bar\n- b\n- a",
+        ),
         (
             "one\nmore\n1. a\n\n2. b\n3. c",
             4,
@@ -899,11 +915,21 @@ fn a_drag_loses_no_words_in_a_random_note(cx: &mut TestAppContext) {
         let mut lines: Vec<String> = Vec::new();
         let mut depth = 0;
         for n in 0..rng.random_range(3..14) {
+            // Under a text or a block, a deep item is only more text.
+            if !lines.last().is_some_and(|line| is_list_line(line)) {
+                depth = 0;
+            }
             match rng.random_range(0..12) {
                 0 => lines.push(format!("w{n}")),
                 1 => lines.extend([String::new(), format!("w{n}"), String::new()]),
-                2 => lines.extend(["```".into(), format!("- code{n}"), "```".into()]),
-                3 => lines.extend(["$$".into(), format!("+ math{n}"), "$$".into()]),
+                kind @ (2 | 3) => {
+                    let (fence, words) = [("```", "- code"), ("$$", "+ math")][kind - 2];
+                    let is_under = lines.last().is_some_and(|line| is_list_line(line));
+                    let most = if is_under { depth + 1 } else { 0 };
+                    let lead = "   ".repeat(rng.random_range(0..=most));
+                    let block = [fence.into(), format!("{words}{n}"), fence.into()];
+                    lines.extend(block.map(|line: String| format!("{lead}{line}")));
+                }
                 4 => lines.push(String::new()),
                 5 => lines.push(format!("# w{n}")),
                 _ => {
@@ -938,6 +964,8 @@ fn a_drag_loses_no_words_in_a_random_note(cx: &mut TestAppContext) {
         if new != note {
             moved += 1;
             let blocks = |text: &str| {
+                let lines: Vec<_> = text.lines().map(str::trim_start).collect();
+                let text = lines.join("\n");
                 let block = |mark: &str| text.matches(mark).count();
                 (block("```\n- code"), block("$$\n+ math"))
             };
@@ -967,6 +995,10 @@ fn an_item_goes_between_a_text_and_a_secret_part(cx: &mut TestAppContext) {
     drag_to(&view, line, place, cx);
     let new = format!("text\n\n- a\n\n{part}\n- b\n");
     assert_eq!(text(&view, cx), new);
+    // Nothing of the drag is left for the next one, such as of a tab.
+    view.read_with(cx, |v, _| {
+        assert!(v.dragged.is_none() && v.drag_at.is_none());
+    });
 }
 
 #[gpui_kit::test]

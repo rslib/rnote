@@ -25,9 +25,10 @@ const GUIDE_HIT: f32 = 13.0;
 type Edits = Option<Vec<Replace>>;
 
 impl EditorView {
-    /// The white space in front of the code block that holds line `ix`.
+    /// The white space in front of the block of code or math that holds line `ix`.
     fn code_indent(&self, ix: usize) -> Option<String> {
-        let mut fence = self.line_text(self.verbatim_range(ix)?.start);
+        let block = self.verbatim_range(ix).or_else(|| self.math_block(ix))?;
+        let mut fence = self.line_text(block.start);
         fence.truncate(fence.len() - fence.trim_start().len());
         Some(fence)
     }

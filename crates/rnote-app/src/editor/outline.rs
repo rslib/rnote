@@ -11,7 +11,7 @@ use std::ops::{Range, RangeInclusive};
 use rnote_editor::Buffer;
 
 use super::blocks::heading_level;
-use super::layout::{is_break, verbatim_lines};
+use super::layout::{code_and_math, is_break};
 use super::markdown_edit::{LinePrefix, PrefixKind, is_list_line, parse_line_prefix};
 
 /// How far a tab goes at most.
@@ -218,7 +218,7 @@ fn without_columns(line: &str, columns: usize) -> String {
 impl Outline {
     /// The list that `text` is.
     pub fn of_text(text: &str) -> Self {
-        let blocks = verbatim_lines(&Buffer::new(text));
+        let blocks = code_and_math(&Buffer::new(text));
         let lines: Vec<&str> = text.split('\n').collect();
         Outline::new(lines.iter().enumerate().map(|(i, line)| {
             let block = blocks.iter().find(|block| block.contains(&i));
@@ -228,7 +228,7 @@ impl Outline {
         }))
     }
 
-    /// `lines` with the white space in front of the block for each line in code, where nothing
+    /// `lines` with the white space in front of the block for each line in code or math, where nothing
     /// is an item.
     pub fn new(lines: impl IntoIterator<Item = (String, Option<String>)>) -> Self {
         let mut all: Vec<Line> = Vec::new();
@@ -290,7 +290,7 @@ impl Outline {
     }
 
     /// The lines around `middle` that are in one list, with the first of them. `line` gives the
-    /// text of a line of the note, and `block` the white space in front of its block of code.
+    /// text of a line of the note, and `block` the white space in front of its block of code or math.
     pub fn around(
         middle: usize,
         note: Range<usize>,
@@ -762,7 +762,7 @@ impl Outline {
                         }
                     }
                     (None, None) if !is_first => {
-                        let first = self.lines.iter().find(|line| line.kind != Kind::Blank);
+                        let first = self.lines.iter().find(|line| line.is_item());
                         first.map_or("", Line::indent).into()
                     }
                     (None, None) => {

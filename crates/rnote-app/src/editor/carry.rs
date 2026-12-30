@@ -8,7 +8,7 @@ use gpui_kit::Context;
 use rnote_editor::{Buffer, Selection, Selections};
 
 use super::drag::{DraggedItem, DropPlace};
-use super::layout::{math_lines, verbatim_lines};
+use super::layout::code_and_math;
 use super::markdown_edit::{is_list_line, parse_line_prefix};
 use super::outline::{Changed, Outline};
 use super::{EditorEvent, EditorView, blocks};
@@ -34,9 +34,7 @@ fn line_break(text: &str) -> &'static str {
 /// `text` with the item `item` at the end of its last list, or as a new list at its end.
 pub fn with_item_at_end(text: &str, item: &[String]) -> String {
     let nl = line_break(text);
-    let buf = Buffer::new(text);
-    let blocks = verbatim_lines(&buf);
-    let math = math_lines(&buf, &blocks);
+    let blocks = code_and_math(&Buffer::new(text));
     let lines: Vec<&str> = text.split('\n').collect();
     let line = |ix: usize| lines[ix].trim_end_matches('\r').to_string();
     let block_of = |ix: usize| blocks.iter().find(|block| block.contains(&ix));
@@ -44,8 +42,7 @@ pub fn with_item_at_end(text: &str, item: &[String]) -> String {
         let fence = line(block_of(ix)?.start);
         Some(fence[..fence.len() - fence.trim_start().len()].to_string())
     };
-    let is_math = |ix: &usize| math.iter().any(|block| block.contains(ix));
-    let is_item = |ix: &usize| block_of(*ix).is_none() && !is_math(ix) && is_list_line(lines[*ix]);
+    let is_item = |ix: &usize| block_of(*ix).is_none() && is_list_line(lines[*ix]);
     let last = (0..lines.len()).rev().find(is_item);
     let list = last.and_then(|ix| Outline::around(ix, 0..lines.len(), line, code_indent));
     let added = list.and_then(|(first, list)| {

@@ -257,6 +257,13 @@ impl EditorView {
             gap = self.text_gap(gap);
             list_at(gap)
         });
+        // Nothing can touch the end of a secret part, also with no line after it.
+        let text = self.editor.buffer();
+        let parts = self.part_ranges();
+        let is_at_part = parts.last().is_some_and(|part| part.end == text.len());
+        if gap >= text.line_count() && is_at_part {
+            return None;
+        }
         let Some((item, (first, list))) = near else {
             let above = rows.iter().rfind(|row| row.ix < gap);
             let y = above.map_or(px(0.0), |row| row.y + row.laid.height());
