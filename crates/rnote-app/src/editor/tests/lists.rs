@@ -508,6 +508,16 @@ fn the_keys_stay_in_the_item_in_view(cx: &mut TestAppContext) {
         assert_eq!(lines_in_view(&view, cx)[0], 1, "{keys} in {old:?}");
     }
 
+    // Undo and redo of a break in the title.
+    let (view, cx) = open(cx, "- a\n  - b1b2\n    - c");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.zoom_to(Some(1), cx)));
+    select(&view, 10, 10, cx);
+    draw(cx);
+    cx.simulate_keystrokes("enter secondary-z secondary-shift-z");
+    draw(cx);
+    assert_eq!(text(&view, cx), "- a\n  - b1\n    - b2\n    - c");
+    assert_eq!(lines_in_view(&view, cx), [1, 2, 3]);
+
     let word = if cfg!(target_os = "macos") {
         "alt-delete"
     } else {
@@ -588,6 +598,27 @@ fn no_key_deletes_text_that_a_fold_hides(cx: &mut TestAppContext) {
         assert_eq!(lines_in_view(&view, cx).len(), shown, "{keys} in {old:?}");
     }
 
+    // An item that goes a level up takes `b`, which stays in view.
+    let (view, cx) = open(cx, "- p\n  - a\n    - x\n  - b");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(1, cx)));
+    select(&view, 9, 9, cx);
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 3]);
+    cx.simulate_keystrokes("shift-tab");
+    draw(cx);
+    assert_eq!(text(&view, cx), "- p\n- a\n  - x\n  - b");
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3]);
+
+    // Another program puts the item of the caret under a folded one.
+    let (view, cx) = open(cx, "- a\n  - b\n- d");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(0, cx)));
+    select(&view, 13, 13, cx);
+    draw(cx);
+    let new = "- a\n  - b\n  - d";
+    cx.update(|_, cx| view.update(cx, |v, cx| v.disk_changed(new.into(), "h".into(), cx)));
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2]);
+
     // Items that go under a folded one show.
     let (view, cx) = open(cx, "- a\n  - b\n- c\n- d");
     cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(0, cx)));
@@ -631,6 +662,24 @@ fn a_fold_finds_its_item_among_others_with_the_same_words(cx: &mut TestAppContex
     draw(cx);
     assert_eq!(lines_in_view(&view, cx), [0, 2, 3]);
 
+    // An item with the same words and the same item under it keeps its own fold.
+    let (twins, cx) = open(cx, "- Mon\n  - run\n- Mon\n  - run");
+    for ix in [0, 2] {
+        cx.update(|_, cx| twins.update(cx, |v, cx| v.toggle_fold(ix, cx)));
+    }
+    select(&twins, 5, 5, cx);
+    draw(cx);
+    cx.simulate_keystrokes(DOWN);
+    draw(cx);
+    assert_eq!(lines_in_view(&twins, cx), [0, 2]);
+}
+
+#[gpui_kit::test]
+fn the_fold_of_a_list_waits_while_the_raw_text_shows(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "- Task\n  - two\n- Task\n  - one");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(0, cx)));
+    select(&view, 21, 21, cx);
+
     // The raw text shows all, and the fold waits for the note.
     let source = |on: bool, cx: &mut VisualTestContext| {
         cx.update(|_, cx| view.update(cx, |v, cx| v.set_source_mode(on, cx)));
@@ -642,6 +691,10 @@ fn a_fold_finds_its_item_among_others_with_the_same_words(cx: &mut TestAppContex
     draw(cx);
     source(false, cx);
     assert_eq!(lines_in_view(&view, cx), [0, 2, 3]);
+    source(true, cx);
+    select(&view, 11, 11, cx);
+    source(false, cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3], "the caret shows");
 }
 
 #[gpui_kit::test]

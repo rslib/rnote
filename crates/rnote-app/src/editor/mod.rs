@@ -714,6 +714,7 @@ impl EditorView {
             self.top_line = min_line;
         }
         self.clamp_selections();
+        self.reveal_caret();
         if self.find_open {
             let from = self.selection_range().map_or(0, |r| r.start);
             let min = self.first_visible_byte();

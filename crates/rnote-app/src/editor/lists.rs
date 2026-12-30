@@ -314,6 +314,9 @@ impl EditorView {
                 true => list.outdented(&picked),
                 false => list.indented(&picked),
             };
+            if outdent && changed.is_some() {
+                self.unfold_for_new(first, &list, &picked);
+            }
             edits.extend(changed.map_or(Vec::new(), |c| self.line_changes(first, &c)));
         }
         if edits.is_empty() {
@@ -360,10 +363,6 @@ impl EditorView {
             let mut edits = vec![(at..at, format!("\n{new}"))];
             edits.extend(self.line_changes(first, &changed));
             edits.sort_by_key(|(at, _)| at.start);
-            // The words before the caret stay in view as the title.
-            for fold in self.folded.iter_mut().chain(&mut self.zoom) {
-                fold.end_at(start + line.len(), at);
-            }
             return Some(self.apply_line_edits(edits, now));
         }
         if line[prefix.len..].trim().is_empty() {
@@ -371,6 +370,7 @@ impl EditorView {
                 return Some(None);
             }
             let edits = self.line_changes(first, &list.left(item)?);
+            self.unfold_for_new(first, &list, &[item]);
             return Some(self.apply_line_edits(edits, now));
         }
         if line[column..].trim().is_empty()

@@ -5,6 +5,7 @@ use std::ops::Range;
 use gpui_kit::{Bounds, Context, Pixels, Point, SharedString, Window, point, px, size};
 use rnote_editor::{Selection, Selections};
 
+use super::folds::Search;
 use super::layout::{self, Place, Show};
 use super::lists::LEVEL_W;
 use super::markdown_edit::parse_line_prefix;
@@ -60,7 +61,7 @@ impl EditorView {
     /// Finds the item again after an edit wrote it anew. The whole note shows when it is gone.
     pub(super) fn settle_zoom(&mut self) {
         if let Some(mut zoom) = self.zoom.take() {
-            self.find_fold(&mut zoom, &mut None);
+            self.find_fold(&mut zoom, &mut Search::default());
             self.zoom = Some(zoom);
             if self.zoomed().is_none() && !self.source_mode {
                 self.zoom = None;

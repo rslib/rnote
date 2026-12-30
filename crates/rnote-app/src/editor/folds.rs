@@ -1,12 +1,13 @@
 //! What a fold hides: the lines under a heading or a list item.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use gpui_kit::Context;
 use rnote_editor::motion::{self, Motion};
 use rnote_editor::{Replace, Selection, Selections};
 
+use super::outline::Outline;
 use super::{EditorEvent, EditorView, blocks, markdown_edit};
 
 /// How many lines with the same words a search for a lost fold compares, up and down.
@@ -26,13 +27,6 @@ pub struct Fold {
 }
 
 impl Fold {
-    /// An edit breaks the line that ends at the byte `end`, so it will end at `at`.
-    pub(super) fn end_at(&mut self, end: usize, at: usize) {
-        if self.at == end {
-            self.at = at;
-        }
-    }
-
     /// Whether the two lines and the lines below them have the same words.
     fn is_like(&self, other: &Fold) -> bool {
         self.words == other.words && (other.below.is_empty() || self.below == other.below)
@@ -49,7 +43,16 @@ pub(super) struct Hidden {
 }
 
 /// The lines, in order, that have the same words.
-pub(super) type LinesByWords = HashMap<String, Vec<usize>>;
+type LinesByWords = HashMap<String, Vec<usize>>;
+
+/// What one search for lost folds knows.
+#[derive(Default)]
+pub(super) struct Search {
+    /// Filled when a fold needs it.
+    lines: Option<LinesByWords>,
+    /// The lines that have their fold.
+    taken: HashSet<usize>,
+}
 
 /// The line without what an edit of a list changes.
 fn words_of(line: &str) -> &str {
@@ -107,9 +110,11 @@ impl EditorView {
         }
         let mut hidden = Hidden::default();
         let mut folded = std::mem::take(&mut self.folded);
-        let mut lines = None;
+        // A fold that still has its line keeps it from the lost ones.
+        folded.sort_by_key(|fold| fold.is_lost);
+        let mut search = Search::default();
         for fold in &mut folded {
-            self.find_fold(fold, &mut lines);
+            self.find_fold(fold, &mut search);
         }
         self.settle_zoom();
         folded.sort_by_key(|fold| fold.at);
@@ -135,33 +140,37 @@ impl EditorView {
         self.folds = Some(hidden);
     }
 
-    /// Puts `fold` at the end of its line, which can have new words or a new place. `lines` is
-    /// filled when a search needs it, and one text has one.
-    pub(super) fn find_fold(&self, fold: &mut Fold, lines: &mut Option<LinesByWords>) {
+    /// Puts `fold` at the end of its line, which can have new words or a new place.
+    pub(super) fn find_fold(&self, fold: &mut Fold, search: &mut Search) {
         let buf = self.editor.buffer();
         let ix = buf.byte_to_line(fold.at.min(buf.len()));
         let mut found = ix;
         let is_it = |ix: usize| self.fold_of(ix).is_like(fold);
-        if fold.is_lost && !is_it(ix) {
+        let Search { lines, taken } = search;
+        if fold.is_lost && (!is_it(ix) || taken.contains(&ix)) {
             let lines = lines.get_or_insert_with(|| self.lines_by_words());
             let Some(same) = lines.get(&fold.words) else {
                 return;
             };
             let next = same.partition_point(|at| *at < ix);
             let (above, below) = same.split_at(next);
+            let is_free = |at: &&usize| !taken.contains(*at);
+            let above = || above.iter().rev().filter(is_free);
+            let below = || below.iter().filter(is_free);
             let near = |ends: [Option<&usize>; 2]| {
                 let ends = ends.into_iter().flatten();
                 ends.min_by_key(|at| at.abs_diff(ix)).copied()
             };
             let alike = near([
-                above.iter().rev().take(LOOK).find(|at| is_it(**at)),
-                below.iter().take(LOOK).find(|at| is_it(**at)),
+                above().take(LOOK).find(|at| is_it(**at)),
+                below().take(LOOK).find(|at| is_it(**at)),
             ]);
-            let Some(nearest) = alike.or_else(|| near([above.last(), below.first()])) else {
+            let Some(nearest) = alike.or_else(|| near([above().next(), below().next()])) else {
                 return;
             };
             found = nearest;
         }
+        taken.insert(found);
         *fold = self.fold_of(found);
     }
 
@@ -198,6 +207,7 @@ impl EditorView {
     /// Moves each fold and the zoom through `edits`, which are in the text before them and in order.
     pub(super) fn map_folds(&mut self, edits: &[Replace]) {
         let buf = self.editor.buffer();
+        let title = self.zoom.as_ref().map(|zoom| zoom.at);
         for fold in self.folded.iter_mut().chain(&mut self.zoom) {
             let mut shift = 0isize;
             for (r, len) in edits {
@@ -207,6 +217,18 @@ impl EditorView {
                     fold.at = start;
                     shift = 0;
                     break;
+                }
+                // The words before a break of the title stay in view.
+                if r.is_empty() && r.start < fold.at && title == Some(fold.at) {
+                    let is_in_line = buf.line_to_byte(buf.byte_to_line(start)) < start;
+                    let rest = buf.slice(start..start + len + fold.at - r.start);
+                    let breaks = rest.map_or(0, |rest| rest.matches('\n').count());
+                    let typed = buf.slice(start..start + len);
+                    if is_in_line && breaks == 1 && typed.is_some_and(|t| t.starts_with('\n')) {
+                        fold.at = start;
+                        shift = 0;
+                        break;
+                    }
                 }
                 if r.end > fold.at
                     || (r.start == fold.at && r.end == fold.at && {
@@ -221,6 +243,27 @@ impl EditorView {
             }
             fold.at = fold.at.saturating_add_signed(shift);
         }
+    }
+
+    /// Unfolds each of the lines `picked` of the list from `first` that takes new lines when it
+    /// goes a level up: the ones after it under the same item.
+    pub(super) fn unfold_for_new(&mut self, first: usize, list: &Outline, picked: &[usize]) {
+        let takes = |i: &usize| {
+            let up = list.parent(*i).filter(|up| !picked.contains(up));
+            up.is_some_and(|up| list.end(*i) < list.end(up))
+        };
+        let lines: Vec<usize> = picked
+            .iter()
+            .filter(|i| takes(i))
+            .map(|i| first + i)
+            .collect();
+        let mut folded = std::mem::take(&mut self.folded);
+        folded.retain(|fold| {
+            self.line_of_fold(fold)
+                .is_none_or(|ix| !lines.contains(&ix))
+        });
+        self.folded = folded;
+        self.folds = None;
     }
 
     /// The hidden lines that hold line `ix`.

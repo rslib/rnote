@@ -32,7 +32,7 @@ With the keyboard, Cmd+Option+[ folds the item around the caret, and pressing it
 Cmd+Option+] unfolds.
 
 rnote remembers the folded items of each note on this computer.
-It doesn't remember them for [secret notes](secret-notes.md).
+It doesn't remember them for [secret notes](secret-notes.md), and it forgets them when you make a part of a note secret.
 
 ## Zoom in to an item
 
