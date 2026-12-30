@@ -84,7 +84,7 @@ Until you set the other colors, rnote derives them from these three, except for 
 | `agent` | Agents, their badges and changes. |
 | `link` | Link underlines. |
 | `selection` | Selected text. |
-| `highlight` | Search matches, in notes and PDFs, and the text you select in a PDF. |
+| `highlight` | Search matches, `==text==` in notes and the text you select in a PDF. |
 | `note` | Note callouts. |
 | `tip` | Tip callouts. |
 | `important` | Important callouts. |

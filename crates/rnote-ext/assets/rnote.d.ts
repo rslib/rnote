@@ -176,7 +176,7 @@ declare module "rnote" {
     link?: string;
     /** Selected text. */
     selection?: string;
-    /** Search matches, in notes and PDFs, and the text you select in a PDF. */
+    /** Search matches, `==text==` in notes and the text you select in a PDF. */
     highlight?: string;
     /** Note callouts. */
     note?: string;

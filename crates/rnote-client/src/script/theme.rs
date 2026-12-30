@@ -327,7 +327,7 @@ pub const TABLE: [Setting; 15 + COLOR_COUNT] = [
     set("agent", "Agents, their badges and changes.", fixed(ColorName::Agent, 0x6943C9, 0xA98BF0)).shown("Agents", "their badge and changes"),
     set("link", "Link underlines.", text_mix(ColorName::Link, 35, 45)).shown("Link line", ""),
     set("selection", "Selected text.", Kind::Color(ColorName::Selection, ColorDefault::Mix(ColorName::Accent, [18, 30]))).shown("Selection", ""),
-    set("highlight", "Search matches, in notes and PDFs, and the text you select in a PDF.", Kind::Color(ColorName::Highlight, ColorDefault::Tint([0xF2C94C, 0xE8A935], [45, 30]))).shown("Highlight", "search matches, PDF selection"),
+    set("highlight", "Search matches, `==text==` in notes and the text you select in a PDF.", Kind::Color(ColorName::Highlight, ColorDefault::Tint([0xF2C94C, 0xE8A935], [45, 30]))).shown("Highlight", "search matches, PDF selection"),
     set("note", "Note callouts.", fixed(ColorName::Note, 0x4A6FA5, 0x8FAEDD)).shown("Note", ""),
     set("tip", "Tip callouts.", fixed(ColorName::Tip, 0x2E7D5B, 0x7FC49E)).shown("Tip", ""),
     set("important", "Important callouts.", fixed(ColorName::Important, 0x7B4B94, 0xB99BD6)).shown("Important", ""),
