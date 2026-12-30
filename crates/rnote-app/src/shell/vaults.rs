@@ -150,7 +150,6 @@ impl Shell {
     /// Shows the next vault of the bar in place of the open one, or the start page. One that
     /// no other window shows goes first.
     fn leave_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_menu(window, cx);
         self.show_notes(window, cx);
         let mut others = self.rail_vaults(cx);
         others.retain(|p| p.is_dir() && !self.shows_vault(&p.to_string_lossy(), cx));

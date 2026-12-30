@@ -1198,7 +1198,10 @@ impl Shell {
         let workspace = match left {
             Some(i) => {
                 let (w, _) = self.closing.remove(i);
-                w.update(cx, |w, cx| w.join(cx));
+                w.update(cx, |w, cx| {
+                    w.join(cx);
+                    w.focus_note = true;
+                });
                 w
             }
             None => {
@@ -2063,6 +2066,7 @@ impl Shell {
 
     /// Closes what is over the notes, for an action that works on them.
     pub(crate) fn show_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_menu(window, cx);
         self.close_finder(window, cx);
         self.close_flame(window, cx);
         self.close_settings(window, cx);

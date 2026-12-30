@@ -1423,6 +1423,13 @@ fn the_settings_close_the_menu_of_a_vault(cx: &mut TestAppContext) {
     }
     let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
     assert_eq!(vcx.update(|window, cx| window.focused(cx)), before);
+    vcx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+    d.w.update(cx, |shell, window, cx| {
+        assert!(shell.menu.is_some());
+        shell.on_open_recent(&OpenRecent(9), window, cx);
+        assert!(shell.menu.is_none());
+    })
+    .unwrap();
 }
 
 #[test]
