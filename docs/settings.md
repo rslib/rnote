@@ -6,8 +6,9 @@ page-type: reference
 
 Cmd+, shows the settings over the notes.
 Escape, Cmd+, again, the cross or a click beside them closes them.
+A skin that draws the settings can leave the cross out.
 In a window less than 820 px wide or 520 px high they fill the window, and **Back to notes** closes them.
-On the Appearance page the note behind stays bright, so you see each change at once.
+On the Appearance page the note behind stays bright, so you see how it looks after each change.
 
 A change in the settings changes the text of `config.ts`, and the line at the bottom names the line of the file.
 You can edit the same file by hand, and the settings follow.

@@ -8,8 +8,8 @@ use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, Focusable, FontWeight, Hsla,
-    MouseButton, Pixels, SharedString, Stateful, Styled, Window, anchored, deferred, div, px,
-    relative, size, transparent_black,
+    MouseButton, MouseDownEvent, Pixels, SharedString, Stateful, Styled, Window, anchored,
+    deferred, div, px, relative, size, transparent_black,
 };
 use rnote_client::script::ConfigScope;
 use rnote_client::script::settings::Page;
@@ -586,6 +586,10 @@ impl SettingsView {
     /// The settings as a skin draws them.
     fn tree(&self, width: f32, fills: bool, cx: &mut Context<Self>) -> Option<Rc<SkinNode>> {
         let drawn = self.drawn(cx).filter(|_| !self.is_asking())?;
+        // The notes read `drawn`, so an update draws them again.
+        if !drawn.read(cx).draws(Part::Settings, cx) {
+            return None;
+        }
         let vault = self.open.as_ref()?.vault.read(cx).title();
         let data = serde_json::json!({
             "vault": vault, "title": self.heading(),
@@ -1488,9 +1492,8 @@ impl Render for SettingsView {
                         .rounded_br(bottom_right)
                         .rounded_bl(bottom_left)
                         .shadow_2xl()
-                        .when(!is_skinned, |d| {
-                            d.bg(fill(p.page)).border_1().border_color(fill(p.line))
-                        })
+                        .bg(fill(p.page))
+                        .when(!is_skinned, |d| d.border_1().border_color(fill(p.line)))
                 }
             })
             .text_color(fill(p.text))
@@ -1506,7 +1509,16 @@ impl Render for SettingsView {
             false if is_dark => 0.5,
             false => 0.28,
         };
+        let leave = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            if this.has_list() {
+                return this.close_lists(window, cx);
+            }
+            cx.emit(SettingsEvent::Close);
+        };
+        // A drag of it moves the window, so it waits for the end of the click.
         let strip = div().absolute().top_0().left_0().w_full().h(px(HEADER_H));
+        let strip = strip.id("settings-top").occlude();
+        let strip = strip.on_click(cx.listener(move |this, _, window, cx| leave(this, window, cx)));
         div()
             .id("settings-behind")
             .debug_selector(|| "settings-behind".into())
@@ -1520,14 +1532,14 @@ impl Render for SettingsView {
             .map(|d| frame::round(d, frame::ALL, window, cx))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    if this.has_list() {
-                        return this.close_lists(window, cx);
+                cx.listener(move |this, press: &MouseDownEvent, window, cx| {
+                    // The second press of a double click must not hide why a text was refused.
+                    if press.click_count == 1 {
+                        leave(this, window, cx);
                     }
-                    cx.emit(SettingsEvent::Close);
                 }),
             )
-            .child(frame::drag_row(strip.occlude(), window))
+            .child(frame::drag_row(strip, window))
             .child(panel)
             .into_any_element()
     }

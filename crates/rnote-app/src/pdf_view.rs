@@ -939,7 +939,10 @@ impl PdfView {
     }
 
     /// Closes the popover; a typed comment of an existing highlight is kept.
-    fn close_popup(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_popup(&mut self, cx: &mut Context<Self>) {
+        if self.popup.is_none() {
+            return;
+        }
         self.commit_comment(cx);
         self.popup = None;
         cx.notify();

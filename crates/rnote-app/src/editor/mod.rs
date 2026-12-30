@@ -289,6 +289,8 @@ struct Frame {
     stale: bool,
     /// The whole text area, to tell if the pointer is on it and not on what covers it.
     hitbox: Option<Hitbox>,
+    /// The badges of the changes, with the change of each.
+    badges: Vec<(Hitbox, i64)>,
     overlays: Vec<Overlay>,
 }
 
@@ -1892,6 +1894,7 @@ impl EditorView {
             foot_y,
             stale: false,
             hitbox: None,
+            badges: Vec::new(),
             overlays,
         };
     }
@@ -2121,6 +2124,17 @@ impl EditorView {
             .collect()
     }
 
+    fn add_badge_boxes(&mut self, bounds: Bounds<Pixels>, window: &mut Window) {
+        let mask = ContentMask {
+            bounds: gutter(bounds),
+        };
+        let badges = self.margin_badges().into_iter();
+        self.frame.badges = window.with_content_mask(Some(mask), |window| {
+            let mut insert = |b| window.insert_hitbox(b, HitboxBehavior::Normal);
+            badges.map(|(b, id)| (insert(b), id)).collect()
+        });
+    }
+
     fn paint_margin(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let shapes = self.margin_shapes();
         if shapes.is_empty() {
@@ -2172,16 +2186,18 @@ impl EditorView {
                 let _ = line.paint(at, b.size.height, TextAlign::Left, None, window, cx);
             }
         });
-        let badges = self.margin_badges();
+        let badges = self.frame.badges.clone();
         if badges.is_empty() {
             return;
         }
         let view = cx.entity();
-        window.on_mouse_event(move |e: &MouseDownEvent, phase, _, cx| {
+        window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
             if phase != gpui_kit::DispatchPhase::Capture || e.button != MouseButton::Left {
                 return;
             }
-            if let Some((_, id)) = badges.iter().find(|(b, _)| b.contains(&e.position)) {
+            // The settings can lie over a badge.
+            let mut badges = badges.iter();
+            if let Some((_, id)) = badges.find(|(b, _)| b.is_hovered_at(e.position, window)) {
                 let change_id = *id;
                 view.update(cx, |_, cx| {
                     cx.emit(EditorEvent::ClickMarginMark { change_id })
@@ -3111,11 +3127,7 @@ impl Render for EditorView {
                             view.update(cx, |this, _| {
                                 this.set_head_h(head_h);
                                 this.layout(bounds, window);
-                                let boxes: Vec<_> = this
-                                    .task_rects()
-                                    .map(|(b, ..)| b)
-                                    .chain(this.margin_badges().into_iter().map(|(b, _)| b))
-                                    .collect();
+                                let boxes: Vec<_> = this.task_rects().map(|(b, ..)| b).collect();
                                 (
                                     this.frame.head_y,
                                     this.frame.foot_y,
@@ -3137,7 +3149,8 @@ impl Render for EditorView {
                                 )
                             },
                         );
-                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                        let mask = Some(ContentMask { bounds });
+                        let (head, foot, mut boxes) = window.with_content_mask(mask, |window| {
                             let head = head.zip(head_y).map(|(mut h, y)| {
                                 h.prepaint_at(point(o.x, o.y + y), window, cx);
                                 h
@@ -3149,12 +3162,16 @@ impl Render for EditorView {
                             });
                             let whole = window.insert_hitbox(bounds, HitboxBehavior::Normal);
                             view.update(cx, |this, _| this.frame.hitbox = Some(whole));
-                            let boxes: Vec<Hitbox> = boxes
-                                .into_iter()
-                                .map(|b| window.insert_hitbox(b, HitboxBehavior::Normal))
-                                .collect();
-                            (head, foot, boxes, overlays)
-                        })
+                            let insert = |b| window.insert_hitbox(b, HitboxBehavior::Normal);
+                            let boxes: Vec<Hitbox> = boxes.into_iter().map(insert).collect();
+                            (head, foot, boxes)
+                        });
+                        // The badges are in the gutter, beside the text.
+                        view.update(cx, |this, _| {
+                            this.add_badge_boxes(bounds, window);
+                            boxes.extend(this.frame.badges.iter().map(|(b, _)| b.clone()));
+                        });
+                        (head, foot, boxes, overlays)
                     },
                     move |bounds, (head, foot, boxes, overlays), window, cx| {
                         for b in &boxes {

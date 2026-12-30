@@ -21,8 +21,14 @@ const CHECK_AFTER: Duration = Duration::from_millis(400);
 /// A double click on one card must not also answer the next card in its place.
 const SETTLE: Duration = Duration::from_millis(500);
 
+/// When the settings last went off the notes, so a card under them was not seen before.
+pub(super) struct Uncovered(pub Instant);
+
+impl gpui_kit::Global for Uncovered {}
+
 /// A card that shows since `shown` takes an answer.
 pub(crate) fn settled(shown: Instant, cx: &App) -> bool {
+    let shown = (cx.try_global::<Uncovered>()).map_or(shown, |at| shown.max(at.0));
     cx.background_executor().now().duration_since(shown) >= SETTLE
 }
 

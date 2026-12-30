@@ -298,6 +298,8 @@ pub struct Workspace {
     /// The focused pane's editor takes the keyboard when it shows: set by an action on
     /// the panes, cleared when the tree takes the keyboard.
     pub focus_note: bool,
+    /// The settings lie over the notes, which must not take the keyboard now.
+    is_covered: bool,
     /// The width the shell gives to a right panel beside the panes, in px.
     right_inset: f32,
     /// The height the shell gives to the drawer and status bar under the panes, in px.
@@ -640,6 +642,7 @@ impl Workspace {
             focus: cx.focus_handle(),
             layout,
             focus_note: true,
+            is_covered: false,
             right_inset: 0.0,
             left_inset: 0.0,
             bottom_inset: 0.0,
@@ -1596,6 +1599,25 @@ impl Workspace {
             })
             .ok();
         }));
+    }
+
+    /// The settings come over the notes: closes the cards that would lie over them.
+    pub(crate) fn cover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.is_covered = true;
+        self.drop_peek(cx);
+        self.close_menu(window, cx);
+        // These cards are drawn over all of the window.
+        for pdf in self.pdfs.values() {
+            pdf.view.update(cx, |view, cx| view.close_popup(cx));
+        }
+        self.close_pages_cards(cx);
+    }
+
+    /// The settings are gone.
+    pub(crate) fn uncover(&mut self, cx: &mut Context<Self>) {
+        self.is_covered = false;
+        cx.set_global(asks::Uncovered(cx.background_executor().now()));
+        cx.notify();
     }
 
     /// Hides the card of a link, and lets each editor forget its link, so Cmd on the
@@ -3863,6 +3885,7 @@ pub fn click(
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.query.drawn = true;
+        let waits_for_focus = self.is_covered && std::mem::take(&mut self.focus_note);
         self.expire_secrets(cx);
         self.show_to_scripts();
         let look = cx.global::<Look>();
@@ -3970,6 +3993,7 @@ impl Render for Workspace {
             window.focus(&self.focus, cx);
             self.focus_note = false;
         }
+        self.focus_note |= waits_for_focus;
         let main = v_flex()
             .flex_1()
             .min_w_0()

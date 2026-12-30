@@ -311,6 +311,8 @@ fn the_settings_are_a_panel_and_fill_a_small_window(cx: &mut TestAppContext) {
             "the note is behind it"
         );
     }
+    click(d.w, "nav-Back to notes", cx);
+    assert!(pane(d.w, cx).is_none());
 }
 
 #[gpui_kit::test]
@@ -438,6 +440,88 @@ fn a_click_that_refuses_a_text_does_not_hide_why(cx: &mut TestAppContext) {
     let (said, refused) = toast(&view, cx).expect("why it stays");
     assert!(refused && said.contains(why), "{said}");
     assert!(pane(d.w, cx).is_some(), "the text is still there");
+    click_outside(d.w, cx);
+    assert!(pane(d.w, cx).is_none());
+
+    let view = open_pane(d.w, cx);
+    click(d.w, "nav-Notes", cx);
+    input(d.w, &view, DAILY_DIR, "../out", cx);
+    d.w.update(cx, |s, window, cx| s.show_notes(window, cx))
+        .unwrap();
+    draw(d.w, cx);
+    assert!(pane(d.w, cx).is_none());
+    let (said, _) = d.ws.read_with(cx, |w, cx| w.notice(cx)).unwrap();
+    assert!(said.contains(why), "{said}");
+}
+
+#[gpui_kit::test]
+fn a_note_that_opens_behind_the_settings_waits_for_the_keyboard(cx: &mut TestAppContext) {
+    let (d, view) = open("", "", cx);
+    let has_keyboard = |cx: &mut TestAppContext| {
+        let has = d.w.update(cx, |_, window, cx| {
+            view.focus_handle(cx).contains_focused(window, cx)
+        });
+        has.unwrap()
+    };
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    draw(d.w, cx);
+    assert!(has_keyboard(cx));
+    keys(d.w, "escape", cx);
+    assert!(pane(d.w, cx).is_none(), "the settings still take the keys");
+    draw(d.w, cx);
+    let in_note = d.w.update(cx, |_, window, cx| {
+        let ed = d.ws.read(cx).focused_editor();
+        ed.is_some_and(|ed| ed.focus_handle(cx).is_focused(window))
+    });
+    assert!(in_note.unwrap(), "then the note takes it");
+}
+
+#[gpui_kit::test]
+fn a_click_on_the_top_row_closes_and_a_second_press_does_not(cx: &mut TestAppContext) {
+    let (d, view) = open("", "", cx);
+    let press = |count: usize, cx: &mut TestAppContext| {
+        let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+        vcx.simulate_event(gpui_kit::MouseDownEvent {
+            position: gpui_kit::point(px(10.), px(300.)),
+            button: gpui_kit::MouseButton::Left,
+            click_count: count,
+            ..Default::default()
+        });
+        draw(d.w, cx);
+    };
+    input(d.w, &view, DAILY_DIR, "../out", cx);
+    press(1, cx);
+    press(2, cx);
+    assert!(
+        pane(d.w, cx).is_some(),
+        "why the text was refused still shows"
+    );
+    input(d.w, &view, DAILY_DIR, "daily", cx);
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    vcx.simulate_click(gpui_kit::point(px(600.), px(10.)), Modifiers::none());
+    draw(d.w, cx);
+    assert!(pane(d.w, cx).is_none());
+}
+
+#[gpui_kit::test]
+fn a_smaller_window_keeps_what_is_typed_in_the_settings(cx: &mut TestAppContext) {
+    let (d, view) = open("", "", cx);
+    input(d.w, &view, DAILY_DIR, "Typed", cx);
+    for width in [700., 1200.] {
+        cx.simulate_window_resize(d.w.into(), size(px(width), px(700.)));
+        draw(d.w, cx);
+        assert_eq!(says(&view, DAILY_DIR, cx), "Typed", "{width}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_click_beside_the_finder_keeps_the_settings(cx: &mut TestAppContext) {
+    let (d, _) = open("", "", cx);
+    keys(d.w, "cmd-k", cx);
+    assert!(shows(d.w, "under-finder", cx));
+    click_outside(d.w, cx);
+    assert!(!shows(d.w, "under-finder", cx) && pane(d.w, cx).is_some());
     click_outside(d.w, cx);
     assert!(pane(d.w, cx).is_none());
 }

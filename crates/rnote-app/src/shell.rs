@@ -1937,10 +1937,7 @@ impl Shell {
         if self.settings.is_some() {
             return self.leave_settings(window, cx);
         }
-        self.with_workspace(cx, |w, cx| {
-            w.drop_peek(cx);
-            w.close_menu(window, cx);
-        });
+        self.with_workspace(cx, |w, cx| w.cover(window, cx));
         let before = window.focused(cx);
         let open = self.open.as_ref();
         let open = open.map(|o| (o.vault.clone(), o.workspace.clone()));
@@ -1999,6 +1996,7 @@ impl Shell {
         };
         view.update(cx, |view, cx| view.leave(window, cx));
         self.leaving.push((view, events));
+        self.with_workspace(cx, Workspace::uncover);
         match before {
             Some(before) => window.focus(&before, cx),
             None => self.restore_focus(window, cx),
@@ -2578,6 +2576,11 @@ impl Render for Shell {
             frame::round(cover, frame::ALL, window, cx)
         });
         let root = root.children(flame).children(settings.filter(|_| notes));
+        // A click beside the finder closes only that.
+        let under = div().absolute().inset_0().occlude();
+        let under = under.debug_selector(|| "under-finder".into());
+        let under = (self.settings.is_some() && self.finder.is_some()).then_some(under);
+        let root = root.children(under);
         root.when_some(self.finder.as_ref(), |d, (f, _, _)| d.child(f.clone()))
             .child(frame::follow())
             .when(!self.hides_lights, |d| {
