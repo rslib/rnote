@@ -31,7 +31,7 @@ fn note(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> String {
 }
 
 fn keys(keys: &str, cx: &mut VisualTestContext) {
-    cx.simulate_keystrokes(keys);
+    cx.simulate_keystrokes(&here(keys));
     draw(cx);
 }
 
@@ -95,7 +95,7 @@ fn typing_changes_only_the_cell(cx: &mut TestAppContext) {
     let before = head(&view, cx) - 1;
     let end = view.read_with(cx, |v, _| v.caret_bounds(before).unwrap().origin.x);
     assert!(caret > end, "a space at the end moves the caret");
-    keys("cmd-z cmd-z cmd-z", cx);
+    keys("secondary-z secondary-z secondary-z", cx);
     assert_eq!(text(&view, cx), TRIP);
 }
 
@@ -180,9 +180,9 @@ fn left_and_right_step_over_the_marks(cx: &mut TestAppContext) {
     assert_eq!(head(&view, cx), at("**Rope"));
     keys("left", cx);
     assert_eq!(head(&view, cx), at("Who") + 3);
-    keys("cmd-left", cx);
+    keys("secondary-left", cx);
     assert_eq!(head(&view, cx), at("Who"));
-    keys("cmd-right", cx);
+    keys("secondary-right", cx);
     assert_eq!(head(&view, cx), at("Who") + 3);
     after(&view, "Ivo", cx);
     keys("right", cx);
@@ -198,7 +198,7 @@ fn a_delete_never_takes_a_pipe(cx: &mut TestAppContext) {
     for (words, key) in [
         ("| ", "backspace"),
         ("| ", "alt-backspace"),
-        ("| ", "cmd-backspace"),
+        ("| ", "secondary-backspace"),
         ("Item", "delete"),
         ("Item", "alt-delete"),
         ("Ivo", "delete"),
@@ -217,7 +217,7 @@ fn a_delete_never_takes_a_pipe(cx: &mut TestAppContext) {
     assert_eq!(note(&view, cx), "ab\n| A\u{2503} |\n| - |\ncd");
     let (view, cx) = open(cx, "| one two |\n| - |");
     after(&view, "two", cx);
-    keys("cmd-backspace", cx);
+    keys("secondary-backspace", cx);
     assert_eq!(text(&view, cx), "|  |\n| - |");
 }
 
@@ -530,7 +530,13 @@ fn an_edit_beside_a_table_keeps_it(cx: &mut TestAppContext) {
         ("\n\nEnd", end + 1, "delete", "\n\nEnd", end + 2),
         ("\n\n\nEnd", end + 1, "delete", "\n\nEnd", end + 1),
         ("\n", end + 1, "backspace", "", end - 2),
-        ("\n\nEnd", end + 2, "cmd-backspace", "\n\nEnd", end + 1),
+        (
+            "\n\nEnd",
+            end + 2,
+            "secondary-backspace",
+            "\n\nEnd",
+            end + 1,
+        ),
     ] {
         let (view, cx) = open(cx, &format!("{T}{old}"));
         select(&view, at, at, cx);
@@ -584,7 +590,7 @@ fn an_edit_beside_a_table_keeps_it(cx: &mut TestAppContext) {
     }
     let (view, cx) = open(cx, "ab\n| A |\n| - |");
     select(&view, 2, 2, cx);
-    keys("shift-right cmd-backspace", cx);
+    keys("shift-right secondary-backspace", cx);
     assert_eq!(text(&view, cx), "ab", "all of what is selected goes");
     const NEW: &str = "|  |  |\n| --- | --- |\n|  |  |";
     for (old, at, want) in [
@@ -683,20 +689,20 @@ fn no_key_breaks_a_table(cx: &mut TestAppContext) {
         "delete",
         "alt-backspace",
         "alt-delete",
-        "cmd-backspace",
+        "secondary-backspace",
         "alt-left",
         "alt-right",
-        "cmd-left",
-        "cmd-right",
+        "secondary-left",
+        "secondary-right",
         "tab",
         "shift-tab",
         "enter",
         "shift-enter",
-        "cmd-b",
-        "cmd-e",
-        "cmd-enter",
-        "cmd-z",
-        "cmd-shift-z",
+        "secondary-b",
+        "secondary-e",
+        "secondary-enter",
+        "secondary-z",
+        "secondary-shift-z",
         "escape",
     ];
     const WORDS: &[&str] = &[
@@ -824,7 +830,7 @@ fn no_key_breaks_a_table(cx: &mut TestAppContext) {
             });
         }
         for _ in 0..200 {
-            keys("cmd-z", cx);
+            keys("secondary-z", cx);
         }
         assert_eq!(text(&view, cx), table, "seed {seed}, {log:?}");
     }

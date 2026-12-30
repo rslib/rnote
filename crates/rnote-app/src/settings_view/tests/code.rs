@@ -46,7 +46,7 @@ fn list(view: &Entity<SettingsView>, cx: &TestAppContext) -> Vec<String> {
 
 /// What the line under the text says, and if it is an error.
 fn state(view: &Entity<SettingsView>, cx: &TestAppContext) -> (String, bool) {
-    view.read_with(cx, |v, _| v.code_state_now())
+    view.read_with(cx, |v, cx| v.code_state_now(cx))
 }
 
 /// Gives the text a bracket that never closes, and tries to save it.

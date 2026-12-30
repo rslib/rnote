@@ -161,9 +161,10 @@ fn a_dropped_tab_opens_its_window_under_the_pointer_and_on_the_display() {
         size(px(1920.), px(1080.)),
     ));
     let at = |x: f32, y: f32| dropped_bounds(win, point(px(x), px(y)), display).origin;
-    assert_eq!(crate::style::first_tab_point(800.), (199., 20.), "narrow");
+    let grip_x = crate::style::LIGHTS_END + 122.;
+    assert_eq!(crate::style::first_tab_point(800.), (grip_x, 20.), "narrow");
     assert_eq!(crate::style::first_tab_point(1280.), (298., 20.), "docked");
-    let grip = point(px(199.), px(20.));
+    let grip = point(px(grip_x), px(20.));
     assert_eq!(at(500., 300.), point(px(500.), px(300.)) - grip);
     assert_eq!(
         at(1900., 1070.),
@@ -204,10 +205,10 @@ fn a_moved_window_opens_offset_only_while_it_stays_on_the_display() {
     );
 }
 
-#[test]
-fn cmd_k_lists_the_move_only_with_a_tab_to_move() {
+#[gpui_kit::test]
+fn cmd_k_lists_the_move_only_with_a_tab_to_move(cx: &mut TestAppContext) {
     let names = |has_tab| -> Vec<String> {
-        commands(has_tab, &[])
+        cx.read(|cx| commands(has_tab, &[], cx))
             .iter()
             .map(|c| c.name.to_string())
             .collect()
@@ -216,9 +217,10 @@ fn cmd_k_lists_the_move_only_with_a_tab_to_move() {
     assert!(!names(false).iter().any(|n| n == "Move tab to new window"));
 }
 
-#[test]
-fn cmd_k_lists_source_mode_daily_note_template_and_config() {
-    let names: Vec<String> = commands(false, &[])
+#[gpui_kit::test]
+fn cmd_k_lists_source_mode_daily_note_template_and_config(cx: &mut TestAppContext) {
+    let names: Vec<String> = cx
+        .read(|cx| commands(false, &[], cx))
         .iter()
         .map(|c| c.name.to_string())
         .collect();
@@ -232,39 +234,53 @@ fn cmd_k_lists_source_mode_daily_note_template_and_config() {
     }
 }
 
-#[test]
-fn cmd_k_lists_search_in_vault_and_toggle_right_panel() {
-    let list = commands(false, &[]);
+#[gpui_kit::test]
+fn cmd_k_lists_search_in_vault_and_toggle_right_panel(cx: &mut TestAppContext) {
+    let list = cx.read(|cx| commands(false, &[], cx));
     let key = |n: &str| {
         list.iter()
             .find(|c| c.name == n)
             .map(|c| c.key_hint.to_string())
     };
-    assert_eq!(key("Search in Vault").as_deref(), Some("Cmd+Shift+F"));
-    assert_eq!(key("Toggle Right Panel").as_deref(), Some("Cmd+Option+\\"));
+    assert_eq!(
+        key("Search in Vault").as_deref(),
+        Some(
+            cx.read(|cx| crate::commands::spell("cmd-shift-f", cx))
+                .as_str()
+        )
+    );
+    assert_eq!(
+        key("Toggle Right Panel").as_deref(),
+        Some(
+            cx.read(|cx| crate::commands::spell("cmd-alt-\\", cx))
+                .as_str()
+        )
+    );
 }
 
 #[gpui_kit::test]
 fn cmd_k_shows_a_key_of_the_config_on_its_command_alone(cx: &mut TestAppContext) {
     let set = [rnote_client::script::KeyBindingSpec {
-        key: "cmd-n".into(),
+        key: "secondary-n".into(),
         command: "open-graph".into(),
         when: None,
     }];
-    let mut list = commands(false, &[]);
+    let mut list = cx.read(|cx| commands(false, &[], cx));
+    let key = cx.read(|cx| crate::commands::spell("cmd-n", cx));
     cx.update(|cx| hint_set_keys(&mut list, &set, cx));
-    let with_key: Vec<_> = list.iter().filter(|c| c.key_hint == "Cmd+N").collect();
+    let with_key: Vec<_> = list.iter().filter(|c| c.key_hint == key).collect();
     assert_eq!(with_key.len(), 1);
     assert!(with_key[0].action.partial_eq(&crate::actions::OpenGraph));
-    let spelled = |key: &str| crate::commands::spell(key);
-    for key in ["Shift-CMD-f", "cmd-F", "super-shift-F"] {
-        assert_eq!(spelled(key), spelled("cmd-shift-f"));
+    let spelled = |key: &str| cx.read(|cx| crate::commands::spell(key, cx));
+    for key in ["Shift-CMD-f", "secondary-F"] {
+        assert_eq!(spelled(key), spelled("secondary-shift-f"));
     }
 }
 
-#[test]
-fn cmd_k_lists_the_board_commands() {
-    let names: Vec<String> = commands(false, &[])
+#[gpui_kit::test]
+fn cmd_k_lists_the_board_commands(cx: &mut TestAppContext) {
+    let names: Vec<String> = cx
+        .read(|cx| commands(false, &[], cx))
         .iter()
         .map(|c| c.name.to_string())
         .collect();
@@ -273,13 +289,16 @@ fn cmd_k_lists_the_board_commands() {
     }
 }
 
-#[test]
-fn cmd_k_lists_open_graph_view() {
-    let list = commands(false, &[]);
+#[gpui_kit::test]
+fn cmd_k_lists_open_graph_view(cx: &mut TestAppContext) {
+    let list = cx.read(|cx| commands(false, &[], cx));
     let graph = list.iter().find(|c| c.name == "Open Graph View");
     assert_eq!(
         graph.map(|c| c.key_hint.to_string()).as_deref(),
-        Some("Cmd+Option+G")
+        Some(
+            cx.read(|cx| crate::commands::spell("cmd-alt-g", cx))
+                .as_str()
+        )
     );
 }
 
@@ -324,9 +343,10 @@ fn the_local_graph_links_to_the_full_graph(cx: &mut TestAppContext) {
     );
 }
 
-#[test]
-fn cmd_k_lists_open_note_history() {
-    let names: Vec<String> = commands(false, &[])
+#[gpui_kit::test]
+fn cmd_k_lists_open_note_history(cx: &mut TestAppContext) {
+    let names: Vec<String> = cx
+        .read(|cx| commands(false, &[], cx))
         .iter()
         .map(|c| c.name.to_string())
         .collect();
@@ -1215,7 +1235,7 @@ fn cmd_1_2_3_switches_tabs_across_tasks_and_notes_without_losing_focus(cx: &mut 
         Some("A.md")
     );
 
-    vcx.simulate_keystrokes("cmd-2");
+    vcx.simulate_keystrokes("secondary-2");
     vcx.run_until_parked();
     vcx.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(
@@ -1224,24 +1244,24 @@ fn cmd_1_2_3_switches_tabs_across_tasks_and_notes_without_losing_focus(cx: &mut 
         Some(crate::tasks_view::TasksKind::Today.path())
     );
 
-    vcx.simulate_keystrokes("cmd-3");
+    vcx.simulate_keystrokes("secondary-3");
     vcx.run_until_parked();
     vcx.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(
         ws.read_with(&vcx, |w, _| w.current().map(str::to_string))
             .as_deref(),
         Some("B.md"),
-        "cmd-3 must still work after switching onto a Tasks tab"
+        "secondary-3 must still work after switching onto a Tasks tab"
     );
 
-    vcx.simulate_keystrokes("cmd-1");
+    vcx.simulate_keystrokes("secondary-1");
     vcx.run_until_parked();
     vcx.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(
         ws.read_with(&vcx, |w, _| w.current().map(str::to_string))
             .as_deref(),
         Some("A.md"),
-        "cmd-1 must switch back to tab 1"
+        "secondary-1 must switch back to tab 1"
     );
 }
 

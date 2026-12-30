@@ -647,7 +647,7 @@ fn render_board(tasks: &TasksReply, today: &str, p: Skin, actions: &TaskActions)
                             ),
                     )
                     .on_click(move |ev: &ClickEvent, _, cx| {
-                        open(&path, ev.modifiers().platform, cx);
+                        open(&path, ev.modifiers().secondary(cx), cx);
                     })
             }))
     };
@@ -777,7 +777,7 @@ fn note_row(id: usize, n: &TaskNote, today: &str, p: Skin, actions: &TaskActions
                     )
                 })
                 .on_click(move |ev: &ClickEvent, _, cx| {
-                    open(&open_path, ev.modifiers().platform, cx);
+                    open(&open_path, ev.modifiers().secondary(cx), cx);
                 }),
         )
         .when_some(pri, |d, pr| {

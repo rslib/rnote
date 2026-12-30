@@ -937,13 +937,18 @@ impl FlamePlot {
 }
 
 /// The keys that work now.
-fn keys(tab: Tab, compares: bool, p: Skin) -> Div {
-    let find = crate::commands::spell("secondary-f");
+fn keys(tab: Tab, compares: bool, p: Skin, cx: &App) -> Div {
+    let find = crate::commands::spell("secondary-f", cx);
     let find = find.as_str();
+    let enter = crate::commands::spell("enter", cx);
+    let enter = enter.as_str();
+    let zoom = crate::commands::spell("secondary-scroll", cx);
+    let zoom = format!("Pinch or {}", zoom.replace("Scroll", "scroll"));
+    let zoom = zoom.as_str();
     let keys: &[(&str, &str)] = match tab {
         Tab::Graph => &[
             ("Scroll", "up and down"),
-            ("Pinch or Cmd+scroll", "zoom"),
+            (zoom, "zoom"),
             ("Drag", "move"),
             (find, "find"),
             ("0", "show all of it"),
@@ -951,7 +956,7 @@ fn keys(tab: Tab, compares: bool, p: Skin) -> Div {
         ],
         Tab::Functions => &[
             ("Up Down", "next function"),
-            ("Return", "show in graph"),
+            (enter, "show in graph"),
             (find, "find, /x/ for a pattern"),
             ("Esc", "go back"),
         ],
@@ -1014,7 +1019,8 @@ impl Render for FlamePlot {
                 body.child(list).child(self.at_right(p, window, cx))
             }
         };
-        root.child(body).child(keys(tab, self.tree.compares(), p))
+        root.child(body)
+            .child(keys(tab, self.tree.compares(), p, cx))
     }
 }
 

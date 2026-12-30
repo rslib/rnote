@@ -172,6 +172,7 @@ impl SettingsView {
     pub(in super::super) fn code_says(
         &self,
         problem: Option<(Option<usize>, String)>,
+        cx: &gpui_kit::App,
     ) -> SharedString {
         let Some(buffer) = self.code.buffer(self.scope) else {
             return Default::default();
@@ -190,11 +191,8 @@ impl SettingsView {
         let text = if self.is_saving() {
             "Saving..."
         } else if buffer.dirty {
-            if cfg!(target_os = "macos") {
-                "Not saved. Cmd+S saves it."
-            } else {
-                "Not saved. Ctrl+S saves it."
-            }
+            let key = crate::commands::spell("secondary-s", cx);
+            return format!("Not saved. {key} saves it.").into();
         } else if buffer.base.is_none() {
             "No file yet. The first save makes it."
         } else if self.open.is_none() {
@@ -218,7 +216,7 @@ impl SettingsView {
             .flex_1()
             .min_w_0();
         let says = if problems.is_empty() {
-            says.child(div().truncate().child(self.code_says(None)))
+            says.child(div().truncate().child(self.code_says(None, cx)))
         } else {
             let rows = problems.into_iter().enumerate().map(|(i, problem)| {
                 let line = problem.0;
@@ -232,7 +230,7 @@ impl SettingsView {
                             .focus_visible(|d| d.underline())
                     })
                     .flex_none()
-                    .child(self.code_says(Some(problem)));
+                    .child(self.code_says(Some(problem), cx));
                 match line {
                     Some(line) => press(row, cx, move |this, window, cx| {
                         this.go_to_code(scope, Some(line), window, cx);

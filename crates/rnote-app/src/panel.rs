@@ -976,7 +976,7 @@ impl RightPanel {
                     panel_row(("panel-backlink", i), &target, b.title, 0.0, false, p)
                         .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                             this.workspace.update(cx, |w, cx| {
-                                w.open_from_list(&target, ev.modifiers().platform, cx)
+                                w.open_from_list(&target, ev.modifiers().secondary(cx), cx)
                             });
                         }))
                         .into_any_element()

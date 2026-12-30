@@ -599,7 +599,7 @@ impl GraphView {
 
     fn on_scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let d = e.delta.pixel_delta(px(SCROLL_LINE));
-        if e.modifiers.platform {
+        if e.modifiers.secondary(cx) {
             let at = self.local(e.position);
             self.zoom_at(at, self.zoom * (-d.y.as_f32() / 200.0).exp(), cx);
         } else {

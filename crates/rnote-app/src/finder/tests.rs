@@ -204,7 +204,7 @@ fn keys_move_across_groups_and_emit(cx: &mut TestAppContext) {
         }),
         "down at the last row stays there"
     );
-    cx.simulate_keystrokes("up cmd-l");
+    cx.simulate_keystrokes("up secondary-l");
     assert_eq!(
         last(&log),
         Some(FinderEvent::InsertLink {
@@ -362,7 +362,7 @@ fn a_template_box_lists_files_only_and_picks_one(cx: &mut TestAppContext) {
     );
     assert_eq!(rows(&view, cx), vec![Row::Note(1)]);
 
-    cx.simulate_keystrokes("cmd-l");
+    cx.simulate_keystrokes("secondary-l");
     assert_eq!(last(&log), None, "no link is inserted from a template box");
     cx.simulate_keystrokes("enter");
     assert_eq!(

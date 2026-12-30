@@ -679,13 +679,33 @@ fn autosave_during_a_resize_keeps_the_drag_and_release_saves_nothing_twice(
 fn undo_ends_a_move_before_more_mouse_events(cx: &mut TestAppContext) {
     let (view, cx, _) = open(CARD_CLEAR, cx);
     hold_drag(&view, (400., 120.), &[(430., 130.)], cx);
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     let last = at(&view, 450., 120., cx);
     cx.simulate_mouse_move(last, Some(MouseButton::Left), Modifiers::default());
     cx.simulate_mouse_up(last, MouseButton::Left, Modifiers::default());
     assert_eq!(board_of(&view, cx).nodes[0].x, 350.);
-    cx.simulate_keystrokes("cmd-shift-z");
+    cx.simulate_keystrokes("secondary-shift-z");
     assert_eq!(board_of(&view, cx).nodes[0].x, 380.);
+}
+
+#[gpui_kit::test]
+fn on_linux_the_board_takes_ctrl_and_not_super(cx: &mut TestAppContext) {
+    let info = cx.read(|cx| cx.platform_info());
+    cx.set_platform_info(gpui_kit::PlatformInfo {
+        os: gpui_kit::OperatingSystem::Linux,
+        ..info
+    });
+    let (view, cx, _) = open(CARD_CLEAR, cx);
+    drag(&view, (400., 120.), &[(430., 130.)], cx);
+    for (keys, x) in [
+        ("super-z", 380.),
+        ("ctrl-z", 350.),
+        ("super-y", 350.),
+        ("ctrl-y", 380.),
+    ] {
+        cx.simulate_keystrokes(keys);
+        assert_eq!(board_of(&view, cx).nodes[0].x, x, "{keys}");
+    }
 }
 
 #[gpui_kit::test]
@@ -694,7 +714,7 @@ fn undo_of_a_previous_edit_keeps_the_stroke_in_progress(cx: &mut TestAppContext)
     drag(&view, (400., 120.), &[(430., 130.)], cx);
     view.update(cx, |v, cx| v.set_tool(BoardTool::Pen, cx));
     let at = hold_drag(&view, (450., 250.), &[(550., 300.)], cx);
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
     let board = board_of(&view, cx);
     assert_eq!(board.nodes[0].x, 350.);
@@ -792,9 +812,9 @@ fn random_drag_steps_saves_and_disk_changes_keep_unsaved_moves(cx: &mut TestAppC
             match rng.random_range(0..9) {
                 7 => cx.simulate_mouse_move(last, None, Modifiers::default()),
                 8 if view.read_with(cx, |v, _| v.drag.is_some()) => {
-                    cx.simulate_keystrokes("cmd-z");
+                    cx.simulate_keystrokes("secondary-z");
                     cx.simulate_mouse_move(last, Some(MouseButton::Left), Modifiers::default());
-                    cx.simulate_keystrokes("cmd-shift-z");
+                    cx.simulate_keystrokes("secondary-shift-z");
                     assert!(view.read_with(cx, |v, _| v.drag.is_none()));
                 }
                 0 if view.read_with(cx, |v, _| v.drag.is_some()) => {
@@ -909,7 +929,7 @@ fn dragging_the_background_pans_and_the_scroll_wheel_pans_and_zooms(cx: &mut Tes
     cx.simulate_event(ScrollEvent {
         position: here,
         delta: ScrollDelta::Pixels(point(px(0.0), px(-100.0))),
-        modifiers: Modifiers::command(),
+        modifiers: crate::main_modifiers(),
         ..Default::default()
     });
     let after = view.read_with(cx, |v, _| {
@@ -954,12 +974,12 @@ fn a_double_click_on_a_note_card_opens_the_note(cx: &mut TestAppContext) {
     assert!(log.borrow().is_empty());
     cx.simulate_event(MouseDownEvent {
         position: p,
-        modifiers: Modifiers::command(),
+        modifiers: crate::main_modifiers(),
         button: MouseButton::Left,
         click_count: 1,
         first_mouse: false,
     });
-    cx.simulate_mouse_up(p, MouseButton::Left, Modifiers::command());
+    cx.simulate_mouse_up(p, MouseButton::Left, crate::main_modifiers());
     assert_eq!(*log.borrow(), [BoardViewEvent::OpenNote("A.md".into())]);
 }
 
@@ -2165,14 +2185,14 @@ fn cmd_z_and_cmd_shift_z_undo_and_redo_a_draw(cx: &mut TestAppContext) {
     view.update(cx, |v, cx| v.set_tool(BoardTool::Rect, cx));
     drag(&view, (100.0, 100.0), &[(150.0, 120.0), (200.0, 160.0)], cx);
     assert_eq!(board_of(&view, cx).nodes.len(), 1);
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert!(board_of(&view, cx).nodes.is_empty());
     assert_eq!(view.read_with(cx, |v, _| v.selected.clone()), None);
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert!(board_of(&view, cx).nodes.is_empty(), "nothing more to undo");
-    cx.simulate_keystrokes("cmd-shift-z");
+    cx.simulate_keystrokes("secondary-shift-z");
     assert_eq!(board_of(&view, cx).nodes.len(), 1);
-    cx.simulate_keystrokes("cmd-shift-z");
+    cx.simulate_keystrokes("secondary-shift-z");
     assert_eq!(board_of(&view, cx).nodes.len(), 1);
     settle(cx);
     let saved = log
@@ -2191,9 +2211,9 @@ fn a_move_is_one_undo_step_and_a_click_is_none(cx: &mut TestAppContext) {
     drag(&view, (400.0, 120.0), &[(420.0, 150.0), (430.0, 160.0)], cx);
     assert_eq!(view.read_with(cx, |v, _| v.undo.len()), 1);
     assert_eq!(board_of(&view, cx).nodes[0].x, 380.0);
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert_eq!(board_of(&view, cx).nodes[0].x, 350.0);
-    cx.simulate_keystrokes("cmd-shift-z");
+    cx.simulate_keystrokes("secondary-shift-z");
     assert_eq!(board_of(&view, cx).nodes[0].x, 380.0);
 }
 
@@ -2205,12 +2225,12 @@ fn a_resize_and_a_delete_are_undo_steps(cx: &mut TestAppContext) {
     draw(cx);
     drag(&view, (400.0, 60.0), &[(450.0, 90.0)], cx);
     assert_eq!(board_of(&view, cx).nodes[0].w, 150.0);
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert_eq!(board_of(&view, cx).nodes[0].w, 100.0);
     pick(&view, "b", cx);
     cx.simulate_keystrokes("delete");
     assert_eq!(board_of(&view, cx).nodes.len(), 2);
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert_eq!(order(&view, cx), ["a", "b", "c"]);
 }
 
@@ -2263,7 +2283,7 @@ fn a_new_edit_drops_the_redo_steps(cx: &mut TestAppContext) {
     let (view, cx, _) = open(THREE, cx);
     pick(&view, "a", cx);
     view.update(cx, |v, cx| v.apply_style(StyleEdit::Roughness(1), cx));
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert_eq!(view.read_with(cx, |v, _| v.redo.len()), 1);
     view.update(cx, |v, cx| v.apply_style(StyleEdit::Roughness(2), cx));
     assert_eq!(view.read_with(cx, |v, _| v.redo.len()), 0);
@@ -2288,7 +2308,7 @@ fn a_style_edit_is_one_undo_step_that_marks_the_board_dirty(cx: &mut TestAppCont
         panic!("a save")
     };
     assert!(text.contains("#e03131"), "{text}");
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert_eq!(board_of(&view, cx).nodes[0].style, BoardStyle::default());
 }
 
@@ -2528,7 +2548,7 @@ fn board_shortcuts_do_not_fire_while_a_color_field_is_focused(cx: &mut TestAppCo
     focus_color(&view, ColorSlot::Stroke, cx);
     let zoom = view.read_with(cx, |v, _| v.zoom);
     cx.simulate_input("r");
-    cx.simulate_keystrokes("delete backspace 0 [ ] - cmd-d cmd-z");
+    cx.simulate_keystrokes("delete backspace 0 [ ] - secondary-d secondary-z");
     cx.simulate_input("+-0");
     assert_eq!(board_of(&view, cx).nodes.len(), 3, "nothing was deleted");
     assert_eq!(order(&view, cx), ["a", "b", "c"], "no layer move");
@@ -2553,10 +2573,10 @@ fn board_shortcuts_do_not_fire_while_a_color_field_is_focused(cx: &mut TestAppCo
 #[gpui_kit::test]
 fn cmd_d_copies_the_picked_node_and_picks_the_copy(cx: &mut TestAppContext) {
     let (view, cx, _) = open(THREE, cx);
-    cx.simulate_keystrokes("cmd-d");
+    cx.simulate_keystrokes("secondary-d");
     assert_eq!(board_of(&view, cx).nodes.len(), 3, "nothing picked");
     pick(&view, "c", cx);
-    cx.simulate_keystrokes("cmd-d");
+    cx.simulate_keystrokes("secondary-d");
     let b = board_of(&view, cx);
     assert_eq!(b.nodes.len(), 4);
     let copy = b.nodes.last().unwrap();
@@ -2566,7 +2586,7 @@ fn cmd_d_copies_the_picked_node_and_picks_the_copy(cx: &mut TestAppContext) {
         view.read_with(cx, |v, _| v.selected.clone()),
         Some(BoardSel::Node(copy.id.clone()))
     );
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert_eq!(board_of(&view, cx).nodes.len(), 3);
 }
 
@@ -2576,7 +2596,7 @@ fn cmd_d_copies_a_stroke(cx: &mut TestAppContext) {
     view.update(cx, |v, cx| v.set_tool(BoardTool::Pen, cx));
     drag(&view, (50.0, 50.0), &[(60.0, 60.0), (80.0, 70.0)], cx);
     assert_eq!(board_of(&view, cx).strokes.len(), 1);
-    cx.simulate_keystrokes("cmd-d");
+    cx.simulate_keystrokes("secondary-d");
     let b = board_of(&view, cx);
     assert_eq!(b.strokes.len(), 2);
     assert_eq!(b.strokes[1].points[0], [74.0, 74.0]);
@@ -2594,7 +2614,7 @@ fn the_bracket_keys_move_the_picked_node_in_the_paint_order(cx: &mut TestAppCont
     assert_eq!(order(&view, cx), ["a", "c", "b"]);
     cx.simulate_keystrokes("shift-]");
     assert_eq!(order(&view, cx), ["a", "b", "c"]);
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert_eq!(order(&view, cx), ["a", "c", "b"]);
 }
 
@@ -2604,12 +2624,12 @@ fn a_typed_field_is_one_undo_step_and_the_shortcuts_wait_for_it(cx: &mut TestApp
     press(&view, (150.0, 120.0), 2, cx);
     draw(cx);
     cx.simulate_input("zz");
-    cx.simulate_keystrokes("cmd-d");
+    cx.simulate_keystrokes("secondary-d");
     assert_eq!(board_of(&view, cx).nodes.len(), 1, "no copy while typing");
     assert_eq!(view.read_with(cx, |v, _| v.undo.len()), 0);
     cx.simulate_keystrokes("escape");
     assert_eq!(view.read_with(cx, |v, _| v.undo.len()), 1);
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     let BoardNodeKind::Text { text } = board_of(&view, cx).nodes[0].kind.clone() else {
         panic!("a text node")
     };
@@ -2638,7 +2658,7 @@ fn add_file_node_centers_a_file_card_picks_it_and_can_be_undone(cx: &mut TestApp
     );
     let second = view.update(cx, |v, cx| v.add_file_node("b.pdf".into(), [0.0, 0.0], cx));
     assert_ne!(second, n.id);
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert_eq!(board_of(&view, cx).nodes.len(), 1);
 }
 
@@ -2653,7 +2673,7 @@ fn cmd_v_sends_a_pasted_image_at_the_middle_of_the_view(cx: &mut TestAppContext)
     assert!(world[0] > 0.0 && world[1] > 0.0);
     let image = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Jpeg, vec![1, 2, 3]);
     cx.update(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&image)));
-    cx.simulate_keystrokes("cmd-v");
+    cx.simulate_keystrokes("secondary-v");
     assert_eq!(
         *log.borrow(),
         vec![BoardViewEvent::PasteImage {
@@ -2669,7 +2689,7 @@ fn cmd_v_prefers_copied_files_and_ignores_plain_text(cx: &mut TestAppContext) {
     let (view, cx, log) = open("{}", cx);
     let world = center(&view, cx);
     cx.update(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("hi".into())));
-    cx.simulate_keystrokes("cmd-v");
+    cx.simulate_keystrokes("secondary-v");
     assert!(log.borrow().is_empty());
     let paths = ExternalPaths([PathBuf::from("/tmp/a.png")].into_iter().collect());
     cx.update(|_, cx| {
@@ -2680,7 +2700,7 @@ fn cmd_v_prefers_copied_files_and_ignores_plain_text(cx: &mut TestAppContext) {
             ],
         })
     });
-    cx.simulate_keystrokes("cmd-v");
+    cx.simulate_keystrokes("secondary-v");
     assert_eq!(
         *log.borrow(),
         vec![BoardViewEvent::DropFiles {

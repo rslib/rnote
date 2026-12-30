@@ -462,16 +462,21 @@ impl Sidebar {
                 .ok();
                 return;
             }
+            const FILES: &str = if cfg!(target_os = "macos") {
+                "Finder"
+            } else {
+                "your file manager"
+            };
             let Ok(answer) = this.update_in(cx, |_, window, cx| {
                 window.prompt(
                     PromptLevel::Warning,
                     &format!("Move {} to Trash?", tree::file_name(&path)),
-                    Some(if is_large {
-                        "You can restore the file while it is in Trash, but only with Finder. rnote keeps no copy of a file over 10 MiB."
+                    Some(&if is_large {
+                        format!("You can restore the file while it is in Trash, but only with {FILES}. rnote keeps no copy of a file over 10 MiB.")
                     } else if rnote_pdf::is_pdf_path(&path) {
-                        "You can restore the file while it is in Trash. Use Finder or rnote to restore the PDF. rnote restores its highlights while history has them."
+                        format!("You can restore the file while it is in Trash. Use {FILES} or rnote to restore the PDF. rnote restores its highlights while history has them.")
                     } else {
-                        "You can restore the file while it is in Trash."
+                        "You can restore the file while it is in Trash.".to_string()
                     }),
                     &["Move to Trash", "Cancel"],
                     cx,
@@ -940,7 +945,7 @@ impl Sidebar {
             })
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 this.workspace
-                    .update(cx, |w, cx| match ev.modifiers().platform {
+                    .update(cx, |w, cx| match ev.modifiers().secondary(cx) {
                         true => w.open_from_list(&path, true, cx),
                         false if ev.click_count() < 2 => w.preview_note(&path, cx),
                         false => w.open_note(&path, cx),
@@ -1257,7 +1262,7 @@ impl Render for Sidebar {
                                     .px(px(SIDEBAR_PAD_X))
                                     .pt(px(4.0))
                                     .pb(px(8.0))
-                                    .child(crate::workspace::search_field(p)),
+                                    .child(crate::workspace::search_field(p, cx)),
                             )
                             .child(
                                 self.view_tabs(p, cx)

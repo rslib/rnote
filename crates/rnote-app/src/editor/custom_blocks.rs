@@ -954,7 +954,7 @@ fn highlights_el(
             .cursor(CursorStyle::PointingHand)
             .hover(move |d| d.bg(tint(p.text, 0.04)))
             .on_mouse_down(MouseButton::Left, move |e, _, cx| {
-                open(target.clone(), e.modifiers.platform, cx);
+                open(target.clone(), e.modifiers.secondary(cx), cx);
                 cx.stop_propagation();
             })
             .child(
@@ -1223,7 +1223,7 @@ fn table_el<'a>(
                     d.cursor(CursorStyle::PointingHand)
                         .hover(move |d| d.bg(tint(p.text, 0.04)))
                         .on_mouse_down(MouseButton::Left, move |e, _, cx| {
-                            open(path.clone(), e.modifiers.platform, cx);
+                            open(path.clone(), e.modifiers.secondary(cx), cx);
                             cx.stop_propagation();
                         })
                 })
@@ -1338,10 +1338,10 @@ fn query_table_el(
                 let path = path.clone();
                 if e.click_count > 1 {
                     // The first click was on "Next", and the new page came under the pointer.
-                } else if edits && !e.modifiers.platform {
+                } else if edits && !e.modifiers.secondary(cx) {
                     act(TableAction::Edit { path, column }, window, cx);
                 } else {
-                    open(path, e.modifiers.platform, cx);
+                    open(path, e.modifiers.secondary(cx), cx);
                 }
                 cx.stop_propagation();
             })

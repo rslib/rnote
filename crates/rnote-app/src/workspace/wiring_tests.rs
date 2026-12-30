@@ -793,11 +793,17 @@ fn typing_reports_the_caret_until_it_stops_and_a_disk_change_does_not(cx: &mut T
     assert_eq!(carets(cx), [at, (None, None)]);
 }
 
-#[test]
-fn cmd_k_lists_apply_agent_suggestion() {
-    let list = crate::shell::commands(false, &[]);
+#[gpui_kit::test]
+fn cmd_k_lists_apply_agent_suggestion(cx: &mut TestAppContext) {
+    let list = cx.read(|cx| crate::shell::commands(false, &[], cx));
     let found = list.iter().find(|c| c.name == "Apply Agent Suggestion");
-    assert_eq!(found.map(|c| c.key_hint.as_ref()), Some("Cmd+Option+J"));
+    assert_eq!(
+        found.map(|c| c.key_hint.as_ref()),
+        Some(
+            cx.read(|cx| crate::commands::spell("cmd-alt-j", cx))
+                .as_str()
+        )
+    );
 }
 
 #[gpui_kit::test]
@@ -3857,7 +3863,7 @@ fn an_extension_keymap_runs_a_command_and_skips_bad_keys(cx: &mut TestAppContext
             })
         })
     });
-    cx.simulate_keystrokes(d.w.into(), "cmd-alt-y");
+    cx.simulate_keystrokes(d.w.into(), "secondary-alt-y");
     wait(&d, cx, "the insert", |cx| text(&ed, cx) == "X # A\n");
 
     write_ext_config(&d.root, "");
@@ -6488,7 +6494,9 @@ fn trash_prompts_with_the_file_name_and_cancel_leaves_it_alone(cx: &mut TestAppC
         assert_eq!(title, format!("Move {name} to Trash?"));
         assert!(detail.contains("You can restore the file while it is in Trash."));
         assert_eq!(
-            detail.contains("Use Finder or rnote to restore the PDF. rnote restores its highlights while history has them."),
+            detail.contains(
+                "or rnote to restore the PDF. rnote restores its highlights while history has them."
+            ),
             path == "doc.pdf"
         );
         vcx.simulate_prompt_answer("Cancel");
@@ -6500,7 +6508,7 @@ fn trash_prompts_with_the_file_name_and_cancel_leaves_it_alone(cx: &mut TestAppC
     vcx.update(|window, cx| sidebar.update(cx, |s, cx| s.ask_delete("doc.pdf", window, cx)));
     vcx.run_until_parked();
     let (_, detail) = vcx.pending_prompt().unwrap();
-    assert!(detail.contains("only with Finder"), "{detail}");
+    assert!(detail.contains("but only with"), "{detail}");
     vcx.simulate_prompt_answer("Cancel");
     vcx.run_until_parked();
     assert_eq!(std::fs::read(d.root.join("sub/A.md")).unwrap(), b"one");

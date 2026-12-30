@@ -447,7 +447,7 @@ impl LaneBoard {
             .on_click(move |e, _, cx| {
                 // A second click was meant for the "Next" that was here.
                 if e.click_count() < 2 {
-                    open(path.clone(), e.modifiers().platform, cx);
+                    open(path.clone(), e.modifiers().secondary(cx), cx);
                 }
             });
         let Some(ui) = ui.filter(|_| card.moves) else {

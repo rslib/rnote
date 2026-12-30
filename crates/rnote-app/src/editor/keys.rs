@@ -164,7 +164,7 @@ impl EditorView {
         self.hover_at(None, false, cx);
         let k = &e.keystroke;
         let m = &k.modifiers;
-        let cmd_only = m.platform && !m.control && !m.alt && !m.function;
+        let cmd_only = m.secondary(cx) && !(m.platform && m.control) && !m.alt && !m.function;
         if matches!(k.key.as_str(), "enter" | "return") && self.submits_part(window, cx) {
             cx.stop_propagation();
             return;
@@ -239,9 +239,12 @@ impl EditorView {
 
     fn handle_key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         let m = &e.keystroke.modifiers;
-        let (cmd, alt, shift) = (m.platform, m.alt, m.shift);
+        let is_mac = cx.platform_info().is_mac();
+        let (cmd, alt, shift) = (m.secondary(cx), m.alt, m.shift);
+        // On macOS Cmd goes by lines and Option by words. Elsewhere Ctrl goes by words.
+        let (by_line, by_word) = if is_mac { (cmd, alt) } else { (false, cmd) };
         // The Return key sets `function` on a Mac keyboard with Fn held or on the numpad.
-        if self.completion.is_some() && !m.control && !cmd && !alt {
+        if self.completion.is_some() && !m.control && !m.platform && !alt {
             match (e.keystroke.key.as_str(), shift) {
                 ("tab", _) => {
                     self.handle_tab(shift, cx);
@@ -261,7 +264,7 @@ impl EditorView {
                 _ => {}
             }
         }
-        if m.control || m.function {
+        if m.function || (if is_mac { m.control } else { m.platform }) {
             return false;
         }
         let now = self.now(cx);
@@ -282,17 +285,23 @@ impl EditorView {
             self.handle_tab(shift, cx);
             return true;
         }
+        let is_arrow = matches!(e.keystroke.key.as_str(), "left" | "right" | "up" | "down");
+        if alt && !is_mac && is_arrow {
+            return false;
+        }
         let motion = match e.keystroke.key.as_str() {
-            "left" if cmd => Some(Motion::LineStart),
-            "left" if alt => Some(Motion::WordLeft),
+            "left" if by_line => Some(Motion::LineStart),
+            "left" if by_word => Some(Motion::WordLeft),
             "left" => Some(Motion::CharLeft),
-            "right" if cmd => Some(Motion::LineEnd),
-            "right" if alt => Some(Motion::WordRight),
+            "right" if by_line => Some(Motion::LineEnd),
+            "right" if by_word => Some(Motion::WordRight),
             "right" => Some(Motion::CharRight),
-            "up" if cmd => Some(Motion::DocStart),
+            "up" if by_line => Some(Motion::DocStart),
             "up" => Some(Motion::LineUp),
-            "down" if cmd => Some(Motion::DocEnd),
+            "down" if by_line => Some(Motion::DocEnd),
             "down" => Some(Motion::LineDown),
+            "home" if by_word && !is_mac => Some(Motion::DocStart),
+            "end" if by_word && !is_mac => Some(Motion::DocEnd),
             "home" => Some(Motion::LineStart),
             "end" => Some(Motion::LineEnd),
             _ => None,
@@ -372,10 +381,10 @@ impl EditorView {
         };
         self.clamp_selections();
         let deleted = match e.keystroke.key.as_str() {
-            "backspace" if cmd => Some(Motion::LineStart),
-            "backspace" if alt => Some(Motion::WordLeft),
+            "backspace" if by_line => Some(Motion::LineStart),
+            "backspace" if by_word => Some(Motion::WordLeft),
             "backspace" => Some(Motion::CharLeft),
-            "delete" if alt => Some(Motion::WordRight),
+            "delete" if by_word => Some(Motion::WordRight),
             "delete" => Some(Motion::CharRight),
             _ => None,
         };
@@ -391,15 +400,15 @@ impl EditorView {
             return true;
         }
         let edits = match e.keystroke.key.as_str() {
-            "backspace" if cmd => {
+            "backspace" if by_line => {
                 self.editor.extend_by(Motion::LineStart);
                 backspace(self, Motion::CharLeft, Editor::backspace)
             }
-            "backspace" if alt => backspace(self, Motion::WordLeft, Editor::backspace_word),
+            "backspace" if by_word => backspace(self, Motion::WordLeft, Editor::backspace_word),
             "backspace" => self
                 .pair_backspace(now)
                 .or_else(|| backspace(self, Motion::CharLeft, Editor::backspace)),
-            "delete" if alt => delete(self, Motion::WordRight, Editor::delete_word_forward),
+            "delete" if by_word => delete(self, Motion::WordRight, Editor::delete_word_forward),
             "delete" => delete(self, Motion::CharRight, Editor::delete_forward),
             "enter" if !cmd => self.enter_edit(now),
             _ => return false,

@@ -224,7 +224,16 @@ impl SettingsView {
         }
         self.settled = settled;
         for (_, scope) in scopes.into_iter().filter(|(changed, _)| *changed) {
-            self.forget_undo(scope);
+            // The read can see the text of our own write before its answer comes.
+            let is_own = self.writing.as_ref().is_some_and(|(at, text)| {
+                *at == scope
+                    && self
+                        .file(scope)
+                        .is_some_and(|f| f.text.as_ref() == Ok(&Some(text.clone())))
+            });
+            if !is_own {
+                self.forget_undo(scope);
+            }
         }
         self.show(window, cx);
     }
@@ -292,6 +301,7 @@ impl SettingsView {
             *undo = Some(back);
         }
         self.writes += 1;
+        self.writing = Some((scope, new.clone()));
         let write = self.write(change, script, cx);
         // The view must live until the answer comes, also when the pane closes.
         let me = cx.entity();
@@ -299,6 +309,7 @@ impl SettingsView {
             let done = write.await;
             me.update_in(cx, |this, window, cx| {
                 this.writes += 1;
+                this.writing = None;
                 this.wrote(done.map(|()| Some(new)), window, cx);
             })
             .ok();

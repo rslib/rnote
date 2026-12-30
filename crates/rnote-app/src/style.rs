@@ -41,7 +41,12 @@ pub const SEARCH_FILL: f32 = 0.05;
 /// Where macOS puts the first window button, so its center is at (24, 20) in the strip.
 pub const TRAFFIC_LIGHTS: (f32, f32) = (17.0, 13.0);
 /// The window buttons: each is 14 px wide on a 23 px pitch, so the third ends here.
-pub const LIGHTS_END: f32 = TRAFFIC_LIGHTS.0 + 2.0 * 23.0 + 14.0;
+/// Only macOS puts them over the window.
+pub const LIGHTS_END: f32 = if cfg!(target_os = "macos") {
+    TRAFFIC_LIGHTS.0 + 2.0 * 23.0 + 14.0
+} else {
+    0.0
+};
 /// The sidebar button after the window buttons: its icon starts `TOGGLE_GAP` after the
 /// green button, as in Finder and Notes, inside a `TOGGLE_HIT` square hit area.
 pub const TOGGLE_GAP: f32 = 20.0;
@@ -243,6 +248,7 @@ mod tests {
         assert_eq!(Page::new(40.0, sizes, false, false).text_w, 0.0);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_sidebar_button_keeps_clear_of_the_window_buttons() {
         assert_eq!(

@@ -15,6 +15,12 @@ use super::files::ConfigText;
 use crate::actions::key_list;
 use crate::sidebar::agent_name;
 
+const ON_THIS: &str = if cfg!(target_os = "macos") {
+    "On this Mac"
+} else {
+    "On this computer"
+};
+
 /// One child of the page, so the scroll can find it.
 pub(super) enum Item {
     Title(SharedString),
@@ -427,7 +433,7 @@ impl SettingsView {
             Page::Keyboard => self.add_group(page, "", self.key_rows(cx), out),
             Page::Scripts => {
                 if self.open.is_some() {
-                    self.add_group(page, "On this Mac", self.script_rows(), out);
+                    self.add_group(page, ON_THIS, self.script_rows(), out);
                 }
             }
             Page::Code if self.query.is_empty() => {}

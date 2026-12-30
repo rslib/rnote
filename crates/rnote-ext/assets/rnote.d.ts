@@ -433,7 +433,7 @@ declare module "rnote" {
   ): Part;
   /**
    * Binds a key to `ext:<command>` or to a built-in command, such as `new-note`. The key comes last,
-   * after `cmd`, `ctrl`, `alt` and `shift`, such as `cmd-shift-y`.
+   * after `cmd`, `ctrl`, `alt` and `shift`, such as `cmd-shift-y`. On Linux `cmd` is Ctrl.
    */
   export function key(stroke: string, command: string, options?: { when?: string }): Part;
   /** The daily note: its folder, name and template, or a function that gives its path. */

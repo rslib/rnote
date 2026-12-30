@@ -1,5 +1,6 @@
 use gpui_kit::Action;
 use gpui_kit::component::input::{Copy, Cut, Paste, Redo, Search, SelectAll, Undo};
+use gpui_kit::{OperatingSystem, PlatformInfo};
 
 use super::*;
 
@@ -11,12 +12,12 @@ fn run(action: impl Action, cx: &mut VisualTestContext) {
 #[gpui_kit::test]
 fn the_menu_and_the_keys_change_the_marks_of_the_selection(cx: &mut TestAppContext) {
     for (format, key, want) in [
-        (Format::Bold, "cmd-b", "a **word** b"),
-        (Format::Italic, "cmd-i", "a *word* b"),
-        (Format::Strike, "cmd-shift-x", "a ~~word~~ b"),
-        (Format::Highlight, "cmd-shift-h", "a ==word== b"),
-        (Format::Code, "cmd-e", "a `word` b"),
-        (Format::Link, "cmd-shift-k", "a [word](url) b"),
+        (Format::Bold, "secondary-b", "a **word** b"),
+        (Format::Italic, "secondary-i", "a *word* b"),
+        (Format::Strike, "secondary-shift-x", "a ~~word~~ b"),
+        (Format::Highlight, "secondary-shift-h", "a ==word== b"),
+        (Format::Code, "secondary-e", "a `word` b"),
+        (Format::Link, "secondary-shift-k", "a [word](url) b"),
     ] {
         let (view, cx) = open(cx, "a word b");
         select(&view, 2, 6, cx);
@@ -99,7 +100,7 @@ fn a_plain_paste_takes_only_the_text(cx: &mut TestAppContext) {
     assert!(text(&view, cx).is_empty());
     assert!(log.borrow().is_empty(), "no image goes in");
     cx.write_to_clipboard(ClipboardItem::new_string("a\nb".into()));
-    cx.simulate_keystrokes("cmd-shift-v");
+    cx.simulate_keystrokes("secondary-shift-v");
     assert_eq!(text(&view, cx), "a\nb");
 }
 
@@ -141,4 +142,37 @@ fn the_edit_menu_works_on_what_has_the_keyboard(cx: &mut TestAppContext) {
         assert!(!window.is_action_available(&Format::Bold, cx));
         assert!(window.is_action_available(&Search, cx));
     });
+}
+
+#[gpui_kit::test]
+fn on_linux_ctrl_moves_and_deletes_by_words(cx: &mut TestAppContext) {
+    cx.set_platform_info(PlatformInfo {
+        os: OperatingSystem::Linux,
+        ..cx.read(|cx| cx.platform_info())
+    });
+    cx.update(crate::actions::bind_keys);
+    let (view, cx) = open(cx, "one two\nthree four");
+    for (keys, at) in [
+        ("ctrl-end", 18),
+        ("ctrl-left", 14),
+        ("home", 8),
+        ("ctrl-right", 13),
+        ("ctrl-home", 0),
+        // Super is a key of the desktop.
+        ("super-right", 0),
+        ("alt-right", 0),
+        ("alt-shift-down", 0),
+        ("ctrl-shift-end", 18),
+    ] {
+        cx.simulate_keystrokes(keys);
+        assert_eq!(head(&view, cx), at, "{keys}");
+    }
+    cx.simulate_keystrokes("right ctrl-backspace");
+    assert_eq!(text(&view, cx), "one two\nthree ");
+    cx.simulate_keystrokes("ctrl-home ctrl-delete");
+    assert_eq!(text(&view, cx), " two\nthree ");
+    cx.simulate_keystrokes("ctrl-z ctrl-z");
+    assert_eq!(text(&view, cx), "one two\nthree four");
+    cx.simulate_keystrokes("ctrl-y ctrl-shift-z");
+    assert_eq!(text(&view, cx), " two\nthree ");
 }

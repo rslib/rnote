@@ -710,16 +710,17 @@ impl Shared {
                     }
                 }
                 Ok(Some(ToScript::Trust { revoked })) => {
-                    self.refuse().await;
-                    let _ = self.asks.send(Ask::Trust);
                     if revoked {
                         self.commands.stop();
+                        // Before the new state, as a window waits for that state after this.
                         for (&other, window) in lock(&self.windows).iter() {
                             if other != id {
                                 window.revoked.notify_one();
                             }
                         }
                     }
+                    self.refuse().await;
+                    let _ = self.asks.send(Ask::Trust);
                 }
                 Ok(Some(ToScript::Reload { fresh })) => {
                     let _ = self.asks.send(Ask::Reload { fresh });
@@ -1356,6 +1357,26 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(lock(&shared.windows).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_window_hears_of_the_answer_taken_back_before_the_new_state() {
+        let (_dir, server) = test_server();
+        let (stream, caller) = UnixStream::pair().unwrap();
+        server.serve(stream);
+        let mut open = server.shared.open.subscribe();
+        open.wait_for(|n| *n == 1).await.unwrap();
+        let mut answers = server.shared.answers.subscribe();
+        {
+            let _untold = lock(&server.shared.windows);
+            let mut line = serde_json::to_vec(&ToScript::Trust { revoked: true }).unwrap();
+            line.push(b'\n');
+            assert_eq!(caller.try_write(&line).unwrap(), line.len());
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!answers.has_changed().unwrap());
+        }
+        let next = tokio::time::timeout(Duration::from_secs(20), answers.changed()).await;
+        assert!(next.unwrap().is_ok());
     }
 
     #[tokio::test]

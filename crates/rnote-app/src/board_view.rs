@@ -1666,7 +1666,7 @@ impl BoardView {
                 match hit {
                     Some(sel) => {
                         let double = e.click_count >= 2;
-                        let open = e.modifiers.platform || double;
+                        let open = e.modifiers.secondary(cx) || double;
                         if let BoardSel::Node(id) = &sel
                             && let Some(kind) = self
                                 .board
@@ -1904,7 +1904,7 @@ impl BoardView {
 
     fn on_scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let d = e.delta.pixel_delta(px(SCROLL_LINE));
-        if e.modifiers.platform {
+        if e.modifiers.secondary(cx) {
             let at = self.local(e.position);
             let factor = (-d.y.as_f32() / 200.0).exp();
             self.zoom_at(at, self.zoom * factor);
@@ -1950,13 +1950,16 @@ impl BoardView {
             }
             return;
         }
-        if (m.platform || m.control) && !m.alt {
+        let is_mac = cx.platform_info().is_mac();
+        let is_main = m.control || m.platform;
+        if is_main && (is_mac || !m.platform) && !m.alt {
             if self.error.is_some() {
                 return;
             }
             match k.key.as_str() {
                 "z" if m.shift => self.redo(cx),
                 "z" => self.undo(cx),
+                "y" if !m.shift && !is_mac => self.redo(cx),
                 "d" if !m.shift => self.duplicate_selected(cx),
                 "v" if !m.shift => self.paste(cx),
                 _ => return,
@@ -1964,7 +1967,7 @@ impl BoardView {
             cx.stop_propagation();
             return;
         }
-        if m.platform || m.control || m.alt {
+        if is_main || m.alt {
             return;
         }
         let shifted = m.shift || matches!(k.key_char.as_deref(), Some("{" | "}"));

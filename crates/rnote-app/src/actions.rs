@@ -188,7 +188,7 @@ fn rebind(cx: &mut App, bindings: &[KeyBindingSpec]) {
 fn hides(set: &KeyBinding, base: &KeyBinding) -> bool {
     let context = |key: &KeyBinding| key.predicate().map(|p| p.to_string());
     let everywhere = context(set).is_none() && context(base).as_deref() != Some(commands::TREE);
-    stroke_text(set) == stroke_text(base) && (everywhere || context(set) == context(base))
+    set.keystrokes() == base.keystrokes() && (everywhere || context(set) == context(base))
 }
 
 /// `None` for a binding with no key, no command or one that does not parse.
@@ -202,7 +202,15 @@ fn ext_binding(spec: &KeyBindingSpec, cx: &App) -> Option<KeyBinding> {
         Some(w) => Some(KeyBindingContextPredicate::parse(w).ok()?.into()),
         None => None,
     };
-    KeyBinding::load(key, named(command), when, false, None, cx).ok()
+    KeyBinding::load(
+        &commands::as_typed(&commands::main_key(key), cx),
+        named(command),
+        when,
+        false,
+        None,
+        cx,
+    )
+    .ok()
 }
 
 /// The action of a command by its name in the scripts: one of rnote, else one of theirs.
@@ -231,6 +239,17 @@ pub fn key_list(commands: &[String], set: &[KeyBindingSpec], cx: &App) -> Vec<Ke
     });
     let all = listed.chain(scripts);
 
+    // A symbol that the user wrote stays: its key is not the one of a US keyboard.
+    let is_symbol = |b: &&KeyBindingSpec| {
+        let key = commands::main_key(&b.key);
+        commands::as_typed(&key, cx) == key
+    };
+    let symbols = set.iter().filter(is_symbol);
+    let symbols: Vec<KeyBinding> = symbols.filter_map(|b| ext_binding(b, cx)).collect();
+    let stroke_text = |key: &KeyBinding| {
+        let is_symbol = symbols.iter().any(|b| b.keystrokes() == key.keystrokes());
+        stroke_text(key, is_symbol, cx)
+    };
     let set: Vec<KeyBinding> = set.iter().filter_map(|b| ext_binding(b, cx)).collect();
     let map = cx.key_bindings();
     let map = map.borrow();
@@ -265,28 +284,36 @@ pub fn key_list(commands: &[String], set: &[KeyBindingSpec], cx: &App) -> Vec<Ke
     lines
 }
 
-fn stroke_text(binding: &KeyBinding) -> String {
+fn stroke_text(binding: &KeyBinding, is_symbol: bool, cx: &App) -> String {
     let strokes = binding.keystrokes().iter().map(|key| {
+        let mut modifiers = *key.modifiers();
+        let symbol = commands::with_shift(key.key(), cx).filter(|_| !is_symbol);
+        modifiers.shift |= symbol.is_some();
         Kbd::format(&Keystroke {
-            modifiers: *key.modifiers(),
-            key: key.key().into(),
+            modifiers,
+            key: symbol.unwrap_or_else(|| key.key().into()),
             key_char: None,
         })
     });
     strokes.collect::<Vec<_>>().join(" ")
 }
 
-/// True when `config.ts` gives `key`, in words, to a command that runs everywhere.
-pub fn takes_key(key: &str, set: &[KeyBindingSpec], cx: &App) -> bool {
-    let takes = |b: &KeyBindingSpec| {
-        b.when.is_none() && commands::spell(b.key.trim()) == key && ext_binding(b, cx).is_some()
+/// True when `config.ts` gives the first key of `action` to a command that runs everywhere.
+pub fn takes_key(action: &dyn Action, set: &[KeyBindingSpec], cx: &App) -> bool {
+    let Some(key) = commands::first_key(action, cx) else {
+        return false;
     };
-    set.iter().any(takes)
+    let set = set.iter().filter(|b| b.when.is_none());
+    set.filter_map(|b| ext_binding(b, cx))
+        .any(|b| b.keystrokes() == key.keystrokes())
 }
 
 /// The key that `config.ts` gives `action`, in words.
 pub fn set_key(action: &dyn Action, set: &[KeyBindingSpec], cx: &App) -> Option<String> {
     let runs =
         |b: &&KeyBindingSpec| ext_binding(b, cx).is_some_and(|b| b.action().partial_eq(action));
-    set.iter().rev().find(runs).map(|b| commands::spell(&b.key))
+    set.iter()
+        .rev()
+        .find(runs)
+        .map(|b| commands::spell(&b.key, cx))
 }

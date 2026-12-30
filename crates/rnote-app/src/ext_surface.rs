@@ -285,7 +285,8 @@ impl ExtSurfaceView {
 
     fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &ev.keystroke;
-        if key.modifiers.platform || self.input_focused(window, cx) {
+        let m = key.modifiers;
+        if m.platform || m.secondary(cx) || self.input_focused(window, cx) {
             return;
         }
         cx.emit(ExtSurfaceEvent::Key(key.key.clone()));
@@ -651,7 +652,7 @@ fn link(
         .on_click(cx.listener(move |_, ev: &ClickEvent, _, cx| {
             cx.emit(ExtSurfaceEvent::OpenNote {
                 path: path.clone(),
-                split: ev.modifiers().platform,
+                split: ev.modifiers().secondary(cx),
             })
         }))
 }

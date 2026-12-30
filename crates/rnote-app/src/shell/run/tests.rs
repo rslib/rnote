@@ -49,7 +49,7 @@ fn open(notes: &[&str], cx: &mut TestAppContext) -> (WindowHandle<Shell>, Entity
 #[gpui_kit::test]
 fn the_suggestion_key_explains_an_empty_page_and_the_menu_skips_a_board(cx: &mut TestAppContext) {
     let (win, ws) = open(&["A.md"], cx);
-    cx.simulate_keystrokes(win.into(), "cmd-alt-j");
+    cx.simulate_keystrokes(win.into(), "secondary-alt-j");
     draw(win, cx);
     assert!(ws.read_with(cx, |w, cx| {
         w.notice(cx).is_some_and(|n| n.0.contains("suggestion"))

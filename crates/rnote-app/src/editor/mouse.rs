@@ -85,7 +85,7 @@ impl EditorView {
             return;
         }
         // A click opens the link that the hover names, and no link off the text.
-        if e.modifiers.platform
+        if e.modifiers.secondary(cx)
             && let Some(target) = self.link_under(e.position)
         {
             match target {
@@ -201,7 +201,7 @@ impl EditorView {
         if !self.dragging || e.pressed_button != Some(MouseButton::Left) {
             // The hover did not end at the back, so it does not start again on the move.
             self.pointer_in = true;
-            self.hover_at(Some(e.position), e.modifiers.platform, cx);
+            self.hover_at(Some(e.position), e.modifiers.secondary(cx), cx);
             self.hover_grid(Some(e.position), cx);
             return;
         }

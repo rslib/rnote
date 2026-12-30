@@ -588,7 +588,14 @@ impl Workspace {
         let remembered = self.vault.read(cx).config.password.is_none()
             && self.vault.read(cx).remember.can_read()
             && NoteTab::History.note(&key.1).is_none();
-        const USUAL: [&str; 2] = ["Password", "Press Return, or type the password"];
+        const USUAL: [&str; 2] = [
+            "Password",
+            if cfg!(target_os = "macos") {
+                "Press Return, or type the password"
+            } else {
+                "Press Enter, or type the password"
+            },
+        ];
         let placeholder = USUAL[usize::from(remembered)];
         if !self.secrets.prompts.contains_key(key) {
             let input = self.password_input_at(key.clone(), placeholder, window, cx);

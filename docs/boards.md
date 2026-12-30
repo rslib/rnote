@@ -48,7 +48,7 @@ While a color field has the keyboard, the keys Delete, Backspace, R, [, ], +, - 
 ## Add images and files
 
 An image or file goes on the board two ways.
-Paste with Cmd+V an image or the files that you copied in Finder, and a file node shows at the middle of the view.
+Paste with Cmd+V an image or the files that you copied in Finder or a file manager, and a file node shows at the middle of the view.
 Or drop files on the board, and a file node shows at the drop point.
 An image is stored in the attachments folder, and a file already in the vault is linked where it is.
 Each dropped file after the first sits 32 px further down and right, so they do not stack.

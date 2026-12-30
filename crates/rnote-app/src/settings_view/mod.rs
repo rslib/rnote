@@ -112,6 +112,8 @@ pub struct SettingsView {
     edits: VecDeque<Edit>,
     /// Goes up when a write starts or ends. A read from before it is old.
     writes: u64,
+    /// The text on its way to a file.
+    writing: Option<(ConfigScope, String)>,
     reading: bool,
     /// Something asked for a read while one ran, and if new facts came with it.
     read_again: Option<bool>,
@@ -253,6 +255,7 @@ impl SettingsView {
             settled: false,
             edits: VecDeque::new(),
             writes: 0,
+            writing: None,
             reading: false,
             read_again: None,
             password: None,

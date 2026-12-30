@@ -1230,7 +1230,7 @@ impl PdfView {
     fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         let m = k.modifiers;
-        if m.platform && !m.control && !m.alt && !m.shift && k.key == "f" {
+        if m.secondary(cx) && !(m.platform && m.control) && !m.alt && !m.shift && k.key == "f" {
             self.open_find(window, cx);
             cx.stop_propagation();
             return;
@@ -1256,7 +1256,7 @@ impl PdfView {
     }
 
     fn on_scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if e.modifiers.platform {
+        if e.modifiers.secondary(cx) {
             let dy = e.delta.pixel_delta(px(SCROLL_LINE)).y.as_f32();
             self.set_zoom(self.zoom * (-dy / 200.0).exp(), cx);
             cx.stop_propagation();
@@ -2022,7 +2022,7 @@ mod tests {
         cx.simulate_event(ScrollEvent {
             position: b.center(),
             delta: ScrollDelta::Pixels(point(px(0.0), px(-100.0))),
-            modifiers: Modifiers::command(),
+            modifiers: crate::main_modifiers(),
             ..Default::default()
         });
         assert!(view.read_with(cx, |v, _| v.zoom()) > 1.0);
@@ -2428,7 +2428,7 @@ mod tests {
         assert_eq!(find_label(&view, cx), None);
         assert!(cx.debug_bounds("pdf-find").is_none());
 
-        keys("cmd-f", cx);
+        keys("secondary-f", cx);
         assert!(cx.debug_bounds("pdf-find").is_some());
         assert_eq!(find_label(&view, cx).as_deref(), Some(""));
         assert!(!view_focused(&view, cx), "the find field has the keyboard");
@@ -2466,7 +2466,7 @@ mod tests {
         let (_dir, path) = pdf_on_disk();
         let (view, _log, cx) = open_logged(path, cx);
         view.update(cx, |v, cx| v.jump_to_page(2, cx));
-        keys("cmd-f", cx);
+        keys("secondary-f", cx);
         cx.simulate_input("o");
         searched(&view, cx);
         assert_eq!(find_label(&view, cx).as_deref(), Some("2 / 2"));
@@ -2477,7 +2477,7 @@ mod tests {
     fn the_find_field_keeps_its_keys(cx: &mut TestAppContext) {
         let (_dir, path) = pdf_on_disk();
         let (view, _log, cx) = open_logged(path, cx);
-        keys("cmd-f", cx);
+        keys("secondary-f", cx);
         let zoom = view.read_with(cx, |v, _| v.zoom());
         keys("= - - 0 + j k left right pagedown", cx);
         assert_eq!(view.read_with(cx, |v, _| v.zoom()), zoom);
@@ -2488,7 +2488,7 @@ mod tests {
     fn only_the_last_query_counts_and_no_match_says_so(cx: &mut TestAppContext) {
         let (_dir, path) = pdf_on_disk();
         let (view, _log, cx) = open_logged(path, cx);
-        keys("cmd-f", cx);
+        keys("secondary-f", cx);
         cx.simulate_input("o");
         cx.simulate_input("qq");
         searched(&view, cx);
@@ -2505,7 +2505,7 @@ mod tests {
     fn escape_from_the_pages_and_the_close_button_end_the_find(cx: &mut TestAppContext) {
         let (_dir, path) = pdf_on_disk();
         let (view, _log, cx) = open_logged(path, cx);
-        keys("cmd-f", cx);
+        keys("secondary-f", cx);
         cx.update(|window, cx| {
             let pages = view.read(cx).focus.clone();
             window.focus(&pages, cx);
@@ -2513,14 +2513,14 @@ mod tests {
         keys("escape", cx);
         assert_eq!(find_label(&view, cx), None);
 
-        keys("cmd-f", cx);
+        keys("secondary-f", cx);
         cx.simulate_input("o");
         searched(&view, cx);
         press("pdf-find-close", cx);
         assert_eq!(find_label(&view, cx), None);
         assert!(view_focused(&view, cx));
 
-        keys("cmd-f", cx);
+        keys("secondary-f", cx);
         cx.simulate_input("o");
         view.update(cx, |v, cx| v.release_images(cx));
         cx.executor().advance_clock(SEARCH_PAUSE);
@@ -2536,7 +2536,7 @@ mod tests {
         cx.simulate_resize(gpui_kit::size(px(800.0), px(200.0)));
         view.update(cx, |v, cx| v.set_zoom(ZOOM_MAX, cx));
         draw(cx);
-        keys("cmd-f", cx);
+        keys("secondary-f", cx);
         cx.simulate_input("o");
         searched(&view, cx);
         let at = cx.debug_bounds("pdf-find-active").expect("the match");

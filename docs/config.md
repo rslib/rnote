@@ -60,6 +60,11 @@ A key has its modifiers first and one key last, with `-` between them.
 | `cmd-shift-y` | A letter, after any of `cmd`, `ctrl`, `alt` and `shift` |
 | `ctrl-up` | A key with a name, such as `enter`, `escape`, `up` or `f5` |
 | `cmd-j r` | Two keys, one after the other |
+| `super-k` | The Super key of Linux, which is Cmd on macOS |
+
+`cmd` is Ctrl on Linux, so one config has the usual keys on each system.
+For `shift` and a symbol, such as `cmd-shift-9`, rnote on Linux expects a US keyboard.
+On another keyboard, write the symbol that the two keys make, such as `cmd-)`.
 
 Yours wins over [a key of rnote](keys.md), and a key that rnote cannot read does nothing.
 

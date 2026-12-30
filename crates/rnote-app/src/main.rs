@@ -73,6 +73,16 @@ pub fn write_heap_profile() {
     drop(HEAP.lock().map(|mut h| h.take()));
 }
 
+/// Cmd on macOS and Ctrl elsewhere, held for a click.
+#[cfg(test)]
+fn main_modifiers() -> gpui_kit::Modifiers {
+    gpui_kit::Modifiers {
+        platform: cfg!(target_os = "macos"),
+        control: !cfg!(target_os = "macos"),
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 fn test_dir() -> PathBuf {
     // A window can still write during shutdown, after the test body returns.

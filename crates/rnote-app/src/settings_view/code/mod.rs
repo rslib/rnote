@@ -796,14 +796,14 @@ impl SettingsView {
         list.map_or(Vec::new(), List::labels)
     }
 
-    pub(super) fn code_state_now(&self) -> (String, bool) {
+    pub(super) fn code_state_now(&self, cx: &App) -> (String, bool) {
         let problems = self.code_problems(self.scope);
         if problems.is_empty() {
-            return (self.code_says(None).to_string(), false);
+            return (self.code_says(None, cx).to_string(), false);
         }
         let lines = problems
             .into_iter()
-            .map(|p| self.code_says(Some(p)).to_string());
+            .map(|p| self.code_says(Some(p), cx).to_string());
         (lines.collect::<Vec<_>>().join("\n"), true)
     }
 
