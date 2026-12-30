@@ -101,8 +101,9 @@ jobs:
           gh api -X PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=true > /dev/null
           # rnote reads this one to see if a newer nightly is ready.
           gh release upload nightly --clobber latest.json
-          gh release upload nightly --clobber SHA256SUMS
           # The names hold the date, so the files of the last nightly are still there.
-          gh release view nightly --json assets --jq '.assets[].name' | while read -r name; do
+          names=$(gh release view nightly --json assets --jq '.assets[].name')
+          while read -r name; do
             [ -e "$name" ] || gh release delete-asset nightly "$name" --yes
-          done
+          done <<< "$names"
+          gh release upload nightly --clobber SHA256SUMS

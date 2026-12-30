@@ -37,8 +37,8 @@ On Linux, have glibc 2.35 or newer, as in Ubuntu 22.04, and a Vulkan driver.
 The AppImage is one file that runs as it is:
 
 ```bash
-chmod +x rnote-0.2.0-linux-x86_64.AppImage
-./rnote-0.2.0-linux-x86_64.AppImage ~/Notes
+chmod +x rnote-nightly-2026-12-30-faf7992-linux-x86_64.AppImage
+./rnote-nightly-2026-12-30-faf7992-linux-x86_64.AppImage ~/Notes
 ```
 
 Use the name of your own file here and below.
@@ -48,7 +48,7 @@ The `.tar.gz` file puts the programs in `~/.local/bin`, and rnote in the menu of
 
 ```bash
 mkdir -p ~/.local
-tar -C ~/.local --strip-components=1 -xzf rnote-0.2.0-linux-x86_64.tar.gz
+tar -C ~/.local --strip-components=1 -xzf rnote-nightly-2026-12-30-faf7992-linux-x86_64.tar.gz
 ```
 
 ## Get the command line tools
