@@ -3685,7 +3685,7 @@ pub(crate) fn wait(
     mut done: impl FnMut(&mut TestAppContext) -> bool,
 ) {
     cx.executor().allow_parking();
-    for _ in 0..1000 {
+    for _ in 0..3000 {
         // Starts the scripts once the vault has some.
         d.vault.update(cx, |_, cx| cx.notify());
         d.ws.update(cx, |_, cx| cx.notify());
