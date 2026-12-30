@@ -148,7 +148,10 @@ declare module "rnote" {
   /** Works with tabs, panes and panels. */
   export const Workspace: Context.Service<WorkspaceService, WorkspaceService>;
 
-  /** Colors by name, each as `#RRGGBB`. The ones that you leave out follow from `page`, `text` and `accent`. */
+  /**
+   * Colors by name, each as `#RRGGBB`. The ones that you leave out follow from `page`, `text` and
+   * `accent`, except `error`, `agent`, the callouts and the colors of code.
+   */
   export interface ThemeColors {
     /** The note and its tabs. */
     page?: string;
