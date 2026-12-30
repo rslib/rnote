@@ -67,6 +67,8 @@ fn click_until(
     });
     click(d.w, what, cx);
     wait(d, cx, text, |cx| {
+        let refused = toast(view, cx).filter(|(_, refused)| *refused);
+        assert_eq!(refused, None, "{what} did not write {text}");
         view.read_with(cx, |v, _| v.edits.is_empty() && v.writes % 2 == 0)
             && config(d).contains(text) == has
     });
