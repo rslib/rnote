@@ -245,22 +245,26 @@ impl EditorView {
         }
     }
 
-    /// Unfolds each of the lines `picked` of the list from `first` that takes new lines when it
+    /// Unfolds each of the lines `picked`, in order, of the list from `first` that takes new lines when it
     /// goes a level up: the ones after it under the same item.
     pub(super) fn unfold_for_new(&mut self, first: usize, list: &Outline, picked: &[usize]) {
-        let takes = |i: &usize| {
-            let up = list.parent(*i).filter(|up| !picked.contains(up));
-            up.is_some_and(|up| list.end(*i) < list.end(up))
+        if self.folded.is_empty() {
+            return;
+        }
+        let is_picked = |i: usize| picked.binary_search(&i).is_ok();
+        let takes = |i: usize| {
+            let up = list.parent(i).filter(|up| is_picked(i) && !is_picked(*up));
+            up.is_some_and(|up| {
+                let mut after = list.end(i)..list.end(up);
+                let next = after.find(|n| list.parent(*n) == Some(up));
+                next.is_some_and(|next| !is_picked(next))
+            })
         };
-        let lines: Vec<usize> = picked
-            .iter()
-            .filter(|i| takes(i))
-            .map(|i| first + i)
-            .collect();
+        let in_list = first..first + list.len();
         let mut folded = std::mem::take(&mut self.folded);
         folded.retain(|fold| {
-            self.line_of_fold(fold)
-                .is_none_or(|ix| !lines.contains(&ix))
+            let ix = self.line_of_fold(fold).filter(|ix| in_list.contains(ix));
+            ix.is_none_or(|ix| !takes(ix - first))
         });
         self.folded = folded;
         self.folds = None;

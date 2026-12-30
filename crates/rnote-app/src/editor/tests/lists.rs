@@ -609,6 +609,16 @@ fn no_key_deletes_text_that_a_fold_hides(cx: &mut TestAppContext) {
     assert_eq!(text(&view, cx), "- p\n- a\n  - x\n  - b");
     assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3]);
 
+    // `b` goes up too, so the fold stays.
+    let (view, cx) = open(cx, "- p\n  - a\n    - x\n  - b");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(1, cx)));
+    select(&view, 9, 21, cx);
+    draw(cx);
+    cx.simulate_keystrokes("shift-tab");
+    draw(cx);
+    assert_eq!(text(&view, cx), "- p\n- a\n  - x\n- b");
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 3]);
+
     // Another program puts the item of the caret under a folded one.
     let (view, cx) = open(cx, "- a\n  - b\n- d");
     cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(0, cx)));
