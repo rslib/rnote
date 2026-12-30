@@ -712,6 +712,7 @@ fn a_tab_dragged_out_of_the_window_moves_to_a_new_window(cx: &mut TestAppContext
 #[gpui_kit::test]
 fn a_dropped_tab_is_under_the_pointer_with_and_without_the_vault_rail(cx: &mut TestAppContext) {
     let _vault = setup(cx);
+    let mut starts = Vec::new();
     for has_rail in [false, true] {
         cx.update(|cx| {
             let recent: &[&str] = if has_rail {
@@ -733,14 +734,16 @@ fn a_dropped_tab_is_under_the_pointer_with_and_without_the_vault_rail(cx: &mut T
         let screen = origin(wa.into(), cx) + to;
         drag_tab(wa, "tab-0-A.md", to, cx);
         let new = cx.windows().into_iter();
-        let new = new.filter(|w| *w != wa.into() && !before.contains(w));
-        let new = new.last().expect("the new window");
+        let mut new = new.filter(|w| *w != wa.into() && !before.contains(w));
+        let new = new.next_back().expect("the new window");
         cx.simulate_window_resize(new, size(px(1280.), px(820.)));
         let pointer = screen - origin(new, cx);
         let tab = VisualTestContext::from_window(new, cx).debug_bounds("tab-0-A.md");
         let tab = tab.expect("the tab");
         assert!(tab.contains(&pointer), "{has_rail} {tab:?} {pointer:?}");
+        starts.push(tab.left());
     }
+    assert!(starts[0] < starts[1], "the rail shows");
 }
 
 #[gpui_kit::test]

@@ -244,9 +244,9 @@ pub fn move_tab_to_window(
 }
 
 /// Moves tab `key` of `source` to a new window of `size` with its tab strip under
-/// `at`, where a drag of the tab let go. `grip` is a point on that tab in the new window.
-/// `at` counts from the source window's `display`, as gpui places windows; the new window opens on that display, moved in
-/// to stay on it.
+/// `at`, where a drag of the tab let go. `grip` is a point on that tab in the new
+/// window. `at` counts from the source window's `display`, as gpui places windows; the new
+/// window opens on that display, moved in to stay on it.
 pub fn drop_tab_to_window(
     source: Entity<Workspace>,
     key: EdKey,
@@ -1782,7 +1782,8 @@ impl Shell {
         };
         let asks = |o: &Open| o.workspace.read(cx).drawn.read(cx).has_question;
         // The sidebar of rnote lies over the skin in a narrow window.
-        let is_over = self.overlay && !skin.is_some_and(|tree| tree.has_piece("files"));
+        let has_files = skin.is_some_and(|tree| tree.has_piece("files"));
+        let is_over = self.overlay && self.settings.is_none() && !has_files;
         let is_covered = self.flame().is_some() || is_over || self.open.as_ref().is_some_and(asks);
         let has_own = front.is_some_and(|tree| tree.has_command("close-window"));
         let hides = has_own && !is_covered && !window.is_fullscreen();
