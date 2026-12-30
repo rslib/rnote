@@ -26,8 +26,9 @@ use crate::theme::{Look, Skin, fill, tint, window_font};
 use crate::vault::{EngineHandle, NoteBody, Vault};
 use crate::workspace::Workspace;
 
-/// The tabs of the panel with no extension, and the room at their left.
+/// The tabs of the panel with no extension, and the room at their left. A PDF has wider ones.
 const TABS_W: f32 = 200.0;
+const PDF_TABS_W: f32 = 210.0;
 pub const PANEL_W: f32 = 248.0;
 const PAD_X: f32 = 16.0;
 const TAB_GAP: f32 = 16.0;
@@ -1224,7 +1225,7 @@ impl Render for RightPanel {
             false => frame::room(window, cx).right,
         };
         // Under the window buttons when they are too wide to be beside the tabs.
-        let is_under = room > PANEL_W - TABS_W;
+        let is_under = room > PANEL_W - if pdf { PDF_TABS_W } else { TABS_W };
         let header = || div().h(px(HEADER_H)).flex_none();
         let tabs = h_flex()
             .id("right-panel-tabs")

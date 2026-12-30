@@ -769,8 +769,12 @@ impl<'a> Painter<'a> {
                 let children = self.children(node, cx);
                 let fills = self.fills.contains(&name.as_str());
                 let along = if in_col { style.height } else { style.width };
-                // A strip that moves the window can be under it.
-                frame::takes_press(el.flex())
+                // The room beside the tabs moves the window as the header row of rnote does.
+                let el = match name.as_str() {
+                    "tabs" => el,
+                    _ => frame::takes_press(el),
+                };
+                el.flex()
                     .when(self.in_mover, |el| el.occlude())
                     .when(fills, |el| el.self_stretch())
                     .when(fills && along.is_none(), |el| {

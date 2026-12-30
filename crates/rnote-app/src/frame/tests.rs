@@ -1,6 +1,12 @@
-use gpui_kit::{Modifiers, MouseUpEvent, TestAppContext, Tiling, VisualTestContext, WindowHandle};
+use gpui_kit::{
+    AnyWindowHandle, Context, Modifiers, MouseUpEvent, Render, TestAppContext, Tiling,
+    VisualTestContext, WeakEntity, WindowHandle,
+};
 
 use super::*;
+use rnote_client::script::theme::{NodeStyle, SkinNode, SkinNodeKind};
+
+use crate::drawn::{Drawn, Painter};
 use crate::shell::Shell;
 use crate::workspace::windows::draw;
 use crate::workspace::wiring_tests::dir_vault;
@@ -10,6 +16,29 @@ use crate::workspace::wiring_tests::dir_vault;
 pub struct Asked(pub Vec<Ask>);
 
 impl Global for Asked {}
+
+/// A part of a skin 300 px wide with 100 px of its own room at the left, over a header row.
+struct Part {
+    tree: SkinNode,
+    drawn: WeakEntity<Drawn>,
+}
+
+impl Render for Part {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut piece = |_: &str, _: &NodeStyle, _, _: &mut App| {
+            let tab = takes_press(div().w(px(50.)).h(px(HEADER_H)));
+            Some(tab.into_any_element())
+        };
+        let mut painter = Painter::new(Skin::default(), self.drawn.clone(), &[], &mut piece);
+        let part = painter.paint(&self.tree, cx);
+        let strip = div().absolute().top_0().left_0().w_full().h(px(HEADER_H));
+        div()
+            .size_full()
+            .child(drag_row(strip, window))
+            .child(part)
+            .child(follow())
+    }
+}
 
 const W: f32 = 1300.;
 const H: f32 = 820.;
@@ -95,7 +124,12 @@ fn a_tiled_side_has_no_line_and_no_shadow(cx: &mut TestAppContext) {
 }
 
 /// Presses the left button at `from` and moves it by `by`.
-fn drag(from: Point<Pixels>, by: (f32, f32), w: WindowHandle<Shell>, cx: &mut TestAppContext) {
+fn drag(
+    from: Point<Pixels>,
+    by: (f32, f32),
+    w: impl Into<AnyWindowHandle>,
+    cx: &mut TestAppContext,
+) {
     let mut vcx = VisualTestContext::from_window(w.into(), cx);
     vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
     let to = from + point(px(by.0), px(by.1));
@@ -111,7 +145,7 @@ fn press(
     button: MouseButton,
     count: usize,
     to: Point<Pixels>,
-    w: WindowHandle<Shell>,
+    w: impl Into<AnyWindowHandle>,
     cx: &mut TestAppContext,
 ) {
     let mut vcx = VisualTestContext::from_window(w.into(), cx);
@@ -193,4 +227,32 @@ fn the_settings_leave_room_for_the_buttons(cx: &mut TestAppContext) {
     let first = at("window-minimize", w, cx);
     let scope = at("settings-All vaults", w, cx);
     assert!(scope.right() <= first.left(), "{scope:?} {first:?}");
+}
+
+#[gpui_kit::test]
+fn the_room_beside_the_tabs_of_a_skin_moves_the_window(cx: &mut TestAppContext) {
+    let vault = dir_vault(&[], cx);
+    let drawn = vault.ws.read_with(cx, |w, _| w.drawn.downgrade());
+    for (name, moves) in [("tabs", vec![Ask::Move]), ("search", vec![])] {
+        let style = NodeStyle {
+            width: Some(300.),
+            pad: [0., 0., 0., 100.],
+            ..NodeStyle::default()
+        };
+        let tree = SkinNode {
+            kind: SkinNodeKind::Piece(name.into()),
+            style: Box::new(style),
+            children: Vec::new(),
+        };
+        let drawn = drawn.clone();
+        let w = cx.add_window(|_, _| Part { tree, drawn });
+        let tiling = Tiling::default();
+        cx.simulate_window_decorations_change(w.into(), Decorations::Client { tiling });
+        w.update(cx, |_, _, cx| cx.notify()).unwrap();
+        draw(w, cx);
+        drag(point(px(20.), px(20.)), (MOVE_FROM, 0.), w, cx);
+        assert_eq!(asked(cx), moves, "the room of {name}");
+        drag(point(px(120.), px(20.)), (MOVE_FROM, 0.), w, cx);
+        assert_eq!(asked(cx), [], "the tab in {name}");
+    }
 }
