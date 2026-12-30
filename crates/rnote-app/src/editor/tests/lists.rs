@@ -397,10 +397,7 @@ fn a_line_joins_what_is_under_an_item(cx: &mut TestAppContext) {
 
 /// Where the dot of line `ix` is.
 fn dot(view: &Entity<EditorView>, ix: usize, cx: &mut VisualTestContext) -> Point<Pixels> {
-    cx.update(|_, cx| {
-        let mut dots = view.read(cx).dot_rects();
-        dots.find(|(_, line)| *line == ix).unwrap().0.center()
-    })
+    cx.update(|_, cx| view.read(cx).handle_of(ix).unwrap().center())
 }
 
 #[gpui_kit::test]
@@ -716,8 +713,12 @@ fn drag(
     by: (f32, f32),
     cx: &mut VisualTestContext,
 ) {
-    let from = dot(view, line, cx);
     let to = dot(view, to, cx) + point(px(by.0), px(by.1));
+    drag_to(view, line, to, cx);
+}
+
+fn drag_to(view: &Entity<EditorView>, line: usize, to: Point<Pixels>, cx: &mut VisualTestContext) {
+    let from = dot(view, line, cx);
     cx.simulate_mouse_move(from, None, Modifiers::default());
     draw(cx);
     cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
@@ -739,6 +740,7 @@ fn a_dragged_item_goes_where_the_line_shows(cx: &mut TestAppContext) {
         // As deep as the item above lets it, and no less deep than the one below.
         ("- a\n- b\n- c", 2, 0, (level * 5.0, 8.0), "- a\n  - c\n- b"),
         ("- a\n  - x\n- b", 2, 0, (0.0, 8.0), "- a\n  - b\n  - x"),
+        ("- [ ] a\n- [x] b", 1, 0, (0.0, -8.0), "- [x] b\n- [ ] a"),
         // On itself nothing changes.
         ("- a\n  - x\n- b", 0, 1, (0.0, 0.0), "- a\n  - x\n- b"),
         // The text of an item stays with it.
@@ -757,6 +759,103 @@ fn a_dragged_item_goes_where_the_line_shows(cx: &mut TestAppContext) {
         cx.simulate_keystrokes("secondary-z");
         assert_eq!(text(&view, cx), note, "one step of undo");
     }
+}
+
+#[gpui_kit::test]
+fn a_dragged_item_goes_to_another_list_or_to_the_text(cx: &mut TestAppContext) {
+    // The item goes to the top or the bottom half of the line `to`.
+    for (note, line, to, is_top, new) in [
+        // Into a list that numbers its items, and the old one counts again.
+        (
+            "1. a\n2. b\n3. c\n\ntext\n\n1. x\n2. y",
+            1,
+            6,
+            false,
+            "1. a\n2. c\n\ntext\n\n1. x\n2. b\n3. y",
+        ),
+        (
+            "- x\n\ntext\n\n- a\n  - b\n- c",
+            4,
+            0,
+            true,
+            "- a\n  - b\n- x\n\ntext\n\n- c",
+        ),
+        // Between two paragraphs, and no paragraph is cut in two.
+        (
+            "one\n\ntwo\n\n- a\n- b",
+            5,
+            2,
+            true,
+            "one\n\n- b\n\ntwo\n\n- a",
+        ),
+        (
+            "one\nmore\n\n- a\n- b",
+            4,
+            0,
+            false,
+            "one\nmore\n\n- b\n- a",
+        ),
+        ("# T\none\n\n- a", 3, 1, true, "# T\n- a\n\none\n"),
+        // The last item of a list takes its empty lines away.
+        ("- a\n\none\n\ntwo", 0, 4, false, "one\n\ntwo\n\n- a"),
+        (
+            "- a\n\n```\ncode\n```\nend",
+            0,
+            3,
+            false,
+            "```\ncode\n```\n\n- a\n\nend",
+        ),
+    ] {
+        let (view, cx) = open(cx, note);
+        draw(cx);
+        let place = view.read_with(cx, |v, _| {
+            let row = v.frame.lines.iter().find(|row| row.ix == to).unwrap();
+            let y = row.y + row.laid.height() * if is_top { 0.25 } else { 0.75 };
+            v.frame.bounds.origin + point(px(2.0), y)
+        });
+        drag_to(&view, line, place, cx);
+        assert_eq!(text(&view, cx), new, "{line} to {to} in {note:?}");
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(text(&view, cx), note, "one step of undo");
+    }
+}
+
+#[gpui_kit::test]
+fn a_dragged_item_keeps_its_fold_and_the_caret_in_another_list(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "- a\n  - b\n- c\n\ntext\n\n- x\n- y");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(0, cx)));
+    select(&view, 3, 3, cx);
+    draw(cx);
+    drag(&view, 0, 6, (0.0, 8.0), cx);
+    assert_eq!(text(&view, cx), "- c\n\ntext\n\n- x\n- a\n  - b\n- y");
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3, 4, 5, 7]);
+    cx.simulate_input("!");
+    assert_eq!(text(&view, cx), "- c\n\ntext\n\n- x\n- a!\n  - b\n- y");
+}
+
+#[test]
+fn an_item_goes_to_the_end_of_a_note_that_is_not_open() {
+    use crate::editor::carry::{as_note, with_item_at_end};
+
+    let item = ["- a", "  - b"].map(String::from);
+    for (note, new) in [
+        ("", "- a\n  - b\n"),
+        ("text\n", "text\n\n- a\n  - b\n"),
+        ("1. x\n2. y\n\nend\n", "1. x\n2. y\n3. a\n   - b\n\nend\n"),
+        ("- x\n  - y\n", "- x\n  - y\n- a\n  - b\n"),
+        (
+            "---\ntags:\n- z\n---\n```\n- no\n```\n",
+            "---\ntags:\n- z\n---\n```\n- no\n```\n\n- a\n  - b\n",
+        ),
+        ("- x\r\nend\r\n", "- x\r\n- a\r\n  - b\r\nend\r\n"),
+    ] {
+        assert_eq!(with_item_at_end(note, &item), new, "{note:?}");
+    }
+
+    let item = "- [ ] a *b*\n  text\n\n  1. c\n     - d";
+    let item: Vec<String> = item.split('\n').map(String::from).collect();
+    assert_eq!(as_note(&item, "a b"), "a *b*\n\ntext\n\n1. c\n   - d\n");
+    assert_eq!(as_note(&["- a".to_string()], "a"), "");
 }
 
 #[gpui_kit::test]

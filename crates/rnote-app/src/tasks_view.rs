@@ -115,6 +115,17 @@ const TASK_NAME_MAX: usize = 180;
 /// The vault root path for a task note titled `title`: the title as a safe file name,
 /// numbered (`Name 2.md`) while `taken` says a note has it. None for an empty title.
 pub fn task_note_path(title: &str, taken: impl Fn(&str) -> bool) -> Option<String> {
+    let stem = safe_stem(title, "Task")?;
+    let first = format!("{stem}.md");
+    if !taken(&first) {
+        return Some(first);
+    }
+    (2..).map(|n| format!("{stem} {n}.md")).find(|p| !taken(p))
+}
+
+/// `title` as a file name with no extension, or `other` when no char of it is left. None for an
+/// empty title.
+pub fn safe_stem(title: &str, other: &str) -> Option<String> {
     let title = title.trim();
     if title.is_empty() {
         return None;
@@ -137,12 +148,7 @@ pub fn task_note_path(title: &str, taken: impl Fn(&str) -> bool) -> Option<Strin
         })
         .collect();
     let stem = stem.trim_matches(|c: char| c == '.' || c.is_whitespace());
-    let stem = if stem.is_empty() { "Task" } else { stem };
-    let first = format!("{stem}.md");
-    if !taken(&first) {
-        return Some(first);
-    }
-    (2..).map(|n| format!("{stem} {n}.md")).find(|p| !taken(p))
+    Some(if stem.is_empty() { other } else { stem }.to_string())
 }
 
 /// The text of a new task note: front matter with the status and a scheduled date.

@@ -2790,6 +2790,24 @@ fn down(at: Point<Pixels>, clicks: usize) -> MouseDownEvent {
     }
 }
 
+/// A press and a release at `at` with no frame between them.
+fn click_now(
+    v: &mut EditorView,
+    at: Point<Pixels>,
+    clicks: usize,
+    window: &mut Window,
+    cx: &mut Context<EditorView>,
+) {
+    v.on_mouse_down(&down(at, clicks), window, cx);
+    let up = gpui_kit::MouseUpEvent {
+        position: at,
+        modifiers: Modifiers::none(),
+        button: MouseButton::Left,
+        click_count: clicks,
+    };
+    v.on_mouse_up(&up, window, cx);
+}
+
 #[test]
 fn a_double_click_on_a_task_box_toggles_once_and_selects_nothing() {
     let mut cx = text_cx();
@@ -2797,9 +2815,9 @@ fn a_double_click_on_a_task_box_toggles_once_and_selects_nothing() {
     let at = box_spot(&view, 1, cx);
     let stale = cx.update(|window, cx| {
         view.update(cx, |v, cx| {
-            v.on_mouse_down(&down(at, 1), window, cx);
+            click_now(v, at, 1, window, cx);
             let stale = v.frame.stale;
-            v.on_mouse_down(&down(at, 2), window, cx);
+            click_now(v, at, 2, window, cx);
             stale
         })
     });
@@ -2818,7 +2836,7 @@ fn a_press_on_a_task_box_right_after_an_outside_change_does_nothing() {
         view.update(cx, |v, cx| {
             v.disk_changed("xyz\n- [ ] buy".into(), "h1".into(), cx);
             let stale = v.frame.stale;
-            v.on_mouse_down(&down(at, 1), window, cx);
+            click_now(v, at, 1, window, cx);
             stale
         })
     });
@@ -2838,7 +2856,7 @@ fn a_press_on_a_stale_box_after_a_line_above_is_added_does_nothing_until_the_nex
             v.disk_changed("new\na\n- [ ] one\n- [ ] two".into(), "h1".into(), cx);
             assert!(v.frame.stale, "the press comes before a frame");
             let caret = (v.head(), v.selection_range());
-            v.on_mouse_down(&down(at, 1), window, cx);
+            click_now(v, at, 1, window, cx);
             assert_eq!((v.head(), v.selection_range()), caret);
             caret
         })

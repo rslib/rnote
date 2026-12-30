@@ -1,0 +1,143 @@
+use super::*;
+use gpui_kit::{MouseButton, Pixels, Point, point, px};
+
+fn row(path: &str, vcx: &mut VisualTestContext) -> Point<Pixels> {
+    let bounds = vcx.debug_bounds(format!("row-{path}").leak());
+    bounds.unwrap_or_else(|| panic!("a row of {path}")).center()
+}
+
+fn drag(from: Point<Pixels>, to: Point<Pixels>, vcx: &mut VisualTestContext) {
+    let draw = |vcx: &mut VisualTestContext| {
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    vcx.simulate_mouse_move(from, None, Modifiers::default());
+    draw(vcx);
+    vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    for at in [from + point(px(4.0), px(4.0)), to, to] {
+        vcx.simulate_mouse_move(at, MouseButton::Left, Modifiers::default());
+        draw(vcx);
+    }
+    vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    draw(vcx);
+}
+
+/// The vault `notes` on the disk too, with `A.md` open.
+fn open_vault(notes: &[(&str, &str)], cx: &mut TestAppContext) -> (Dir, Entity<EditorView>) {
+    let d = dir_vault(notes, cx);
+    for (path, text) in notes {
+        let path = d.root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    fake_engine(&d, None, cx);
+    d.vault.update(cx, |v, _| {
+        crate::vault::tests::sync(v);
+        v.name = Some("t".into());
+    });
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    let view = editor(&d, 0, "A.md", cx);
+    (d, view)
+}
+
+fn dot(view: &Entity<EditorView>, line: usize, cx: &mut TestAppContext) -> Point<Pixels> {
+    view.read_with(cx, |v, _| v.handle_of(line).unwrap().center())
+}
+
+fn on_disk(d: &Dir, path: &str) -> String {
+    std::fs::read_to_string(d.root.join(path)).unwrap_or_default()
+}
+
+#[gpui_kit::test]
+fn an_item_dropped_on_a_note_goes_to_its_last_list(cx: &mut TestAppContext) {
+    let notes = [
+        ("A.md", "1. a\n2. b\n   - c\n3. d\n"),
+        ("B.md", "# B\n\n- x\n\nend\n"),
+        ("Z.png", ""),
+    ];
+    let (d, view) = open_vault(&notes, cx);
+    let from = dot(&view, 1, cx);
+    let vcx = &mut VisualTestContext::from_window(d.w.into(), cx);
+    for path in ["A.md", "Z.png"] {
+        let to = row(path, vcx);
+        drag(from, to, vcx);
+        assert_eq!(text(&view, vcx), notes[0].1, "{path} takes no item");
+    }
+    let to = row("B.md", vcx);
+    drag(from, to, vcx);
+    wait(&d, vcx, "the item to go", |cx| {
+        text(&view, cx) == "1. a\n2. d\n"
+    });
+    assert_eq!(on_disk(&d, "B.md"), "# B\n\n- x\n- b\n   - c\n\nend\n");
+    assert_eq!(notice(&d, vcx).as_deref(), Some("Moved to B."));
+
+    // An open note takes it in its editor.
+    d.ws.update(vcx, |w, cx| {
+        w.open_note("B.md", cx);
+        w.open_note("A.md", cx);
+    });
+    draw(d.w, vcx);
+    let view = editor(&d, 0, "A.md", vcx);
+    let from = dot(&view, 0, vcx);
+    drag(from, to, vcx);
+    let other = d.ws.read_with(vcx, |w, _| {
+        let found = w.eds.open.get(&(0, "B.md".to_string()));
+        found.map(|ed| ed.view.clone())
+    });
+    wait(&d, vcx, "the second item to go", |cx| {
+        text(&view, cx) == "1. d\n"
+    });
+    let new = match &other {
+        Some(other) => text(other, vcx),
+        None => on_disk(&d, "B.md"),
+    };
+    assert_eq!(new, "# B\n\n- x\n- b\n   - c\n- a\n\nend\n");
+}
+
+#[gpui_kit::test]
+fn an_item_dropped_on_a_folder_is_a_note_there(cx: &mut TestAppContext) {
+    let notes = [
+        ("A.md", "- a\n- [ ] do *b*\n  - c\n- [[Old]]\n"),
+        ("In/do b.md", ""),
+        ("Old.md", "old"),
+    ];
+    let (d, view) = open_vault(&notes, cx);
+    let from = dot(&view, 1, cx);
+    let vcx = &mut VisualTestContext::from_window(d.w.into(), cx);
+    let to = row("In", vcx);
+    drag(from, to, vcx);
+    let new = "- a\n- [ ] [[do b 2]]\n- [[Old]]\n";
+    wait(&d, vcx, "the link", |cx| text(&view, cx) == new);
+    assert_eq!(on_disk(&d, "In/do b 2.md"), "do *b*\n\n- c\n");
+
+    // The note of an item that is only a link goes there.
+    let from = dot(&view, 2, vcx);
+    drag(from, to, vcx);
+    wait(&d, vcx, "the note to move", |_| {
+        on_disk(&d, "In/Old.md") == "old"
+    });
+    assert_eq!(text(&view, vcx), new);
+}
+
+#[gpui_kit::test]
+fn a_note_dragged_in_the_list_goes_to_the_folder(cx: &mut TestAppContext) {
+    let notes = [
+        ("A.md", "a"),
+        ("In/A.md", "taken"),
+        ("In/c.md", "c"),
+        ("b.md", "b"),
+    ];
+    let (d, _) = open_vault(&notes, cx);
+    let vcx = &mut VisualTestContext::from_window(d.w.into(), cx);
+    let (from, to) = (row("A.md", vcx), row("In", vcx));
+    drag(from, to, vcx);
+    let why = "In already has a file named A.md.";
+    assert_eq!(notice(&d, vcx).as_deref(), Some(why));
+    assert_eq!(on_disk(&d, "A.md"), "a");
+    let from = row("b.md", vcx);
+    drag(from, to, vcx);
+    wait(&d, vcx, "the note to move", |_| {
+        on_disk(&d, "In/b.md") == "b"
+    });
+}

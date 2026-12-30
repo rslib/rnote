@@ -5,6 +5,7 @@ mod asks;
 mod boards;
 mod collab;
 mod command_asks;
+mod drops;
 mod editors;
 mod file_rows;
 mod history;

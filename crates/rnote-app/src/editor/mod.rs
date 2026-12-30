@@ -5,10 +5,11 @@
 pub mod bench;
 pub(crate) mod blocks;
 pub(crate) mod canvas;
+pub(crate) mod carry;
 mod commands;
 mod completion;
 pub(crate) mod custom_blocks;
-mod drag;
+pub(crate) mod drag;
 mod find;
 pub(crate) mod flame;
 mod folds;
@@ -414,6 +415,9 @@ pub struct EditorView {
     /// The item whose dot is under the pointer, and the one whose dot the mouse went down on.
     hover_dot: Option<usize>,
     pressed_dot: Option<usize>,
+    /// The task whose box is under the pointer, and the byte in the box that the mouse went down on.
+    hover_box: Option<usize>,
+    pressed_box: Option<usize>,
     /// Where the item that the mouse drags goes.
     drop_place: Option<drag::DropPlace>,
     /// How far the note scrolls in one step while an item is dragged at its edge, in px.
@@ -575,6 +579,8 @@ impl EditorView {
             hover_guide: None,
             hover_dot: None,
             pressed_dot: None,
+            hover_box: None,
+            pressed_box: None,
             drop_place: None,
             edge_step: 0.0,
             edge_task: None,

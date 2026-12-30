@@ -34,21 +34,13 @@ impl EditorView {
 
     /// The lines around `line` that are in one list, and the list itself.
     fn outline_at(&self, line: usize) -> Option<(usize, Outline)> {
-        let read = |ix: usize| {
-            let (text, code) = (self.line_text(ix), self.code_indent(ix));
-            let is_in = match &code {
-                Some(indent) => !indent.is_empty(),
-                None => text.trim().is_empty() || Outline::column(&text) > 0 || is_list_line(&text),
-            };
-            is_in.then_some((text, code))
-        };
-        let middle = read(line)?;
-        let mut lines: Vec<_> = (self.first_line()..line).rev().map_while(read).collect();
-        let first = line - lines.len();
-        lines.reverse();
-        lines.push(middle);
-        lines.extend((line + 1..self.editor.buffer().line_count()).map_while(read));
-        Some((first, Outline::new(lines)))
+        let note = self.first_line()..self.editor.buffer().line_count();
+        Outline::around(
+            line,
+            note,
+            |ix| self.line_text(ix),
+            |ix| self.code_indent(ix),
+        )
     }
 
     /// The list that line `ix` is in, with its first line. It keeps the list until the text

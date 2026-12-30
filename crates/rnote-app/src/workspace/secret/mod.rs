@@ -788,6 +788,13 @@ impl Workspace {
         open.find(|(k, _)| k.1 == path).map(|(_, n)| n.view.clone())
     }
 
+    /// The editor of the secret note `path` while it is not locked.
+    pub(super) fn secret_view_of(&self, path: &str) -> Option<Entity<EditorView>> {
+        let mut open = self.secrets.open.iter();
+        let (_, note) = open.find(|((_, at), _)| at == path)?;
+        Some(note.view.clone())
+    }
+
     pub(crate) fn is_unlocked(&self, path: &str) -> bool {
         self.secrets.open.keys().any(|k| k.1 == path)
     }

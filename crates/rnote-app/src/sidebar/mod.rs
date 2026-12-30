@@ -1,5 +1,6 @@
 //! The left sidebar: the vault name, the Files, Recent, Tasks and Search tabs and the tree.
 
+mod drops;
 pub mod recent;
 pub mod search;
 #[cfg(test)]
@@ -86,6 +87,7 @@ pub struct Sidebar {
     selected: Option<String>,
     renaming: Option<Renaming>,
     scroll: UniformListScrollHandle,
+    drops: drops::Drops,
     view: View,
     /// Recent hides your own edits.
     agents_only: bool,
@@ -129,6 +131,7 @@ impl Sidebar {
             selected: None,
             renaming: None,
             scroll: UniformListScrollHandle::new(),
+            drops: drops::Drops::default(),
             view: View::Files,
             agents_only: false,
             folded: HashSet::new(),
@@ -625,6 +628,9 @@ impl Sidebar {
                 false => dress.state(d, PartState::Selected, ROW_FILL, None),
             })
             .when(selected, |d| dress.state(d, PartState::Focus, 0.10, open))
+            .when(self.takes_drop(&row.path, cx), |d| {
+                d.bg(drops::drop_fill(p))
+            })
             .hover(|d| {
                 if is_drawn {
                     let d = dress.again(d, PartState::Hover);
@@ -683,6 +689,14 @@ impl Sidebar {
             .debug_selector(|| selector)
             .when(!folder, |d| {
                 let path = row.path.clone();
+                let held = drops::DraggedNote {
+                    path: path.clone().into(),
+                    p,
+                };
+                let d = d.on_drag(held, |held, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.new(|_| held.clone())
+                });
                 d.hoverable_tooltip(move |_, cx| peek(&path, cx))
                     .tooltip_show_delay(LIST_PEEK)
             });
@@ -1140,20 +1154,24 @@ impl Render for Sidebar {
         let focused = self.focus.contains_focused(window, cx)
             || self.workspace.read(cx).has_menu_from(&self.focus, cx);
         let this = cx.entity();
+        let row_h = dress.height(p.sizes.row_height);
         let list = match self.view {
-            View::Files => uniform_list("files", count, move |range, _, cx| {
-                this.update(cx, |s, cx| {
-                    let open = open_path.clone();
-                    s.draw_ahead(&range, open.as_deref(), focused, cx);
-                    range
-                        .map(|ix| s.render_row(ix, &dress, p, open.as_deref(), focused, cx))
-                        .collect::<Vec<_>>()
+            View::Files => {
+                let rows = uniform_list("files", count, move |range, _, cx| {
+                    this.update(cx, |s, cx| {
+                        let open = open_path.clone();
+                        s.draw_ahead(&range, open.as_deref(), focused, cx);
+                        range
+                            .map(|ix| s.render_row(ix, &dress, p, open.as_deref(), focused, cx))
+                            .collect::<Vec<_>>()
+                    })
                 })
-            })
-            .track_scroll(&self.scroll)
-            .flex_1()
-            .min_h_0()
-            .into_any_element(),
+                .track_scroll(&self.scroll)
+                .flex_1()
+                .min_h_0()
+                .into_any_element();
+                self.with_drops(rows, row_h, p, cx)
+            }
             View::Recent => self.recent(p, cx),
             View::Tasks => self.tasks(p, open_path.as_deref(), cx),
             View::Search => self.search_view(p, window, cx),

@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Bounds, Context, DragMoveEvent, EntityId, Pixels, Point, SharedString, Task,
-    Window, div, fill, point, px, size,
+    AnyElement, App, Bounds, Context, Div, DragMoveEvent, Pixels, Point, SharedString, Task,
+    WeakEntity, Window, div, fill, point, px, size,
 };
 use rnote_editor::Replace;
 
@@ -24,40 +24,44 @@ const PLACE_DOT: f32 = 7.0;
 /// What the mouse holds while it drags an item.
 #[derive(Clone)]
 pub struct DraggedItem {
-    from: EntityId,
+    pub source: WeakEntity<EditorView>,
+    /// The note that it is in.
+    pub note: SharedString,
     /// The text that `line` is a line of.
-    edit_gen: u64,
-    line: usize,
-    words: SharedString,
+    pub(super) edit_gen: u64,
+    pub(super) line: usize,
+    pub words: SharedString,
     /// How many items come along.
     count: usize,
+    /// It is in a secret note or part, which nothing leaves.
+    pub stays: bool,
     p: Skin,
 }
 
 impl Render for DraggedItem {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let p = self.p;
-        let more = (self.count > 0).then(|| {
-            div()
-                .flex_none()
-                .text_color(ink(p.muted))
-                .child(format!("+{}", self.count))
-        });
-        div()
-            .flex()
-            .gap(px(6.0))
-            .px(px(10.0))
-            .py(px(5.0))
-            .max_w(px(320.0))
-            .bg(ink(p.page))
-            .border_1()
-            .border_color(ink(p.line))
-            .rounded(px(p.sizes.radius))
-            .text_size(px(p.sizes.small()))
-            .text_color(ink(p.text))
-            .child(div().min_w_0().truncate().child(self.words.clone()))
-            .children(more)
+        let more = (self.count > 0).then(|| format!("+{}", self.count).into());
+        chip(self.words.clone(), more, self.p)
     }
+}
+
+/// What the mouse holds, as words in a small box.
+pub(crate) fn chip(words: SharedString, more: Option<SharedString>, p: Skin) -> Div {
+    let more = more.map(|more| div().flex_none().text_color(ink(p.muted)).child(more));
+    div()
+        .flex()
+        .gap(px(6.0))
+        .px(px(10.0))
+        .py(px(5.0))
+        .max_w(px(320.0))
+        .bg(ink(p.page))
+        .border_1()
+        .border_color(ink(p.line))
+        .rounded(px(p.sizes.radius))
+        .text_size(px(p.sizes.small()))
+        .text_color(ink(p.text))
+        .child(div().min_w_0().truncate().child(words))
+        .children(more)
 }
 
 /// Where the item goes when the mouse lets go.
@@ -66,6 +70,8 @@ pub(super) struct DropPlace {
     /// It goes in front of this line.
     pub(super) gap: usize,
     pub(super) level: usize,
+    /// The place is in the list that the item is in now.
+    in_list: bool,
     /// The top left of the line that shows the place, from the top left of the text.
     pub(super) at: Point<Pixels>,
 }
@@ -73,11 +79,13 @@ pub(super) struct DropPlace {
 impl EditorView {
     /// The part of the window over the dot under the pointer, which takes the item along.
     pub(super) fn drag_handle(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let line = self.pressed_dot.or(self.hover_dot)?;
-        let (rect, _) = self.dot_rects().find(|(_, ix)| *ix == line)?;
+        let line = self.pressed_dot.or(self.hover_dot).or(self.hover_box)?;
+        let rect = self.handle_of(line)?;
         let (first, list) = self.list_of(line)?;
         let held = DraggedItem {
-            from: cx.entity_id(),
+            source: cx.weak_entity(),
+            note: self.embed.note_path.clone().into(),
+            stays: self.is_secret(),
             edit_gen: self.edit_gen,
             line,
             words: self.words_shown(line),
@@ -96,6 +104,18 @@ impl EditorView {
         Some(handle.into_any_element())
     }
 
+    /// The dot, the number or the box of the item on `line` in the window.
+    pub(crate) fn handle_of(&self, line: usize) -> Option<Bounds<Pixels>> {
+        let mut dots = self.dot_rects();
+        let dot = dots.find(|(_, ix)| *ix == line).map(|(rect, _)| rect);
+        dot.or_else(|| {
+            let mut boxes = self.task_rects();
+            boxes
+                .find(|(_, of, _)| of.ix == line)
+                .map(|(rect, ..)| rect)
+        })
+    }
+
     pub(super) fn drag_over(
         &mut self,
         e: &DragMoveEvent<DraggedItem>,
@@ -103,7 +123,7 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         // The button comes up over the new place, which is no click.
-        self.pressed_dot = None;
+        (self.pressed_dot, self.pressed_box) = (None, None);
         let at = e.event.position;
         let is_in = e.bounds.contains(&at);
         let held = e.drag(cx).clone();
@@ -147,6 +167,41 @@ impl EditorView {
         })
     }
 
+    /// Whether `held` is an item of this text. A note can be open two times.
+    fn holds(&self, held: &DraggedItem, cx: &Context<Self>) -> bool {
+        if held.source.entity_id() == cx.entity_id() {
+            return held.edit_gen == self.edit_gen;
+        }
+        self.is_note_of(held)
+            && held.source.upgrade().is_some_and(|source| {
+                let source = source.read(cx);
+                source.edit_gen == held.edit_gen && source.text() == self.text()
+            })
+    }
+
+    /// Whether the item can come into this note from another one.
+    pub fn may_take(&self, held: &DraggedItem, cx: &App) -> bool {
+        !held.stays && !(self.is_secret() && self.has_secret_part(held, cx))
+    }
+
+    fn is_secret(&self) -> bool {
+        self.secret || self.inside_part
+    }
+
+    /// Whether a secret part, which can not be in another one, is under the item.
+    fn has_secret_part(&self, held: &DraggedItem, cx: &App) -> bool {
+        let source = held.source.upgrade();
+        let item = source.and_then(|source| source.read(cx).carried(held));
+        item.is_some_and(|item| {
+            let text = item.lines.join("\n");
+            rnote_core::without_secret_parts(&text).len() != text.len()
+        })
+    }
+
+    fn is_note_of(&self, held: &DraggedItem) -> bool {
+        !held.note.is_empty() && *held.note == *self.embed.note_path
+    }
+
     /// Where the item goes with the pointer at `at`: the row says between which lines, and how far
     /// right the pointer is says under which item.
     fn place_at(
@@ -155,11 +210,12 @@ impl EditorView {
         at: Point<Pixels>,
         cx: &Context<Self>,
     ) -> Option<DropPlace> {
-        if held.from != cx.entity_id() || held.edit_gen != self.edit_gen || self.frame.stale {
+        let is_own = self.holds(held, cx);
+        let is_closed = self.source_mode || self.stopped || self.paused || self.frame.stale;
+        if is_closed || !is_own && (!self.may_take(held, cx)) {
             return None;
         }
-        let (first, list) = self.list_of(held.line)?;
-        let item = held.line - first;
+        let own = self.list_of(held.line).filter(|_| is_own);
         let y = at.y - self.frame.bounds.origin.y;
         let rows = &self.frame.lines;
         let row = rows.iter().rfind(|row| row.y <= y).or(rows.first())?;
@@ -170,10 +226,20 @@ impl EditorView {
             None => row.ix + 1,
         };
         let title = self.zoomed().map(|lines| lines.start);
-        gap = gap.max(title.map_or(first, |title| title + 1));
-        if gap > first + list.len() || gap < first {
-            return None;
-        }
+        gap = gap.max(title.map_or(self.first_line(), |title| title + 1));
+        let own = own.filter(|(first, list)| (*first..=first + list.len()).contains(&gap));
+        let item = own.as_ref().map(|(first, _)| held.line - first);
+        let Some((first, list)) = own.or_else(|| self.list_near(gap)) else {
+            let gap = self.text_gap(gap);
+            let above = rows.iter().rfind(|row| row.ix < gap);
+            let y = above.map_or(px(0.0), |row| row.y + row.laid.height());
+            return Some(DropPlace {
+                gap,
+                level: 0,
+                in_list: false,
+                at: point(px(DOT_X), y),
+            });
+        };
         // The text of an item stays with it.
         gap = (gap..first + list.len())
             .find(|ix| list.is_item(ix - first))
@@ -181,7 +247,10 @@ impl EditorView {
         if title.is_some() {
             gap = gap.min(self.end_visible_line());
         }
-        let (levels, above) = list.levels_at(item, gap - first)?;
+        let (levels, above) = match item {
+            Some(item) => list.levels_at(item, gap - first)?,
+            None => list.levels_for_new(gap - first)?,
+        };
         let (mut least, mut most) = levels.into_inner();
         let hidden = self.levels_above();
         least = least.max(hidden);
@@ -210,6 +279,7 @@ impl EditorView {
         Some(DropPlace {
             gap,
             level,
+            in_list: item.is_some(),
             at: point(x, y),
         })
     }
@@ -220,17 +290,39 @@ impl EditorView {
             return;
         };
         cx.notify();
-        if held.from != cx.entity_id() || held.edit_gen != self.edit_gen {
-            return;
-        }
         let now = self.now(cx);
-        let Some((edits, line)) = self.put_item(held.line, &place, now) else {
-            return;
-        };
         let scroll = self.autoscroll;
-        self.edited(Some(edits), cx);
-        self.reveal_line(line);
+        let line = if !self.holds(held, cx) {
+            self.take_from_other(held, &place, cx)
+        } else if place.in_list {
+            self.put_item(held.line, &place, now).map(|(edits, line)| {
+                self.edited(Some(edits), cx);
+                line
+            })
+        } else {
+            self.move_out(held.line, &place, now, cx)
+        };
+        if let Some(line) = line {
+            self.reveal_line(line);
+        }
         self.autoscroll = scroll;
+    }
+
+    /// Adds the item of another note first and then takes it out there, so no words get lost.
+    fn take_from_other(
+        &mut self,
+        held: &DraggedItem,
+        place: &DropPlace,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let source = held.source.upgrade()?;
+        if source.entity_id() == cx.entity_id() || self.is_note_of(held) {
+            return None;
+        }
+        let item = source.read(cx).carried(held)?;
+        let line = self.put_carried(&item, place, cx)?;
+        source.update(cx, |source, cx| source.take_away(held, cx));
+        Some(line)
     }
 
     /// Gives the edits and the new line of the item.
