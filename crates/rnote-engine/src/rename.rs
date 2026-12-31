@@ -169,7 +169,7 @@ impl Vault {
                 }
             }
             if is_stale {
-                stale.push(src.clone());
+                stale.push(moves.get(&src).unwrap_or(&src).clone());
             }
             if edits.is_empty() {
                 continue;
@@ -485,6 +485,8 @@ impl Vault {
         }
         self.history.journal_set(group, JournalState::Done)?;
         r.updated.retain(|path| !j.hides(path));
+        r.stale.sort();
+        r.stale.dedup();
         r.stale.retain(|path| !j.hides(path));
         Ok(Outcome::Applied(r))
     }
