@@ -149,7 +149,7 @@ impl Shell {
         .detach();
     }
 
-    /// Shows the vault used before the open one in its place, or the start page. One that no
+    /// Shows the vault used last in place of the open one, or the start page. One that no
     /// other window shows goes first.
     fn leave_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_notes(window, cx);

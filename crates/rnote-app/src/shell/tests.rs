@@ -1378,6 +1378,23 @@ fn a_click_on_a_vault_in_the_rail_does_not_move_it(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn after_a_close_the_vault_used_last_shows(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "x")], cx);
+    let [open, last, top] = [d.root.clone(), crate::test_dir(), crate::test_dir()]
+        .map(|dir| dir.canonicalize().unwrap().to_string_lossy().into_owned());
+    cx.update(|cx| {
+        let app = &mut cx.global_mut::<Saved>().app;
+        app.recent = vec![open.clone(), last.clone(), top.clone()];
+        app.rail = vec![top, last.clone(), open.clone()];
+    });
+    d.w.update(cx, |s, window, cx| s.close_vault(open, window, cx))
+        .unwrap();
+    draw(d.w, cx);
+    let shown = d.w.read_with(cx, |s, cx| s.vault_root(cx)).unwrap();
+    assert_eq!(shown, Some(PathBuf::from(last)));
+}
+
+#[gpui_kit::test]
 fn a_vault_with_an_edit_that_cannot_save_stays_open(cx: &mut TestAppContext) {
     let d = dir_vault(&[("A.md", "x")], cx);
     d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
