@@ -9,7 +9,9 @@ use rnote_client::script::{ChangeAction, Proposal, ProposedFile, Saved, Verdict}
 use rnote_core::{Hash, hash};
 
 use crate::Error;
-use crate::history::{Journal, JournalNote, JournalState, Kind, NewRecord, State, Writer};
+use crate::history::{
+    Journal, JournalMove, JournalNote, JournalState, Kind, NewRecord, State, Writer,
+};
 use crate::rules::RuleSet;
 use crate::write::{Outcome, Vault, Who};
 use rnote_client::proto::Ask;
@@ -2526,6 +2528,39 @@ fn a_disk_error_while_a_folder_moves_leaves_no_half() {
 }
 
 #[test]
+fn a_folder_that_went_back_only_in_part_is_finished_at_start() {
+    let t = T::new(FAMILY);
+    let who = Who::app();
+    let group = t.v.history.new_group().unwrap();
+    let files = ["Method.md", "deep/Results.md", "p.pdf"];
+    let paths = files.map(|name| (format!("Plans/{name}"), format!("Ideas/{name}")));
+    let also = paths.iter().map(|(from, to)| JournalMove {
+        from: from.clone(),
+        to: to.clone(),
+        hash: None,
+    });
+    let journal = Journal {
+        group,
+        old: "Plans.md".into(),
+        new: "Ideas.md".into(),
+        also: also.collect(),
+        notes: vec![],
+        state: JournalState::Running,
+    };
+    t.v.history.journal_begin(&journal).unwrap();
+    let go = |from: &str, to: &str| t.v.do_move(from, to, None, Some(group), &who).unwrap();
+    go("Plans.md", "Ideas.md");
+    go(&paths[0].0, &paths[0].1);
+    go(&paths[1].0, &paths[1].1);
+    go(&paths[1].1, &paths[1].0);
+    let t = t.reopen();
+    t.v.recover().unwrap();
+    for (from, to) in &paths {
+        assert!(!t.path(from).exists() && t.path(to).exists(), "{to}");
+    }
+}
+
+#[test]
 fn a_large_file_in_the_folder_does_not_stop_the_undo_of_the_rest() {
     let t = T::new(FAMILY);
     let file = fs::File::create(t.path("Plans/big.pdf")).unwrap();
@@ -4550,6 +4585,30 @@ fn a_rename_does_not_name_a_note_that_was_hidden_while_the_rules_judged() {
     });
     assert_eq!((r.updated, r.stale), (vec!["b.md".to_string()], vec![]));
     assert_eq!(t.text("s.md"), "[[z]]\n");
+}
+
+#[test]
+fn a_rename_does_not_write_the_path_of_a_hidden_note() {
+    for who in [Who::app(), agent()] {
+        let t = T::new(&[
+            ("Private/Method.md", "p"),
+            ("x.md", "x"),
+            ("ref.md", "[[Method]] [[x]]"),
+        ]);
+        let allow = |_: &Proposal| {
+            Ok(Verdict {
+                allowed: true,
+                ..Default::default()
+            })
+        };
+        let rules = RuleSet::new(&["Private".into()], Some(Arc::new(allow)));
+        t.v.rules.set(Ok(rules));
+        let r = t.v.rename("x.md", "A/Method.md", &who).unwrap();
+        let is_agent = who.agent_name().is_some();
+        assert_eq!(t.text("ref.md").contains("Private"), !is_agent);
+        assert!(t.text("ref.md").ends_with(" [[Method]]"));
+        assert_eq!(r.stale.is_empty(), !is_agent);
+    }
 }
 
 #[test]

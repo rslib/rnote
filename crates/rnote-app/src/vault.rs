@@ -2380,7 +2380,7 @@ impl Vault {
     /// Follows a move in the loaded notes and the tree, and tells the windows. A read
     /// of the old path is dropped; with `read` an open note is read at the new path.
     fn moved(&mut self, from: &str, to: &str, read: bool, cx: &mut Context<Self>) {
-        if let Some(folder) = tree::folder_beside(&self.files, from, "")
+        if let Some(folder) = tree::folder_beside(&self.files, from, &self.config.attachments_dir)
             && let Some(new) = tree::folder_of(to)
         {
             let open = self.state.open_folders.iter();

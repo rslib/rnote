@@ -123,7 +123,9 @@ fn pair(entries: &mut Vec<Entry>, hidden: &str) {
     let mut folders: HashMap<String, Vec<(&str, usize)>> = HashMap::new();
     for e in entries.iter().filter(|e| e.path != hidden) {
         if let Some(count) = e.count {
-            let same = folders.entry(e.path.to_lowercase()).or_default();
+            let same = folders
+                .entry(rnote_core::fold(e.path).into_owned())
+                .or_default();
             same.push((e.path, count));
         }
     }
@@ -139,7 +141,10 @@ fn pair(entries: &mut Vec<Entry>, hidden: &str) {
             let Some(folder) = folder_of(e.path) else {
                 continue;
             };
-            let same = folders.get(&folder.to_lowercase()).into_iter().flatten();
+            let same = folders
+                .get(&*rnote_core::fold(folder))
+                .into_iter()
+                .flatten();
             let mut free = same.filter(|(path, _)| !taken.contains(path));
             e.under = free.find(|(path, _)| !is_exact || *path == folder).copied();
             taken.extend(e.under.map(|(path, _)| path));

@@ -115,7 +115,12 @@ impl Vault {
 
     /// The text of each note whose links point at a file in `moves`, before and after the rename.
     /// Paths are where each note will be after the move.
-    fn link_updates(&self, moves: &Moves, stale: &mut Vec<String>) -> Result<Vec<Relink>> {
+    fn link_updates(
+        &self,
+        j: &Judged<'_>,
+        moves: &Moves,
+        stale: &mut Vec<String>,
+    ) -> Result<Vec<Relink>> {
         let mut out = Vec::new();
         let mut sources = BTreeSet::new();
         for (old, new) in moves {
@@ -141,6 +146,7 @@ impl Vault {
             };
             let note = rnote_core::parse(text);
             let mut edits = Vec::new();
+            let mut is_stale = false;
             for l in note.links.iter().filter(|l| !l.target.is_empty()) {
                 let (Resolution::Found(now) | Resolution::Ambiguous { path: now, .. }) =
                     self.index.resolve(&l.target)?
@@ -150,12 +156,20 @@ impl Vault {
                 let new = match moves.get(&now) {
                     Some(new) => new,
                     None if self.resolves_to(&l.target, moves, &now)? => continue,
+                    // The new text would name the hidden note to the agent.
+                    None if j.hides(&now) => {
+                        is_stale = true;
+                        continue;
+                    }
                     None => &now,
                 };
                 let target = self.target_for(&l.target, moves, new)?;
                 if target != l.target {
                     edits.push((l.target_range.clone(), target));
                 }
+            }
+            if is_stale {
+                stale.push(src.clone());
             }
             if edits.is_empty() {
                 continue;
@@ -218,7 +232,7 @@ impl Vault {
     /// Where each file in `folder` goes when its note moves to `new`. They stay when only the
     /// case of the name changes, as the folder still belongs to the note then.
     fn folder_moves(&self, old: &str, folder: &str, new: &str) -> Result<Vec<JournalMove>> {
-        let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+        let same = |a: &str, b: &str| rnote_core::fold(a) == rnote_core::fold(b);
         if !folder_of(old).is_some_and(|own| same(own, folder)) {
             return Err(Error::Bad(format!("{folder} is not the folder of {old}")));
         }
@@ -226,7 +240,7 @@ impl Vault {
         if same(to, folder) {
             return Ok(Vec::new());
         }
-        if rnote_core::is_at_or_in(&to.to_lowercase(), &folder.to_lowercase()) {
+        if rnote_core::is_at_or_in(&rnote_core::fold(to), &rnote_core::fold(folder)) {
             return Err(Error::Bad("A note cannot go into its own folder.".into()));
         }
         let mut moves = Vec::new();
@@ -372,7 +386,7 @@ impl Vault {
         let mut stale = Vec::new();
         let mut updates = Vec::new();
         let mut rulings = Vec::new();
-        for u in self.link_updates(&moves, &mut stale)? {
+        for u in self.link_updates(j, &moves, &mut stale)? {
             // The engine keeps the links of a hidden note whole; the agent does not hear of it.
             if j.hides(&u.0) {
                 rulings.push((Some(Ruling::Allow), u));
@@ -515,7 +529,9 @@ impl Vault {
             };
             let mut retry = false;
             for JournalMove { from, to, hash } in &j.also {
-                if !recs.iter().any(|r| r.kind == Kind::Move && r.path == *from) {
+                let is_moved = recs.iter().any(|r| r.kind == Kind::Move && r.path == *from);
+                // A disk error can have put it back.
+                if !is_moved || self.has_moved(to, from) {
                     match self.do_move(from, to, *hash, Some(j.group), &who) {
                         Ok(_)
                         | Err(
