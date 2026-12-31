@@ -99,6 +99,8 @@ A box can also act as a [button](skin-buttons.md).
 - `ui.window` also receives `hasPanel`, `isNarrow` and `isWide`, and can place `newNote`, `openSettings`, `panel` and `status`.
   Its `agents` and `tasks` let you show [who works in the vault](skin-agents.md).
 - `ui.file` also receives `isFolder`, `isUnfolded`, `count` and `isSecret`.
+  A note with its own folder is one row with `isFolder: false` and a `count` above 0, so show your arrow when `count > 0`.
+  A click in the last 40 pixels of that row shows or hides the notes.
 - `ui.settingsPage` draws each row in `pages`, the list of settings pages.
   Use `settings.pages({ flow: "row" })` to arrange them side by side as tabs.
 - `scopes` is the control that switches between this vault and all vaults.

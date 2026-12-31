@@ -318,6 +318,8 @@ export const xp = skin("Windows XP", {
           fill: file.isOpen ? "#316ac5" : undefined,
           hover: file.isOpen ? {} : { color: "#428eff" },
         }),
+        !file.isFolder && file.count > 0 && box({ grow: true }),
+        !file.isFolder && file.count > 0 && label(file.isUnfolded ? "\u2212" : "+", { pad: [0, 8], color: LINK }),
       ),
     );
 

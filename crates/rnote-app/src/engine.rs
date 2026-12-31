@@ -95,6 +95,16 @@ pub struct Written {
 pub struct Renamed {
     pub record: i64,
     pub updated: Vec<String>,
+    /// The old and new paths of the files in the folder of the note.
+    #[serde(default)]
+    pub moved: Vec<(String, String)>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct Trashed {
+    /// The files that are in Trash now.
+    #[serde(default)]
+    pub files: Vec<String>,
 }
 
 /// The engine connection and its runtime.
@@ -393,6 +403,7 @@ fn a_pending_trash_or_rollback_does_not_block_reads_on_the_main_connection() {
             Op::Delete {
                 path: "a.md".into(),
                 base: None,
+                with: vec![],
                 reason: None,
             },
             Op::Rollback { change: 1 },
@@ -420,6 +431,7 @@ fn a_pending_trash_or_rollback_does_not_block_reads_on_the_main_connection() {
                 Op::Rename {
                     from: "c.md".into(),
                     to: "d.md".into(),
+                    folder: None,
                     reason: None,
                 },
                 Op::RejectSuggestion { id: 3 },

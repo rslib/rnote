@@ -3285,9 +3285,7 @@ impl Workspace {
         {
             let rows =
                 sidebar::tree::rows(&v.files, &v.state.open_folders, &v.config.attachments_dir);
-            let notes = rows
-                .into_iter()
-                .filter(|row| row.kind == sidebar::tree::RowKind::Note);
+            let notes = rows.into_iter().filter(|row| !row.is_folder());
             self.numbers = Some((v.tree_rev, notes.map(|row| row.path).collect()));
         }
         let notes = self.numbers.as_ref().map_or(&[][..], |(_, notes)| notes);

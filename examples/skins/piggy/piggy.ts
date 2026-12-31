@@ -270,7 +270,7 @@ export const piggy = skin("Piggy", {
         { grow: true, gap: 14, pad: [0, 12, 0, 14 + file.depth * 16] },
         icon(file.isFolder ? "folder" : file.isSecret ? (file.isOpen ? "lockOpen" : "lock") : file.isOpen ? "fileOpen" : "file", 24),
         label(file.title, { grow: true, bold: file.isOpen }),
-        file.isFolder && icon(file.isUnfolded ? "unfold" : "fold", 18),
+        file.count > 0 && icon(file.isUnfolded ? "unfold" : "fold", 18),
         file.isOpen && (isMoon ? icon("glint", 17) : icon("sleep", 61, 44)),
       );
       if (!file.isOpen) return box({ height: 44, round: 22, hover: { fill: "#7a56bb" } }, inside);

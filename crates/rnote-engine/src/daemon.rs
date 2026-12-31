@@ -906,12 +906,30 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             }
             put_outcome(out, outcome)
         }
-        Op::Rename { from, to, reason } => {
-            put_outcome(out, v.rename_or_suggest(&from, &to, &who(&agent, reason))?)
+        Op::Rename {
+            from,
+            to,
+            folder,
+            reason,
+        } => {
+            let who = who(&agent, reason);
+            match folder {
+                Some(folder) => put(out, v.rename_with_folder(&from, &to, &folder, &who)?),
+                None => put_outcome(out, v.rename_or_suggest(&from, &to, &who)?),
+            }
         }
-        Op::Delete { path, base, reason } => {
+        Op::Delete {
+            path,
+            base,
+            with,
+            reason,
+        } => {
             let base = base.as_deref().map(|s| parse_hash(&path, s)).transpose()?;
-            put_outcome(out, v.delete_or_suggest(&path, base, &who(&agent, reason))?)
+            let who = who(&agent, reason);
+            match with.is_empty() {
+                true => put_outcome(out, v.delete_or_suggest(&path, base, &who)?),
+                false => put(out, v.delete_with(&path, base, &with, &who)?),
+            }
         }
         Op::Backlinks { path } => {
             w.check_seen(&v.rules, &path)?;

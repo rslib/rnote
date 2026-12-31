@@ -9,7 +9,9 @@ use rnote_client::script::{ChangeAction, Proposal, ProposedFile, Saved, Verdict}
 use rnote_core::{Hash, hash};
 
 use crate::Error;
-use crate::history::{Journal, JournalNote, JournalState, Kind, NewRecord, State, Writer};
+use crate::history::{
+    Journal, JournalMove, JournalNote, JournalState, Kind, NewRecord, State, Writer,
+};
 use crate::rules::RuleSet;
 use crate::write::{Outcome, Vault, Who};
 use rnote_client::proto::Ask;
@@ -2431,6 +2433,244 @@ fn rename_updates_links_and_rolls_back_as_one() {
     assert!(!t.path("Archive/Checkpoint.md").exists());
 }
 
+const FAMILY: &[(&str, &str)] = &[
+    ("Plans.md", "[[Plans/Method]] and [[Results]]"),
+    ("Plans/Method.md", "up to [[Plans]]"),
+    ("Plans/deep/Results.md", "[[Plans/Method|m]]"),
+    ("Plans/p.pdf", "%PDF"),
+    ("Plans/.p.pdf.highlights.json", "marks"),
+    ("Plans2/x.md", "x"),
+    ("ref.md", "[[Plans/deep/Results]] [[Method]] [[Plans]]"),
+];
+
+#[test]
+fn a_note_takes_its_folder_along_and_one_undo_brings_all_back() {
+    let t = T::new(FAMILY);
+    let who = Who::app();
+    let done =
+        t.v.rename_with_folder("Plans.md", "Work/Ideas.md", "Plans", &who)
+            .unwrap();
+    assert_eq!(done.moved.len(), 4);
+    assert!(!t.path("Plans").exists() && !t.path("Plans.md").exists());
+    assert_eq!(
+        t.text("Work/Ideas.md"),
+        "[[Work/Ideas/Method]] and [[Results]]"
+    );
+    assert_eq!(t.text("Work/Ideas/Method.md"), "up to [[Ideas]]");
+    assert_eq!(
+        t.text("Work/Ideas/deep/Results.md"),
+        "[[Work/Ideas/Method|m]]"
+    );
+    assert_eq!(t.text("Work/Ideas/.p.pdf.highlights.json"), "marks");
+    assert_eq!(t.text("Plans2/x.md"), "x");
+    assert_eq!(
+        t.text("ref.md"),
+        "[[Work/Ideas/deep/Results]] [[Method]] [[Ideas]]"
+    );
+    t.v.rollback(done.record, &who).unwrap();
+    for (path, text) in FAMILY {
+        assert_eq!(t.text(path), *text, "{path}");
+    }
+    assert!(t.v.index.list("Work").unwrap().is_empty());
+    assert!(!t.path("Work/Ideas").exists());
+}
+
+#[test]
+fn a_link_to_a_file_that_stays_still_means_it_after_a_folder_moves() {
+    let t = T::new(&[
+        ("Notes/Method.md", "n"),
+        ("Plans.md", "p"),
+        ("Plans/Method.md", "m"),
+        ("ref.md", "[[Method]] and [[method|two]]"),
+    ]);
+    let who = Who::app();
+    let target = |t: &T| t.v.index.outlinks("ref.md").unwrap()[0].resolved.clone();
+    assert_eq!(target(&t).as_deref(), Some("Notes/Method.md"));
+    t.v.rename_with_folder("Plans.md", "Ideas.md", "Plans", &who)
+        .unwrap();
+    assert_eq!(
+        t.text("ref.md"),
+        "[[Notes/Method]] and [[Notes/Method|two]]"
+    );
+    assert_eq!(target(&t).as_deref(), Some("Notes/Method.md"));
+}
+
+#[test]
+fn a_disk_error_while_a_folder_moves_leaves_no_half() {
+    let (mut back, mut done) = (0, 0);
+    for step in (4..64).step_by(4) {
+        let t = T::new(FAMILY);
+        STOP_AT.set(step);
+        ERROR_AT_STEP.set(true);
+        let result =
+            t.v.rename_with_folder("Plans.md", "Ideas.md", "Plans", &Who::app());
+        STOP_AT.set(0);
+        ERROR_AT_STEP.set(false);
+        // The next start ends what the error left open.
+        let t = t.reopen();
+        t.v.recover().unwrap();
+        let moved = t.path("Ideas.md").exists();
+        back += usize::from(result.is_err() && !moved);
+        done += usize::from(moved);
+        assert_eq!(t.path("Plans").exists(), !moved, "{step}");
+        assert_eq!(t.path("Ideas").exists(), moved, "{step}");
+        for name in ["Method.md", "deep/Results.md", "p.pdf"] {
+            let folder = if moved { "Ideas" } else { "Plans" };
+            assert!(
+                t.path(&format!("{folder}/{name}")).exists(),
+                "{name} {step}"
+            );
+        }
+        let link = if moved { "[[Ideas]]" } else { "[[Plans]]" };
+        assert!(t.text("ref.md").ends_with(link), "{step}");
+    }
+    assert!(back > 2 && done > 2, "{back} {done}");
+}
+
+#[test]
+fn a_folder_that_went_back_only_in_part_is_finished_at_start() {
+    let t = T::new(FAMILY);
+    let who = Who::app();
+    let group = t.v.history.new_group().unwrap();
+    let files = ["Method.md", "deep/Results.md", "p.pdf"];
+    let paths = files.map(|name| (format!("Plans/{name}"), format!("Ideas/{name}")));
+    let also = paths.iter().map(|(from, to)| JournalMove {
+        from: from.clone(),
+        to: to.clone(),
+        hash: None,
+    });
+    let journal = Journal {
+        group,
+        old: "Plans.md".into(),
+        new: "Ideas.md".into(),
+        also: also.collect(),
+        notes: vec![],
+        state: JournalState::Running,
+    };
+    t.v.history.journal_begin(&journal).unwrap();
+    let go = |from: &str, to: &str| t.v.do_move(from, to, None, Some(group), &who).unwrap();
+    go("Plans.md", "Ideas.md");
+    go(&paths[0].0, &paths[0].1);
+    go(&paths[1].0, &paths[1].1);
+    go(&paths[1].1, &paths[1].0);
+    let t = t.reopen();
+    t.v.recover().unwrap();
+    for (from, to) in &paths {
+        assert!(!t.path(from).exists() && t.path(to).exists(), "{to}");
+    }
+}
+
+#[test]
+fn a_large_file_in_the_folder_does_not_stop_the_undo_of_the_rest() {
+    let t = T::new(FAMILY);
+    let file = fs::File::create(t.path("Plans/big.pdf")).unwrap();
+    file.set_len(crate::vault::LARGE_FILE + 1).unwrap();
+    t.v.observe("Plans/big.pdf").unwrap();
+    let who = Who::app();
+    let with = [
+        "Plans/big.pdf",
+        "Plans/Method.md",
+        "Plans.md",
+        "Plans/Method.md",
+    ];
+    let with = with.map(str::to_string);
+    let done = t.v.delete_with("Plans.md", None, &with, &who).unwrap();
+    assert_eq!(done.files, ["Plans/Method.md", "Plans/big.pdf", "Plans.md"]);
+    t.v.rollback(done.record, &who).unwrap();
+    assert_eq!(t.text("Plans/Method.md"), "up to [[Plans]]");
+    assert!(t.path("Plans.md").exists() && !t.path("Plans/big.pdf").exists());
+}
+
+#[test]
+fn a_note_and_its_folder_stay_when_one_file_cannot_move() {
+    let who = Who::app();
+    let refused = |t: &T, to: &str| {
+        let records = t.records();
+        let done = t.v.rename_with_folder("Plans.md", to, "Plans", &who);
+        assert!(done.is_err(), "{to}");
+        assert_eq!(t.records(), records, "{to}");
+        assert_eq!(t.text("Plans/Method.md"), "up to [[Plans]]");
+    };
+    let t = T::new(FAMILY);
+    refused(&t, "Plans/Plans.md");
+    refused(&t, "Plans/a/b.md");
+    t.put("Ideas/method.md", "taken");
+    t.v.observe("Ideas/method.md").unwrap();
+    refused(&t, "Ideas.md");
+    for folder in ["", "/", "Plans/", "Plans2", "Plans/deep"] {
+        let done =
+            t.v.rename_with_folder("Plans.md", "Ideas2.md", folder, &who);
+        assert!(matches!(done, Err(Error::Bad(_))), "{folder}");
+    }
+    let done =
+        t.v.rename_with_folder("Plans.md", "Ideas2.md", "Plans", &agent());
+    assert!(matches!(done, Err(Error::Denied(_))));
+    // The folder keeps its name when only the case of the note changes.
+    let done =
+        t.v.rename_with_folder("Plans.md", "plans.md", "Plans", &who)
+            .unwrap();
+    assert!(done.moved.is_empty());
+    assert_eq!(t.text("Plans/Method.md"), "up to [[plans]]");
+}
+
+#[test]
+fn a_crash_while_a_folder_moves_is_finished_at_start() {
+    let mut crashed = 0;
+    for step in (5..60).step_by(5) {
+        let t = T::new(FAMILY);
+        STOP_AT.set(step);
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            t.v.rename_with_folder("Plans.md", "Ideas.md", "Plans", &Who::app())
+        }));
+        STOP_AT.set(0);
+        crashed += usize::from(crash.is_err());
+        let t = t.reopen();
+        t.v.recover().unwrap();
+        assert!(t.v.history.journal_running().unwrap().is_empty());
+        let moved = t.path("Ideas.md").exists();
+        assert!(moved || crash.is_err());
+        for (from, to) in [
+            ("Plans.md", "Ideas.md"),
+            ("Plans/Method.md", "Ideas/Method.md"),
+            ("Plans/deep/Results.md", "Ideas/deep/Results.md"),
+            ("Plans/p.pdf", "Ideas/p.pdf"),
+            (
+                "Plans/.p.pdf.highlights.json",
+                "Ideas/.p.pdf.highlights.json",
+            ),
+        ] {
+            assert_eq!(t.path(from).exists(), !moved, "{from} at {step}");
+            assert_eq!(t.path(to).exists(), moved, "{to} at {step}");
+        }
+        let link = if moved { "[[Ideas]]" } else { "[[Plans]]" };
+        assert!(t.text("ref.md").ends_with(link), "{step}");
+    }
+    assert!(crashed > 5, "{crashed}");
+}
+
+#[test]
+fn a_note_goes_to_trash_with_its_folder_as_one() {
+    let t = T::new(FAMILY);
+    let who = Who::app();
+    let with: Vec<String> = ["Method.md", "deep/Results.md", "p.pdf", "gone.md"]
+        .iter()
+        .map(|name| format!("Plans/{name}"))
+        .collect();
+    let old = Some(hash(b"old"));
+    let records = t.records();
+    assert!(t.v.delete_with("Plans.md", old, &with, &who).is_err());
+    assert!(t.v.delete_with("Plans.md", None, &with, &agent()).is_err());
+    assert_eq!(t.records(), records);
+    let base = Some(t.h("Plans.md"));
+    let done = t.v.delete_with("Plans.md", base, &with, &who).unwrap();
+    assert!(!t.path("Plans").exists() && !t.path("Plans.md").exists());
+    assert_eq!(t.text("Plans2/x.md"), "x");
+    t.v.rollback(done.record, &who).unwrap();
+    for (path, text) in FAMILY {
+        assert_eq!(t.text(path), *text, "{path}");
+    }
+}
+
 #[test]
 fn a_case_only_rename_cannot_change_the_spelling_of_the_folder() {
     let t = T::new(&[("Folder/a.md", "target"), ("ref.md", "[[a]]")]);
@@ -2829,7 +3069,7 @@ fn crash_in_a_rename_finishes_once_at_start() {
             group: g,
             old: "old.md".into(),
             new: "new.md".into(),
-            highlights: None,
+            also: vec![],
             notes: vec![
                 JournalNote {
                     path: "a.md".into(),
@@ -2869,7 +3109,7 @@ fn crash_in_a_rename_finishes_once_at_start() {
             group: g2,
             old: "a.md".into(),
             new: "z.md".into(),
-            highlights: None,
+            also: vec![],
             notes: vec![],
             state: JournalState::Running,
         })
@@ -2894,7 +3134,7 @@ fn a_rename_ends_when_a_linking_note_grew_too_large() {
             group,
             old: "old.md".into(),
             new: "new.md".into(),
-            highlights: None,
+            also: vec![],
             notes: vec![note],
             state: JournalState::Running,
         })
@@ -2928,7 +3168,7 @@ fn a_rename_that_waits_for_the_disk_holds_back_no_other() {
             group,
             old,
             new,
-            highlights: None,
+            also: vec![],
             notes,
             state,
         };
@@ -4345,6 +4585,30 @@ fn a_rename_does_not_name_a_note_that_was_hidden_while_the_rules_judged() {
     });
     assert_eq!((r.updated, r.stale), (vec!["b.md".to_string()], vec![]));
     assert_eq!(t.text("s.md"), "[[z]]\n");
+}
+
+#[test]
+fn a_rename_does_not_write_the_path_of_a_hidden_note() {
+    for who in [Who::app(), agent()] {
+        let t = T::new(&[
+            ("Private/Method.md", "p"),
+            ("x.md", "x"),
+            ("ref.md", "[[Method]] [[x]]"),
+        ]);
+        let allow = |_: &Proposal| {
+            Ok(Verdict {
+                allowed: true,
+                ..Default::default()
+            })
+        };
+        let rules = RuleSet::new(&["Private".into()], Some(Arc::new(allow)));
+        t.v.rules.set(Ok(rules));
+        let r = t.v.rename("x.md", "A/Method.md", &who).unwrap();
+        let is_agent = who.agent_name().is_some();
+        assert_eq!(t.text("ref.md").contains("Private"), !is_agent);
+        assert!(t.text("ref.md").ends_with(" [[Method]]"));
+        assert_eq!(r.stale.is_empty(), !is_agent);
+    }
 }
 
 #[test]

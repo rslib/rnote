@@ -306,16 +306,17 @@ If a window can't open, the first window that opens tells you.
 | Key or click | Action |
 |---|---|
 | Up, Down | Select the previous or next row |
-| Left | Collapse the folder or select its parent |
-| Right | Expand the folder or open the note |
+| Left | Collapse the folder or the notes under a note, or select its parent |
+| Right | Expand the folder or the notes under a note, or open the note |
 | Space | Open the note or toggle the folder |
-| Return | Rename the note |
+| Return | Rename the note and [its folder](note-folders.md) |
 | Escape | Cancel the rename |
 | Cmd+Backspace | Move the selected file to Trash after confirmation |
 | Cmd+Z | Undo the last rename |
 | Click | Open the note in a preview tab or toggle the folder |
+| Click on the arrow of a note | Show or hide the notes under it |
 | Double click on a note | Open the note in a tab that stays |
-| Option+click on a folder | Expand or collapse the folder and all its subfolders |
+| Option+click on a folder or an arrow | Expand or collapse the folder and all its subfolders |
 | Right-click | Open the row's context menu |
 
 ## In the Recent list

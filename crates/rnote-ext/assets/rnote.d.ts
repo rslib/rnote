@@ -1226,10 +1226,11 @@ declare module "rnote/skin" {
     isOpen: boolean;
     /** The arrow keys are on it. */
     isFocused: boolean;
+    /** A note and the folder of its name are one row, which is not a folder. */
     isFolder: boolean;
-    /** The things in the folder show. */
+    /** The notes in the folder show. */
     isUnfolded: boolean;
-    /** The number of notes in a folder. */
+    /** The number of notes in the folder or in the folder of the note. */
     count: number;
     isSecret: boolean;
   }

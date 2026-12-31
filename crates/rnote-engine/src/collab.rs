@@ -469,7 +469,7 @@ impl Vault {
                 Applied::Change(done.applied())
             }
             SuggestedAct::Rename { to } => {
-                let done = self.rename_locked(j, &s.path, to, author, answer)?;
+                let done = self.rename_locked(j, &s.path, to, None, author, answer)?;
                 Applied::Change(Change {
                     record: done.applied().record,
                     hash: None,

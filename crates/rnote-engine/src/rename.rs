@@ -1,10 +1,12 @@
 //! Rename: one move and the link updates in other notes, as one group with a journal entry.
 
+use std::collections::{BTreeSet, HashMap};
+
 use rnote_client::proto::SuggestedAct;
 use rnote_client::script::ChangeAction;
 use rnote_core::Resolution;
 
-use crate::history::{Journal, JournalNote, JournalState, Kind, State, Writer};
+use crate::history::{Journal, JournalMove, JournalNote, JournalState, Kind, State, Writer};
 use crate::rules::{Judged, Ruling};
 use crate::vault;
 use crate::write::seal::regular;
@@ -23,6 +25,9 @@ pub struct Renamed {
     pub updated: Vec<String>,
     /// Notes whose links still name the old path after the rename.
     pub stale: Vec<String>,
+    /// The old and new paths of the files that went along in the folder of the note.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub moved: Vec<(String, String)>,
 }
 
 /// What recovery did with running renames.
@@ -58,19 +63,27 @@ fn new_target(orig: &str, new: &str, full: bool) -> String {
 /// A note path with its text before and after a rename.
 type Relink = (String, Vec<u8>, Vec<u8>);
 
+/// The new path of each file that moves, by its old path.
+type Moves = HashMap<String, String>;
+
+/// The folder that belongs to the note `path`: `A/X` for `A/X.md`.
+fn folder_of(path: &str) -> Option<&str> {
+    let plain = rnote_core::strip_enc(path);
+    vault::is_note(plain).then(|| rnote_core::strip_md(plain))
+}
+
 impl Vault {
-    /// True when `target` will resolve to `new` once `old` is moved there.
-    fn resolves_to(&self, target: &str, old: &str, new: &str) -> Result<bool> {
+    /// True when `target` will resolve to `new` after `moves`.
+    fn resolves_to(&self, target: &str, moves: &Moves, new: &str) -> Result<bool> {
         let key = rnote_core::link_key(target);
         let mut found: Vec<String> = self
             .index
             .named(rnote_core::name_key(&key))?
             .into_iter()
-            .filter(|p| p != old && rnote_core::link_matches(&key, p))
+            .filter(|p| !moves.contains_key(p) && rnote_core::link_matches(&key, p))
             .collect();
-        if rnote_core::link_matches(&key, new) {
-            found.push(new.to_string());
-        }
+        let moved = moves.values().filter(|p| rnote_core::link_matches(&key, p));
+        found.extend(moved.cloned());
         found.sort();
         let refs: Vec<&str> = found.iter().map(String::as_str).collect();
         Ok(match rnote_core::pick(target, &refs) {
@@ -79,13 +92,13 @@ impl Vault {
         })
     }
 
-    fn target_for(&self, orig: &str, old: &str, new: &str) -> Result<String> {
+    fn target_for(&self, orig: &str, moves: &Moves, new: &str) -> Result<String> {
         let short = new_target(orig, new, false);
-        if self.resolves_to(&short, old, new)? {
+        if self.resolves_to(&short, moves, new)? {
             return Ok(short);
         }
         let full = new_target(orig, new, true);
-        if vault::is_sealed(new) && !self.resolves_to(&full, old, new)? {
+        if vault::is_sealed(new) && !self.resolves_to(&full, moves, new)? {
             return Ok(new.to_string());
         }
         Ok(full)
@@ -100,11 +113,25 @@ impl Vault {
         Ok(())
     }
 
-    /// The text of each note whose links point at `old`, before and after the rename.
+    /// The text of each note whose links point at a file in `moves`, before and after the rename.
     /// Paths are where each note will be after the move.
-    fn link_updates(&self, old: &str, new: &str, stale: &mut Vec<String>) -> Result<Vec<Relink>> {
+    fn link_updates(
+        &self,
+        j: &Judged<'_>,
+        moves: &Moves,
+        stale: &mut Vec<String>,
+    ) -> Result<Vec<Relink>> {
         let mut out = Vec::new();
-        for src in self.index.linking_notes(old)? {
+        let mut sources = BTreeSet::new();
+        for (old, new) in moves {
+            sources.extend(self.index.linking_notes(old)?);
+            // A link to a file that stays can mean the moved one from now on.
+            let key = rnote_core::link_key(new);
+            for same in self.index.named(rnote_core::name_key(&key))? {
+                sources.extend(self.index.linking_notes(&same)?);
+            }
+        }
+        for src in sources {
             let d = match self.read_exact(&src) {
                 Ok(Some(d)) => d,
                 Ok(None) => continue,
@@ -119,17 +146,30 @@ impl Vault {
             };
             let note = rnote_core::parse(text);
             let mut edits = Vec::new();
+            let mut is_stale = false;
             for l in note.links.iter().filter(|l| !l.target.is_empty()) {
-                let to_old = match self.index.resolve(&l.target)? {
-                    Resolution::Found(p) | Resolution::Ambiguous { path: p, .. } => p == old,
-                    Resolution::Missing => false,
+                let (Resolution::Found(now) | Resolution::Ambiguous { path: now, .. }) =
+                    self.index.resolve(&l.target)?
+                else {
+                    continue;
                 };
-                if to_old {
-                    edits.push((
-                        l.target_range.clone(),
-                        self.target_for(&l.target, old, new)?,
-                    ));
+                let new = match moves.get(&now) {
+                    Some(new) => new,
+                    None if self.resolves_to(&l.target, moves, &now)? => continue,
+                    // The new text would name the hidden note to the agent.
+                    None if j.hides(&now) => {
+                        is_stale = true;
+                        continue;
+                    }
+                    None => &now,
+                };
+                let target = self.target_for(&l.target, moves, new)?;
+                if target != l.target {
+                    edits.push((l.target_range.clone(), target));
                 }
+            }
+            if is_stale {
+                stale.push(moves.get(&src).unwrap_or(&src).clone());
             }
             if edits.is_empty() {
                 continue;
@@ -138,7 +178,7 @@ impl Vault {
             for (r, t) in edits.into_iter().rev() {
                 after.replace_range(r, &t);
             }
-            let at = if src == old { new.to_string() } else { src };
+            let at = moves.get(&src).cloned().unwrap_or(src);
             out.push((at, d.bytes, after.into_bytes()));
         }
         Ok(out)
@@ -146,27 +186,126 @@ impl Vault {
 
     /// Renames a file and updates every wiki link to it in other notes.
     pub fn rename(&self, old: &str, new: &str, who: &Who) -> Result<Renamed> {
-        Ok(self.rename_inner(old, new, who, Answer::None)?.applied())
+        let done = self.rename_inner(old, new, None, who, Answer::None)?;
+        Ok(done.applied())
+    }
+
+    /// Like `rename`, and each file in `folder` goes along to the folder of the note `new`, in
+    /// the same group.
+    pub fn rename_with_folder(
+        &self,
+        old: &str,
+        new: &str,
+        folder: &str,
+        who: &Who,
+    ) -> Result<Renamed> {
+        if who.agent_name().is_some() {
+            return Err(Error::Denied(
+                "An agent moves the files of a folder one by one.".into(),
+            ));
+        }
+        let done = self.rename_inner(old, new, Some(folder), who, Answer::None)?;
+        Ok(done.applied())
     }
 
     /// Like `rename`, and queues a `Suggestion` when a rule asks.
     pub fn rename_or_suggest(&self, old: &str, new: &str, who: &Who) -> Result<Outcome<Renamed>> {
-        self.rename_inner(old, new, who, Answer::Later)
+        self.rename_inner(old, new, None, who, Answer::Later)
     }
 
     fn rename_inner(
         &self,
         old: &str,
         new: &str,
+        folder: Option<&str>,
         who: &Who,
         answer: Answer<'_>,
     ) -> Result<Outcome<Renamed>> {
         let done = self.judged(who, |j| {
             let _w = self.lock();
-            self.rename_locked(j, old, new, who, answer)
+            self.rename_locked(j, old, new, folder, who, answer)
         })?;
         let _ = self.prune();
         Ok(done)
+    }
+
+    /// Where each file in `folder` goes when its note moves to `new`. They stay when only the
+    /// case of the name changes, as the folder still belongs to the note then.
+    fn folder_moves(&self, old: &str, folder: &str, new: &str) -> Result<Vec<JournalMove>> {
+        let same = |a: &str, b: &str| rnote_core::fold(a) == rnote_core::fold(b);
+        if !folder_of(old).is_some_and(|own| same(own, folder)) {
+            return Err(Error::Bad(format!("{folder} is not the folder of {old}")));
+        }
+        let to = folder_of(new).ok_or_else(|| Error::Bad(format!("{new} is not a note")))?;
+        if same(to, folder) {
+            return Ok(Vec::new());
+        }
+        if rnote_core::is_at_or_in(&rnote_core::fold(to), &rnote_core::fold(folder)) {
+            return Err(Error::Bad("A note cannot go into its own folder.".into()));
+        }
+        let mut moves = Vec::new();
+        for file in self.index.list(folder)? {
+            let to = format!("{to}{}", &file.path[folder.len()..]);
+            self.full(&file.path)?;
+            self.full(&to)?;
+            self.check_destination(&to, None)?;
+            moves.push(JournalMove {
+                from: file.path,
+                to,
+                hash: None,
+            });
+        }
+        Ok(moves)
+    }
+
+    /// Removes the folders beside the note `note` that `files` left empty.
+    pub(crate) fn drop_empty_folders<'a>(
+        &self,
+        note: &str,
+        files: impl IntoIterator<Item = &'a str>,
+    ) {
+        let beside = note.rfind('/').map_or(0, |at| at + 1);
+        let mut dirs = BTreeSet::new();
+        for file in files {
+            if file.get(..beside) != Some(&note[..beside]) {
+                continue;
+            }
+            let mut dir = file;
+            while let Some((up, _)) = dir.rsplit_once('/')
+                && up.len() > beside
+            {
+                dirs.insert(up);
+                dir = up;
+            }
+        }
+        for dir in dirs.iter().rev() {
+            // It fails for a folder that still has a file, which stays.
+            if let Ok(full) = self.full(dir) {
+                let _ = std::fs::remove_dir(full);
+            }
+        }
+    }
+
+    fn has_moved(&self, from: &str, to: &str) -> bool {
+        let there = |path: &str| self.exists_exact(path).ok();
+        there(from) == Some(false) && there(to) == Some(true)
+    }
+
+    /// Puts a note and the files `moved` of its folder back after a disk error. When that fails
+    /// too, the journal stays, so the next start finishes the rename.
+    fn move_back(&self, old: &str, new: &str, moved: &[(String, String)], group: i64, who: &Who) {
+        let files = moved.iter().rev().map(|(from, to)| (&**from, &**to));
+        for (from, to) in files.chain([(old, new)]) {
+            if let Err(e) = self.do_move(to, from, None, Some(group), who) {
+                eprintln!("rnote-engine: cannot put {from} back: {e}");
+                return;
+            }
+            self.rename_suggestions(to, from);
+            self.stamps.moved(to, from);
+        }
+        if let Err(e) = self.history.journal_set(group, JournalState::Aborted) {
+            eprintln!("rnote-engine: cannot end the rename of {old}: {e}");
+        }
     }
 
     pub(crate) fn rename_locked(
@@ -174,6 +313,7 @@ impl Vault {
         j: &mut Judged<'_>,
         old: &str,
         new: &str,
+        folder: Option<&str>,
         who: &Who,
         answer: Answer<'_>,
     ) -> Result<Outcome<Renamed>> {
@@ -223,24 +363,30 @@ impl Vault {
                 }
             }
         }
-        let sidecar_move = if rnote_pdf::is_pdf_path(old) && rnote_pdf::is_pdf_path(new) {
+        let mut also = Vec::new();
+        if rnote_pdf::is_pdf_path(old) && rnote_pdf::is_pdf_path(new) {
             let old_side = rnote_pdf::sidecar_path(old);
             if let Some(hash) = self.hash_exact(&old_side)? {
                 let new_side = rnote_pdf::sidecar_path(new);
                 self.full(&old_side)?;
                 self.full(&new_side)?;
                 self.check_destination(&new_side, Some(&old_side))?;
-                Some((old_side, new_side, hash))
-            } else {
-                None
+                also.push(JournalMove {
+                    from: old_side,
+                    to: new_side,
+                    hash: Some(hash),
+                });
             }
-        } else {
-            None
-        };
+        }
+        if let Some(folder) = folder {
+            also.extend(self.folder_moves(old, folder, new)?);
+        }
+        let mut moves = Moves::from([(old.to_string(), new.to_string())]);
+        moves.extend(also.iter().map(|m| (m.from.clone(), m.to.clone())));
         let mut stale = Vec::new();
         let mut updates = Vec::new();
         let mut rulings = Vec::new();
-        for u in self.link_updates(old, new, &mut stale)? {
+        for u in self.link_updates(j, &moves, &mut stale)? {
             // The engine keeps the links of a hidden note whole; the agent does not hear of it.
             if j.hides(&u.0) {
                 rulings.push((Some(Ruling::Allow), u));
@@ -269,7 +415,7 @@ impl Vault {
             group,
             old: old.to_string(),
             new: new.to_string(),
-            highlights: sidecar_move.as_ref().map(|(_, _, hash)| *hash),
+            also: also.clone(),
             notes,
             state: JournalState::Running,
         })?;
@@ -279,6 +425,8 @@ impl Vault {
                 // A move can land before its index update or publish fails.
                 if self.history.group(group)?.is_empty() {
                     self.history.journal_set(group, JournalState::Aborted)?;
+                } else if folder.is_some() && self.has_moved(old, new) {
+                    self.move_back(old, new, &[], group, who);
                 }
                 return Err(e);
             }
@@ -288,18 +436,38 @@ impl Vault {
         }
         self.rename_suggestions(old, new);
         self.stamps.moved(old, new);
-        if let Some((old_side, new_side, hash)) = &sidecar_move {
-            match self.do_move(old_side, new_side, Some(*hash), Some(group), who) {
-                Ok(_) => self.rename_suggestions(old_side, new_side),
+        let mut moved = Vec::new();
+        for m in also {
+            match self.do_move(&m.from, &m.to, m.hash, Some(group), who) {
+                Ok(_) => {
+                    self.rename_suggestions(&m.from, &m.to);
+                    self.stamps.moved(&m.from, &m.to);
+                    moved.push((m.from, m.to));
+                }
                 Err(Error::Conflict(_) | Error::NotFound(_)) => {}
-                Err(e) => return Err(e),
+                Err(e) => {
+                    if folder.is_some() {
+                        if self.has_moved(&m.from, &m.to) {
+                            moved.push((m.from, m.to));
+                        }
+                        self.move_back(old, new, &moved, group, who);
+                        self.drop_empty_folders(new, moves.values().map(String::as_str));
+                    }
+                    return Err(e);
+                }
             }
+        }
+        if folder.is_some() {
+            self.drop_empty_folders(old, moved.iter().map(|(from, _)| from.as_str()));
+        } else {
+            moved.clear();
         }
         let mut r = Renamed {
             group,
             record,
             updated: Vec::new(),
             stale,
+            moved,
         };
         for (path, before, after) in &updates {
             match self.do_write(
@@ -317,6 +485,8 @@ impl Vault {
         }
         self.history.journal_set(group, JournalState::Done)?;
         r.updated.retain(|path| !j.hides(path));
+        r.stale.sort();
+        r.stale.dedup();
         r.stale.retain(|path| !j.hides(path));
         Ok(Outcome::Applied(r))
     }
@@ -360,11 +530,11 @@ impl Vault {
                 reason: mv.reason.clone(),
             };
             let mut retry = false;
-            if let Some(hash) = j.highlights {
-                let from = rnote_pdf::sidecar_path(&j.old);
-                let to = rnote_pdf::sidecar_path(&j.new);
-                if !recs.iter().any(|r| r.kind == Kind::Move && r.path == from) {
-                    match self.do_move(&from, &to, Some(hash), Some(j.group), &who) {
+            for JournalMove { from, to, hash } in &j.also {
+                let is_moved = recs.iter().any(|r| r.kind == Kind::Move && r.path == *from);
+                // A disk error can have put it back.
+                if !is_moved || self.has_moved(to, from) {
+                    match self.do_move(from, to, *hash, Some(j.group), &who) {
                         Ok(_)
                         | Err(
                             Error::Conflict(_)
@@ -375,7 +545,7 @@ impl Vault {
                         Err(Error::Io(e))
                             if crate::recover::blocked(&e)
                                 || self
-                                    .full(&from)
+                                    .full(from)
                                     .is_ok_and(|p| matches!(regular(&p), Ok(false))) => {}
                         Err(e) => {
                             eprintln!("rnote-engine: retry rename of {from}: {e}");
@@ -384,6 +554,7 @@ impl Vault {
                     }
                 }
             }
+            self.drop_empty_folders(&j.old, j.also.iter().map(|m| m.from.as_str()));
             for n in &j.notes {
                 let written = recs
                     .iter()
