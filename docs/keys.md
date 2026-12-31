@@ -104,9 +104,10 @@ It tells you if it can't preview a board change.
 
 Cmd+K also lists "Open pane: <title>" for each extension `pane` and "Toggle Bottom Panel" when an extension provides a bottom panel.
 "Toggle Vault Rail", also in Cmd+K, shows or hides the slim vault rail on the left (it appears automatically when you have 2 or more vaults).
+Vaults keep their place in the rail, and a new one goes to the bottom.
 Right-click a vault there and choose **Close Vault**, or use the command in the File menu or Cmd+K to close the open vault.
 rnote saves your edits first, and if it can't save them, the vault stays open.
-Closing the vault removes it from the rail in every window and switches each window using it to the next vault.
+Closing the vault removes it from the rail in every window and switches each window using it to the vault you used before it.
 All your files remain on disk, and **Open Vault** brings the vault back.
 Some Cmd+K commands aren't in any menu, such as Insert Template, Encrypt note, Refresh paper notes and Copy paper's PDF into the vault.
 

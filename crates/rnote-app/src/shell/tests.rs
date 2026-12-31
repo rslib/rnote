@@ -1350,6 +1350,34 @@ fn a_vault_closes_from_the_rail_and_the_next_one_shows(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn a_click_on_a_vault_in_the_rail_does_not_move_it(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "x")], cx);
+    let first = d.root.to_string_lossy().into_owned();
+    let second = crate::test_dir().canonicalize().unwrap();
+    let second = second.to_string_lossy().into_owned();
+    cx.update(|cx| {
+        cx.global_mut::<Saved>().app.recent = vec![first.clone(), second.clone()];
+    });
+    for (item, open) in [
+        ("vault-rail-item-1", &second),
+        ("vault-rail-item-0", &first),
+    ] {
+        draw(d.w, cx);
+        let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+        let at = vcx.debug_bounds(item).unwrap().center();
+        vcx.simulate_click(at, Modifiers::none());
+        draw(d.w, cx);
+        let (shown, rail) =
+            d.w.read_with(cx, |s, cx| (s.vault_root(cx), s.rail_vaults(cx)))
+                .unwrap();
+        assert_eq!(shown, Some(PathBuf::from(open)));
+        assert_eq!(rail, [&first, &second].map(PathBuf::from));
+        let recent = cx.read(|cx| cx.global::<Saved>().app.recent.clone());
+        assert_eq!(&recent[0], open);
+    }
+}
+
+#[gpui_kit::test]
 fn a_vault_with_an_edit_that_cannot_save_stays_open(cx: &mut TestAppContext) {
     let d = dir_vault(&[("A.md", "x")], cx);
     d.ws.update(cx, |w, cx| w.open_note("A.md", cx));

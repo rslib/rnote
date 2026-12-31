@@ -1,5 +1,7 @@
 //! Closing a vault: it goes from the window and from the bar of vaults.
 
+use std::path::PathBuf;
+
 use gpui_kit::{
     App, Context, DismissEvent, Entity, MouseDownEvent, WeakEntity, Window, prelude::*,
 };
@@ -147,11 +149,12 @@ impl Shell {
         .detach();
     }
 
-    /// Shows the next vault of the bar in place of the open one, or the start page. One that
-    /// no other window shows goes first.
+    /// Shows the vault used before the open one in its place, or the start page. One that no
+    /// other window shows goes first.
     fn leave_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_notes(window, cx);
-        let mut others = self.rail_vaults(cx);
+        let recent = &cx.global::<Saved>().app.recent;
+        let mut others: Vec<PathBuf> = recent.iter().map(PathBuf::from).collect();
         others.retain(|p| p.is_dir() && !self.shows_vault(&p.to_string_lossy(), cx));
         let me = cx.entity().downgrade();
         let shown: Vec<String> = cx
