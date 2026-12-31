@@ -1291,7 +1291,7 @@ impl Shell {
         let mut seen = HashSet::new();
         let mut vaults = Vec::new();
         if let Some(saved) = cx.try_global::<Saved>() {
-            for p in &saved.app.recent {
+            for p in saved.app.rail() {
                 if seen.insert(vault::folder_key(p)) {
                     vaults.push(PathBuf::from(p));
                 }

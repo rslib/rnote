@@ -34,6 +34,8 @@ pub struct VaultState {
 pub struct AppState {
     /// Vault folders, newest first.
     pub recent: Vec<String>,
+    /// The order of the vaults in the rail. `rail()` gives it with what `recent` has.
+    pub rail: Vec<String>,
     /// Per vault, keyed by its folder.
     pub vaults: BTreeMap<String, VaultState>,
     /// The windows open at the last quit, in the order they opened.
@@ -107,9 +109,16 @@ impl AppState {
 
     /// Moves `vault` to the front of the recent list, at most `MAX_RECENT` long.
     pub fn touch_recent(&mut self, vault: &str) {
+        self.rail = self.rail().cloned().collect();
         self.recent.retain(|r| r != vault);
         self.recent.insert(0, vault.to_string());
         self.recent.truncate(MAX_RECENT);
+    }
+
+    /// The recent vaults in an order that a switch does not change: a new one goes to the end.
+    pub fn rail(&self) -> impl Iterator<Item = &String> {
+        let kept = self.rail.iter().filter(|v| self.recent.contains(v));
+        kept.chain(self.recent.iter().filter(|v| !self.rail.contains(v)))
     }
 
     pub fn vault_mut(&mut self, vault: &str) -> &mut VaultState {
@@ -307,6 +316,29 @@ mod tests {
         assert_eq!(s.recent[0], "/v/5");
         assert_eq!(s.recent.iter().filter(|r| *r == "/v/5").count(), 1);
         assert_eq!(s.recent.len(), MAX_RECENT);
+    }
+
+    #[test]
+    fn the_rail_keeps_its_order_when_a_vault_opens_again() {
+        let mut s = AppState {
+            recent: ["/a", "/b", "/c"].map(String::from).to_vec(),
+            ..AppState::default()
+        };
+        let rail = |s: &AppState| s.rail().cloned().collect::<Vec<_>>().join(" ");
+        s.touch_recent("/c");
+        s.touch_recent("/b");
+        assert_eq!(s.recent, ["/b", "/c", "/a"]);
+        assert_eq!(rail(&s), "/a /b /c");
+        s.touch_recent("/new");
+        assert_eq!(rail(&s), "/a /b /c /new");
+        s.recent.retain(|v| v != "/a");
+        assert_eq!(rail(&s), "/b /c /new");
+        s.touch_recent("/a");
+        assert_eq!(rail(&s), "/b /c /new /a", "a closed one is new again");
+        for i in 0..MAX_RECENT {
+            s.touch_recent(&format!("/v/{i}"));
+        }
+        assert_eq!(s.rail().count(), MAX_RECENT);
     }
 
     #[test]
