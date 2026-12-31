@@ -30,6 +30,7 @@ mod paging;
 pub mod papers;
 mod parts;
 mod pdf_embed;
+pub(crate) mod piece;
 pub(crate) mod previews;
 mod save;
 mod scroll_bar;
@@ -71,7 +72,7 @@ use crate::style::{
 };
 use crate::theme::{self, Look, Skin};
 use blocks::{CalloutKind, EmbedKind};
-pub use commands::{Format, MoveItem, PastePlain, Zoom};
+pub use commands::{Format, MoveItem, OwnNote, PastePlain, Zoom};
 pub(crate) use completion::NoteChoice;
 use completion::{CompletionItem, CompletionState};
 use custom_blocks::{BlockCache, BlockConfig, BlockContext, BlockRegistry, RenderedBlock};
@@ -230,6 +231,8 @@ pub enum EditorEvent {
     RunExtSlash(String),
     /// A list item or a heading was folded or unfolded: `kept_folds` has them all.
     Folded,
+    /// The user took a step back or forth in the changes of the note.
+    Undone,
     /// The badge of a change mark was clicked: open review at `change_id`.
     ClickMarginMark {
         change_id: i64,
@@ -3222,7 +3225,12 @@ impl EditorView {
             .grid_under(at)
             .is_some_and(|(_, column)| column.is_some());
         let spot = self.spot(byte).filter(|_| is_on_cell);
-        if spot.is_none() && !self.can_make_part {
+        let line = self.editor.buffer().byte_to_line(byte);
+        let own = match self.lone_link_at(line) {
+            Some(_) => Some(("Bring Back Into This Note", OwnNote::BringBack)),
+            None => (self.piece_at(line, cx)).map(|_| ("Move to Its Own Note...", OwnNote::Move)),
+        };
+        if spot.is_none() && own.is_none() && !self.can_make_part {
             return;
         }
         if spot.is_some() {
@@ -3249,6 +3257,16 @@ impl EditorView {
                 return;
             }
             items = items.line();
+        } else if let Some((name, act)) = own {
+            let view = cx.entity();
+            items = items.item(name, move |window, cx| {
+                let act = act.clone();
+                view.update(cx, |e, cx| e.ask_own_note(act, line, window, cx));
+            });
+        }
+        if !self.can_make_part {
+            open_menu(&host, items, at, window, cx);
+            return;
         }
         let maker = host.clone();
         let items = items.item("Make secret", move |window, cx| {

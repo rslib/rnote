@@ -491,7 +491,8 @@ impl Sidebar {
             if base.is_none() {
                 this.update(cx, |this, cx| {
                     this.vault
-                        .update(cx, |v, cx| v.delete_note(&path, None, vec![], cx));
+                        .update(cx, |v, cx| v.delete_note(&path, None, vec![], cx))
+.detach();
                 })
                 .ok();
                 return;
@@ -546,7 +547,8 @@ impl Sidebar {
             };
             this.update(cx, |this, cx| {
                 this.vault
-                    .update(cx, |v, cx| v.delete_note(&path, base, with, cx));
+                    .update(cx, |v, cx| v.delete_note(&path, base, with, cx))
+.detach();
             })
             .ok();
         })

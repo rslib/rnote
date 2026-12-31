@@ -70,6 +70,7 @@ Nothing can leave a [secret note](secret-notes.md) this way.
 
 Undo works in each note on its own.
 After you move an item to another note, undo in both to take it back.
+When the item became a new note, one undo is enough.
 
 These keys move an item too:
 
@@ -78,6 +79,11 @@ These keys move an item too:
 | Tab, Shift+Tab | Put an item under the one above it, or move it one level out |
 | Ctrl+Cmd+Up, Ctrl+Cmd+Down | Move an item over the one above or below it |
 | Return at the end of a folded item | Add an item after everything it hides |
+
+## Turn an item into a note
+
+Right-click an item and choose **Move to Its Own Note...** when it needs more room.
+You can also [do this with a heading](note-folders.md#turn-an-item-or-a-heading-into-a-note), and bring the note back later.
 
 ## Change the vertical lines
 
@@ -91,5 +97,6 @@ Choose **List lines** on the [Appearance page](settings.md#the-appearance-page),
 
 ## What's next
 
+- [Keep notes under another note](note-folders.md)
 - [Keys in the app](keys.md)
 - [Tables in a note](note-tables.md)

@@ -5030,6 +5030,7 @@ pub(crate) fn fake_engine(
     let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
     let root = d.root.clone();
     let creates = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let gone = Arc::new(std::sync::Mutex::new(PathBuf::new()));
     let serve = move |stream: std::os::unix::net::UnixStream| {
         let mut out = stream.try_clone().unwrap();
         for line in std::io::BufReader::new(stream).lines() {
@@ -5085,6 +5086,7 @@ pub(crate) fn fake_engine(
                 "delete" if rnote_pdf::is_highlights_sidecar(&arg("path")) => fail("denied"),
                 "delete" if disk.as_ref().is_some_and(|t| text_hash(t) == arg("base")) => {
                     std::fs::rename(&path, root.join("test-moved")).unwrap();
+                    *gone.lock().unwrap() = path.clone();
                     let with = req["with"].as_array().into_iter().flatten();
                     let with = with.map(|file| file.as_str().unwrap());
                     let gone = with.filter(|file| std::fs::remove_file(root.join(file)).is_ok());
@@ -5094,8 +5096,13 @@ pub(crate) fn fake_engine(
                     std::fs::rename(root.join("After.md"), root.join("Before.md")).unwrap();
                     Ok(json!([2]))
                 }
-                "rollback" if req["change"] == 1 => {
-                    std::fs::rename(root.join("test-moved"), root.join("Diary.md.enc")).unwrap();
+                // Puts back what went last.
+                "rollback" if req["change"] == 1 || req["change"] == 2 => {
+                    std::fs::rename(root.join("test-moved"), &*gone.lock().unwrap()).unwrap();
+                    Ok(json!([3]))
+                }
+                "rollback" if req["change"] == 3 => {
+                    std::fs::rename(&*gone.lock().unwrap(), root.join("test-moved")).unwrap();
                     Ok(json!([2]))
                 }
                 "rollback" if req["change"] == 42 => {
@@ -5111,7 +5118,8 @@ pub(crate) fn fake_engine(
                     let (path, hash) = creates.lock().unwrap()[made].clone();
                     let path = root.join(path);
                     if std::fs::read_to_string(&path).is_ok_and(|t| text_hash(&t) == hash) {
-                        std::fs::remove_file(&path).unwrap();
+                        std::fs::rename(&path, root.join("test-moved")).unwrap();
+                        *gone.lock().unwrap() = path;
                         std::fs::write(root.join("removed"), "").unwrap();
                         Ok(json!([2]))
                     } else {
@@ -5163,8 +5171,8 @@ pub(crate) fn fake_engine(
                     Ok(keys.map(|key| json!({"key": key, "text": text})).collect())
                 }
                 // The backlinks of a note fail, for the test of that case.
-                "backlinks" if !arg("path").ends_with(".md") => {
-                    let link = format!("[[{}]]", arg("path"));
+                "backlinks" if !arg("path").ends_with(".md") || root.join("links").exists() => {
+                    let link = format!("[[{}]]", rnote_core::strip_md(&arg("path")));
                     let notes = std::fs::read_dir(&root).unwrap().flatten();
                     let rows: Vec<_> = notes
                         .filter(|f| {

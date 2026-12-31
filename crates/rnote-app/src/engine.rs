@@ -102,6 +102,8 @@ pub struct Renamed {
 
 #[derive(Debug, Default, Clone, Deserialize)]
 pub struct Trashed {
+    #[serde(default)]
+    pub record: Option<i64>,
     /// The files that are in Trash now.
     #[serde(default)]
     pub files: Vec<String>,

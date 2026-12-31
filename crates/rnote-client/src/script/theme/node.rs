@@ -275,10 +275,11 @@ impl Press {
 }
 
 /// The commands of rnote that a script can name.
-pub const COMMANDS: [&str; 76] = [
+pub const COMMANDS: [&str; 78] = [
     "actual-text-size",
     "bigger-text",
     "bold",
+    "bring-back-note",
     "change-main-password",
     "check-for-updates",
     "close-tab",
@@ -313,6 +314,7 @@ pub const COMMANDS: [&str; 76] = [
     "move-item-up",
     "move-note",
     "move-tab-to-window",
+    "move-to-own-note",
     "new-board",
     "new-note",
     "new-secret-note",

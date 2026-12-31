@@ -1,0 +1,546 @@
+//! A list item or the part under a heading that goes to a note of its own, and the way back.
+
+use gpui_kit::component::input::Enter;
+use gpui_kit::{AsyncApp, PromptLevel, point};
+
+use super::drops::{in_folder, link_to};
+use super::*;
+use crate::editor::piece::{Piece, Way, with_links_moved};
+use crate::sidebar::tree::{folder_beside, folder_of, title};
+use crate::tasks_view::safe_stem;
+use crate::theme::{Color, window_font};
+
+const BOX_W: f32 = 380.0;
+const BOX_TOP: f32 = 120.0;
+const DIM: f32 = 0.2;
+/// The steps back in one note that also take its small notes along.
+const KEPT: usize = 32;
+
+/// The box that asks for the name of the new note.
+pub(super) struct NameBox {
+    /// The note that the piece is in.
+    note: String,
+    piece: Piece,
+    pub(super) input: Entity<InputState>,
+    _sub: Subscription,
+}
+
+/// A note that was made from a piece of another note, or that went back into one. A step back in
+/// that note takes this note along.
+pub(super) struct OwnNote {
+    note: String,
+    /// The text of `note` without the change and with it.
+    before: String,
+    after: String,
+    path: String,
+    /// The change that a rollback of takes the note away or puts it back.
+    record: i64,
+    is_there: bool,
+    was_there: bool,
+    is_busy: bool,
+}
+
+impl OwnNote {
+    /// Whether the note is there when `note` has the text `now`.
+    fn wanted(&self, now: &str) -> Option<bool> {
+        let at = |text: &str, is_there: bool| (text == now).then_some(is_there);
+        at(&self.after, !self.was_there).or_else(|| at(&self.before, self.was_there))
+    }
+}
+
+impl Workspace {
+    /// The folder for the small notes of the note `note`.
+    fn folder_for(&self, note: &str, cx: &App) -> Option<String> {
+        let vault = self.vault.read(cx);
+        folder_beside(&vault.files, note, &vault.config.attachments_dir)
+            .or_else(|| folder_of(note).map(str::to_string))
+    }
+
+    /// The path of a new note `name` in the folder `dir`, with a number when that is taken.
+    pub(super) fn free_note(&self, dir: &str, name: &str, cx: &App) -> Option<String> {
+        let stem = safe_stem(name, "Note")?;
+        let files = &self.vault.read(cx).files;
+        let taken = |path: &str| {
+            (files.iter()).any(|file| caseless::default_caseless_match_str(file, path))
+        };
+        let names = std::iter::once(stem.clone()).chain((2..).map(|n| format!("{stem} {n}")));
+        let mut paths = names.map(|name| in_folder(dir, &format!("{name}.md")));
+        paths.find(|path| !taken(path))
+    }
+
+    /// Asks for the name of the note that the text around line `line` of `view` becomes.
+    pub(crate) fn ask_own_note(
+        &mut self,
+        view: &Entity<EditorView>,
+        line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(note) = self.key_of(view).map(|key| key.1) else {
+            return;
+        };
+        let (piece, link) = view.update(cx, |e, cx| (e.piece_at(line, cx), e.lone_link_at(line)));
+        if link.is_some() {
+            self.set_notice("This is a link to a note already.".into(), cx);
+            return;
+        }
+        let Some(piece) = piece else {
+            self.set_notice("Put the cursor on a list item or a heading.".into(), cx);
+            return;
+        };
+        let Some(dir) = self.folder_for(&note, cx) else {
+            return;
+        };
+        let free = self.free_note(&dir, &piece.words, cx);
+        let name = free.as_deref().map_or("", title).to_string();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(name)
+                .placeholder("Name")
+        });
+        let sub = cx.subscribe_in(&input, window, |this, _, ev, _, cx| match ev {
+            InputEvent::PressEnter { .. } => this.make_own_note(cx),
+            InputEvent::Change => cx.notify(),
+            _ => {}
+        });
+        input.update(cx, |i, cx| {
+            i.focus(window, cx);
+            i.select_all(window, cx);
+        });
+        self.focus_note = false;
+        self.name_box = Some(NameBox {
+            note,
+            piece,
+            input,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    /// The name in the open box.
+    #[cfg(test)]
+    pub(super) fn asked_name(&self, cx: &App) -> Option<String> {
+        let asked = self.name_box.as_ref()?;
+        Some(asked.input.read(cx).value().to_string())
+    }
+
+    fn close_name_box(&mut self, cx: &mut Context<Self>) {
+        if self.name_box.take().is_some() {
+            self.focus_note = true;
+            cx.notify();
+        }
+    }
+
+    /// Where the note of the open box goes.
+    fn named_path(&self, cx: &App) -> Option<String> {
+        let asked = self.name_box.as_ref()?;
+        let dir = self.folder_for(&asked.note, cx)?;
+        self.free_note(&dir, &asked.input.read(cx).value(), cx)
+    }
+
+    fn make_own_note(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.named_path(cx) else {
+            return;
+        };
+        if let Some(asked) = self.name_box.take() {
+            self.focus_note = true;
+            self.move_piece(asked.note, asked.piece, path, cx);
+            cx.notify();
+        }
+    }
+
+    /// What a text needs to go from the note `from` to the note `to` with links that work.
+    fn text_on_its_way(&self, text: &str, from: &str, to: &str, cx: &App) -> String {
+        let vault = self.vault.read(cx);
+        let root = PathBuf::from(&vault.path);
+        with_links_moved(
+            text,
+            &Way {
+                from,
+                to,
+                link: &link_to(vault, from),
+                is_from: &|target| vault.resolve_link(target).is_some_and(|path| path == from),
+                is_file: &|file| vault.files.contains(file) || root.join(file).is_file(),
+            },
+        )
+    }
+
+    /// Makes the note `path` from `piece` of the note `note` and leaves a link to it.
+    pub(super) fn move_piece(
+        &mut self,
+        note: String,
+        piece: Piece,
+        path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let source = piece.source.upgrade();
+        let text = source.and_then(|s| s.read(cx).piece_text(&piece, title(&path)));
+        let Some(text) = text else {
+            self.set_notice("The note changed. Try again.".into(), cx);
+            return;
+        };
+        let text = self.text_on_its_way(&text, &note, &path, cx);
+        let made = (self.vault).update(cx, |v, cx| v.create_with_record(path, text, cx));
+        cx.spawn(async move |this, cx| {
+            let Some((path, record)) = made.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                let target = link_to(this.vault.read(cx), &path);
+                let name = title(&path).to_string();
+                let texts = piece.source.upgrade().and_then(|source| {
+                    let before = text_hash(&source.read(cx).text());
+                    let is_out = source.update(cx, |s, cx| s.leave_link(&piece, &target, cx));
+                    is_out.then(|| (before, text_hash(&source.read(cx).text()), source))
+                });
+                let Some((before, after, source)) = texts else {
+                    let why = format!("The text is now in {name} too, because this note changed.");
+                    this.set_notice(why, cx);
+                    return;
+                };
+                this.set_notice(format!("Moved to the new note {name}."), cx);
+                if let Some(record) = record {
+                    this.keep_own_note(
+                        OwnNote {
+                            note,
+                            before,
+                            after,
+                            path,
+                            record,
+                            is_there: true,
+                            was_there: false,
+                            is_busy: false,
+                        },
+                        source,
+                        cx,
+                    );
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn keep_own_note(&mut self, own: OwnNote, source: Entity<EditorView>, cx: &mut Context<Self>) {
+        if self.own_notes.len() == KEPT {
+            self.own_notes.remove(0);
+        }
+        self.own_notes.push(own);
+        // A step back can come before the change has landed.
+        self.settle_own_notes(source, cx);
+    }
+
+    /// After a step back or forth in `view`, the notes that were made or taken in that step go
+    /// away or come back too.
+    pub(super) fn settle_own_notes(&mut self, view: Entity<EditorView>, cx: &mut Context<Self>) {
+        let Some(note) = self.key_of(&view).map(|key| key.1) else {
+            return;
+        };
+        if !self.own_notes.iter().any(|own| own.note == note) {
+            return;
+        }
+        let now = text_hash(&view.read(cx).text());
+        let is_due = |own: &&mut OwnNote| {
+            own.note == note && !own.is_busy && own.wanted(&now).is_some_and(|w| w != own.is_there)
+        };
+        let Some(own) = self.own_notes.iter_mut().rev().find(is_due) else {
+            return;
+        };
+        own.is_busy = true;
+        let (first, path, was_there) = (own.record, own.path.clone(), own.is_there);
+        // The text is safe in this note before the other one goes.
+        let save = (self.vault).update(cx, |v, cx| v.save_before_lock(Some(note), cx));
+        cx.spawn(async move |this, cx| {
+            // A fast second step waits for the record of the first one.
+            let is_held = |cx: &mut AsyncApp| {
+                this.read_with(cx, |this, cx| this.vault.read(cx).holds_saves(&path))
+            };
+            for _ in 0..100 {
+                if !was_there || !is_held(cx).unwrap_or(false) {
+                    break;
+                }
+                let wait = Duration::from_millis(50);
+                cx.background_executor().timer(wait).await;
+            }
+            let undo = match !was_there || save.await.is_ok() {
+                true => this.update(cx, |this, cx| {
+                    let undo = |v: &mut Vault, cx: &mut Context<Vault>| {
+                        v.undo_whole_note(first, &path, was_there, cx)
+                    };
+                    this.vault.update(cx, undo)
+                }),
+                false => Ok(Task::ready(None)),
+            };
+            let new = match undo {
+                Ok(undo) => undo.await,
+                Err(_) => return,
+            };
+            this.update(cx, |this, cx| {
+                let at = this.own_notes.iter().position(|own| own.record == first);
+                let Some(at) = at else { return };
+                let Some(record) = new else {
+                    this.own_notes.remove(at);
+                    return;
+                };
+                let own = &mut this.own_notes[at];
+                (own.record, own.is_there, own.is_busy) = (record, !was_there, false);
+                this.settle_own_notes(view, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Puts the text of the note that line `line` of `view` links to in the place of the link, and
+    /// moves that note to Trash.
+    pub(crate) fn bring_back(
+        &mut self,
+        view: &Entity<EditorView>,
+        line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(note) = self.key_of(view).map(|key| key.1) else {
+            return;
+        };
+        let Some(link) = view.read(cx).lone_link_at(line) else {
+            let why = "Put the cursor on a line that is only a link to a note.";
+            self.set_notice(why.into(), cx);
+            return;
+        };
+        let found = self.vault.read(cx).resolve_link(&link.target);
+        let Some(path) = found.filter(|path| is_note_path(path) && *path != note) else {
+            self.set_notice("This link does not go to another note.".into(), cx);
+            return;
+        };
+        if !self.vault.update(cx, |v, cx| v.may_move(&path, cx)) {
+            return;
+        }
+        let save = (self.vault).update(cx, |v, cx| v.save_before_lock(Some(path.clone()), cx));
+        let view = view.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let name = title(&path).to_string();
+            let say = |why: String, cx: &mut AsyncWindowContext| {
+                this.update(cx, |this, cx| this.set_notice(why, cx)).ok();
+            };
+            if let Err(why) = save.await {
+                return say(why.into(), cx);
+            }
+            let Ok((read, links)) = this.update(cx, |this, cx| {
+                let vault = this.vault.read(cx);
+                (vault.read_text(&path), vault.notes_linking_to(&path))
+            }) else {
+                return;
+            };
+            let Some((text, base)) = read.await else {
+                return say(format!("Cannot read {name}."), cx);
+            };
+            let links = links.await;
+            let body = rnote_core::strip_front_matter(&text).to_string();
+            if view.read_with(cx, |e, _| e.is_item(link.line))
+                && !rnote_core::secret_parts(&body).is_empty()
+            {
+                return say(
+                    format!("{name} has a secret part, which cannot be in a list."),
+                    cx,
+                );
+            }
+            let mut why = Vec::new();
+            match &links {
+                None => why.push("rnote cannot tell which notes link to it.".to_string()),
+                Some(links) => match links
+                    .iter()
+                    .filter(|src| **src != note && **src != path)
+                    .count()
+                {
+                    0 => {}
+                    1 => {
+                        why.push("Another note links to it, and that link will go nowhere.".into())
+                    }
+                    n => why.push(format!(
+                        "{n} other notes link to it, and their links will go nowhere."
+                    )),
+                },
+            }
+            if body.len() < text.len() && !rnote_core::parse_front_matter(&text).is_empty() {
+                why.push("Its properties do not come along.".into());
+            }
+            if !why.is_empty() {
+                let ask = format!("Bring {name} back into {}?", title(&note));
+                let detail = format!("{} {name} goes to Trash.", why.join(" "));
+                let answer = this.update_in(cx, |_, window, cx| {
+                    let buttons = ["Bring Back", "Cancel"];
+                    window.prompt(PromptLevel::Warning, &ask, Some(&detail), &buttons, cx)
+                });
+                let Ok(answer) = answer else { return };
+                if !matches!(answer.await, Ok(0)) {
+                    return;
+                }
+            }
+            let Ok(Some((before, after))) = this.update(cx, |this, cx| {
+                let text = this.text_on_its_way(&body, &path, &note, cx);
+                let before = text_hash(&view.read(cx).text());
+                let is_in = view.update(cx, |e, cx| e.bring_in(&link, &name, &text, cx));
+                is_in.then(|| (before, text_hash(&view.read(cx).text())))
+            }) else {
+                return say("The note changed. Try again.".into(), cx);
+            };
+            // The text is safe in this note before the other one goes.
+            let save = this.update(cx, |this, cx| {
+                let save = |v: &mut Vault, cx: &mut Context<Vault>| {
+                    v.save_before_lock(Some(note.clone()), cx)
+                };
+                this.vault.update(cx, save)
+            });
+            let Ok(save) = save else { return };
+            if save.await.is_err() {
+                return say(
+                    format!("The text of {name} is here, but {name} stays too."),
+                    cx,
+                );
+            }
+            let gone = this.update(cx, |this, cx| {
+                (this.vault).update(cx, |v, cx| v.delete_note(&path, Some(base), vec![], cx))
+            });
+            let Ok(gone) = gone else { return };
+            let Some(record) = gone.await else { return };
+            this.update(cx, |this, cx| {
+                this.set_notice(format!("Brought {name} back. The note is in Trash."), cx);
+                this.keep_own_note(
+                    OwnNote {
+                        note,
+                        before,
+                        after,
+                        path,
+                        record,
+                        is_there: false,
+                        was_there: true,
+                        is_busy: false,
+                    },
+                    view,
+                    cx,
+                );
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The box that asks for the name, over the window.
+    pub(super) fn name_box(
+        &self,
+        p: Skin,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let asked = self.name_box.as_ref()?;
+        let path = self.named_path(cx);
+        let is_ready = path.is_some();
+        let small = p.sizes.ui(12.);
+        let button = |name: &'static str, is_main: bool| {
+            div()
+                .id(name)
+                .debug_selector(move || format!("name-{name}"))
+                .flex_none()
+                .px(px(14.))
+                .py(px(5.))
+                .rounded(px(p.sizes.corner(6.)))
+                .border_1()
+                .map(|d| match is_main {
+                    true => {
+                        (d.border_color(fill(p.text)).bg(fill(p.text))).text_color(fill(p.page))
+                    }
+                    false => d
+                        .border_color(fill(p.line))
+                        .hover(|d| d.bg(tint(p.text, 0.05))),
+                })
+                .cursor_pointer()
+                .child(name)
+        };
+        let goes_to = match &path {
+            Some(path) => format!("Goes to {path}"),
+            None => "Type a name.".into(),
+        };
+        let panel = v_flex()
+            .id("own-note")
+            .debug_selector(|| "own-note".into())
+            .occlude()
+            .w_full()
+            .max_w(px(BOX_W))
+            .p(px(18.))
+            .bg(fill(p.page))
+            .border_1()
+            .border_color(fill(p.line))
+            .rounded(px(p.sizes.corner(10.)))
+            .shadow_lg()
+            .font_family(window_font(cx))
+            .text_size(px(p.sizes.ui_size))
+            .text_color(fill(p.text))
+            .child(div().font_weight(MEDIUM).child("Move to its own note"))
+            .child(
+                div()
+                    .mt(px(12.))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(p.sizes.corner(6.)))
+                    .border_1()
+                    .border_color(fill(p.muted))
+                    .child(secret::bare(&asked.input, p.sizes.ui_size)),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "own-note-path".into())
+                    .mt(px(8.))
+                    .w_full()
+                    .truncate()
+                    .text_size(px(small))
+                    .text_color(fill(p.muted))
+                    .child(goes_to),
+            )
+            .child(
+                h_flex()
+                    .mt(px(16.))
+                    .gap(px(8.))
+                    .justify_end()
+                    .child(
+                        button("Cancel", false)
+                            .on_click(cx.listener(|this, _, _, cx| this.close_name_box(cx))),
+                    )
+                    .child(
+                        button("Move", true)
+                            .when(!is_ready, |d| d.opacity(0.4))
+                            .on_click(cx.listener(|this, _, _, cx| this.make_own_note(cx))),
+                    ),
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // The field passes it on, and then it would be typed over the name.
+            .on_action(|_: &Enter, _, _| {});
+        let room = frame::inside(window);
+        let cover = div()
+            .occlude()
+            .w(room.size.width)
+            .h(room.size.height)
+            .bg(tint(Color(0), DIM))
+            .map(|d| frame::round(d, frame::ALL, window, cx))
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(px(BOX_TOP.min(room.size.height.as_f32() / 5.)))
+            .px(px(16.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.close_name_box(cx)),
+            )
+            .capture_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.close_name_box(cx);
+                }
+            }))
+            .child(panel);
+        let cover = anchored()
+            .position(point(room.origin.x, room.origin.y))
+            .child(cover);
+        Some(deferred(cover).with_priority(1).into_any_element())
+    }
+}

@@ -49,6 +49,14 @@ pub enum Zoom {
     Out,
 }
 
+/// Makes a note of the list item or the heading at the caret, or takes such a note back.
+#[derive(Debug, Clone, PartialEq, Action)]
+#[action(namespace = rnote_editor, no_json)]
+pub enum OwnNote {
+    Move,
+    BringBack,
+}
+
 type Edits = Option<Vec<Replace>>;
 
 impl EditorView {
@@ -70,11 +78,13 @@ impl EditorView {
         body.when(self.editor.can_undo(), |body| {
             body.on_action(cx.listener(|this, _: &Undo, _, cx| {
                 this.command(cx, |this, _, _| this.history_edit(false));
+                cx.emit(EditorEvent::Undone);
             }))
         })
         .when(self.editor.can_redo(), |body| {
             body.on_action(cx.listener(|this, _: &Redo, _, cx| {
                 this.command(cx, |this, _, _| this.history_edit(true));
+                cx.emit(EditorEvent::Undone);
             }))
         })
         .when(
@@ -117,6 +127,12 @@ impl EditorView {
             this.hover_at(None, false, cx);
             this.zoom_step(*to == Zoom::In, cx);
         }))
+        .when(!self.is_secret(), |body| {
+            body.on_action(cx.listener(|this, act: &OwnNote, window, cx| {
+                let line = this.editor.buffer().byte_to_line(this.head());
+                this.ask_own_note(act.clone(), line, window, cx);
+            }))
+        })
         .on_action(cx.listener(|this, format: &Format, window, cx| {
             if *format == Format::Task && this.submits_part(window, cx) {
                 return;

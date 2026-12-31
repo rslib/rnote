@@ -804,7 +804,8 @@ fn tree_undo_keeps_the_rename_while_a_delete_holds_its_path(cx: &mut gpui_kit::T
     let (d, _listener, _main) = slow_vault(cx);
     d.vault.update(cx, |v, cx| {
         v.renamed("A.md");
-        v.delete_note("A.md", Some(text_hash("one")), vec![], cx);
+        v.delete_note("A.md", Some(text_hash("one")), vec![], cx)
+            .detach();
         v.undo_rename(cx);
         assert_eq!(v.notice.as_deref(), Some(NOT_IN_SYNC));
         assert!(v.can_undo_rename());
@@ -1107,11 +1108,13 @@ fn a_slow_rollback_shows_progress_then_returns_the_previous_notice(
 fn two_slow_moves_of_the_same_name_keep_separate_notices(cx: &mut gpui_kit::TestAppContext) {
     let (d, listener, _main) = slow_vault(cx);
     d.vault.update(cx, |v, cx| {
-        v.delete_note("A.md", Some(text_hash("one")), vec![], cx);
+        v.delete_note("A.md", Some(text_hash("one")), vec![], cx)
+            .detach();
     });
     let (first, _) = move_request(&d, &listener, "delete", cx);
     d.vault.update(cx, |v, cx| {
         v.delete_note("sub/A.md", Some(text_hash("two")), vec![], cx)
+            .detach()
     });
     let (_second, _) = move_request(&d, &listener, "delete", cx);
     cx.run_until_parked();
@@ -1142,7 +1145,8 @@ fn a_slow_trash_call_shows_progress_and_a_kept_reply_ends_only_one_hold(
 ) {
     let (d, listener, _main) = slow_vault(cx);
     d.vault.update(cx, |v, cx| {
-        v.delete_note("A.md", Some(text_hash("one")), vec![], cx);
+        v.delete_note("A.md", Some(text_hash("one")), vec![], cx)
+            .detach();
     });
     cx.run_until_parked();
     cx.executor().advance_clock(Duration::from_millis(990));
@@ -1176,7 +1180,8 @@ fn a_slow_trash_call_shows_progress_and_a_kept_reply_ends_only_one_hold(
 fn a_broken_delete_reply_cannot_end_the_next_hold(cx: &mut gpui_kit::TestAppContext) {
     let (d, listener, _main) = slow_vault(cx);
     d.vault.update(cx, |v, cx| {
-        v.delete_note("A.md", Some(text_hash("one")), vec![], cx);
+        v.delete_note("A.md", Some(text_hash("one")), vec![], cx)
+            .detach();
     });
     let (socket, _) = move_request(&d, &listener, "delete", cx);
     d.vault.update(cx, |v, cx| {

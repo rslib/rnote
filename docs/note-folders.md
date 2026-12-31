@@ -25,6 +25,36 @@ The case of the names doesn't matter, so `plans/` works too.
 | Click on the arrow or the number | Shows or hides the notes in `Plans/` |
 | Drag a note onto the row | Moves the note into `Plans/` |
 
+At the top of `Method.md`, the word `Plans` takes you back to `Plans.md`.
+
+## Turn an item or a heading into a note
+
+1. Right-click a list item or a heading in `Plans.md` and choose **Move to Its Own Note...**.
+2. Keep the name or type another one, and check the path under it.
+3. Press Return.
+
+The new note goes into `Plans/`, and a link such as `[[Method]]` stays in its place.
+For an item, that's everything under it in the list.
+For a heading, it's all the text up to the next heading of the same or a higher level.
+rnote keeps the links and pictures in the moved text working.
+
+Undo in `Plans.md` takes the text back and moves the new note to Trash.
+If you changed the new note in the meantime, it stays.
+
+## Bring a note back
+
+1. Right-click a list item or a line that's only a link to the note.
+2. Choose **Bring Back Into This Note**.
+
+The text takes the place of the link, and the note goes to Trash.
+On a line of its own, the note becomes a section one level under the heading above it.
+
+rnote asks first when other notes link to that note or when it has properties at the top, because those don't come along.
+Undo puts the note back too.
+
+Both commands are also in the **Format** menu and in Cmd+K, where they use the line with the cursor.
+They don't work in a [secret note](secret-notes.md), and links from other notes to a heading that moved still go to the old note.
+
 ## Rename or move the note
 
 1. Select the row and press Return.
@@ -53,6 +83,6 @@ An agent renames or deletes only the note itself, so the folder stays where it i
 
 ## What's next
 
-- [Turn a list item into a note](lists.md)
+- [Drag list items around](lists.md)
 - [Get a deleted file back](trash.md)
 - [Keys and clicks](keys.md)

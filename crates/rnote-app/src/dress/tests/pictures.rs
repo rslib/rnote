@@ -2033,3 +2033,23 @@ fn a_note_with_its_folder_in_one_row() {
         shoot(&mut it, &format!("pair-{mode}"));
     }
 }
+
+#[test]
+fn the_box_that_names_a_note_from_an_item() {
+    for mode in ["light", "dark"] {
+        let mut it = plain(mode, &[], PLANS);
+        let (cx, w) = &mut it;
+        w.update(cx, |shell, window, cx| {
+            let ws = shell.workspace().unwrap();
+            let view = ws.read(cx).focused_editor().unwrap();
+            let line = |name: &str| PLANS.lines().position(|l| l.contains(name)).unwrap();
+            ws.update(cx, |w, cx| {
+                w.ask_own_note(&view, line("Method"), window, cx)
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        point_at(&mut it, (600., 560.), &[]);
+        shoot(&mut it, &format!("own-note-{mode}"));
+    }
+}
