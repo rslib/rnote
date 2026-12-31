@@ -2534,23 +2534,21 @@ impl Vault {
         })
     }
 
+    /// Whether [`Self::undo_whole_note`] can start now.
+    pub fn may_undo_note(&self, path: &str, is_there: bool) -> bool {
+        in_sync(self.live, self.synced, self.catching.is_some(), self.start)
+            && !(is_there && self.holds.holds(path))
+    }
+
     /// Rolls back the change `record`, which made the note `path` or moved it to Trash. Gives the
-    /// record of the rollback.
+    /// record of the rollback, or whether a later try can still work.
     pub fn undo_whole_note(
         &mut self,
         record: i64,
         path: &str,
         is_there: bool,
         cx: &mut Context<Self>,
-    ) -> Task<Option<i64>> {
-        // Saves to a note in Trash can still wait here for its record.
-        let may = match is_there {
-            true => self.may_move(path, cx),
-            false => self.may_change_paths(cx),
-        };
-        if !may {
-            return Task::ready(None);
-        }
+    ) -> Task<Result<i64, bool>> {
         self.error = None;
         let held: Vec<_> = is_there
             .then(|| self.holds.hold(path))
@@ -2561,11 +2559,11 @@ impl Vault {
         let name = tree::title(path).to_string();
         cx.spawn(async move |this, cx| {
             let r = rollback.await;
-            this.update(cx, |v, cx| match r {
+            let done = this.update(cx, |v, cx| match r {
                 Ok(new) => {
                     v.refresh_tree(cx);
                     let new: Vec<i64> = serde_json::from_value(new).unwrap_or_default();
-                    new.first().copied()
+                    new.first().copied().ok_or(false)
                 }
                 Err(e) => {
                     v.move_failed(&held, &e, cx);
@@ -2577,11 +2575,13 @@ impl Vault {
                         (false, _) => format!("Cannot put the note {name} back. It is in Trash."),
                     };
                     v.set_notice(why, cx);
-                    None
+                    Err(!matches!(
+                        e.kind,
+                        Some(ErrorKind::Conflict | ErrorKind::NotFound)
+                    ))
                 }
-            })
-            .ok()
-            .flatten()
+            });
+            done.unwrap_or(Err(false))
         })
     }
 

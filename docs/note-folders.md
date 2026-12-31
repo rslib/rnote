@@ -37,13 +37,14 @@ The new note goes into `Plans/`, and a link such as `[[Method]]` stays in its pl
 For an item, that's everything under it in the list.
 For a heading, it's all the text up to the next heading of the same or a higher level.
 rnote keeps the links and pictures in the moved text working.
+Footnotes that are outside the moved text stay in `Plans.md`.
 
 Undo in `Plans.md` takes the text back and moves the new note to Trash.
 If you changed the new note in the meantime, it stays.
 
 ## Bring a note back
 
-1. Right-click a list item or a line that's only a link to the note.
+1. Right-click a list item or a line that's only a link to the note, such as `[[Method]]`.
 2. Choose **Bring Back Into This Note**.
 
 The text takes the place of the link, and the note goes to Trash.

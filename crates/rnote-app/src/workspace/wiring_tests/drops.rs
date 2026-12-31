@@ -507,3 +507,40 @@ fn the_folder_above_a_small_note_opens_its_big_note(cx: &mut TestAppContext) {
     vcx.run_until_parked();
     assert_eq!(current(&d, vcx).as_deref(), Some("X.md"));
 }
+
+#[gpui_kit::test]
+fn a_text_that_looks_like_properties_is_not_lost(cx: &mut TestAppContext) {
+    use crate::editor::OwnNote;
+    let old = "> [[Bad]]\r\n\r\n## Rule\r\n---\r\nwords\r\n\r\n---\r\n";
+    let notes = [
+        ("A.md", old),
+        ("Bad.md", "---\nwords\n---\n"),
+        ("links", ""),
+    ];
+    let (d, view) = open_vault(&notes, cx);
+    let vcx = &mut VisualTestContext::from_window(d.w.into(), cx);
+    own_note(&view, 0, OwnNote::BringBack, vcx);
+    let why = "Put the cursor on a line that is only a link to a note.";
+    assert_eq!(notice(&d, vcx).as_deref(), Some(why), "in a quote");
+
+    own_note(&view, 2, OwnNote::Move, vcx);
+    vcx.simulate_keystrokes("enter");
+    let new = "> [[Bad]]\r\n\r\n[[Rule]]\r\n";
+    wait(&d, vcx, "the link", |cx| text(&view, cx) == new);
+    let made = on_disk(&d, "A/Rule.md");
+    assert_eq!(rnote_core::strip_front_matter(&made), made);
+
+    view.update(vcx, |v, cx| {
+        v.set_text("[[Bad]]\r\nend\r\n", cx);
+        assert_eq!(v.lone_link_at(0), None, "in a paragraph");
+    });
+    view.update(vcx, |v, cx| v.set_text("[[Bad]]\r\n\r\nend\r\n", cx));
+    own_note(&view, 0, OwnNote::BringBack, vcx);
+    wait(&d, vcx, "the question", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.has_pending_prompt()
+    });
+    vcx.simulate_prompt_answer("Bring Back");
+    wait_on_disk(&d, "Bad.md", None, vcx);
+    assert_eq!(text(&view, vcx), "## Bad\r\n\r\nend\r\n");
+}

@@ -1,7 +1,7 @@
 //! A list item or the part under a heading that goes to a note of its own, and the way back.
 
 use gpui_kit::component::input::Enter;
-use gpui_kit::{AsyncApp, PromptLevel, point};
+use gpui_kit::{PromptLevel, point};
 
 use super::drops::{in_folder, link_to};
 use super::*;
@@ -29,22 +29,34 @@ pub(super) struct NameBox {
 /// that note takes this note along.
 pub(super) struct OwnNote {
     note: String,
-    /// The text of `note` without the change and with it.
-    before: String,
-    after: String,
+    /// The target of the link that `note` has in the place of `whole`.
+    target: String,
+    whole: String,
+    /// How many links with this target `note` has when `whole` is there.
+    others: usize,
     path: String,
     /// The change that a rollback of takes the note away or puts it back.
     record: i64,
     is_there: bool,
-    was_there: bool,
     is_busy: bool,
 }
 
+/// How many links in `text` have only `target` in front of their other words.
+fn links_to(text: &str, target: &str) -> usize {
+    let link = format!("[[{target}");
+    let ends = text.match_indices(&link).map(|(at, _)| at + link.len());
+    ends.filter(|end| text[*end..].starts_with(['|', ']']))
+        .count()
+}
+
 impl OwnNote {
-    /// Whether the note is there when `note` has the text `now`.
+    /// Whether the note is there when `note` has the text `now`. An edit elsewhere in it does not
+    /// matter.
     fn wanted(&self, now: &str) -> Option<bool> {
-        let at = |text: &str, is_there: bool| (text == now).then_some(is_there);
-        at(&self.after, !self.was_there).or_else(|| at(&self.before, self.was_there))
+        if links_to(now, &self.target) > self.others {
+            return Some(true);
+        }
+        now.contains(&self.whole).then_some(false)
     }
 }
 
@@ -150,8 +162,18 @@ impl Workspace {
     }
 
     /// What a text needs to go from the note `from` to the note `to` with links that work.
-    fn text_on_its_way(&self, text: &str, from: &str, to: &str, cx: &App) -> String {
+    fn text_on_its_way(
+        &self,
+        text: &str,
+        [from, to]: [&str; 2],
+        heading: Option<&str>,
+        cx: &App,
+    ) -> String {
         let vault = self.vault.read(cx);
+        let own = match vault.resolve_link(title(to)) {
+            None => title(to),
+            Some(_) => rnote_core::strip_md(to),
+        };
         let root = PathBuf::from(&vault.path);
         with_links_moved(
             text,
@@ -161,6 +183,7 @@ impl Workspace {
                 link: &link_to(vault, from),
                 is_from: &|target| vault.resolve_link(target).is_some_and(|path| path == from),
                 is_file: &|file| vault.files.contains(file) || root.join(file).is_file(),
+                title: heading.map(|heading| (heading, own)),
             },
         )
     }
@@ -179,7 +202,7 @@ impl Workspace {
             self.set_notice("The note changed. Try again.".into(), cx);
             return;
         };
-        let text = self.text_on_its_way(&text, &note, &path, cx);
+        let text = self.text_on_its_way(&text, [&note, &path], piece.heading_text(), cx);
         let made = (self.vault).update(cx, |v, cx| v.create_with_record(path, text, cx));
         cx.spawn(async move |this, cx| {
             let Some((path, record)) = made.await else {
@@ -189,31 +212,27 @@ impl Workspace {
                 let target = link_to(this.vault.read(cx), &path);
                 let name = title(&path).to_string();
                 let texts = piece.source.upgrade().and_then(|source| {
-                    let before = text_hash(&source.read(cx).text());
-                    let is_out = source.update(cx, |s, cx| s.leave_link(&piece, &target, cx));
-                    is_out.then(|| (before, text_hash(&source.read(cx).text()), source))
+                    let whole = source.update(cx, |s, cx| s.leave_link(&piece, &target, cx))?;
+                    Some((whole, links_to(&source.read(cx).text(), &target), source))
                 });
-                let Some((before, after, source)) = texts else {
+                let Some((whole, links, source)) = texts else {
                     let why = format!("The text is now in {name} too, because this note changed.");
                     this.set_notice(why, cx);
                     return;
                 };
                 this.set_notice(format!("Moved to the new note {name}."), cx);
                 if let Some(record) = record {
-                    this.keep_own_note(
-                        OwnNote {
-                            note,
-                            before,
-                            after,
-                            path,
-                            record,
-                            is_there: true,
-                            was_there: false,
-                            is_busy: false,
-                        },
-                        source,
-                        cx,
-                    );
+                    let own = OwnNote {
+                        note,
+                        others: links.saturating_sub(1),
+                        target,
+                        whole,
+                        path,
+                        record,
+                        is_there: true,
+                        is_busy: false,
+                    };
+                    this.keep_own_note(own, source, cx);
                 }
             })
             .ok();
@@ -230,6 +249,13 @@ impl Workspace {
         self.settle_own_notes(source, cx);
     }
 
+    pub(super) fn follow_own_notes(&mut self, change: &PathChange) {
+        if let PathChange::Moved(from, to) = change {
+            let moved = self.own_notes.iter_mut().filter(|own| own.note == *from);
+            moved.for_each(|own| own.note = to.clone());
+        }
+    }
+
     /// After a step back or forth in `view`, the notes that were made or taken in that step go
     /// away or come back too.
     pub(super) fn settle_own_notes(&mut self, view: Entity<EditorView>, cx: &mut Context<Self>) {
@@ -239,52 +265,78 @@ impl Workspace {
         if !self.own_notes.iter().any(|own| own.note == note) {
             return;
         }
-        let now = text_hash(&view.read(cx).text());
+        let now = view.read(cx).text();
         let is_due = |own: &&mut OwnNote| {
-            own.note == note && !own.is_busy && own.wanted(&now).is_some_and(|w| w != own.is_there)
+            own.note == note && !own.is_busy && own.wanted(&now) == Some(!own.is_there)
         };
         let Some(own) = self.own_notes.iter_mut().rev().find(is_due) else {
             return;
         };
         own.is_busy = true;
-        let (first, path, was_there) = (own.record, own.path.clone(), own.is_there);
-        // The text is safe in this note before the other one goes.
-        let save = (self.vault).update(cx, |v, cx| v.save_before_lock(Some(note), cx));
+        let (record, path, was_there) = (own.record, own.path.clone(), own.is_there);
         cx.spawn(async move |this, cx| {
+            // A note that goes keeps no unsaved words, and its text is safe in the other one.
+            let mut may = true;
+            for path in [&path, &note].into_iter().filter(|_| was_there) {
+                let save = this.update(cx, |this, cx| {
+                    let save = |v: &mut Vault, cx: &mut Context<Vault>| {
+                        v.save_before_lock(Some(path.clone()), cx)
+                    };
+                    this.vault.update(cx, save)
+                });
+                let Ok(save) = save else { return };
+                may &= save.await.is_ok();
+            }
             // A fast second step waits for the record of the first one.
-            let is_held = |cx: &mut AsyncApp| {
-                this.read_with(cx, |this, cx| this.vault.read(cx).holds_saves(&path))
-            };
             for _ in 0..100 {
-                if !was_there || !is_held(cx).unwrap_or(false) {
-                    break;
+                let is_free = this.read_with(cx, |this, cx| {
+                    this.vault.read(cx).may_undo_note(&path, was_there)
+                });
+                match is_free {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(_) => return,
                 }
                 let wait = Duration::from_millis(50);
                 cx.background_executor().timer(wait).await;
             }
-            let undo = match !was_there || save.await.is_ok() {
-                true => this.update(cx, |this, cx| {
-                    let undo = |v: &mut Vault, cx: &mut Context<Vault>| {
-                        v.undo_whole_note(first, &path, was_there, cx)
+            let undo = this.update(cx, |this, cx| {
+                let own = this.own_notes.iter_mut().find(|own| own.record == record)?;
+                // The user can type or take another step in the meantime.
+                if own.wanted(&view.read(cx).text()) != Some(!was_there) {
+                    own.is_busy = false;
+                    return None;
+                }
+                if !may || !this.vault.read(cx).may_undo_note(&path, was_there) {
+                    own.is_busy = false;
+                    let name = title(&path);
+                    let why = match was_there {
+                        true => format!("The note {name} stays, because rnote could not save."),
+                        false => format!("Cannot put the note {name} back now. It is in Trash."),
                     };
-                    this.vault.update(cx, undo)
-                }),
-                false => Ok(Task::ready(None)),
-            };
-            let new = match undo {
-                Ok(undo) => undo.await,
-                Err(_) => return,
-            };
-            this.update(cx, |this, cx| {
-                let at = this.own_notes.iter().position(|own| own.record == first);
-                let Some(at) = at else { return };
-                let Some(record) = new else {
-                    this.own_notes.remove(at);
-                    return;
+                    this.set_notice(why, cx);
+                    return None;
+                }
+                let undo = |v: &mut Vault, cx: &mut Context<Vault>| {
+                    v.undo_whole_note(record, &path, was_there, cx)
                 };
+                Some(this.vault.update(cx, undo))
+            });
+            let Ok(Some(undo)) = undo else { return };
+            let new = undo.await;
+            this.update(cx, |this, cx| {
+                let at = this.own_notes.iter().position(|own| own.record == record);
+                let Some(at) = at else { return };
                 let own = &mut this.own_notes[at];
-                (own.record, own.is_there, own.is_busy) = (record, !was_there, false);
-                this.settle_own_notes(view, cx);
+                own.is_busy = false;
+                match new {
+                    Ok(record) => {
+                        (own.record, own.is_there) = (record, !was_there);
+                        this.settle_own_notes(view, cx);
+                    }
+                    Err(true) => {}
+                    Err(false) => drop(this.own_notes.remove(at)),
+                }
             })
             .ok();
         })
@@ -362,7 +414,9 @@ impl Workspace {
                     )),
                 },
             }
-            if body.len() < text.len() && !rnote_core::parse_front_matter(&text).is_empty() {
+            // The front matter can also be text that is no list of properties.
+            let mut front = text[..text.len() - body.len()].lines();
+            if front.any(|line| !matches!(line.trim(), "" | "---")) {
                 why.push("Its properties do not come along.".into());
             }
             if !why.is_empty() {
@@ -377,12 +431,21 @@ impl Workspace {
                     return;
                 }
             }
-            let Ok(Some((before, after))) = this.update(cx, |this, cx| {
-                let text = this.text_on_its_way(&body, &path, &note, cx);
-                let before = text_hash(&view.read(cx).text());
-                let is_in = view.update(cx, |e, cx| e.bring_in(&link, &name, &text, cx));
-                is_in.then(|| (before, text_hash(&view.read(cx).text())))
-            }) else {
+            let own = this.update(cx, |this, cx| {
+                let text = this.text_on_its_way(&body, [&path, &note], None, cx);
+                let whole = view.update(cx, |e, cx| e.bring_in(&link, &name, &text, cx))?;
+                Some(OwnNote {
+                    note: note.clone(),
+                    others: links_to(&view.read(cx).text(), &link.target),
+                    target: link.target.clone(),
+                    whole,
+                    path: path.clone(),
+                    record: 0,
+                    is_there: true,
+                    is_busy: false,
+                })
+            });
+            let Ok(Some(mut own)) = own else {
                 return say("The note changed. Try again.".into(), cx);
             };
             // The text is safe in this note before the other one goes.
@@ -400,26 +463,19 @@ impl Workspace {
                 );
             }
             let gone = this.update(cx, |this, cx| {
-                (this.vault).update(cx, |v, cx| v.delete_note(&path, Some(base), vec![], cx))
+                // An undo in the meantime leaves the link, so the note stays.
+                let is_in = own.wanted(&view.read(cx).text()) == Some(false);
+                let trash = |v: &mut Vault, cx: &mut Context<Vault>| {
+                    v.delete_note(&path, Some(base), vec![], cx)
+                };
+                is_in.then(|| this.vault.update(cx, trash))
             });
-            let Ok(gone) = gone else { return };
+            let Ok(Some(gone)) = gone else { return };
             let Some(record) = gone.await else { return };
             this.update(cx, |this, cx| {
                 this.set_notice(format!("Brought {name} back. The note is in Trash."), cx);
-                this.keep_own_note(
-                    OwnNote {
-                        note,
-                        before,
-                        after,
-                        path,
-                        record,
-                        is_there: false,
-                        was_there: true,
-                        is_busy: false,
-                    },
-                    view,
-                    cx,
-                );
+                (own.record, own.is_there) = (record, false);
+                this.keep_own_note(own, view, cx);
             })
             .ok();
         })
@@ -542,5 +598,33 @@ impl Workspace {
             .position(point(room.origin.x, room.origin.y))
             .child(cover);
         Some(deferred(cover).with_priority(1).into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_step_back_is_known_after_other_edits() {
+        let own = OwnNote {
+            note: "X.md".into(),
+            target: "a".into(),
+            whole: "- a\n  - b".into(),
+            others: 1,
+            path: "X/a.md".into(),
+            record: 1,
+            is_there: true,
+            is_busy: false,
+        };
+        for (now, want) in [
+            ("see [[a]]\n- [[a]]\n", Some(true)),
+            ("new\n[[a|A]]\n- [[a]]\n", Some(true)),
+            ("new\nsee [[a]]\n- a\n  - b\n", Some(false)),
+            // The user took the link out, so the note stays as it is.
+            ("see [[a]] [[a#b]] [[ab]]\n", None),
+        ] {
+            assert_eq!(own.wanted(now), want, "{now}");
+        }
     }
 }

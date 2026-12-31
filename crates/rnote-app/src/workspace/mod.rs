@@ -1028,6 +1028,7 @@ impl Workspace {
                 }
                 self.history.track(&self.layout);
                 self.follow_pdf_saves(change, cx);
+                self.follow_own_notes(change);
                 // A save that found no note goes again once a move says where the note went.
                 for view in self.eds.follow(vec![change.clone()]) {
                     view.update(cx, |e, cx| e.resume(cx));

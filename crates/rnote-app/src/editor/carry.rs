@@ -24,7 +24,7 @@ pub struct Carried {
 }
 
 /// The line break of `text`.
-fn line_break(text: &str) -> &'static str {
+pub(super) fn line_break(text: &str) -> &'static str {
     match text.find('\n') {
         Some(at) if text[..at].ends_with('\r') => "\r\n",
         _ => "\n",

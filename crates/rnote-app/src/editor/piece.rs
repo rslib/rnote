@@ -8,7 +8,7 @@ use rnote_core::Subpath;
 use rnote_editor::Buffer;
 
 use super::blocks::heading_level;
-use super::carry::{as_note, words_of};
+use super::carry::{as_note, line_break, words_of};
 use super::drag::DraggedItem;
 use super::layout::{code_and_math, link_targets};
 use super::markdown_edit::{PrefixKind, parse_line_prefix};
@@ -25,6 +25,13 @@ pub struct Piece {
     pub words: String,
     /// The level of the heading, or nothing for an item.
     heading: Option<u8>,
+}
+
+impl Piece {
+    /// The words of the heading, when it is one.
+    pub fn heading_text(&self) -> Option<&str> {
+        self.heading.map(|_| self.words.as_str())
+    }
 }
 
 /// A line that is only a link to a note.
@@ -46,6 +53,8 @@ pub struct Way<'a> {
     pub is_from: &'a dyn Fn(&str) -> bool,
     /// Whether the vault has this file.
     pub is_file: &'a dyn Fn(&str) -> bool,
+    /// The heading whose text goes, and what a link to the note `to` has between its brackets.
+    pub title: Option<(&'a str, &'a str)>,
 }
 
 /// `path` with no `.` and `..` in it, or nothing when it leaves the vault.
@@ -113,6 +122,20 @@ pub fn with_links_moved(text: &str, way: &Way) -> String {
     for link in &note.links {
         let Some(at) = &link.subpath else { continue };
         if link.target.is_empty() || (way.is_from)(&link.target) {
+            let is_title = |title: &str| match at {
+                Subpath::Heading(name) => name.trim().to_lowercase() == title.to_lowercase(),
+                Subpath::Block(_) => false,
+            };
+            if let Some((_, own)) = way
+                .title
+                .filter(|(title, _)| !is_here(at) && is_title(title))
+            {
+                let end = text[link.target_range.end..link.range.end]
+                    .find(['|', ']'])
+                    .map_or(link.target_range.end, |len| link.target_range.end + len);
+                edits.push((link.target_range.start..end, own.into()));
+                continue;
+            }
             let target = if is_here(at) { "" } else { way.link };
             edits.push((link.target_range.clone(), target.into()));
         }
@@ -286,6 +309,13 @@ impl EditorView {
 
     /// The text of the note `name` that `piece` becomes, or nothing after an edit.
     pub fn piece_text(&self, piece: &Piece, name: &str) -> Option<String> {
+        let text = self.text_of_piece(piece, name)?;
+        // A rule at the top would open front matter.
+        let is_front = rnote_core::strip_front_matter(&text).len() < text.len();
+        Some(if is_front { format!("\n{text}") } else { text })
+    }
+
+    fn text_of_piece(&self, piece: &Piece, name: &str) -> Option<String> {
         if piece.edit_gen != self.edit_gen {
             return None;
         }
@@ -307,10 +337,16 @@ impl EditorView {
         Some(parts.join("\n\n") + end)
     }
 
-    /// Leaves only a link to `target` of `piece`. Gives false after an edit of the note.
-    pub fn leave_link(&mut self, piece: &Piece, target: &str, cx: &mut Context<Self>) -> bool {
+    /// Leaves only a link to `target` of `piece`. Gives the text that went, or nothing after an
+    /// edit of the note.
+    pub fn leave_link(
+        &mut self,
+        piece: &Piece,
+        target: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
         if piece.edit_gen != self.edit_gen {
-            return false;
+            return None;
         }
         let (start, last) = (piece.lines.start, piece.lines.end - 1);
         let mark = match piece.heading {
@@ -327,7 +363,9 @@ impl EditorView {
         let buf = self.editor.buffer();
         let at = buf.line_to_byte(start) + mark;
         let end = buf.line_to_byte(last) + self.line_text(last).len();
-        self.put_in_place(at..end, format!("{gap}[[{target}]]"), cx)
+        let old = buf.slice(at..end)?;
+        self.put_in_place(at..end, format!("{gap}[[{target}]]"), cx)?;
+        Some(old)
     }
 
     /// The link to a note that is all of line `ix`, in a place where the text of the note can go.
@@ -342,7 +380,7 @@ impl EditorView {
             let text = self.line_text(ix);
             text.trim().is_empty() || heading_level(&text).is_some()
         };
-        let is_apart = text.trim_start() == text
+        let is_apart = words == text.trim_end()
             && (ix == self.first_line() || is_free(ix - 1))
             && is_free(ix + 1);
         if !is_item && !is_apart {
@@ -357,17 +395,17 @@ impl EditorView {
         })
     }
 
-    /// Puts the text of the note `name` in the place of `link`. Gives false after an edit of the
-    /// note.
+    /// Puts the text of the note `name` in the place of `link`. Gives what it put, or nothing after
+    /// an edit of the note.
     pub fn bring_in(
         &mut self,
         link: &LoneLink,
         name: &str,
         text: &str,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> Option<String> {
         if link.edit_gen != self.edit_gen {
-            return false;
+            return None;
         }
         let words = link.alias.as_deref().unwrap_or(name);
         let line = self.line_text(link.line);
@@ -375,7 +413,8 @@ impl EditorView {
         let end = start + line.len();
         let text = trimmed(text);
         // A note that begins with its own title gives it back.
-        let own = text.strip_prefix("# ").map(|rest| {
+        let title = text.strip_prefix("# ").filter(|_| link.alias.is_none());
+        let own = title.map(|rest| {
             let (first, rest) = rest.split_once('\n').unwrap_or((rest, ""));
             (heading_words(first), trimmed(rest))
         });
@@ -414,27 +453,26 @@ impl EditorView {
         self.put_in_place(start + mark.len..end, new, cx)
     }
 
-    /// One change away from the caret: the page does not scroll to it.
-    fn put_in_place(&mut self, at: Range<usize>, new: String, cx: &mut Context<Self>) -> bool {
-        let is_crlf = self
-            .editor
-            .buffer()
-            .slice(0..at.start.max(1))
-            .is_some_and(|text| {
-                text.split_once('\n')
-                    .is_some_and(|(first, _)| first.ends_with('\r'))
-            });
-        let new = match is_crlf {
-            true => new.replace("\r\n", "\n").replace('\n', "\r\n"),
-            false => new,
+    /// One change away from the caret: the page does not scroll to it. Gives the text that is there
+    /// now.
+    fn put_in_place(
+        &mut self,
+        at: Range<usize>,
+        new: String,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let buf = self.editor.buffer();
+        let first = buf.line_to_byte(1.min(buf.line_count() - 1));
+        let new = match line_break(&buf.slice(0..first)?) {
+            "\n" => new,
+            nl => new.replace("\r\n", "\n").replace('\n', nl),
         };
         let now = self.now(cx);
         let scroll = self.autoscroll;
-        let edits = self.apply_line_edits(vec![(at, new)], now);
-        let is_done = edits.is_some();
-        self.edited(edits, cx);
+        let edits = self.apply_line_edits(vec![(at, new.clone())], now)?;
+        self.edited(Some(edits), cx);
         self.autoscroll = scroll;
-        is_done
+        Some(new)
     }
 }
 
@@ -450,6 +488,7 @@ mod tests {
             link: "X",
             is_from: &|target| target == "X",
             is_file: &|file| files.contains(&file),
+            title: Some(("My Plan", "Y")),
         };
         with_links_moved(text, &way)
     }
@@ -473,6 +512,7 @@ mod tests {
                 "[[#Other]] [[#^id]] [[Y#a]]",
                 "[[X#Other]] [[X#^id]] [[Y#a]]",
             ),
+            ("[[#my plan]] [[X#My Plan|p]]", "[[Y]] [[Y|p]]"),
             (
                 "# Here\n[[#here]] [[X#Here|h]] [[X]]",
                 "# Here\n[[#here]] [[#Here|h]] [[X]]",

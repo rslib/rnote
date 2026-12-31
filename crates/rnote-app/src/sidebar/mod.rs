@@ -492,7 +492,7 @@ impl Sidebar {
                 this.update(cx, |this, cx| {
                     this.vault
                         .update(cx, |v, cx| v.delete_note(&path, None, vec![], cx))
-.detach();
+                        .detach();
                 })
                 .ok();
                 return;
@@ -548,7 +548,7 @@ impl Sidebar {
             this.update(cx, |this, cx| {
                 this.vault
                     .update(cx, |v, cx| v.delete_note(&path, base, with, cx))
-.detach();
+                    .detach();
             })
             .ok();
         })

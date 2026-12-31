@@ -5030,7 +5030,7 @@ pub(crate) fn fake_engine(
     let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
     let root = d.root.clone();
     let creates = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
-    let gone = Arc::new(std::sync::Mutex::new(PathBuf::new()));
+    let gone = Arc::new(std::sync::Mutex::new(root.join("Diary.md.enc")));
     let serve = move |stream: std::os::unix::net::UnixStream| {
         let mut out = stream.try_clone().unwrap();
         for line in std::io::BufReader::new(stream).lines() {
@@ -5096,6 +5096,11 @@ pub(crate) fn fake_engine(
                     std::fs::rename(root.join("After.md"), root.join("Before.md")).unwrap();
                     Ok(json!([2]))
                 }
+                "rollback" if root.join("rollback-error").exists() => {
+                    let kind = std::fs::read_to_string(root.join("rollback-error")).unwrap();
+                    std::fs::write(root.join("rollback-reply"), "").unwrap();
+                    fail(&kind)
+                }
                 // Puts back what went last.
                 "rollback" if req["change"] == 1 || req["change"] == 2 => {
                     std::fs::rename(root.join("test-moved"), &*gone.lock().unwrap()).unwrap();
@@ -5107,11 +5112,6 @@ pub(crate) fn fake_engine(
                 }
                 "rollback" if req["change"] == 42 => {
                     Err(json!({"kind": "conflict", "message": "change 43 came after change 42"}))
-                }
-                "rollback" if root.join("rollback-error").exists() => {
-                    let kind = std::fs::read_to_string(root.join("rollback-error")).unwrap();
-                    std::fs::write(root.join("rollback-reply"), "").unwrap();
-                    fail(&kind)
                 }
                 "rollback" => {
                     let made = req["change"].as_u64().unwrap() as usize - FIRST_CREATE;
