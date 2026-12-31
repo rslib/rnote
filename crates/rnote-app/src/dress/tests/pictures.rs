@@ -72,7 +72,7 @@ fn plain(mode: &str, parts: &[(&str, Value)], note: &str) -> Plain {
     let path = root.to_str().unwrap().to_string();
     let mut cx = HeadlessAppContext::with_platform(
         Arc::new(gpui_apple::AppleTextSystem::new()),
-        Arc::new(gpui_kit::assets::Assets),
+        Arc::new(crate::icons::Icons),
         gpui_kit::platform::current_headless_renderer,
     );
     let vault = cx.update(|cx| {
@@ -392,7 +392,7 @@ impl Drawn {
         let path = root.to_str().unwrap().to_string();
         let mut cx = HeadlessAppContext::with_platform(
             Arc::new(gpui_apple::AppleTextSystem::new()),
-            Arc::new(gpui_kit::assets::Assets),
+            Arc::new(crate::icons::Icons),
             gpui_kit::platform::current_headless_renderer,
         );
         let vault = cx.update(|cx| {

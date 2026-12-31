@@ -4,7 +4,9 @@ use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 
-/// The most bytes of the text of a release.
+/// The file with the text of a release.
+pub const FILE: &str = "latest.json";
+/// The most bytes of that text.
 pub const MAX_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,17 +36,11 @@ impl Channel {
         }
     }
 
-    /// The text of the newest release.
-    pub fn url(self) -> &'static str {
+    /// The folder of the files of the newest release.
+    pub fn folder(self) -> &'static str {
         match self {
-            Self::Stable => concat!(
-                env!("CARGO_PKG_REPOSITORY"),
-                "/releases/latest/download/latest.json"
-            ),
-            Self::Nightly => concat!(
-                env!("CARGO_PKG_REPOSITORY"),
-                "/releases/download/nightly/latest.json"
-            ),
+            Self::Stable => concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest/download"),
+            Self::Nightly => concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/download/nightly"),
         }
     }
 }

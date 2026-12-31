@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -40,6 +40,7 @@ use crate::style::{
     UNDERLINE, sidebar_docked,
 };
 use crate::theme::{self, Color, Look, Skin, fill, tint, window_font};
+use crate::updates;
 use crate::vault::{self, EngineHandle, Vault};
 use crate::workspace::layout::{Axis, Dir, Layout, PANE_MIN_W};
 use crate::workspace::{Draft, EdKey, SkinLayout, Walk, Workspace, WorkspaceEvent, sidebar_beside};
@@ -686,8 +687,22 @@ fn warned_of(left: &[Draft], warned: Option<&Vec<DraftId>>) -> bool {
 /// no engine) stop the quit with a notice that names their notes; a second Cmd+Q saves
 /// what it can and quits when only those notes are left.
 pub fn quit(cx: &mut App) {
+    leave(None, cx);
+}
+
+/// As [`quit`], and then rnote starts as the version that waits. A note that cannot save
+/// keeps this one open. `end` is the end of its countdown.
+pub fn quit_to_update(end: Instant, cx: &mut App) {
+    leave(Some(end), cx);
+}
+
+fn leave(to_update: Option<Instant>, cx: &mut App) {
     let attempt = &mut cx.default_global::<QuitAttempt>().0;
     if attempt.busy {
+        // Its countdown is over, and the arrow can start a new one.
+        if to_update.is_some() {
+            updates::stop_restart(cx);
+        }
         return;
     }
     attempt.busy = true;
@@ -720,6 +735,7 @@ pub fn quit(cx: &mut App) {
             let refused = refused.into_iter().any(|s| s.read(cx).was_refused(cx));
             if refused {
                 cx.default_global::<QuitAttempt>().0.busy = false;
+                updates::stop_restart(cx);
             }
             refused
         });
@@ -727,31 +743,44 @@ pub fn quit(cx: &mut App) {
             return;
         }
         let left = cx.update(|cx| drafts_in(&shells, cx));
-        if saved || warned_of(&left, warned.as_ref()) {
+        if saved || to_update.is_none() && warned_of(&left, warned.as_ref()) {
             cx.update(|cx| {
                 save_session(None, cx);
                 if smoke::armed(cx) {
                     smoke::mark(cx, "quit");
+                } else if to_update.is_some_and(|end| !updates::restarts_at(end, cx)) {
+                    // The user stopped it while the notes were saved.
+                    cx.default_global::<QuitAttempt>().0.busy = false;
+                } else if to_update.is_some() {
+                    match updates::change(cx) {
+                        Ok(program) => {
+                            cx.set_restart_path(program);
+                            cx.restart();
+                        }
+                        Err(why) => {
+                            cx.default_global::<QuitAttempt>().0.busy = false;
+                            updates::not_updated(why, cx);
+                        }
+                    }
                 } else {
+                    updates::before_quit(cx);
                     cx.quit();
                 }
             });
             return;
         }
         cx.update(|cx| {
+            updates::stop_restart(cx);
             let attempt = &mut cx.default_global::<QuitAttempt>().0;
-            attempt.warned = Some(left.iter().map(|d| d.id).collect());
+            let then = if to_update.is_some() {
+                "Save them, then update rnote again.".to_string()
+            } else {
+                attempt.warned = Some(left.iter().map(|d| d.id).collect());
+                let keys = commands::spell("secondary-q", cx);
+                format!("Press {keys} again to quit without them.")
+            };
             for s in &shells {
-                s.update(cx, |s, cx| {
-                    s.warn_unsaved(
-                        &format!(
-                            "Press {} again to quit without them.",
-                            commands::spell("secondary-q", cx)
-                        ),
-                        cx,
-                    )
-                })
-                .ok();
+                s.update(cx, |s, cx| s.warn_unsaved(&then, cx)).ok();
             }
             cx.default_global::<QuitAttempt>().0.busy = false;
         });
@@ -2396,6 +2425,10 @@ impl Shell {
                     .into_any_element(),
                 "openSettings" => button(|| Box::new(ToggleSettings))
                     .when(!has_own, |d| d.child("Settings"))
+                    .when(updates::has_news(cx), |d| {
+                        let dot = crate::settings_view::news(p);
+                        d.relative().child(dot.left(px(2.)).top(px(2.)))
+                    })
                     .into_any_element(),
                 "status" => status.take()?.w_full().into_any_element(),
                 "panel" => div().size_full().child(panel.take()?).into_any_element(),

@@ -177,22 +177,53 @@ pub fn check_types(mut args: impl Iterator<Item = OsString>) -> ! {
 }
 
 /// Prints the newest release of the channel in `args` as JSON, or nothing when there is none.
-pub fn latest(mut args: impl Iterator<Item = OsString>) -> ! {
-    use rnote_client::release::Channel;
-    let name = args.next();
-    let channel = Channel::ALL
-        .into_iter()
-        .find(|c| name.as_ref().is_some_and(|name| name == c.name()));
-    let Some(channel) = channel else {
+pub fn latest(args: impl Iterator<Item = OsString>) -> ! {
+    use rnote_client::release::FILE;
+    let channel = channel(args);
+    let url = format!("{}/{FILE}", channel.folder());
+    tell(crate::latest::latest(channel, &url))
+}
+
+/// Gets the newest release of the channel in `args` ready beside this copy, and prints it as JSON.
+/// The next one of `args` is the time of the app, which can be older than this program after a
+/// power cut in the middle of an update.
+pub fn update(mut args: impl Iterator<Item = OsString>) -> ! {
+    use rnote_client::install::{Lock, Place};
+    let channel = channel(&mut args);
+    let than = args.next().and_then(|time| time.to_str()?.parse().ok());
+    let get = || {
+        let place = Place::here().ok_or("this copy of rnote cannot replace itself")?;
+        let lock = Lock::wait(&rnote_client::paths::data_dir())
+            .map_err(|e| format!("the files did not go on the disk: {e}"))?;
+        let than = than.unwrap_or_else(rnote_client::release::time);
+        std::thread::spawn(|| {
+            std::thread::sleep(crate::update::LIMIT);
+            eprintln!("it took too long");
+            std::process::exit(1);
+        });
+        crate::update::update(&place, than, channel, channel.folder(), &lock)
+    };
+    tell(get().map(Some))
+}
+
+fn channel(mut args: impl Iterator<Item = OsString>) -> rnote_client::release::Channel {
+    let name = args.next().unwrap_or_default();
+    let all = rnote_client::release::Channel::ALL;
+    let Some(channel) = all.into_iter().find(|channel| name == channel.name()) else {
         eprintln!("rnote: no such channel");
         std::process::exit(2);
     };
-    match crate::latest::latest(channel, channel.url()) {
-        Ok(Some(release)) => {
-            println!("{}", serde_json::json!(release));
+    channel
+}
+
+fn tell(release: Result<Option<rnote_client::release::Release>, String>) -> ! {
+    match release {
+        Ok(release) => {
+            if let Some(release) = release {
+                println!("{}", serde_json::json!(release));
+            }
             std::process::exit(0);
         }
-        Ok(None) => std::process::exit(0),
         Err(why) => {
             eprintln!("{why}");
             std::process::exit(1);

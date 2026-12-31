@@ -18,6 +18,7 @@ mod storage;
 mod ts;
 mod tsc;
 mod types;
+mod update;
 mod vault;
 mod watch;
 

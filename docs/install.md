@@ -83,22 +83,31 @@ Add the line to `~/.zprofile` on a Mac or `~/.profile` on Linux, then log in aga
 
 ## Get a newer version
 
-In **About**, click **Check now** or enable **Look once a day**.
-rnote fetches one small file from GitHub without sending any information about you or your notes.
-GitHub still sees your IP address, as any website would.
+rnote looks for a newer version once a day and downloads it in the background.
+When it's ready, you'll see an arrow in a circle next to the gear.
 
-When an update is available, you'll see a dot on the gear.
-rnote never installs anything on its own, so you'll need to:
+1. Click the arrow.
+   It turns into a 5 second countdown, and you can click the x to stop it.
+2. rnote saves your notes, restarts as the new version and opens your tabs again.
 
-1. Click **Get it** to open the packages page and download the new file.
-2. Quit rnote.
-3. Install the new package as before, or run the command at the top of this page again.
-   On a Mac, let Finder replace the old app.
-4. Open **About** and click **Install** next to Command line tools if you see the button.
-   Each AppImage has its version or date in the filename, so the links must point to the new file.
+You don't have to click it.
+If you quit rnote instead, you'll have the new version the next time you open it, unless you turned off **Update automatically**.
+
+### Update by hand
+
+To choose when rnote downloads, turn off **Update automatically** in **About**.
+Then click **Check now**, **Update** and **Restart to update** when you want a newer version.
 
 **Channel** sets which release channel rnote checks.
 rnote won't offer a version older than yours.
+
+### What rnote sends and checks
+
+rnote downloads its files from GitHub without sending any information about you or your notes.
+GitHub still sees your IP address, as any website would.
+
+Before anything changes, rnote compares the download with `SHA256SUMS` from the same release and checks that the new version starts.
+If something fails, you keep the version you have, and **About** tells you why.
 
 ## Edge cases
 
@@ -109,6 +118,9 @@ rnote won't offer a version older than yours.
 | You have an Intel Mac | [Build from source](../README.md#build-from-source). |
 | No window opens on Linux | Install a Vulkan driver for your graphics card, such as `mesa-vulkan-drivers`. |
 | About says your copy of rnote isn't a GitHub package | You or your Linux distribution built it, so update it the same way. |
+| About shows **Get it** instead of **Update** | rnote can't replace itself in that folder. On a Mac, move it to Applications. Otherwise, install the new package as before. |
+| The name of an AppImage shows an old date | An update keeps the filename, so your links still work. **About** shows the real version. |
+| You see a `.rnote-update` folder next to rnote | It holds the downloaded version. rnote removes it after the update. |
 
 ## What's next
 

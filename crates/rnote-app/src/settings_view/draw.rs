@@ -484,7 +484,7 @@ impl SettingsView {
         let own = is_styled && !narrow && !self.is_asking();
         let rows = own.then(|| self.page_rows(None, p, cx));
         let all: &[Page] = if own { &[] } else { &Page::ALL };
-        let has_news = updates::newer(cx).is_some();
+        let has_news = updates::has_news(cx);
         let pages = all.iter().map(|&page| {
             let on = page == self.page && self.query.is_empty();
             let item = nav_item(page.title(), page_icon(page), on, narrow, p, tones.tones);
@@ -615,7 +615,7 @@ impl SettingsView {
         let dress = Dress::new(SkinPart::SettingsPage, cx);
         let in_nav = style.is_none();
         let is_row = style.is_some_and(|style| style.is_flow_row);
-        let has_news = updates::newer(cx).is_some();
+        let has_news = updates::has_news(cx);
         let rows: Vec<_> = Page::ALL
             .into_iter()
             .enumerate()

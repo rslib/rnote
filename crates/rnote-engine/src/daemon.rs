@@ -1573,6 +1573,7 @@ pub fn start(test_data: Option<&Path>) {
         Some(role) if role == "check-types" => rnote_ext::program::check_types(args),
         Some(role) if role == "latest" => rnote_ext::program::latest(args),
         Some(role) if role == "password" => rnote_ext::program::password(args),
+        Some(role) if role == "update" => rnote_ext::program::update(args),
         Some(role) if role == "script" => rnote_ext::program::main(args),
         Some(_) => {
             eprintln!("usage: rnote-engine");

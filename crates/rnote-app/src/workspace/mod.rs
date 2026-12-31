@@ -186,11 +186,22 @@ pub fn chrome_button(
     icon: IconName,
     p: Skin,
     click: impl Fn(&mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+) -> ChromeButton {
+    chrome_face(id, Icon::new(icon).size(px(TOGGLE_ICON)), p, click)
+}
+
+/// As [`chrome_button`], with `face` in the place of the icon.
+pub fn chrome_face(
+    id: &'static str,
+    face: impl IntoElement,
+    p: Skin,
+    click: impl Fn(&mut Window, &mut App) + 'static,
+) -> ChromeButton {
     ChromeButton {
         id,
-        icon,
+        face: face.into_any_element(),
         p,
+        strong: None,
         click: Box::new(click),
     }
 }
@@ -198,17 +209,28 @@ pub fn chrome_button(
 type Click = Box<dyn Fn(&mut Window, &mut App)>;
 
 #[derive(IntoElement)]
-struct ChromeButton {
+pub struct ChromeButton {
     id: &'static str,
-    icon: IconName,
+    face: AnyElement,
     p: Skin,
+    strong: Option<&'static str>,
     click: Click,
+}
+
+impl ChromeButton {
+    /// Stands out from the others, with `tip` to say what it does.
+    pub fn strong(mut self, tip: &'static str) -> Self {
+        self.strong = Some(tip);
+        self
+    }
 }
 
 impl RenderOnce for ChromeButton {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let (p, click) = (self.p, self.click);
         let dress = Dress::new(SkinPart::Button, cx);
+        let color = self.strong.map_or(p.muted, |_| p.text);
+        let selector = self.id;
         let button = frame::takes_press(div().id(self.id))
             .flex_none()
             .self_center()
@@ -219,7 +241,7 @@ impl RenderOnce for ChromeButton {
             .rounded(px(p.sizes.radius))
             .cursor_pointer();
         dress
-            .plain(button, p.muted)
+            .plain(button, color)
             .hover(|d| {
                 let d = if dress.has_color() {
                     d
@@ -231,7 +253,11 @@ impl RenderOnce for ChromeButton {
             .when(dress.has(PartState::Pressed), |d| {
                 d.active(|d| dress.again(d, PartState::Pressed))
             })
-            .child(Icon::new(self.icon).size(px(TOGGLE_ICON)))
+            .when_some(self.strong, |d, tip| {
+                d.debug_selector(move || selector.into())
+                    .tooltip(move |window, cx| crate::dress::hint(tip, window, cx))
+            })
+            .child(self.face)
             .on_click(move |_, window, cx| click(window, cx))
     }
 }

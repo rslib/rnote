@@ -157,7 +157,7 @@ pub fn run(home: &Path, begin: impl FnOnce(&mut App)) -> ! {
     };
     let mut cx = HeadlessAppContext::with_platform(
         current_platform(true).text_system(),
-        Arc::new(gpui_kit::assets::Assets),
+        Arc::new(crate::icons::Icons),
         move || match first.take() {
             Some(renderer) => Ok(Some(renderer)),
             None => current_headless_renderer(),

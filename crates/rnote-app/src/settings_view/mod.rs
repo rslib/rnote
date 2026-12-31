@@ -632,7 +632,10 @@ impl SettingsView {
             Act::Internet(false) => self.answer(window, cx, |w, cx| w.untrust_vault_network(cx)),
             Act::Docs => cx.open_url(DOCS),
             Act::Check => updates::check(cx),
-            Act::Daily(on) => updates::set_daily(*on, cx),
+            Act::Automatic(on) => updates::set_automatic(*on, cx),
+            Act::Update => updates::get(cx),
+            Act::Restart => updates::restart(cx),
+            Act::StopRestart => updates::stop_restart(cx),
             Act::Get => cx.open_url(updates::channel(cx).page()),
             Act::InstallTools => {
                 match Tools::here().map(|tools| tools.install()) {

@@ -4,6 +4,7 @@
 
 pub mod client;
 pub mod command;
+pub mod install;
 pub mod paths;
 pub mod proto;
 pub mod release;
