@@ -10,7 +10,8 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A trunk run that stops halfway would save half a cache, which stays until Cargo.lock changes.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/trunk' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -34,8 +35,15 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $LINUX_PACKAGES
       - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt
-      - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # A cache of a pull request helps no other one, and all caches share 10 GB.
+          save-if: ${{ github.ref == 'refs/heads/trunk' }}
+          # Else a test that fails on trunk leaves the next pull requests without one.
+          cache-on-failure: true
+      # First, so that the cache has all builds also when clippy or a test fails.
+      - run: cargo test --workspace --no-run
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
@@ -48,4 +56,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $LINUX_PACKAGES
       - run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/trunk' }}
+          cache-on-failure: true
       - run: cargo run --release -p rnote-bench -- --notes 5000

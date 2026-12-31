@@ -2114,9 +2114,16 @@ async fn the_script_program_starts_again_until_it_crashed_three_times() {
     let vault = Some(name.as_str());
     let count = || std::fs::read_to_string(&starts).unwrap().lines().count();
     let stop = |code: &str| {
+        let pid = std::fs::read_to_string(bin.path().join("pid")).unwrap();
+        // A zombie counts as alive.
+        let is_alive = || {
+            let mut kill = Command::new("kill");
+            kill.args(["-0", pid.trim()]).stderr(Stdio::null());
+            kill.status().unwrap().success()
+        };
         std::fs::write(bin.path().join("stop"), code).unwrap();
         let until = Instant::now() + WAIT;
-        while bin.path().join("stop").exists() {
+        while is_alive() {
             assert!(Instant::now() < until, "the program did not stop");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -2139,10 +2146,6 @@ async fn the_script_program_starts_again_until_it_crashed_three_times() {
 
     // An end with no error is no crash.
     stop("0");
-    let pid = std::fs::read_to_string(bin.path().join("pid")).unwrap();
-    let mut alive = Command::new("kill");
-    alive.args(["-0", pid.trim()]).stderr(Stdio::null());
-    assert!(!alive.status().unwrap().success(), "it stays as a zombie");
     for starts in 2..=4 {
         call(&mut c, vault, None, start(false)).await;
         assert_eq!(count(), starts);
