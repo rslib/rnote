@@ -559,14 +559,9 @@ fn the_steps_of_one_small_note_do_not_mix(cx: &mut TestAppContext) {
     own_note(&view, 2, OwnNote::BringBack, vcx);
     wait_on_disk(&d, "A/Plan.md", None, vcx);
     assert_eq!(text(&view, vcx), old);
-    let steps = |vcx: &mut VisualTestContext| d.ws.read_with(vcx, |w, _| w.own_notes.len());
-    for _ in 0..20 {
-        std::thread::sleep(Duration::from_millis(5));
-        draw(d.w, vcx);
-        vcx.run_until_parked();
-    }
-    assert_eq!(steps(vcx), 1, "only the last step counts");
     vcx.dispatch_action(Undo);
     assert_eq!(text(&view, vcx), with_link);
     wait_on_disk(&d, "A/Plan.md", Some("[[Plan]] me\n"), vcx);
+    let steps = d.ws.read_with(vcx, |w, _| w.own_notes.len());
+    assert_eq!(steps, 1, "only the last step counts");
 }

@@ -59,9 +59,11 @@ impl LoneLink {
         own.unwrap_or((name, text))
     }
 
-    /// The heading that the note `name` with `text` becomes, or nothing in a list.
+    /// The heading that the note `name` with `text` becomes, or nothing in a list or
+    /// when no link can name it.
     pub fn heading<'a>(&'a self, name: &'a str, text: &'a str) -> Option<&'a str> {
-        (!self.is_item).then(|| self.words_and_text(name, text).0)
+        let words = self.words_and_text(name, text).0;
+        (!self.is_item && !words.contains(['#', '|', '[', ']'])).then_some(words)
     }
 }
 
