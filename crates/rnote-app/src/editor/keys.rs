@@ -21,7 +21,8 @@ impl EditorView {
         if let Some(edits) = self.enter_in_grid(now) {
             return edits;
         }
-        let Some(caret) = self.caret_in_prose() else {
+        let caret = self.caret_in_prose();
+        let Some(caret) = caret.filter(|(_, ix, ..)| self.math_block(*ix).is_none()) else {
             let plan = self.planned_edits(None, 1);
             return self.edit_with(plan, |ed| ed.insert("\n", now));
         };

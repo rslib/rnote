@@ -54,6 +54,12 @@ fn the_keys_of_a_list_take_all_under_an_item(cx: &mut TestAppContext) {
         ("1. a\n2. b|\n3. c", "tab", "1. a\n   1. b|\n2. c"),
         ("- a|\n- b", "tab", "- a|\n- b"),
         // A line of math is no item.
+        ("$$\n+ b|\n$$", "enter", "$$\n+ b\n|\n$$"),
+        (
+            "- a\n  $$\n  + b|\n  $$",
+            "enter",
+            "- a\n  $$\n  + b\n|\n  $$",
+        ),
         (
             "- a\n  $$\n  + b|\n  $$",
             "tab",
@@ -800,6 +806,14 @@ fn a_dragged_item_goes_to_another_list_or_to_the_text(cx: &mut TestAppContext) {
             0,
             false,
             "one\nmore\n\n1. b\n2. a\n3. c",
+        ),
+        // Math ends the paragraph above it and the one below it.
+        (
+            "p\nq\n$$\nx\n$$\nr\n\n- a\n- b",
+            7,
+            0,
+            false,
+            "p\nq\n\n- a\n\n$$\nx\n$$\nr\n\n- b",
         ),
         // The math under an item stays in one block.
         (

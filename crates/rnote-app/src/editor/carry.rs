@@ -310,6 +310,7 @@ impl EditorView {
                     && blocks::heading_level(&text).is_none()
                     && !is_list_line(&text)
                     && !self.is_verbatim(ix)
+                    && self.math_block(ix).is_none()
             };
             if !is_prose(above) || !is_prose(below) {
                 return gap;
