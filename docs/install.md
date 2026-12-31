@@ -28,7 +28,9 @@ There are two release channels, and the script installs the latest stable versio
 | Channel | What it is | Where |
 |---|---|---|
 | Stable | Numbered releases, such as `0.2.0` | [The latest release](https://github.com/rslib/rnote/releases/latest) |
-| Nightly | The latest code, built every night if there are changes. It may have bugs. | [The nightly release](https://github.com/rslib/rnote/releases/tag/nightly) |
+| Nightly | The latest code, built every night if there are changes. It may have bugs. | [The newest nightly](https://github.com/rslib/rnote/releases/tag/nightly) |
+
+The last 7 nightlies stay on [the releases page](https://github.com/rslib/rnote/releases), so you can go back if a new one has a bug.
 
 ## Get a package yourself
 
