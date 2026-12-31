@@ -148,7 +148,7 @@ fn the_menu_bar_is_the_one_of_the_drawing(cx: &mut TestAppContext) {
         ),
         (
             "Format",
-            "Bold|Italic|Strikethrough|Highlight|Code|Link...|-|Heading >|List >|Task|Quote|-|Insert Table|Insert Block >|Make Part Secret",
+            "Bold|Italic|Strikethrough|Highlight|Code|Link...|-|Heading >|List >|Move to Its Own Note...|Bring Back Into This Note|Task|Quote|-|Insert Table|Insert Block >|Make Part Secret",
         ),
         (
             "View",

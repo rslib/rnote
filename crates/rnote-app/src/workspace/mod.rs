@@ -10,6 +10,7 @@ mod editors;
 mod file_rows;
 mod history;
 pub mod layout;
+mod own_note;
 mod pages;
 mod papers;
 mod pdfs;
@@ -389,6 +390,8 @@ pub struct Workspace {
     drag_out: Option<EdKey>,
     /// The prompts of a template that wait for answers.
     prompt_bar: Option<PromptBar>,
+    name_box: Option<own_note::NameBox>,
+    own_notes: Vec<own_note::OwnNote>,
     /// The notes each pane showed, for back and forward.
     history: History,
     /// The picked record and diff of each open history tab, by note path.
@@ -701,6 +704,8 @@ impl Workspace {
             peek_task: None,
             drag_out: None,
             prompt_bar: None,
+            name_box: None,
+            own_notes: Vec::new(),
             history,
             diffs: HashMap::new(),
             collab: HashMap::new(),
@@ -1023,6 +1028,7 @@ impl Workspace {
                 }
                 self.history.track(&self.layout);
                 self.follow_pdf_saves(change, cx);
+                self.follow_own_notes(change);
                 // A save that found no note goes again once a move says where the note went.
                 for view in self.eds.follow(vec![change.clone()]) {
                     view.update(cx, |e, cx| e.resume(cx));
@@ -2570,6 +2576,7 @@ impl Workspace {
             && self.renaming_title.is_none()
             && self.editing_prop.is_none()
             && self.prompt_bar.is_none()
+            && self.name_box.is_none()
             && !view.read(cx).filter_focused(window, cx)
         {
             window.focus(&view.focus_handle(cx), cx);
@@ -2613,6 +2620,7 @@ impl Workspace {
                 .detach();
             }
             EditorEvent::Folded => self.keep_folds(&key.1, &view, cx),
+            EditorEvent::Undone => self.settle_own_notes(view, cx),
             EditorEvent::HoverLink => {
                 let hover = view.read(cx).hover_link();
                 self.hover_link(hover, cx);
@@ -3809,6 +3817,7 @@ impl Workspace {
                                 && self.renaming_title.is_none()
                                 && self.editing_prop.is_none()
                                 && self.prompt_bar.is_none()
+                                && self.name_box.is_none()
                                 && !self.task_input_focused(window, cx)
                                 && !self.password_focused(window)
                             {
@@ -3927,8 +3936,13 @@ impl Workspace {
     fn reveal_folder(&self, cx: &Context<Self>) -> note_view::RevealFolder {
         let me = cx.entity().downgrade();
         std::rc::Rc::new(move |folder, cx| {
-            me.update(cx, |_, cx| {
-                cx.emit(WorkspaceEvent::RevealFolder(folder.to_string()))
+            me.update(cx, |w, cx| {
+                let note = format!("{folder}.md");
+                if w.vault.read(cx).files.contains(&note) {
+                    w.open_note(&note, cx);
+                } else {
+                    cx.emit(WorkspaceEvent::RevealFolder(folder.to_string()))
+                }
             })
             .ok();
         })
@@ -4152,6 +4166,7 @@ impl Render for Workspace {
             && self.renaming_title.is_none()
             && self.editing_prop.is_none()
             && self.prompt_bar.is_none()
+            && self.name_box.is_none()
             && !self.task_input_focused(window, cx)
             && !self.password_focused(window)
         {
@@ -4202,6 +4217,7 @@ impl Render for Workspace {
             )
             .child(main)
             .children(self.menu.as_ref().map(|(menu, _)| menu.clone()))
+            .children(self.name_box(p, window, cx))
             .when_some(self.peek.clone(), |d, (card, at)| {
                 let (at, anchor, room) = card_place(at, view_h);
                 d.child(deferred(

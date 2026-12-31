@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::component::input::{Redo, Undo};
 use gpui_kit::{MouseButton, Pixels, Point, point, px};
 
 fn row(path: &str, vcx: &mut VisualTestContext) -> Point<Pixels> {
@@ -191,7 +192,8 @@ fn a_file_that_was_gone_before_the_delete_saves_again(cx: &mut TestAppContext) {
     std::fs::remove_file(d.root.join("X/a.md")).unwrap();
     let base = Some(crate::vault::text_hash("x"));
     d.vault
-        .update(cx, |v, cx| v.delete_note("X.md", base, with, cx));
+        .update(cx, |v, cx| v.delete_note("X.md", base, with, cx))
+        .detach();
     assert!(d.vault.read_with(cx, |v, _| v.holds_saves("X/a.md")));
     let vcx = &mut VisualTestContext::from_window(d.w.into(), cx);
     wait(&d, vcx, "the hold to end", |cx| {
@@ -350,4 +352,216 @@ fn a_closed_folder_opens_under_a_dragged_note(cx: &mut TestAppContext) {
     wait(&d, vcx, "the note to move", |_| {
         on_disk(&d, "In/b.md") == "b"
     });
+}
+
+/// Runs the editor command `act` with the caret on `line`.
+fn own_note(
+    view: &Entity<EditorView>,
+    line: usize,
+    act: crate::editor::OwnNote,
+    vcx: &mut VisualTestContext,
+) {
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| v.go_to_line(line, cx));
+        window.focus(&view.focus_handle(cx), cx);
+        window.draw(cx).clear(cx);
+        window.dispatch_action(Box::new(act), cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+}
+
+fn wait_on_disk(d: &Dir, path: &str, want: Option<&str>, vcx: &mut VisualTestContext) {
+    wait(d, vcx, path, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        std::fs::read_to_string(d.root.join(path)).ok().as_deref() == want
+    });
+}
+
+#[gpui_kit::test]
+fn an_item_moves_to_its_own_note_and_one_undo_takes_it_back(cx: &mut TestAppContext) {
+    use crate::editor::OwnNote;
+    let old = "- a\n  - Method\n    - b ![](pic.png)\n- c\n";
+    let notes = [("A.md", old), ("A/method.md", "taken"), ("pic.png", "")];
+    let (d, view) = open_vault(&notes, cx);
+    let vcx = &mut VisualTestContext::from_window(d.w.into(), cx);
+    own_note(&view, 1, OwnNote::Move, vcx);
+    let asked = d.ws.read_with(vcx, |w, cx| w.asked_name(cx)).unwrap();
+    assert_eq!(asked, "Method 2", "a free name, all of it selected");
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(d.ws.read_with(vcx, |w, cx| w.asked_name(cx)).is_none());
+
+    own_note(&view, 1, OwnNote::Move, vcx);
+    vcx.simulate_input("How");
+    vcx.simulate_keystrokes("enter");
+    let new = "- a\n  - [[How]]\n- c\n";
+    wait(&d, vcx, "the link", |cx| text(&view, cx) == new);
+    let made = "Method\n\n- b ![](../pic.png)\n";
+    assert_eq!(on_disk(&d, "A/How.md"), made);
+
+    wait(&d, vcx, "the keyboard", |cx| {
+        cx.update_window(d.w.into(), |_, window, cx| {
+            view.focus_handle(cx).is_focused(window)
+        })
+        .unwrap()
+    });
+    vcx.dispatch_action(Undo);
+    assert_eq!(text(&view, vcx), old);
+    wait_on_disk(&d, "A/How.md", None, vcx);
+    assert_eq!(on_disk(&d, "A.md"), old, "the text is safe first");
+    vcx.dispatch_action(Redo);
+    assert_eq!(text(&view, vcx), new);
+    wait_on_disk(&d, "A/How.md", Some(made), vcx);
+}
+
+#[gpui_kit::test]
+fn an_undo_keeps_the_new_note_that_changed(cx: &mut TestAppContext) {
+    let old = "text\n## Plan ##\n\nwords\n\n### Part\n\n## End\n";
+    let (d, view) = open_vault(&[("A.md", old)], cx);
+    let vcx = &mut VisualTestContext::from_window(d.w.into(), cx);
+    own_note(&view, 1, crate::editor::OwnNote::Move, vcx);
+    vcx.simulate_keystrokes("enter");
+    let new = "text\n\n[[Plan]]\n\n## End\n";
+    wait(&d, vcx, "the link", |cx| text(&view, cx) == new);
+    assert_eq!(on_disk(&d, "A/Plan.md"), "words\n\n## Part\n");
+    std::fs::write(d.root.join("A/Plan.md"), "more").unwrap();
+    vcx.run_until_parked();
+    vcx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    vcx.dispatch_action(Undo);
+    let why = "The note Plan stays, because it changed.";
+    wait(&d, vcx, "the notice", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        notice(&d, cx).as_deref() == Some(why)
+    });
+    assert_eq!(text(&view, vcx), old);
+    assert_eq!(on_disk(&d, "A/Plan.md"), "more");
+}
+
+#[gpui_kit::test]
+fn a_note_comes_back_in_the_place_of_its_link(cx: &mut TestAppContext) {
+    use crate::editor::OwnNote;
+    let old = "# A\n\n[[Plan]]\n\n- x\n  - [ ] [[Two|both]]\n    - y\n- [[None]]\n- see [[Two]]\n";
+    let notes = [
+        ("A.md", old),
+        ("A/Plan.md", "words\n\n## Part\n"),
+        ("A/Two.md", "---\nk: 1\n---\ntext ![](../p.png)\n\n- z\n"),
+        ("p.png", ""),
+        ("links", ""),
+    ];
+    let (d, view) = open_vault(&notes, cx);
+    let vcx = &mut VisualTestContext::from_window(d.w.into(), cx);
+    for (line, why) in [
+        (7, "This link does not go to another note."),
+        (8, "Put the cursor on a line that is only a link to a note."),
+        (4, "Put the cursor on a line that is only a link to a note."),
+    ] {
+        own_note(&view, line, OwnNote::BringBack, vcx);
+        assert_eq!(notice(&d, vcx).as_deref(), Some(why), "{line}");
+    }
+    own_note(&view, 7, OwnNote::Move, vcx);
+    let why = "This is a link to a note already.";
+    assert_eq!(notice(&d, vcx).as_deref(), Some(why));
+
+    own_note(&view, 2, OwnNote::BringBack, vcx);
+    wait_on_disk(&d, "A/Plan.md", None, vcx);
+    let new = old.replace("[[Plan]]", "## Plan\n\nwords\n\n### Part");
+    assert_eq!(text(&view, vcx), new);
+    assert_eq!(on_disk(&d, "A.md"), new);
+    vcx.dispatch_action(Undo);
+    assert_eq!(text(&view, vcx), old);
+    wait_on_disk(&d, "A/Plan.md", Some(notes[1].1), vcx);
+
+    // It has properties, so rnote asks.
+    for answer in ["Cancel", "Bring Back"] {
+        own_note(&view, 5, OwnNote::BringBack, vcx);
+        wait(&d, vcx, "the question", |cx| {
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.has_pending_prompt()
+        });
+        let (title, detail) = vcx.pending_prompt().unwrap();
+        assert_eq!(title, "Bring Two back into A?");
+        let why = "Its properties do not come along. Two goes to Trash.";
+        assert_eq!(detail, why);
+        vcx.simulate_prompt_answer(answer);
+        vcx.run_until_parked();
+    }
+    wait_on_disk(&d, "A/Two.md", None, vcx);
+    let two = "[ ] both\n\n    text ![](p.png)\n\n    - z\n    - y";
+    assert_eq!(
+        text(&view, vcx),
+        old.replace("[ ] [[Two|both]]\n    - y", two)
+    );
+}
+
+#[gpui_kit::test]
+fn the_folder_above_a_small_note_opens_its_big_note(cx: &mut TestAppContext) {
+    let notes = [("A.md", "a"), ("X.md", "x"), ("X/a.md", "in")];
+    let (d, _) = open_vault(&notes, cx);
+    d.ws.update(cx, |w, cx| w.open_note("X/a.md", cx));
+    draw(d.w, cx);
+    let vcx = &mut VisualTestContext::from_window(d.w.into(), cx);
+    let at = vcx.debug_bounds("crumb-X").unwrap().center();
+    vcx.simulate_click(at, Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(current(&d, vcx).as_deref(), Some("X.md"));
+}
+
+#[gpui_kit::test]
+fn a_text_that_looks_like_properties_is_not_lost(cx: &mut TestAppContext) {
+    use crate::editor::OwnNote;
+    let old = "> [[Bad]]\r\n\r\n## Rule\r\n---\r\nwords\r\n\r\n---\r\n";
+    let notes = [
+        ("A.md", old),
+        ("Bad.md", "---\nwords\n---\n"),
+        ("links", ""),
+    ];
+    let (d, view) = open_vault(&notes, cx);
+    let vcx = &mut VisualTestContext::from_window(d.w.into(), cx);
+    own_note(&view, 0, OwnNote::BringBack, vcx);
+    let why = "Put the cursor on a line that is only a link to a note.";
+    assert_eq!(notice(&d, vcx).as_deref(), Some(why), "in a quote");
+
+    own_note(&view, 2, OwnNote::Move, vcx);
+    vcx.simulate_keystrokes("enter");
+    let new = "> [[Bad]]\r\n\r\n[[Rule]]\r\n";
+    wait(&d, vcx, "the link", |cx| text(&view, cx) == new);
+    let made = on_disk(&d, "A/Rule.md");
+    assert_eq!(rnote_core::strip_front_matter(&made), made);
+
+    view.update(vcx, |v, cx| {
+        v.set_text("[[Bad]]\r\nend\r\n", cx);
+        assert_eq!(v.lone_link_at(0), None, "in a paragraph");
+    });
+    view.update(vcx, |v, cx| v.set_text("[[Bad]]\r\n\r\nend\r\n", cx));
+    own_note(&view, 0, OwnNote::BringBack, vcx);
+    wait(&d, vcx, "the question", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.has_pending_prompt()
+    });
+    vcx.simulate_prompt_answer("Bring Back");
+    wait_on_disk(&d, "Bad.md", None, vcx);
+    assert_eq!(text(&view, vcx), "## Bad\r\n\r\nend\r\n");
+}
+
+#[gpui_kit::test]
+fn the_steps_of_one_small_note_do_not_mix(cx: &mut TestAppContext) {
+    use crate::editor::OwnNote;
+    let old = "# A\n\n## Plan\n\n[[#Plan]] me\n";
+    let (d, view) = open_vault(&[("A.md", old), ("links", "")], cx);
+    let vcx = &mut VisualTestContext::from_window(d.w.into(), cx);
+    own_note(&view, 2, OwnNote::Move, vcx);
+    vcx.simulate_keystrokes("enter");
+    let with_link = "# A\n\n[[Plan]]\n";
+    wait(&d, vcx, "the link", |cx| text(&view, cx) == with_link);
+    wait_on_disk(&d, "A/Plan.md", Some("[[Plan]] me\n"), vcx);
+    own_note(&view, 2, OwnNote::BringBack, vcx);
+    wait_on_disk(&d, "A/Plan.md", None, vcx);
+    assert_eq!(text(&view, vcx), old);
+    vcx.dispatch_action(Undo);
+    assert_eq!(text(&view, vcx), with_link);
+    wait_on_disk(&d, "A/Plan.md", Some("[[Plan]] me\n"), vcx);
+    let steps = d.ws.read_with(vcx, |w, _| w.own_notes.len());
+    assert_eq!(steps, 1, "only the last step counts");
 }

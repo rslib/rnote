@@ -42,7 +42,7 @@ pub enum PrefixKind<'a> {
 }
 
 pub struct LinePrefix<'a> {
-    indent: &'a str,
+    pub indent: &'a str,
     pub len: usize,
     pub kind: PrefixKind<'a>,
 }

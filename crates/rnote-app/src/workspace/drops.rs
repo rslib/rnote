@@ -4,13 +4,12 @@ use gpui_kit::{Context, Entity, Task};
 
 use super::{Workspace, is_note_path};
 use crate::editor::EditorView;
-use crate::editor::carry::{as_note, with_item_at_end, words_of};
+use crate::editor::carry::with_item_at_end;
 use crate::editor::drag::DraggedItem;
 use crate::sidebar::tree::{file_name, title};
-use crate::tasks_view::safe_stem;
 use crate::vault::Vault;
 
-fn in_folder(dir: &str, name: &str) -> String {
+pub(super) fn in_folder(dir: &str, name: &str) -> String {
     match dir {
         "" => name.to_string(),
         dir => format!("{dir}/{name}"),
@@ -18,18 +17,11 @@ fn in_folder(dir: &str, name: &str) -> String {
 }
 
 /// What to put between the brackets of a link to the note `path`.
-fn link_to(vault: &Vault, path: &str) -> String {
+pub(super) fn link_to(vault: &Vault, path: &str) -> String {
     let name = title(path);
     let is_near = vault.resolve_link(name).is_some_and(|found| found == path);
     let full = rnote_core::strip_md(path);
     if is_near { name } else { full }.to_string()
-}
-
-/// The note that `words` link to, when they are only a link.
-fn only_link(words: &str) -> Option<&str> {
-    let target = words.strip_prefix("[[")?.strip_suffix("]]")?;
-    let target = target.split(['|', '#']).next()?;
-    (!target.contains(['[', ']'])).then_some(target)
 }
 
 impl Workspace {
@@ -104,55 +96,23 @@ impl Workspace {
         held: &DraggedItem,
         cx: &mut Context<Self>,
     ) {
-        let Some(item) = held.source.upgrade().and_then(|s| s.read(cx).carried(held)) else {
+        let Some(source) = held.source.upgrade().filter(|_| !held.stays) else {
+            return;
+        };
+        let (piece, link) = source.update(cx, |e, cx| e.dragged_piece(held, cx));
+        let Some(piece) = piece else {
             return;
         };
         let vault = self.vault.read(cx);
-        let linked = only_link(words_of(&item.lines[0])).filter(|_| item.lines.len() == 1);
-        if let Some(note) = linked.and_then(|target| vault.resolve_link(target)) {
+        if let Some(note) = link.and_then(|link| vault.resolve_link(&link.target)) {
             self.drop_note(&note, dir, cx);
             return;
         }
-        let Some(stem) = safe_stem(&held.words, "Note") else {
+        let Some(path) = self.free_note(dir, &piece.words, cx) else {
             self.set_notice("An item with no words cannot be a note.".into(), cx);
             return;
         };
-        let taken = |path: &str| {
-            let mut files = vault.files.iter();
-            files.any(|file| caseless::default_caseless_match_str(file, path))
-        };
-        let names = std::iter::once(stem.clone()).chain((2..).map(|n| format!("{stem} {n}")));
-        let mut free = names.filter(|name| !taken(&in_folder(dir, &format!("{name}.md"))));
-        let Some(name) = free.next() else {
-            return;
-        };
-        let text = as_note(&item.lines, &name);
-        let path = in_folder(dir, &format!("{name}.md"));
-        let made = self.vault.update(cx, |v, cx| v.create(path, text, cx));
-        let held = held.clone();
-        cx.spawn(async move |this, cx| {
-            let Some(path) = made.await else {
-                return;
-            };
-            this.update(cx, |this, cx| {
-                let target = link_to(this.vault.read(cx), &path);
-                let source = held.source.upgrade();
-                let is_out =
-                    source.is_some_and(|s| s.update(cx, |s, cx| s.leave_link(&held, &target, cx)));
-                let name = title(&path);
-                this.set_notice(
-                    match is_out {
-                        true => format!("Moved to the new note {name}."),
-                        false => {
-                            format!("The item is now in {name} too, because this note changed.")
-                        }
-                    },
-                    cx,
-                );
-            })
-            .ok();
-        })
-        .detach();
+        self.move_piece(held.note.to_string(), piece, path, cx);
     }
 
     /// Whether the note `path` takes the item.
@@ -169,19 +129,5 @@ impl Workspace {
     fn view_of_note(&self, path: &str, cx: &Context<Self>) -> Option<Entity<EditorView>> {
         let secret = self.secret_view_of(path);
         secret.or_else(|| self.editor_of_note(path, cx))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_link_alone_names_a_note() {
-        assert_eq!(only_link("[[A/b|words]]"), Some("A/b"));
-        assert_eq!(only_link("[[a]]"), Some("a"));
-        for words in ["see [[a]]", "[[a]] [[b]]", "a", "[a](b)"] {
-            assert_eq!(only_link(words), None, "{words}");
-        }
     }
 }

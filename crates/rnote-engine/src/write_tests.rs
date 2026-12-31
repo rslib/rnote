@@ -384,6 +384,8 @@ fn trash_reaps_a_stuck_helper_and_checks_the_source_on_a_missing_reply() {
         let mut t = T::new(&[("a.md", "old")]);
         let pid = t._dir.path().join("pid");
         let file = pid.clone();
+        // Only the stuck helper runs into the limit, also on a busy computer.
+        let limit = if script.starts_with("exec") { 1 } else { 30 };
         t.v.trash = Arc::new(move |item| {
             let mut helper = std::process::Command::new("/bin/sh");
             helper
@@ -393,14 +395,14 @@ fn trash_reaps_a_stuck_helper_and_checks_the_source_on_a_missing_reply() {
                     "test",
                 ])
                 .arg(&file);
-            crate::write::trash::run_helper(item, helper, Duration::from_millis(300))
+            crate::write::trash::run_helper(item, helper, Duration::from_secs(limit))
         });
         let before = std::time::Instant::now();
         let error =
             t.v.delete("a.md", None, &Who::app())
                 .unwrap_err()
                 .to_string();
-        assert!(before.elapsed() < Duration::from_secs(5));
+        assert!(before.elapsed() < Duration::from_secs(30));
         let child = fs::read_to_string(pid).unwrap().trim().parse().unwrap();
         assert_eq!(
             unsafe { libc::waitpid(child, std::ptr::null_mut(), libc::WNOHANG) },

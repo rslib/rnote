@@ -2194,6 +2194,18 @@ impl Vault {
         text: String,
         cx: &mut Context<Self>,
     ) -> Task<Option<String>> {
+        let made = self.create_with_record(path, text, cx);
+        cx.background_executor()
+            .spawn(async move { made.await.map(|(path, _)| path) })
+    }
+
+    /// Like [`Self::create`], with the change record.
+    pub fn create_with_record(
+        &mut self,
+        path: String,
+        text: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<(String, Option<i64>)>> {
         self.error = None;
         let create = self.call::<Written>(Op::Create {
             path: path.clone(),
@@ -2234,7 +2246,7 @@ impl Vault {
                     }
                     v.put_body(path.clone(), body, cx);
                     v.refresh_tree(cx);
-                    Some(path)
+                    Some((path, w.record))
                 }
                 Err(e) => {
                     v.fail(format!("Cannot make {path}: {e}"), cx);
@@ -2463,24 +2475,24 @@ impl Vault {
     }
 
     /// Deletes `path` if its hash is still `base`, the one the user saw when asked.
-    /// Without a hash nothing is deleted. The files `with` go with it.
+    /// Without a hash nothing is deleted. The files `with` go with it. Gives the change record.
     pub fn delete_note(
         &mut self,
         path: &str,
         base: Option<String>,
         with: Vec<String>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Task<Option<i64>> {
         self.error = None;
         let Some(base) = base else {
             self.fail(
                 format!("Cannot read {path}. The file was not moved to Trash."),
                 cx,
             );
-            return;
+            return Task::ready(None);
         };
         if !self.may_move(path, cx) {
-            return;
+            return Task::ready(None);
         }
         let mut held = vec![self.holds.hold(path)];
         held.extend(with.iter().map(|file| self.holds.hold(file)));
@@ -2505,6 +2517,7 @@ impl Vault {
                     for file in held[1..].iter().filter(|file| !gone.contains(&***file)) {
                         v.holds.end(file);
                     }
+                    done.record
                 }
                 Err(e) => {
                     if held.len() > 1 && e.kind.is_some() {
@@ -2513,11 +2526,63 @@ impl Vault {
                     }
                     v.move_failed(&held, &e, cx);
                     v.fail(delete_error(&path, &e), cx);
+                    None
                 }
             })
-            .ok();
+            .ok()
+            .flatten()
         })
-        .detach();
+    }
+
+    /// Whether [`Self::undo_whole_note`] can start now.
+    pub fn may_undo_note(&self, path: &str, is_there: bool) -> bool {
+        in_sync(self.live, self.synced, self.catching.is_some(), self.start)
+            && !(is_there && self.holds.holds(path))
+    }
+
+    /// Rolls back the change `record`, which made the note `path` or moved it to Trash. Gives the
+    /// record of the rollback, or whether a later try can still work.
+    pub fn undo_whole_note(
+        &mut self,
+        record: i64,
+        path: &str,
+        is_there: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<i64, bool>> {
+        self.error = None;
+        let held: Vec<_> = is_there
+            .then(|| self.holds.hold(path))
+            .into_iter()
+            .collect();
+        let moving = is_there.then_some(path);
+        let rollback = self.call_moving(Op::Rollback { change: record }, moving, cx);
+        let name = tree::title(path).to_string();
+        cx.spawn(async move |this, cx| {
+            let r = rollback.await;
+            let done = this.update(cx, |v, cx| match r {
+                Ok(new) => {
+                    v.refresh_tree(cx);
+                    let new: Vec<i64> = serde_json::from_value(new).unwrap_or_default();
+                    new.first().copied().ok_or(false)
+                }
+                Err(e) => {
+                    v.move_failed(&held, &e, cx);
+                    let why = match (is_there, e.kind) {
+                        (true, Some(ErrorKind::Conflict)) => {
+                            format!("The note {name} stays, because it changed.")
+                        }
+                        (true, _) => format!("The note {name} stays. {e}"),
+                        (false, _) => format!("Cannot put the note {name} back. It is in Trash."),
+                    };
+                    v.set_notice(why, cx);
+                    Err(!matches!(
+                        e.kind,
+                        Some(ErrorKind::Conflict | ErrorKind::NotFound)
+                    ))
+                }
+            });
+            done.unwrap_or(Err(false))
+        })
     }
 
     /// Drops a deleted note from the loaded notes and the tree, and tells the windows.
@@ -2975,6 +3040,29 @@ impl Vault {
             }
             Ok(None)
         })
+    }
+
+    /// The text of the note `path` on the disk and its hash.
+    pub fn read_text(&self, path: &str) -> impl Future<Output = Option<(String, String)>> + use<> {
+        let read = self.call::<Read>(Op::Read { path: path.into() });
+        async move {
+            let note = read.await.ok()?;
+            (note.lossy != Some(true)).then_some((note.text, note.hash))
+        }
+    }
+
+    /// The notes that link to `path` now, or nothing when that is not known.
+    pub fn notes_linking_to(
+        &self,
+        path: &str,
+    ) -> impl Future<Output = Option<Vec<String>>> + use<> {
+        let back = self.call::<Vec<BackRow>>(Op::Backlinks { path: path.into() });
+        async move {
+            let mut notes: Vec<_> = back.await.ok()?.into_iter().map(|r| r.src).collect();
+            notes.sort();
+            notes.dedup();
+            Some(notes)
+        }
     }
 
     /// The notes that link to `path`, as last read; reads them again when they are

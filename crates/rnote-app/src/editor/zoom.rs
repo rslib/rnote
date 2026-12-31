@@ -156,7 +156,11 @@ impl EditorView {
 
     /// The words of an item with no marks.
     pub(super) fn words_shown(&self, ix: usize) -> SharedString {
-        let text = self.line_text(ix);
+        self.without_marks(self.line_text(ix))
+    }
+
+    /// The line `text` with no marks.
+    pub(super) fn without_marks(&self, text: String) -> SharedString {
         let marks = layout::line_marks(&text, &Show::Preview);
         let place = Place {
             lead: parse_line_prefix(&text).map_or(0, |mark| mark.len),

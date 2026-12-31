@@ -866,6 +866,7 @@ impl Workspace {
             && self.renaming_title.is_none()
             && self.editing_prop.is_none()
             && self.prompt_bar.is_none()
+            && self.name_box.is_none()
             && !self.task_input_focused(window, cx)
         {
             window.focus(&view.focus_handle(cx), cx);

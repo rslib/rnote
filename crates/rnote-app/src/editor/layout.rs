@@ -262,6 +262,47 @@ pub(super) fn is_http_url(url: &str) -> bool {
                 .is_some_and(|p| p.eq_ignore_ascii_case(b"https://")))
 }
 
+/// Where the target of each `[label](target)` link and image of `text` is, outside code and math.
+pub(super) fn link_targets(text: &str) -> Vec<Range<usize>> {
+    let blocks = code_and_math(&Buffer::new(text));
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (ix, line) in text.split('\n').enumerate() {
+        let at = start;
+        start += line.len() + 1;
+        if !line.contains("](") || blocks.iter().any(|block| block.contains(&ix)) {
+            continue;
+        }
+        let code = code_spans(line.as_bytes(), |_| false);
+        for (i, _) in line.match_indices("](") {
+            if code
+                .iter()
+                .any(|(open, n, close)| (*open..close + n).contains(&i))
+            {
+                continue;
+            }
+            let from = i + 2;
+            let rest = &line[from..];
+            let mut depth = 0;
+            let len = match rest.starts_with('<') {
+                true => rest.find('>').map(|end| end + 1),
+                false => rest.find(|c: char| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    depth < 0 || c.is_whitespace()
+                }),
+            };
+            if let Some(len) = len {
+                out.push(at + from..at + from + len);
+            }
+        }
+    }
+    out
+}
+
 /// The link whose label opens at the `[` at byte `i`: its range, label and URL. The URL
 /// has no whitespace and its parens balance; the label is not empty and holds no wiki link.
 fn md_link(

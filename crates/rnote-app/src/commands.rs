@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 
 use crate::actions::*;
-use crate::editor::{EDITOR_CONTEXT, Format, MoveItem, PastePlain, Zoom};
+use crate::editor::{EDITOR_CONTEXT, Format, MoveItem, OwnNote, PastePlain, Zoom};
 
 /// The key context of the Files tree.
 pub const TREE: &str = "Tree";
@@ -488,6 +488,12 @@ pub static COMMANDS: &[Row] = &[
         .at(Bar::Format, 1, "Zoom Out of Item")
         .under("List")
         .script("zoom-out-item"),
+    edit("Move to its own note", act!(OwnNote::Move))
+        .at(Bar::Format, 1, "Move to Its Own Note...")
+        .script("move-to-own-note"),
+    edit("Bring back into this note", act!(OwnNote::BringBack))
+        .at(Bar::Format, 1, "Bring Back Into This Note")
+        .script("bring-back-note"),
     edit("Task", act!(Format::Task))
         .keys(&["secondary-enter"])
         .at(Bar::Format, 1, "Task")

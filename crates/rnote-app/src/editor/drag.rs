@@ -205,7 +205,7 @@ impl EditorView {
         !held.stays && !(self.is_secret() && self.has_secret_part(held, cx))
     }
 
-    fn is_secret(&self) -> bool {
+    pub(super) fn is_secret(&self) -> bool {
         self.secret || self.inside_part
     }
 

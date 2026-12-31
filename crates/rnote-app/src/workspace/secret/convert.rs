@@ -245,7 +245,7 @@ impl Vault {
         })
     }
 
-    pub(super) fn save_before_lock(
+    pub(in crate::workspace) fn save_before_lock(
         &self,
         path: Option<String>,
         cx: &mut Context<Self>,

@@ -144,7 +144,7 @@ Format works only on notes.
 | File, to open and close | New Window, Open Vault, Open Recent Vault, Close Vault, Close Tab, Close Window |
 | File, on the open file | Rename, Move To, Show in Finder, Pages and PDF, Move to Trash... |
 | Edit | Undo, Redo, Cut, Copy, Paste, Paste as Plain Text, Select All, Find in Note, Find in All Notes |
-| Format | Bold, Italic, Strikethrough, Highlight, Code, Link, Heading, List, Task, Quote, Insert Table, Insert Block, Make Part Secret |
+| Format | Bold, Italic, Strikethrough, Highlight, Code, Link, Heading, List, Move to Its Own Note, Bring Back Into This Note, Task, Quote, Insert Table, Insert Block, Make Part Secret |
 | View | Show Sidebar, Show Right Panel, Show Markdown Source, Commands, Graph, Tasks, Note History, Back, Forward, Split Right, Split Down, Bigger Text, Smaller Text, Actual Size, Turn Off Skin, Lock Secret Notes, Enter Full Screen |
 | Window | Minimize, Zoom, Next Tab, Previous Tab, Bring All to Front and the open windows |
 | Help | rnote Help, Keyboard Shortcuts, What's New, Report a Problem |

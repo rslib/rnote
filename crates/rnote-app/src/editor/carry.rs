@@ -24,7 +24,7 @@ pub struct Carried {
 }
 
 /// The line break of `text`.
-fn line_break(text: &str) -> &'static str {
+pub(super) fn line_break(text: &str) -> &'static str {
     match text.find('\n') {
         Some(at) if text[..at].ends_with('\r') => "\r\n",
         _ => "\n",
@@ -115,29 +115,6 @@ impl EditorView {
         let now = self.now(cx);
         let scroll = self.autoscroll;
         let edits = self.apply_line_edits(vec![edit], now);
-        let is_out = edits.is_some();
-        self.edited(edits, cx);
-        self.autoscroll = scroll;
-        is_out
-    }
-
-    /// Leaves only a link to `target` of the item that `held` says. Gives false after an edit of
-    /// the note.
-    pub fn leave_link(&mut self, held: &DraggedItem, target: &str, cx: &mut Context<Self>) -> bool {
-        let Some((first, list)) = self
-            .list_of(held.line)
-            .filter(|_| held.edit_gen == self.edit_gen)
-        else {
-            return false;
-        };
-        let last = first + list.end(held.line - first) - 1;
-        let buf = self.editor.buffer();
-        let mark = parse_line_prefix(&self.line_text(held.line)).map_or(0, |mark| mark.len);
-        let start = buf.line_to_byte(held.line) + mark;
-        let end = buf.line_to_byte(last) + self.line_text(last).len();
-        let now = self.now(cx);
-        let scroll = self.autoscroll;
-        let edits = self.apply_line_edits(vec![(start..end, format!("[[{target}]]"))], now);
         let is_out = edits.is_some();
         self.edited(edits, cx);
         self.autoscroll = scroll;
