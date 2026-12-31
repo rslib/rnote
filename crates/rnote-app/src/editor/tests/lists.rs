@@ -53,6 +53,31 @@ fn the_keys_of_a_list_take_all_under_an_item(cx: &mut TestAppContext) {
         ("- a\n  - |b\n    - c", "shift-tab", "- a\n- |b\n  - c"),
         ("1. a\n2. b|\n3. c", "tab", "1. a\n   1. b|\n2. c"),
         ("- a|\n- b", "tab", "- a|\n- b"),
+        // A new line stays in the block that an item opens.
+        ("- ```js|", "enter", "- ```js\n  |"),
+        (
+            "- a\n  1. ```js|\n     b\n     ```",
+            "enter",
+            "- a\n  1. ```js\n     |\n     b\n     ```",
+        ),
+        ("- $$|\n- b", "enter", "- $$\n  |\n- b"),
+        (
+            "- ```\n  a|b\n  ```\n- c",
+            "enter",
+            "- ```\n  a\n  |b\n  ```\n- c",
+        ),
+        (
+            "- ```\n  |a\n  ```\n- c",
+            "enter",
+            "- ```\n  \n  |a\n  ```\n- c",
+        ),
+        ("- $$\n  a|\n  $$", "enter", "- $$\n  a\n  |\n  $$"),
+        (
+            "- ```\n  a\n  ```|\n- c",
+            "enter",
+            "- ```\n  a\n  ```\n|\n- c",
+        ),
+        ("- ```|js", "enter", "- ```\n- |js"),
         // A line of math is no item.
         ("$$\n+ b|\n$$", "enter", "$$\n+ b\n|\n$$"),
         (

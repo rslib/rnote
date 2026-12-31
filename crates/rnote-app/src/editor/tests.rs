@@ -2403,13 +2403,13 @@ fn a_block_opens_on_the_line_of_an_item_and_ends_with_the_item() {
         (code, math)
     };
     for (note, code) in [
-        ("- ```js\n  a\n  ```\n- b\n\n# H", vec![1..3]),
-        ("1. ~~~\n   a\n\n   ~~~\nb", vec![1..4]),
-        ("- a\n\t- ```\n\t  b\n\t  ```\n- c", vec![2..4]),
-        ("- ```\n  ```\n- b", vec![1..2]),
+        ("- ```js\n  a\n  ```\n- b\n\n# H", vec![1..3; 1]),
+        ("1. ~~~\n   a\n\n   ~~~\nb", vec![1..4; 1]),
+        ("- a\n\t- ```\n\t  b\n\t  ```\n- c", vec![2..4; 1]),
+        ("- ```\n  ```\n- b", vec![1..2; 1]),
         ("- ```\n  a\n\n- b\n```\nc\n```", vec![1..2, 4..7]),
-        ("- ```\n  a", vec![1..usize::MAX]),
-        ("```\n- ```\n```\nb", vec![0..3]),
+        ("- ```\n  a", vec![1..usize::MAX; 1]),
+        ("```\n- ```\n```\nb", vec![0..3; 1]),
         ("- `a`\n- ```a```\n- b", vec![]),
         ("- ```\nb", vec![]),
     ] {
@@ -2418,12 +2418,19 @@ fn a_block_opens_on_the_line_of_an_item_and_ends_with_the_item() {
     for (note, math) in [
         ("- $$\n  a\n  $$\n- b\n\n$$\ny\n$$", vec![1..3, 5..8]),
         ("- $$\n  $$\n$$\ny\n$$", vec![1..2, 2..5]),
-        ("- $$\n  a\n$$\ny\n$$", vec![2..5]),
+        ("- $$\n  a\n$$\ny\n$$", vec![2..5; 1]),
         ("- $$\n  a", vec![]),
-        ("$$\n- $$\n$$", vec![0..3]),
+        ("$$\n- $$\n$$", vec![0..3; 1]),
     ] {
         assert_eq!(blocks(note), (none.to_vec(), math), "{note:?}");
     }
+    let under = |note: &str| {
+        let lines: Vec<&str> = note.split('\n').collect();
+        layout::item_fence(1, |ix| lines[ix].to_string())
+    };
+    assert_eq!(under("- ```js\n  ~~~").as_deref(), Some("```js"));
+    assert_eq!(under("- $$\n  a").as_deref(), Some("$$"));
+    assert_eq!(under("- $$\n  ```js"), None, "the code has its own fence");
 }
 
 #[gpui_kit::test]
@@ -2460,6 +2467,35 @@ fn the_code_and_math_of_an_item_draw_under_its_mark(cx: &mut TestAppContext) {
     assert_eq!(
         shown(&view, 5, cx).trim_start_matches(['\u{2022}', ' ']),
         "$$"
+    );
+    go_to(&view, 5, cx);
+    assert!(
+        cx.debug_bounds("math-block").is_none(),
+        "its `$$` is on the caret"
+    );
+    cx.update(|_, cx| {
+        view.update(cx, |v, _| {
+            let lines = std::mem::take(&mut v.frame.lines);
+            let overlays = v.overlays_for(&lines);
+            let code = overlays.iter().filter_map(|o| match o {
+                Overlay::Code { fence, y, .. } => Some((*fence, *y)),
+                _ => None,
+            });
+            let y = lines[1].y + lines[1].laid.pad_top;
+            assert_eq!(
+                code.collect::<Vec<_>>(),
+                [(2, y)],
+                "Copy is beside the fence"
+            );
+            v.frame.lines = lines;
+        })
+    });
+    select(&view, 2, 2, cx);
+    cx.update(|_, cx| view.update(cx, |v, _| v.block_edit("divider", Instant::now())));
+    let new = text(&view, cx);
+    assert!(
+        new.contains("  ```\n\n---"),
+        "a new block goes under the code: {new}"
     );
 }
 

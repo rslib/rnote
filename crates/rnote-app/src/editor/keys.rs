@@ -7,12 +7,35 @@ use rnote_editor::motion::{self, Motion};
 use rnote_editor::{Editor, Replace, Selection, Selections};
 
 use super::markdown_edit::EnterAction;
-use super::{EditorView, markdown_edit};
+use super::{EditorView, layout, markdown_edit, outline};
 
 /// What Tab inserts; spaces shape the same in every font.
 const TAB: &str = "    ";
 
 impl EditorView {
+    /// The white space that keeps a new line at the caret in the block of code or math that an
+    /// item opens on its line, because a line further to the left ends the block.
+    fn lead_in_item_block(&self) -> Option<String> {
+        let at = self.single_caret()?;
+        let (ix, start, text) = self.line_at(at);
+        let is_at_end = text[at - start..].trim().is_empty();
+        let block = self.verbatim_range(ix).or_else(|| self.math_block(ix));
+        let Some(block) = block else {
+            let item = outline::item_text(&text).filter(|_| is_at_end)?;
+            let opens = layout::is_fence_line(item.text) || item.text.trim() == "$$";
+            return opens.then_some(item.lead);
+        };
+        self.item_fence(&block)?;
+        let closes = layout::is_fence_line(&text) || text.trim() == "$$";
+        if is_at_end && closes && ix + 1 == block.end {
+            return None;
+        }
+        let mut lead = layout::block_lead(block.start, |ix| self.line_text(ix));
+        // What is left of the white space goes along with the text.
+        lead.truncate(at - start);
+        Some(lead)
+    }
+
     /// Enter: continues or leaves a list, task or quote, else breaks the line.
     fn enter_edit(&mut self, now: Instant) -> Option<Vec<Replace>> {
         if self.part_edge().is_some() {
@@ -20,6 +43,11 @@ impl EditorView {
         }
         if let Some(edits) = self.enter_in_grid(now) {
             return edits;
+        }
+        if let Some(lead) = self.lead_in_item_block() {
+            let text = format!("\n{lead}");
+            let plan = self.planned_edits(None, text.len());
+            return self.edit_with(plan, |ed| ed.insert(&text, now));
         }
         let caret = self.caret_in_prose();
         let Some(caret) = caret.filter(|(_, ix, ..)| self.math_block(*ix).is_none()) else {

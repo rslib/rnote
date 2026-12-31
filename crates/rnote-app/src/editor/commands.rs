@@ -263,11 +263,12 @@ impl EditorView {
 
     /// Puts the block `name` of the slash menu on the caret line when that is empty, else
     /// under it, with an empty line to the text around it.
-    fn block_edit(&mut self, name: &str, now: Instant) -> Edits {
+    pub(super) fn block_edit(&mut self, name: &str, now: Instant) -> Edits {
         let items = blocks::slash_items("", "");
         let item = items.iter().find(|item| item.name == name)?;
         let mut line = self.editor.buffer().byte_to_line(self.caret());
-        if let Some(fence) = self.verbatim_range(line) {
+        let block = self.verbatim_range(line).or_else(|| self.block_under(line));
+        if let Some(fence) = block {
             line = fence.end - 1;
         } else if let Some(table) = self.grid_at(line) {
             line = table.lines.end - 1;

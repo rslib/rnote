@@ -890,10 +890,12 @@ fn math_in_item(
 fn opener_above(start: usize, line: &impl Fn(usize) -> String) -> Option<String> {
     let above = line(start.checked_sub(1)?);
     let item = outline::item_text(&above)?;
-    if !is_fence_line(item.text) && item.text.trim() != "$$" {
+    let first = line(start);
+    // Math holds no code, so a fence under `$$` is one of its own.
+    let opens_math = item.text.trim() == "$$" && !is_fence_line(&first);
+    if !opens_math && !is_fence_line(item.text) {
         return None;
     }
-    let first = line(start);
     let is_under = first.trim().is_empty() || Outline::column(&first) >= item.least;
     is_under.then_some(above)
 }

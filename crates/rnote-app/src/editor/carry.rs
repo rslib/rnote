@@ -273,11 +273,7 @@ impl EditorView {
                 self.math_range(above, &text),
                 self.grid_at(above).map(|grid| grid.lines.clone()),
             ];
-            let opened = [self.verbatim_range(below), self.math_block(below)]
-                .into_iter()
-                .flatten()
-                .find(|r| self.item_fence(r).is_some());
-            let mut around = blocks.into_iter().flatten().chain(opened);
+            let mut around = blocks.into_iter().flatten().chain(self.block_under(above));
             let around = around.find(|r| r.contains(&below));
             if let Some(block) = around {
                 gap = block.end;

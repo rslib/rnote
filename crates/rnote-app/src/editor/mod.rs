@@ -1420,14 +1420,15 @@ impl EditorView {
                 Show::MathBlock(room)
             } else {
                 // Only a block with nothing to draw shows its source while it is closed.
-                let raw = self.source_mode || self.reveals(self.lines_bytes(&r));
+                let raw = self.source_mode || self.reveals(self.math_bytes(&r));
                 Show::Math { raw }
             };
         }
         if self.source_mode || self.reveals(line) {
             return Show::Marks;
         }
-        if let Some(drawn) = self.opens_block(ix, text) {
+        if let Some(block) = self.block_under(ix) {
+            let drawn = !self.is_verbatim(block.start) && self.draws_math(&block);
             return Show::Opener { drawn };
         }
         match self.embed_extra(text) {
@@ -1436,18 +1437,16 @@ impl EditorView {
         }
     }
 
-    /// Whether the item on line `ix`, whose text is `text`, opens a block of code or math, and
-    /// then if an equation draws in its place.
-    fn opens_block(&self, ix: usize, text: &str) -> Option<bool> {
+    /// The block of code or math that the item on line `ix` opens.
+    fn block_under(&self, ix: usize) -> Option<Range<usize>> {
+        let text = self.line_text(ix);
         if !["```", "~~~", "$$"].iter().any(|mark| text.contains(mark)) {
             return None;
         }
-        let is_next = |r: &Range<usize>| r.start == ix + 1 && self.item_fence(r).is_some();
-        if self.verbatim_range(ix + 1).is_some_and(|r| is_next(&r)) {
-            return Some(false);
-        }
-        let math = self.math_block(ix + 1).filter(is_next)?;
-        Some(self.draws_math(&math))
+        let block = self
+            .verbatim_range(ix + 1)
+            .or_else(|| self.math_block(ix + 1))?;
+        (block.start == ix + 1 && self.item_fence(&block).is_some()).then_some(block)
     }
 
     /// The fence or `$$` that opens the block `r`, when it is on the line of an item.
@@ -1585,10 +1584,17 @@ impl EditorView {
         buf.line_to_byte(r.start)..buf.line_to_byte(last) + self.line_text(last).len()
     }
 
+    /// The bytes that show the source of the math of the lines `r` when the caret is in them.
+    fn math_bytes(&self, r: &Range<usize>) -> Range<usize> {
+        let opener =
+            usize::from(self.math_block(r.start).is_some() && self.item_fence(r).is_some());
+        self.lines_bytes(&(r.start - opener..r.end))
+    }
+
     /// True when the math of the lines `r` draws as an equation: not in source mode, with no
     /// caret or selection on it and with something between its delimiters.
     fn draws_math(&self, r: &Range<usize>) -> bool {
-        if self.source_mode || self.reveals(self.lines_bytes(r)) {
+        if self.source_mode || self.reveals(self.math_bytes(r)) {
             return false;
         }
         let buf = self.editor.buffer();

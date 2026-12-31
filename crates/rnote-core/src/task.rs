@@ -255,7 +255,7 @@ fn task_lines(text: &str, through: usize) -> impl Iterator<Item = (usize, usize,
         .filter(|&b| b == b'\n')
         .count();
     let mut pos = text.len() - body.len();
-    // The char and the count of the open fence, and the least indent of its lines.
+    // The char and the count of the open fence, and the least column of its lines.
     let mut fence: Option<(u8, usize, usize)> = None;
     body.split_inclusive('\n')
         .take(through.saturating_sub(prefix_lines))
@@ -265,9 +265,11 @@ fn task_lines(text: &str, through: usize) -> impl Iterator<Item = (usize, usize,
             pos += raw.len();
             let line_no = prefix_lines + idx + 1;
             let trimmed = raw.trim_start_matches([' ', '\t']);
-            let indent = raw.len() - trimmed.len();
+            let column = || column_after(&raw[..raw.len() - trimmed.len()]);
             // A fence that opens on the line of an item ends with the item.
-            fence = fence.filter(|(.., least)| indent >= *least || trimmed.trim().is_empty());
+            fence = fence.filter(|(.., least)| {
+                *least == 0 || trimmed.trim().is_empty() || column() >= *least
+            });
             if let Some((ch, len, _)) = fence {
                 let run = trimmed.bytes().take_while(|&b| b == ch).count();
                 if run >= len && trimmed[run..].trim().is_empty() {
@@ -282,12 +284,20 @@ fn task_lines(text: &str, through: usize) -> impl Iterator<Item = (usize, usize,
             {
                 let run = opener.bytes().take_while(|&b| b == first).count();
                 if run >= 3 && (first == b'~' || !opener[run..].contains('`')) {
-                    fence = Some((first, run, in_item.map_or(0, |_| indent + 1)));
+                    fence = Some((first, run, in_item.map_or(0, |_| column() + 2)));
                     return None;
                 }
             }
             Some((line_no, start, raw))
         })
+}
+
+/// The column after the white space `lead`, where a tab goes to the next stop.
+fn column_after(lead: &str) -> usize {
+    lead.bytes().fold(0, |column, b| match b {
+        b'\t' => column + 4 - column % 4,
+        _ => column + 1,
+    })
 }
 
 /// The text of a line that is a list item, such as `- a` or `1. a`.
@@ -896,6 +906,17 @@ mod tests {
                 assert_eq!(found[0].text, "yes");
             }
         }
+    }
+
+    #[test]
+    fn a_tab_in_the_code_of_an_item_goes_to_the_next_stop() {
+        let code = "- a\n  - ```sh\n\t- [ ] no (due 2026-12-20)\n\t```\n";
+        let text = format!("{code}- [ ] yes (due 2026-12-21)\n");
+        let found = parse_task_items(&text);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].text, "yes");
+        let left = "- ```\n - [ ] b (due 2026-12-20)\n";
+        assert_eq!(parse_task_items(left).len(), 1, "it is an item of its own");
     }
 
     #[test]
