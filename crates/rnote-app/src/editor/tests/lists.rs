@@ -955,7 +955,14 @@ fn a_drag_loses_no_words_in_a_random_note(cx: &mut TestAppContext) {
                     let most = if is_under { depth + 1 } else { 0 };
                     let lead = "   ".repeat(rng.random_range(0..=most));
                     let block = [fence.into(), format!("{words}{n}"), fence.into()];
-                    lines.extend(block.map(|line: String| format!("{lead}{line}")));
+                    if rng.random_bool(0.3) {
+                        // On the line of an item.
+                        lines.push(format!("{lead}- {fence}"));
+                        let under = block.into_iter().skip(1);
+                        lines.extend(under.map(|line| format!("{lead}  {line}")));
+                    } else {
+                        lines.extend(block.map(|line: String| format!("{lead}{line}")));
+                    }
                 }
                 4 => lines.push(String::new()),
                 5 => lines.push(format!("# w{n}")),

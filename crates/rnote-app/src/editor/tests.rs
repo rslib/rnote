@@ -2394,12 +2394,88 @@ fn verbatim_lines_pair_fences_and_find_the_front_matter() {
 }
 
 #[test]
+fn a_block_opens_on_the_line_of_an_item_and_ends_with_the_item() {
+    let none: [std::ops::Range<usize>; 0] = [];
+    let blocks = |t: &str| {
+        let buf = rnote_editor::Buffer::new(t);
+        let code = layout::verbatim_lines(&buf);
+        let math = layout::math_lines(&buf, &code);
+        (code, math)
+    };
+    for (note, code) in [
+        ("- ```js\n  a\n  ```\n- b\n\n# H", vec![1..3]),
+        ("1. ~~~\n   a\n\n   ~~~\nb", vec![1..4]),
+        ("- a\n\t- ```\n\t  b\n\t  ```\n- c", vec![2..4]),
+        ("- ```\n  ```\n- b", vec![1..2]),
+        ("- ```\n  a\n\n- b\n```\nc\n```", vec![1..2, 4..7]),
+        ("- ```\n  a", vec![1..usize::MAX]),
+        ("```\n- ```\n```\nb", vec![0..3]),
+        ("- `a`\n- ```a```\n- b", vec![]),
+        ("- ```\nb", vec![]),
+    ] {
+        assert_eq!(blocks(note), (code, none.to_vec()), "{note:?}");
+    }
+    for (note, math) in [
+        ("- $$\n  a\n  $$\n- b\n\n$$\ny\n$$", vec![1..3, 5..8]),
+        ("- $$\n  $$\n$$\ny\n$$", vec![1..2, 2..5]),
+        ("- $$\n  a\n$$\ny\n$$", vec![2..5]),
+        ("- $$\n  a", vec![]),
+        ("$$\n- $$\n$$", vec![0..3]),
+    ] {
+        assert_eq!(blocks(note), (none.to_vec(), math), "{note:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn the_code_and_math_of_an_item_draw_under_its_mark(cx: &mut TestAppContext) {
+    use layout::Show;
+    let note = "x\n- ```js\n  let a;\n    b;\n  ```\n- $$\n  \\frac{a}{b}\n  $$\n- **c**";
+    let (view, cx) = open(cx, note);
+    let show = |v: &mut EditorView, ix: usize| {
+        let (text, start) = (v.line_text(ix), v.editor.buffer().line_to_byte(ix));
+        v.show_of(ix, &text, start..start + text.len())
+    };
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            let js = Show::Code(Some("js".into()));
+            assert_eq!(show(v, 1), Show::Opener { drawn: false });
+            assert_eq!([show(v, 2), show(v, 4)], [js.clone(), js]);
+            assert_eq!(show(v, 5), Show::Opener { drawn: true });
+            assert_eq!(show(v, 6), Show::MathBlock(0));
+            assert!(matches!(show(v, 7), Show::MathBlock(h) if h > 0));
+            assert_eq!(show(v, 8), Show::Preview);
+            v.copy_code(2, cx);
+        })
+    });
+    assert_eq!(clipboard(cx).as_deref(), Some("let a;\n  b;"));
+    let block = cx.debug_bounds("math-block").expect("an equation");
+    press(cx, block.center(), Modifiers::default(), 1);
+    draw(cx);
+    assert_eq!(head(&view, cx), note.find("\\frac").unwrap());
+    cx.update(|_, cx| {
+        view.update(cx, |v, _| {
+            assert_eq!(show(v, 5), Show::Opener { drawn: false })
+        })
+    });
+    assert_eq!(
+        shown(&view, 5, cx).trim_start_matches(['\u{2022}', ' ']),
+        "$$"
+    );
+}
+
+#[test]
 fn the_verbatim_scan_of_10k_lines_is_cheap() {
-    for (case, code) in [("few backticks", ""), ("`code` on every line", " `code`")] {
+    for (case, first, code) in [
+        ("few backticks", "", ""),
+        ("`code` on every line", "", " `code`"),
+        ("`code` first in every item", "- `code` ", ""),
+    ] {
         let note: String = (0..10_000)
             .map(|i| match i % 50 {
                 0 | 10 => "```\n".to_string(),
-                _ => format!("Line {i} of a long note, with **marks**{code} and a [[Link {i}]].\n"),
+                _ => format!(
+                    "{first}Line {i} of a long note, with **marks**{code} and a [[Link {i}]].\n"
+                ),
             })
             .collect();
         let buf = rnote_editor::Buffer::new(&note);

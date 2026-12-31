@@ -24,7 +24,7 @@ mod lists;
 mod markdown_edit;
 pub(crate) mod math_render;
 mod mouse;
-mod outline;
+pub(crate) mod outline;
 mod overlays;
 mod paging;
 pub mod papers;
@@ -1427,10 +1427,32 @@ impl EditorView {
         if self.source_mode || self.reveals(line) {
             return Show::Marks;
         }
+        if let Some(drawn) = self.opens_block(ix, text) {
+            return Show::Opener { drawn };
+        }
         match self.embed_extra(text) {
             Some(h) => Show::Embed(h),
             None => Show::Preview,
         }
+    }
+
+    /// Whether the item on line `ix`, whose text is `text`, opens a block of code or math, and
+    /// then if an equation draws in its place.
+    fn opens_block(&self, ix: usize, text: &str) -> Option<bool> {
+        if !["```", "~~~", "$$"].iter().any(|mark| text.contains(mark)) {
+            return None;
+        }
+        let is_next = |r: &Range<usize>| r.start == ix + 1 && self.item_fence(r).is_some();
+        if self.verbatim_range(ix + 1).is_some_and(|r| is_next(&r)) {
+            return Some(false);
+        }
+        let math = self.math_block(ix + 1).filter(is_next)?;
+        Some(self.draws_math(&math))
+    }
+
+    /// The fence or `$$` that opens the block `r`, when it is on the line of an item.
+    fn item_fence(&self, r: &Range<usize>) -> Option<String> {
+        layout::item_fence(r.start, |ix| self.line_text(ix))
     }
 
     /// The byte where the closing line of the fence `r` starts, when a renderer handles
@@ -1448,7 +1470,7 @@ impl EditorView {
         }
         let close = r.end - 1;
         let close_text = self.line_text(close);
-        if !layout::is_fence_line(&close_text) {
+        if !layout::is_fence_line(&close_text) || self.item_fence(r).is_some() {
             return None;
         }
         let buf = self.editor.buffer();
@@ -1535,7 +1557,8 @@ impl EditorView {
     /// The language tag of the fence that opens the verbatim lines `r`, or `None` when `r`
     /// is the front matter.
     fn code_fence(&self, r: &Range<usize>) -> Option<Option<SharedString>> {
-        let first = self.line_text(r.start);
+        let first = self.item_fence(r);
+        let first = first.unwrap_or_else(|| self.line_text(r.start));
         layout::is_fence_line(&first)
             .then(|| blocks::fence_language(&first).map(SharedString::from))
     }
@@ -1569,22 +1592,29 @@ impl EditorView {
             return false;
         }
         let buf = self.editor.buffer();
-        r.len() == 1
-            || (r.start + 1..r.end - 1)
-                .any(|ix| !buf.rope().line(ix).chars().all(char::is_whitespace))
+        self.math_body(r).is_none_or(|mut body| {
+            body.any(|ix| !buf.rope().line(ix).chars().all(char::is_whitespace))
+        })
+    }
+
+    /// The lines of the `$$` block `r` without its `$$`, or `None` for a line that is `$$...$$`.
+    fn math_body(&self, r: &Range<usize>) -> Option<Range<usize>> {
+        self.math_block(r.start)?;
+        let first = r.start + usize::from(self.item_fence(r).is_none());
+        Some(first..r.end - 1)
     }
 
     /// The LaTeX of the math on the lines `r` and the byte where it starts.
     fn math_source(&self, r: &Range<usize>) -> (String, usize) {
         let buf = self.editor.buffer();
-        if r.len() == 1 {
+        let Some(body) = self.math_body(r) else {
             let text = self.line_text(r.start);
             let inner = layout::display_math(&text).unwrap_or_default();
             let at = buf.line_to_byte(r.start) + inner.start;
             return (text[inner].to_string(), at);
-        }
-        let from = buf.line_to_byte(r.start + 1);
-        let to = buf.line_to_byte(r.end - 1);
+        };
+        let from = buf.line_to_byte(body.start);
+        let to = buf.line_to_byte(body.end);
         (buf.rope().byte_slice(from..to).to_string(), from)
     }
 
@@ -1674,14 +1704,23 @@ impl EditorView {
         }
     }
 
-    /// The lines inside the code fence that opens at line `fence`, one per line.
+    /// The lines inside the code block that starts at line `fence`, one per line.
     fn code_body(&self, fence: usize) -> Option<String> {
         let r = self.verbatim_range(fence).filter(|r| r.start == fence)?;
         self.code_fence(&r)?;
         let count = self.editor.buffer().line_count();
-        let end = if r.end <= count { r.end - 1 } else { count };
-        let lines: Vec<String> = (fence + 1..end.max(fence + 1))
+        let lead = layout::block_lead(fence, |ix| self.line_text(ix));
+        let first = fence + usize::from(self.item_fence(&r).is_none());
+        let mut end = r.end.min(count);
+        if r.end <= count && layout::is_fence_line(&self.line_text(end - 1)) {
+            end -= 1;
+        }
+        let lines: Vec<String> = (first..end.max(first))
             .map(|ix| self.line_text(ix))
+            .map(|line| {
+                line.strip_prefix(&lead)
+                    .map_or(line.clone(), str::to_string)
+            })
             .collect();
         Some(lines.join("\n"))
     }
@@ -2355,7 +2394,8 @@ impl EditorView {
         let mut last = None;
         for (range, _) in plan {
             let line = buf.byte_to_line(range.start);
-            let Some(r) = self.verbatim_range(line).filter(|r| r.start < line) else {
+            let holds = |r: &Range<usize>| r.start < line && self.item_fence(r).is_none();
+            let Some(r) = self.verbatim_range(line).filter(holds) else {
                 continue;
             };
             let end = r.end.min(buf.line_count());

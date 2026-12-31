@@ -2035,6 +2035,16 @@ fn a_note_with_its_folder_in_one_row() {
 }
 
 #[test]
+fn code_and_math_on_the_line_of_an_item() {
+    let note = "# Reef\n\n- Read the depth\n- ```js\n  let depth = 12;\n  if (depth > 10) {\n    warn(depth);\n  }\n  ```\n- $$\n  \\frac{a}{b} + \\sqrt{x}\n  $$\n- Then **swim**\n  1. ```\n     plain code\n     ```\n  2. Back to the boat\n";
+    for mode in ["light", "dark"] {
+        let mut it = plain(mode, &[], note);
+        point_at(&mut it, (600., 560.), &[]);
+        shoot(&mut it, &format!("item-blocks-{mode}"));
+    }
+}
+
+#[test]
 fn the_box_that_names_a_note_from_an_item() {
     for mode in ["light", "dark"] {
         let mut it = plain(mode, &[], PLANS);

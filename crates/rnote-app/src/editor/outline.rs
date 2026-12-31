@@ -11,7 +11,7 @@ use std::ops::{Range, RangeInclusive};
 use rnote_editor::Buffer;
 
 use super::blocks::heading_level;
-use super::layout::{code_and_math, is_break};
+use super::layout::{block_lead, code_and_math, is_break};
 use super::markdown_edit::{LinePrefix, PrefixKind, is_list_line, parse_line_prefix};
 
 /// How far a tab goes at most.
@@ -185,6 +185,27 @@ fn kind_of(text: &str) -> Kind {
     }
 }
 
+/// The text of a line that is an item, and where it is.
+pub struct ItemText<'a> {
+    pub text: &'a str,
+    /// The least column of a line under the item.
+    pub least: usize,
+    /// The white space that puts a line at the column of `text`.
+    pub lead: String,
+}
+
+pub fn item_text(line: &str) -> Option<ItemText<'_>> {
+    let Kind::Item { width, .. } = kind_of(line) else {
+        return None;
+    };
+    let indent = indent_len(line);
+    Some(ItemText {
+        text: line.get(indent + width..)?,
+        least: Outline::column(line) + LEAST_STEP,
+        lead: format!("{}{}", &line[..indent], " ".repeat(width)),
+    })
+}
+
 /// The column of the text of a line that is an item.
 pub fn content_column(line: &str) -> Option<usize> {
     match kind_of(line) {
@@ -222,8 +243,7 @@ impl Outline {
         let lines: Vec<&str> = text.split('\n').collect();
         Outline::new(lines.iter().enumerate().map(|(i, line)| {
             let block = blocks.iter().find(|block| block.contains(&i));
-            let fence = block.map(|block| lines[block.start]);
-            let indent = fence.map(|fence| fence[..indent_len(fence)].to_string());
+            let indent = block.map(|b| block_lead(b.start, |ix| lines[ix].to_string()));
             (line.to_string(), indent)
         }))
     }

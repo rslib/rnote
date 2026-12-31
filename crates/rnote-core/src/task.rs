@@ -255,7 +255,8 @@ fn task_lines(text: &str, through: usize) -> impl Iterator<Item = (usize, usize,
         .filter(|&b| b == b'\n')
         .count();
     let mut pos = text.len() - body.len();
-    let mut fence: Option<(u8, usize)> = None;
+    // The char and the count of the open fence, and the least indent of its lines.
+    let mut fence: Option<(u8, usize, usize)> = None;
     body.split_inclusive('\n')
         .take(through.saturating_sub(prefix_lines))
         .enumerate()
@@ -264,24 +265,39 @@ fn task_lines(text: &str, through: usize) -> impl Iterator<Item = (usize, usize,
             pos += raw.len();
             let line_no = prefix_lines + idx + 1;
             let trimmed = raw.trim_start_matches([' ', '\t']);
-            if let Some((ch, len)) = fence {
+            let indent = raw.len() - trimmed.len();
+            // A fence that opens on the line of an item ends with the item.
+            fence = fence.filter(|(.., least)| indent >= *least || trimmed.trim().is_empty());
+            if let Some((ch, len, _)) = fence {
                 let run = trimmed.bytes().take_while(|&b| b == ch).count();
                 if run >= len && trimmed[run..].trim().is_empty() {
                     fence = None;
                 }
                 return None;
             }
-            if let Some(first) = trimmed.bytes().next()
+            let in_item = after_item_mark(trimmed);
+            let opener = in_item.unwrap_or(trimmed);
+            if let Some(first) = opener.bytes().next()
                 && (first == b'`' || first == b'~')
             {
-                let run = trimmed.bytes().take_while(|&b| b == first).count();
-                if run >= 3 && (first == b'~' || !trimmed[run..].contains('`')) {
-                    fence = Some((first, run));
+                let run = opener.bytes().take_while(|&b| b == first).count();
+                if run >= 3 && (first == b'~' || !opener[run..].contains('`')) {
+                    fence = Some((first, run, in_item.map_or(0, |_| indent + 1)));
                     return None;
                 }
             }
             Some((line_no, start, raw))
         })
+}
+
+/// The text of a line that is a list item, such as `- a` or `1. a`.
+fn after_item_mark(trimmed: &str) -> Option<&str> {
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    let text = match digits {
+        0 => trimmed.strip_prefix(['-', '*', '+']),
+        _ => trimmed[digits..].strip_prefix('.'),
+    };
+    Some(text?.strip_prefix(' ')?.trim_start_matches(' '))
 }
 
 fn strip_checkbox(trimmed: &str) -> Option<(bool, &str)> {
@@ -863,6 +879,22 @@ mod tests {
             let tree = crate::props::parse_front_matter_tree;
             assert_eq!(tree(&next).len(), 3);
             assert_eq!(tree(&next)[1..], tree(&note)[1..]);
+        }
+    }
+
+    #[test]
+    fn a_fence_on_the_line_of_an_item_hides_only_its_own_tasks() {
+        for opener in ["- ```", "1. ~~~sh", "  * ```js"] {
+            let code = opener.trim_start_matches([' ', '*', '-', '1', '.']);
+            let close = &code[..3];
+            for close in [format!("    {close}\n"), String::new()] {
+                let text = format!(
+                    "{opener}\n    - [ ] no (due 2026-12-20)\n{close}- [ ] yes (due 2026-12-21)\n"
+                );
+                let found = parse_task_items(&text);
+                assert_eq!(found.len(), 1, "{text}");
+                assert_eq!(found[0].text, "yes");
+            }
         }
     }
 
