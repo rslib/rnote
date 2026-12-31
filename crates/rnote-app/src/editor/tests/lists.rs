@@ -78,6 +78,23 @@ fn the_keys_of_a_list_take_all_under_an_item(cx: &mut TestAppContext) {
             "- ```\n  a\n  ```\n|\n- c",
         ),
         ("- ```|js", "enter", "- ```\n- |js"),
+        // Also while the block has no end yet, but not after its end.
+        ("- $$\n  a|", "enter", "- $$\n  a\n  |"),
+        ("- $$\n  a\n  |\n- b", "enter", "- $$\n  a\n  \n  |\n- b"),
+        (
+            "- ```js\n  a\n  |\n- b",
+            "enter",
+            "- ```js\n  a\n  \n  |\n- b",
+        ),
+        ("- ```js\n  |\n- b", "enter", "- ```js\n  \n  |\n- b"),
+        ("- ```\n\t|a\n  ```", "enter", "- ```\n\t\n\t|a\n  ```"),
+        (
+            "- ```\n  a\n  ```\n  b|",
+            "enter",
+            "- ```\n  a\n  ```\n  b\n|",
+        ),
+        ("- $$\n  a\n  $$\n  |", "enter", "- $$\n  a\n  $$\n  \n|"),
+        ("- $$\n  - b|", "enter", "- $$\n  - b\n  - |"),
         // A line of math is no item.
         ("$$\n+ b|\n$$", "enter", "$$\n+ b\n|\n$$"),
         (
@@ -582,6 +599,15 @@ fn the_keys_stay_in_the_item_in_view(cx: &mut TestAppContext) {
         assert_eq!(text(&view, cx), new, "{keys} in {note:?}");
         assert_eq!(lines_in_view(&view, cx)[0], 1, "{keys} in {note:?}");
     }
+}
+
+#[gpui_kit::test]
+fn enter_on_a_folded_item_of_code_makes_the_next_item(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "- ```js\n  a\n  ```\n- b");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(0, cx)));
+    select(&view, 7, 7, cx);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(text(&view, cx), "- ```js\n  a\n  ```\n- \n- b");
 }
 
 #[gpui_kit::test]

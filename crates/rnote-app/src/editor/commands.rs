@@ -269,7 +269,7 @@ impl EditorView {
         let mut line = self.editor.buffer().byte_to_line(self.caret());
         let block = self.verbatim_range(line).or_else(|| self.block_under(line));
         if let Some(fence) = block {
-            line = fence.end - 1;
+            line = fence.end.min(self.editor.buffer().line_count()) - 1;
         } else if let Some(table) = self.grid_at(line) {
             line = table.lines.end - 1;
         }
