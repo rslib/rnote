@@ -2,6 +2,7 @@
 //! on a vault folder that is real, so the files they write can be read back.
 
 mod commands;
+mod drops;
 mod pages;
 
 use std::cell::RefCell;
@@ -3684,7 +3685,7 @@ pub(crate) fn wait(
     mut done: impl FnMut(&mut TestAppContext) -> bool,
 ) {
     cx.executor().allow_parking();
-    for _ in 0..1000 {
+    for _ in 0..3000 {
         // Starts the scripts once the vault has some.
         d.vault.update(cx, |_, cx| cx.notify());
         d.ws.update(cx, |_, cx| cx.notify());

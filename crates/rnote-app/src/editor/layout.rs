@@ -824,6 +824,13 @@ pub fn math_lines(buf: &Buffer, verbatim: &[Range<usize>]) -> Vec<Range<usize>> 
     out
 }
 
+/// The line ranges in which no line is an item: code, front matter and `$$` blocks.
+pub fn code_and_math(buf: &Buffer) -> Vec<Range<usize>> {
+    let mut blocks = verbatim_lines(buf);
+    blocks.extend(math_lines(buf, &blocks));
+    blocks
+}
+
 /// Calls `f` with each line whose first char after spaces or tabs is `c`, in order,
 /// until `f` gives false. It finds `c` and the line ends with `str::find` per rope chunk and
 /// looks up a line only for a hit, so the cost is about two fast passes over the text.

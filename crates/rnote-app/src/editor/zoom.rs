@@ -155,7 +155,7 @@ impl EditorView {
     }
 
     /// The words of an item with no marks.
-    fn words_shown(&self, ix: usize) -> SharedString {
+    pub(super) fn words_shown(&self, ix: usize) -> SharedString {
         let text = self.line_text(ix);
         let marks = layout::line_marks(&text, &Show::Preview);
         let place = Place {

@@ -18,37 +18,35 @@ use crate::theme::ListLines;
 pub(super) const LEVEL_W: u32 = 24;
 
 /// From the left of an item to the middle of its dot, in px.
-const DOT_X: f32 = 3.0;
+pub(super) const DOT_X: f32 = 3.0;
 /// The room around the line of an item that takes a click, in px.
 const GUIDE_HIT: f32 = 13.0;
 
 type Edits = Option<Vec<Replace>>;
 
 impl EditorView {
-    /// The white space in front of the code block that holds line `ix`.
+    /// The white space in front of the block of code or math that holds line `ix`.
     fn code_indent(&self, ix: usize) -> Option<String> {
-        let mut fence = self.line_text(self.verbatim_range(ix)?.start);
+        let block = self.verbatim_range(ix).or_else(|| self.math_block(ix))?;
+        let mut fence = self.line_text(block.start);
         fence.truncate(fence.len() - fence.trim_start().len());
         Some(fence)
     }
 
+    /// Whether line `ix` starts as an item and is not in code or math.
+    pub(super) fn is_list_item(&self, ix: usize) -> bool {
+        is_list_line(&self.line_text(ix)) && !self.is_verbatim(ix) && self.math_block(ix).is_none()
+    }
+
     /// The lines around `line` that are in one list, and the list itself.
     fn outline_at(&self, line: usize) -> Option<(usize, Outline)> {
-        let read = |ix: usize| {
-            let (text, code) = (self.line_text(ix), self.code_indent(ix));
-            let is_in = match &code {
-                Some(indent) => !indent.is_empty(),
-                None => text.trim().is_empty() || Outline::column(&text) > 0 || is_list_line(&text),
-            };
-            is_in.then_some((text, code))
-        };
-        let middle = read(line)?;
-        let mut lines: Vec<_> = (self.first_line()..line).rev().map_while(read).collect();
-        let first = line - lines.len();
-        lines.reverse();
-        lines.push(middle);
-        lines.extend((line + 1..self.editor.buffer().line_count()).map_while(read));
-        Some((first, Outline::new(lines)))
+        let note = self.first_line()..self.editor.buffer().line_count();
+        Outline::around(
+            line,
+            note,
+            |ix| self.line_text(ix),
+            |ix| self.code_indent(ix),
+        )
     }
 
     /// The list that line `ix` is in, with its first line. It keeps the list until the text
@@ -426,6 +424,12 @@ impl EditorView {
             return None;
         }
         let changed = list.moved(&picked, down)?;
+        self.reorder(first, &changed, now)
+    }
+
+    /// Gives the list from line `first` the lines of `changed`, which are the old ones in another
+    /// order. The selections stay on their words.
+    pub(super) fn reorder(&mut self, first: usize, changed: &Changed, now: Instant) -> Edits {
         let buf = self.editor.buffer();
         let old = |n: usize| self.line_text(first + n);
         let is_same = |&n: &usize| changed.from[n] == n && changed.lines[n] == old(n);

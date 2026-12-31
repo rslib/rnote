@@ -27,6 +27,12 @@ pub struct Row {
     pub kind: RowKind,
 }
 
+impl Row {
+    pub fn is_closed_folder(&self) -> bool {
+        matches!(self.kind, RowKind::Folder { open: false, .. })
+    }
+}
+
 /// Whether a path names a note: a file name ending in `.md` in any case, as the
 /// engine reads it, with a name before it.
 pub fn is_note(path: &str) -> bool {

@@ -5,9 +5,11 @@
 pub mod bench;
 pub(crate) mod blocks;
 pub(crate) mod canvas;
+pub(crate) mod carry;
 mod commands;
 mod completion;
 pub(crate) mod custom_blocks;
+pub(crate) mod drag;
 mod find;
 pub(crate) mod flame;
 mod folds;
@@ -400,7 +402,9 @@ pub struct EditorView {
     /// The line ranges that draw as typed; None after the text changed.
     verbatim: OnceCell<Vec<Range<usize>>>,
     /// The line ranges of `$$` blocks; None after the text changed.
-    math: Option<Vec<Range<usize>>>,
+    math: OnceCell<Vec<Range<usize>>>,
+    /// Whether `part_lines` is of the text as it is now.
+    parts_known: bool,
     folded: Vec<folds::Fold>,
     /// The item that shows in place of the whole note.
     zoom: Option<folds::Fold>,
@@ -413,6 +417,16 @@ pub struct EditorView {
     /// The item whose dot is under the pointer, and the one whose dot the mouse went down on.
     hover_dot: Option<usize>,
     pressed_dot: Option<usize>,
+    /// The task whose box is under the pointer, and the byte in the box that the mouse went down on.
+    hover_box: Option<usize>,
+    pressed_box: Option<usize>,
+    /// What the mouse drags over this note, and where it is in the window.
+    drag_at: Option<(drag::DraggedItem, Point<Pixels>)>,
+    /// The lines of this note that the mouse drags.
+    dragged: Option<Range<usize>>,
+    /// How far the note scrolls in one step while an item is dragged at its edge, in px.
+    edge_step: f32,
+    edge_task: Option<Task<()>>,
     /// The lists that were in view since the last change, each with its first line.
     lists: RefCell<Vec<(usize, Rc<Outline>)>>,
     /// The marks in the left margin; an edit clears the change marks over its lines.
@@ -562,13 +576,20 @@ impl EditorView {
             find_open: false,
             active: false,
             verbatim: OnceCell::new(),
-            math: None,
+            math: OnceCell::new(),
+            parts_known: false,
             folded: Vec::new(),
             zoom: None,
             hover_line: None,
             hover_guide: None,
             hover_dot: None,
             pressed_dot: None,
+            hover_box: None,
+            pressed_box: None,
+            drag_at: None,
+            dragged: None,
+            edge_step: 0.0,
+            edge_task: None,
             folds: None,
             lists: RefCell::default(),
             margin_marks: Vec::new(),
@@ -1126,7 +1147,8 @@ impl EditorView {
         self.edit_gen = self.edit_gen.wrapping_add(1);
         self.frame.stale = true;
         self.verbatim.take();
-        self.math = None;
+        self.math.take();
+        self.parts_known = false;
         self.folds = None;
         self.lists.take();
         self.grids.forget();
@@ -1518,11 +1540,16 @@ impl EditorView {
     /// The lines of the display math that holds line `ix`, whose text is `text`: a `$$`
     /// block, or the line alone when it is only `$$...$$`.
     fn math_range(&self, ix: usize, text: &str) -> Option<Range<usize>> {
-        let block = self.math.as_deref().and_then(|m| {
-            let i = m.partition_point(|r| r.end <= ix);
-            m.get(i).filter(|r| r.start <= ix).cloned()
-        });
+        let block = self.math_block(ix);
         block.or_else(|| layout::display_math(text).map(|_| ix..ix + 1))
+    }
+
+    /// The lines of the `$$` block that line `ix` is in.
+    fn math_block(&self, ix: usize) -> Option<Range<usize>> {
+        let math = || layout::math_lines(self.editor.buffer(), self.verbatim_or_scan());
+        let math = self.math.get_or_init(math);
+        let i = math.partition_point(|r| r.end <= ix);
+        math.get(i).filter(|r| r.start <= ix).cloned()
     }
 
     /// The bytes of the lines `r`, without the last line break.
@@ -1709,7 +1736,8 @@ impl EditorView {
                     .find_focus
                     .as_ref()
                     .is_some_and(|f| f.is_focused(window)));
-        if self.math.is_none() {
+        if !self.parts_known {
+            self.parts_known = true;
             self.part_lines.clear();
             if !self.inside_part
                 && self.verbatim_or_scan().iter().any(|r| {
@@ -1723,8 +1751,6 @@ impl EditorView {
                         .insert(self.editor.buffer().byte_to_line(range.start), range);
                 }
             }
-            let math = layout::math_lines(self.editor.buffer(), self.verbatim_or_scan());
-            self.math = Some(math);
         }
         self.ensure_folds();
         let width = self.wrap_width.min(bounds.size.width).max(px(1.0));
@@ -2674,6 +2700,7 @@ impl EditorView {
                     }
                 }
             }
+            self.paint_place(window, cx);
         });
         self.paint_margin(bounds, window, cx);
         window.handle_input(
@@ -2962,6 +2989,9 @@ impl EditorView {
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
+        if !cx.has_active_drag() {
+            (self.dragged, self.drag_at) = (None, None);
+        }
         self.can_make_part = self
             .part_host
             .as_ref()
@@ -3002,6 +3032,7 @@ impl Render for EditorView {
             })
             .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| {
                 if e.keystroke.key == "escape" {
+                    cx.stop_active_drag(window);
                     this.subpaths = None;
                 }
                 this.on_key(e, window, cx);
@@ -3015,6 +3046,8 @@ impl Render for EditorView {
                     }
                 }),
             )
+            .on_drag_move(cx.listener(Self::drag_over))
+            .on_drop(cx.listener(Self::drop_item))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             // A Cmd press after a key names a link, so leaving must clear it after a key too.
@@ -3148,6 +3181,7 @@ impl Render for EditorView {
                 )
                 .size_full(),
             )
+            .children(self.drag_handle(cx))
             .children(field)
             .children(popup);
         body.when(self.part_host.is_some(), |body| {

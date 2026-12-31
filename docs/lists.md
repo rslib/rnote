@@ -2,10 +2,10 @@
 page-type: how-to
 ---
 
-# Fold and zoom in a list
+# Fold, zoom and move items in a list
 
 You can use any list in a note as an outline.
-Hide what's under an item, or open one item as if it were a page of its own.
+Hide what's under an item, open one item as if it were a page of its own, or drag it to another place.
 The note stays plain Markdown, and folding or zooming never changes the file.
 
 ```markdown
@@ -48,13 +48,36 @@ A search still covers the whole note, and going to a match outside the item zoom
 
 ## Move items
 
+1. Press the dot, the number or the checkbox of an item and hold it.
+2. Drag it to the new place.
+   A line shows where it goes, and moving the mouse right or left changes how deep it goes.
+3. Let go, or press Esc to leave it where it was.
+
+Everything under an item goes with it.
+You can drop an item in these places:
+
+| Drop it on | What happens |
+|---|---|
+| Any list or empty place in the note | It moves there |
+| Another note that's open beside this one | It moves to that note |
+| A note in the file list | It goes to the end of the last list in that note |
+| A folder in the file list | It becomes a note in that folder, and a link stays in its place |
+| The empty part of the file list | The same, but the note goes to the top folder |
+
+Hold an item over a closed folder for a moment to open the folder.
+An item that's only a link moves the linked note to the folder.
+Nothing can leave a [secret note](secret-notes.md) this way.
+
+Undo works in each note on its own.
+After you move an item to another note, undo in both to take it back.
+
+These keys move an item too:
+
 | Key | Action |
 |---|---|
 | Tab, Shift+Tab | Put an item under the one above it, or move it one level out |
 | Ctrl+Cmd+Up, Ctrl+Cmd+Down | Move an item over the one above or below it |
 | Return at the end of a folded item | Add an item after everything it hides |
-
-Everything under an item goes with it.
 
 ## Change the vertical lines
 

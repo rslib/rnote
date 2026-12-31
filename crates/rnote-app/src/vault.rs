@@ -2147,6 +2147,30 @@ impl Vault {
         }
     }
 
+    /// Writes what `change` makes of the note `path`, which no editor has open. Gives whether it
+    /// is on disk.
+    pub fn change_closed(
+        &mut self,
+        path: &str,
+        change: impl FnOnce(&str) -> String + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
+        let path = path.to_string();
+        let read = self.call::<Read>(Op::Read { path: path.clone() });
+        cx.spawn(async move |this, cx| {
+            let note = match read.await {
+                Ok(note) if note.lossy != Some(true) => note,
+                _ => return false,
+            };
+            let new = change(&note.text);
+            let save = this.update(cx, |v, _| v.save(&path, new, note.hash));
+            match save {
+                Ok(save) => matches!(save.await, Save::Saved(_)),
+                Err(_) => false,
+            }
+        })
+    }
+
     /// Cmd+N: makes the first free `Untitled.md` in the vault root. Gives its path
     /// once it is made.
     pub fn new_note(&mut self, cx: &mut Context<Self>) -> Task<Option<String>> {

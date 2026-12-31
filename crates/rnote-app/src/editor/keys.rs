@@ -21,7 +21,8 @@ impl EditorView {
         if let Some(edits) = self.enter_in_grid(now) {
             return edits;
         }
-        let Some(caret) = self.caret_in_prose() else {
+        let caret = self.caret_in_prose();
+        let Some(caret) = caret.filter(|(_, ix, ..)| self.math_block(*ix).is_none()) else {
             let plan = self.planned_edits(None, 1);
             return self.edit_with(plan, |ed| ed.insert("\n", now));
         };
@@ -67,8 +68,7 @@ impl EditorView {
     /// Shift+Tab goes the other way. One undo step. Gives `None` when no line changes.
     fn indent_edit(&mut self, outdent: bool, now: Instant) -> Option<Vec<Replace>> {
         let lines = self.spanned_lines();
-        let in_list =
-            |&l: &usize| !self.is_verbatim(l) && markdown_edit::is_list_line(&self.line_text(l));
+        let in_list = |&l: &usize| self.is_list_item(l);
         let items: Vec<usize> = lines.iter().copied().filter(in_list).collect();
         // The empty lines and the lines under an item go with the items.
         let is_under = |&l: &usize| {
@@ -232,9 +232,8 @@ impl EditorView {
                 .selections()
                 .iter()
                 .any(|s| buf.byte_to_line(s.start()) != buf.byte_to_line(s.end()));
-            let list = self
-                .caret_in_prose()
-                .is_some_and(|(.., line)| markdown_edit::is_list_line(&line));
+            let list = self.single_caret().map(|at| buf.byte_to_line(at));
+            let list = list.is_some_and(|line| self.is_list_item(line));
             if multi || list {
                 self.indent_edit(false, now)
             } else {

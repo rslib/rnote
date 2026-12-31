@@ -74,17 +74,17 @@ impl EditorView {
     ) {
         window.focus(&self.focus, cx);
         self.hover_at(None, false, cx);
+        (self.pressed_dot, self.pressed_box) = (None, None);
         if !e.modifiers.shift
             && let Some(at) = self.task_at(e.position)
         {
             // A box on a frame older than the text can sit on other text, and the second
             // press of a double click toggles nothing more.
             if !self.frame.stale && e.click_count <= 1 {
-                self.toggle_task(at, cx);
+                self.pressed_box = Some(at);
             }
             return;
         }
-        self.pressed_dot = None;
         if !e.modifiers.shift
             && let Some(item) = self.dot_at(e.position)
         {
@@ -238,6 +238,7 @@ impl EditorView {
 
     /// Notes the line and the line of a list under the pointer.
     pub(super) fn hover_list(&mut self, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        let at = at.filter(|_| !cx.has_active_drag());
         let line = at.and_then(|at| {
             let y = at.y - self.frame.bounds.origin.y;
             let mut lines = self.frame.lines.iter();
@@ -246,6 +247,12 @@ impl EditorView {
         });
         let guide = at.and_then(|at| self.guide_at(at));
         let dot = at.and_then(|at| self.dot_at(at));
+        let task = at.and_then(|at| self.task_at(at));
+        let boxed = task.map(|at| self.editor.buffer().byte_to_line(at));
+        if boxed != self.hover_box {
+            self.hover_box = boxed;
+            cx.notify();
+        }
         let new = (line, guide.filter(|_| dot.is_none()), dot);
         if new != (self.hover_line, self.hover_guide, self.hover_dot) {
             (self.hover_line, self.hover_guide, self.hover_dot) = new;
@@ -255,6 +262,12 @@ impl EditorView {
 
     pub(super) fn on_mouse_up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.dragging = false;
+        if let Some(at) = self.pressed_box.take()
+            && !self.frame.stale
+            && self.task_at(e.position) == Some(at)
+        {
+            self.toggle_task(at, cx);
+        }
         let pressed = self.pressed_dot.take();
         if pressed.is_some() && !self.frame.stale && self.dot_at(e.position) == pressed {
             self.hover_list(None, cx);
