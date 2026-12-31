@@ -11,7 +11,8 @@ on:
 concurrency:
   # In a call github.workflow is the name of the caller, whose own group must stay free.
   group: bench-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A trunk run that stops halfway would save half a cache, which stays until Cargo.lock changes.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/trunk' }}
 
 permissions:
   contents: read
