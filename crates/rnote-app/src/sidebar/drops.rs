@@ -93,7 +93,7 @@ impl Sidebar {
         let on = self.drops.on.as_ref().filter(|_| cx.has_active_drag());
         on.is_some_and(|on| {
             let row = self.rows.iter().find(|row| row.path == path);
-            row.is_some_and(|row| row.is_of(on.path()))
+            on.path() == path || row.is_some_and(|row| row.is_of(on.path()))
         })
     }
 

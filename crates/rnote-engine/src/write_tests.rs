@@ -2470,6 +2470,80 @@ fn a_note_takes_its_folder_along_and_one_undo_brings_all_back() {
         assert_eq!(t.text(path), *text, "{path}");
     }
     assert!(t.v.index.list("Work").unwrap().is_empty());
+    assert!(!t.path("Work/Ideas").exists());
+}
+
+#[test]
+fn a_link_to_a_file_that_stays_still_means_it_after_a_folder_moves() {
+    let t = T::new(&[
+        ("Notes/Method.md", "n"),
+        ("Plans.md", "p"),
+        ("Plans/Method.md", "m"),
+        ("ref.md", "[[Method]] and [[method|two]]"),
+    ]);
+    let who = Who::app();
+    let target = |t: &T| t.v.index.outlinks("ref.md").unwrap()[0].resolved.clone();
+    assert_eq!(target(&t).as_deref(), Some("Notes/Method.md"));
+    t.v.rename_with_folder("Plans.md", "Ideas.md", "Plans", &who)
+        .unwrap();
+    assert_eq!(
+        t.text("ref.md"),
+        "[[Notes/Method]] and [[Notes/Method|two]]"
+    );
+    assert_eq!(target(&t).as_deref(), Some("Notes/Method.md"));
+}
+
+#[test]
+fn a_disk_error_while_a_folder_moves_leaves_no_half() {
+    let (mut back, mut done) = (0, 0);
+    for step in (4..64).step_by(4) {
+        let t = T::new(FAMILY);
+        STOP_AT.set(step);
+        ERROR_AT_STEP.set(true);
+        let result =
+            t.v.rename_with_folder("Plans.md", "Ideas.md", "Plans", &Who::app());
+        STOP_AT.set(0);
+        ERROR_AT_STEP.set(false);
+        // The next start ends what the error left open.
+        let t = t.reopen();
+        t.v.recover().unwrap();
+        let moved = t.path("Ideas.md").exists();
+        back += usize::from(result.is_err() && !moved);
+        done += usize::from(moved);
+        assert_eq!(t.path("Plans").exists(), !moved, "{step}");
+        assert_eq!(t.path("Ideas").exists(), moved, "{step}");
+        for name in ["Method.md", "deep/Results.md", "p.pdf"] {
+            let folder = if moved { "Ideas" } else { "Plans" };
+            assert!(
+                t.path(&format!("{folder}/{name}")).exists(),
+                "{name} {step}"
+            );
+        }
+        let link = if moved { "[[Ideas]]" } else { "[[Plans]]" };
+        assert!(t.text("ref.md").ends_with(link), "{step}");
+    }
+    assert!(back > 2 && done > 2, "{back} {done}");
+}
+
+#[test]
+fn a_large_file_in_the_folder_does_not_stop_the_undo_of_the_rest() {
+    let t = T::new(FAMILY);
+    let file = fs::File::create(t.path("Plans/big.pdf")).unwrap();
+    file.set_len(crate::vault::LARGE_FILE + 1).unwrap();
+    t.v.observe("Plans/big.pdf").unwrap();
+    let who = Who::app();
+    let with = [
+        "Plans/big.pdf",
+        "Plans/Method.md",
+        "Plans.md",
+        "Plans/Method.md",
+    ];
+    let with = with.map(str::to_string);
+    let done = t.v.delete_with("Plans.md", None, &with, &who).unwrap();
+    assert_eq!(done.files, ["Plans/Method.md", "Plans/big.pdf", "Plans.md"]);
+    t.v.rollback(done.record, &who).unwrap();
+    assert_eq!(t.text("Plans/Method.md"), "up to [[Plans]]");
+    assert!(t.path("Plans.md").exists() && !t.path("Plans/big.pdf").exists());
 }
 
 #[test]
@@ -2488,6 +2562,11 @@ fn a_note_and_its_folder_stay_when_one_file_cannot_move() {
     t.put("Ideas/method.md", "taken");
     t.v.observe("Ideas/method.md").unwrap();
     refused(&t, "Ideas.md");
+    for folder in ["", "/", "Plans/", "Plans2", "Plans/deep"] {
+        let done =
+            t.v.rename_with_folder("Plans.md", "Ideas2.md", folder, &who);
+        assert!(matches!(done, Err(Error::Bad(_))), "{folder}");
+    }
     let done =
         t.v.rename_with_folder("Plans.md", "Ideas2.md", "Plans", &agent());
     assert!(matches!(done, Err(Error::Denied(_))));

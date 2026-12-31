@@ -73,7 +73,7 @@ pub fn is_note(path: &str) -> bool {
 
 /// The path of the folder that belongs to the note `path`: `A/X` for `A/X.md`. The folder on the
 /// disk can have another case.
-fn folder_of(path: &str) -> Option<&str> {
+pub fn folder_of(path: &str) -> Option<&str> {
     let plain = rnote_core::strip_enc(path);
     is_note(plain).then(|| rnote_core::strip_md(plain))
 }

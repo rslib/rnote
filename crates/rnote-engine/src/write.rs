@@ -174,6 +174,14 @@ pub(crate) struct Card<'a> {
     pub text: &'a str,
 }
 
+/// The files that a delete moved to Trash.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Trashed {
+    /// The change record of the last one, which is the note itself.
+    pub record: i64,
+    pub files: Vec<String>,
+}
+
 pub(crate) struct Deleted {
     id: i64,
     highlights: Option<i64>,
@@ -1421,14 +1429,15 @@ impl Vault {
     }
 
     /// Deletes `rel` as `delete` does and the files `with` in the same group. A file that is gone
-    /// already is no error.
+    /// already is no error. A file too large for the history is in no group, so the rest can
+    /// come back without it.
     pub fn delete_with(
         &self,
         rel: &str,
         base: Option<Hash>,
         with: &[String],
         who: &Who,
-    ) -> Result<Change> {
+    ) -> Result<Trashed> {
         if who.agent_name().is_some() {
             return Err(Error::Denied("An agent deletes files one by one.".into()));
         }
@@ -1444,7 +1453,8 @@ impl Vault {
                 return Err(conflict(rel, "the note changed since it was read"));
             }
             let mut files = Vec::new();
-            for rel in with {
+            let with: std::collections::BTreeSet<_> = with.iter().filter(|p| *p != rel).collect();
+            for rel in with.iter().copied() {
                 self.full(rel)?;
                 // The highlights go with their PDF.
                 if rnote_pdf::is_highlights_sidecar(rel) {
@@ -1458,23 +1468,24 @@ impl Vault {
             }
             files.push((rel, note));
             let group = Some(self.history.new_group()?);
-            let mut last = None;
+            let mut done = Trashed::default();
             for (rel, (hash, bytes, side)) in files {
+                let group = match (&bytes, &side) {
+                    (None, None) => None,
+                    (None, Some(_)) => Some(self.history.new_group()?),
+                    (Some(_), _) => group,
+                };
                 if let Some(bytes) = bytes {
                     self.snap(&bytes)?;
                 }
-                last = Some(self.do_delete(rel, hash, side, group, who)?.id);
+                done.record = self.do_delete(rel, hash, side, group, who)?.id;
+                done.files.push(rel.to_string());
             }
-            if let Some(folder) = crate::rename::folder_of(rel) {
-                self.drop_empty_folders(folder, with);
-            }
-            last.unwrap_or_default()
+            self.drop_empty_folders(rel, with.iter().map(|p| p.as_str()));
+            done
         };
         self.after_write();
-        Ok(Change {
-            record: done,
-            hash: None,
-        })
+        Ok(done)
     }
 
     /// The highlights of the PDF `rel`, when they could come back after a delete.
@@ -1764,6 +1775,10 @@ impl Vault {
                 .flat_map(|r| std::iter::once(r.path.as_str()).chain(r.path2.as_deref()))
                 .collect();
             self.clear_suggestions_for(&paths);
+            let moved = recs.iter().filter_map(|r| r.path2.as_deref());
+            if let Some(note) = moved.clone().next().filter(|_| recs.len() > 1) {
+                self.drop_empty_folders(note, moved);
+            }
             Ok(out)
         })?;
         self.after_write();

@@ -179,6 +179,29 @@ fn a_delete_asks_what_to_do_with_the_notes_in_the_folder(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+fn a_file_that_was_gone_before_the_delete_saves_again(cx: &mut TestAppContext) {
+    let notes = [
+        ("A.md", "a"),
+        ("X.md", "x"),
+        ("X/a.md", "in"),
+        ("X/b.md", ""),
+    ];
+    let (d, _) = open_vault(&notes, cx);
+    let with = vec!["X/a.md".to_string(), "X/b.md".to_string()];
+    std::fs::remove_file(d.root.join("X/a.md")).unwrap();
+    let base = Some(crate::vault::text_hash("x"));
+    d.vault
+        .update(cx, |v, cx| v.delete_note("X.md", base, with, cx));
+    assert!(d.vault.read_with(cx, |v, _| v.holds_saves("X/a.md")));
+    let vcx = &mut VisualTestContext::from_window(d.w.into(), cx);
+    wait(&d, vcx, "the hold to end", |cx| {
+        !d.vault.read_with(cx, |v, _| v.holds_saves("X/a.md"))
+    });
+    // Its record did not come yet.
+    assert!(d.vault.read_with(vcx, |v, _| v.holds_saves("X/b.md")));
+}
+
+#[gpui_kit::test]
 fn an_item_dropped_on_a_folder_is_a_note_there(cx: &mut TestAppContext) {
     let notes = [
         ("A.md", "- a\n- [ ] do *b*\n  - c\n- [[Old]]\n"),

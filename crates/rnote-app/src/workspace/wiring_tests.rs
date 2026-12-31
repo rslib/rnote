@@ -5085,10 +5085,10 @@ pub(crate) fn fake_engine(
                 "delete" if rnote_pdf::is_highlights_sidecar(&arg("path")) => fail("denied"),
                 "delete" if disk.as_ref().is_some_and(|t| text_hash(t) == arg("base")) => {
                     std::fs::rename(&path, root.join("test-moved")).unwrap();
-                    for file in req["with"].as_array().into_iter().flatten() {
-                        std::fs::remove_file(root.join(file.as_str().unwrap())).unwrap();
-                    }
-                    Ok(json!({"record": 1}))
+                    let with = req["with"].as_array().into_iter().flatten();
+                    let with = with.map(|file| file.as_str().unwrap());
+                    let gone = with.filter(|file| std::fs::remove_file(root.join(file)).is_ok());
+                    Ok(json!({"record": 1, "files": gone.collect::<Vec<_>>()}))
                 }
                 "rollback" if req["change"] == 1 && root.join("After.md").exists() => {
                     std::fs::rename(root.join("After.md"), root.join("Before.md")).unwrap();

@@ -100,6 +100,13 @@ pub struct Renamed {
     pub moved: Vec<(String, String)>,
 }
 
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct Trashed {
+    /// The files that are in Trash now.
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
 /// The engine connection and its runtime.
 pub struct Engine {
     rt: Runtime,

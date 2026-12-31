@@ -17,7 +17,9 @@ use rnote_core::{
     is_style_path,
 };
 
-use crate::engine::{Engine, EngineError, Feed, NoteText as Read, Opened, Renamed, Watch, Written};
+use crate::engine::{
+    Engine, EngineError, Feed, NoteText as Read, Opened, Renamed, Trashed, Watch, Written,
+};
 use crate::graph_view::is_graph_tab;
 use crate::history_view;
 use crate::note_tabs::{is_note_tab, note_of};
@@ -2378,6 +2380,13 @@ impl Vault {
     /// Follows a move in the loaded notes and the tree, and tells the windows. A read
     /// of the old path is dropped; with `read` an open note is read at the new path.
     fn moved(&mut self, from: &str, to: &str, read: bool, cx: &mut Context<Self>) {
+        if let Some(folder) = tree::folder_beside(&self.files, from, "")
+            && let Some(new) = tree::folder_of(to)
+        {
+            let open = self.state.open_folders.iter();
+            let open: Vec<_> = open.filter_map(|dir| renamed(dir, &folder, new)).collect();
+            self.state.open_folders.extend(open);
+        }
         let change = PathChange::Moved(from.to_string(), to.to_string());
         self.follow_secret(from, &change, cx);
         cx.emit(VaultEvent::Path(change));
@@ -2488,8 +2497,20 @@ impl Vault {
         let path = path.to_string();
         cx.spawn(async move |this, cx| {
             let r = delete.await;
-            this.update(cx, |v, cx| {
-                if let Err(e) = r {
+            this.update(cx, |v, cx| match r {
+                Ok(done) => {
+                    let done: Trashed = serde_json::from_value(done).unwrap_or_default();
+                    // No record comes for a file that was gone already.
+                    let gone: HashSet<_> = done.files.iter().map(String::as_str).collect();
+                    for file in held[1..].iter().filter(|file| !gone.contains(&***file)) {
+                        v.holds.end(file);
+                    }
+                }
+                Err(e) => {
+                    if held.len() > 1 && e.kind.is_some() {
+                        // It stopped at one file, and the ones after it send no record.
+                        held.iter().for_each(|file| v.holds.end(file));
+                    }
                     v.move_failed(&held, &e, cx);
                     v.fail(delete_error(&path, &e), cx);
                 }

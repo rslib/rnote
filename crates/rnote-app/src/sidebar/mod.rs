@@ -479,8 +479,13 @@ impl Sidebar {
             .as_deref()
             .map(|dir| tree::files_in(&vault.files, dir));
         let under = under.unwrap_or_default();
-        let file = std::path::Path::new(&vault.path).join(&path);
-        let is_large = std::fs::symlink_metadata(file).is_ok_and(|m| m.len() > LARGE_FILE);
+        let root = std::path::PathBuf::from(&vault.path);
+        let is_large = move |file: &String| {
+            let meta = std::fs::symlink_metadata(root.join(file));
+            meta.is_ok_and(|m| m.len() > LARGE_FILE)
+        };
+        let is_large_under = std::iter::once(&path).chain(&under).any(&is_large);
+        let is_large = is_large(&path);
         cx.spawn_in(window, async move |this, cx| {
             let base = base.await;
             if base.is_none() {
@@ -499,16 +504,22 @@ impl Sidebar {
             let Ok(answer) = this.update_in(cx, |_, window, cx| {
                 if let Some(folder) = &folder {
                     let (count, folder) = (under.len(), tree::file_name(folder));
-                    let (notes, they) = match count {
-                        1 => ("note", "It stays in the folder"),
-                        _ => ("notes", "They stay in the folder"),
+                    let is_note = |file: &String| tree::is_note(rnote_core::strip_enc(file));
+                    let kind = if under.iter().all(is_note) { "note" } else { "file" };
+                    let (s, they, them) = match count {
+                        1 => ("", "It stays", "it"),
+                        _ => ("s", "They stay", "them"),
                     };
-                    let keep = if count == 1 { "Keep the Note" } else { "Keep the Notes" };
+                    let mut detail = format!("It has {count} {kind}{s} of its own. {they} in the folder {folder} if you keep {them}. You can restore what is in Trash.");
+                    if is_large_under {
+                        detail += &format!(" For a file over 10 MiB, use {FILES}, as rnote keeps no copy of it.");
+                    }
+                    let keep = format!("Keep the {}{}{s}", kind[..1].to_uppercase(), &kind[1..]);
                     return window.prompt(
                         PromptLevel::Warning,
                         &format!("Move {} to Trash?", tree::title(&path)),
-                        Some(&format!("It has {count} {notes} of its own. {they} {folder} if you keep {}. You can restore what is in Trash.", if count == 1 { "it" } else { "them" })),
-                        &[keep, "Move All to Trash", "Cancel"],
+                        Some(&detail),
+                        &[keep.as_str(), "Move All to Trash", "Cancel"],
                         cx,
                     );
                 }

@@ -42,11 +42,12 @@ Press Cmd+Backspace on the row, then choose:
 
 | Choice | Result |
 |---|---|
-| **Keep the Notes** | Only `Plans.md` goes to Trash, and `Plans/` stays as a normal folder |
+| **Keep the Notes** or **Keep the Files** | Only `Plans.md` goes to Trash, and `Plans/` stays as a normal folder |
 | **Move All to Trash** | The note and all files in its folder go to Trash |
 | **Cancel** | Nothing changes |
 
-To get everything back, choose **Undo delete** on the note in **Recent**.
+To get everything back, open **Recent**, choose **Diff** on the note and select **Rollback delete**.
+This doesn't include files over 10 MiB, which you can only [restore from Trash](trash.md).
 
 An agent renames or deletes only the note itself, so the folder stays where it is.
 
