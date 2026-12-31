@@ -544,3 +544,29 @@ fn a_text_that_looks_like_properties_is_not_lost(cx: &mut TestAppContext) {
     wait_on_disk(&d, "Bad.md", None, vcx);
     assert_eq!(text(&view, vcx), "## Bad\r\n\r\nend\r\n");
 }
+
+#[gpui_kit::test]
+fn the_steps_of_one_small_note_do_not_mix(cx: &mut TestAppContext) {
+    use crate::editor::OwnNote;
+    let old = "# A\n\n## Plan\n\n[[#Plan]] me\n";
+    let (d, view) = open_vault(&[("A.md", old), ("links", "")], cx);
+    let vcx = &mut VisualTestContext::from_window(d.w.into(), cx);
+    own_note(&view, 2, OwnNote::Move, vcx);
+    vcx.simulate_keystrokes("enter");
+    let with_link = "# A\n\n[[Plan]]\n";
+    wait(&d, vcx, "the link", |cx| text(&view, cx) == with_link);
+    wait_on_disk(&d, "A/Plan.md", Some("[[Plan]] me\n"), vcx);
+    own_note(&view, 2, OwnNote::BringBack, vcx);
+    wait_on_disk(&d, "A/Plan.md", None, vcx);
+    assert_eq!(text(&view, vcx), old);
+    let steps = |vcx: &mut VisualTestContext| d.ws.read_with(vcx, |w, _| w.own_notes.len());
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(5));
+        draw(d.w, vcx);
+        vcx.run_until_parked();
+    }
+    assert_eq!(steps(vcx), 1, "only the last step counts");
+    vcx.dispatch_action(Undo);
+    assert_eq!(text(&view, vcx), with_link);
+    wait_on_disk(&d, "A/Plan.md", Some("[[Plan]] me\n"), vcx);
+}

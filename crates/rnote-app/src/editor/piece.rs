@@ -41,6 +41,28 @@ pub struct LoneLink {
     pub edit_gen: u64,
     pub target: String,
     alias: Option<String>,
+    pub is_item: bool,
+}
+
+impl LoneLink {
+    /// The words that take the place of the link to the note `name`, and the text under them.
+    fn words_and_text<'a>(&'a self, name: &'a str, text: &'a str) -> (&'a str, &'a str) {
+        let text = trimmed(text);
+        if let Some(words) = &self.alias {
+            return (words, text);
+        }
+        // A note that begins with its own title gives it back.
+        let own = text.strip_prefix("# ").map(|rest| {
+            let (first, rest) = rest.split_once('\n').unwrap_or((rest, ""));
+            (heading_words(first), trimmed(rest))
+        });
+        own.unwrap_or((name, text))
+    }
+
+    /// The heading that the note `name` with `text` becomes, or nothing in a list.
+    pub fn heading<'a>(&'a self, name: &'a str, text: &'a str) -> Option<&'a str> {
+        (!self.is_item).then(|| self.words_and_text(name, text).0)
+    }
 }
 
 /// Where a text goes from and to, for its links.
@@ -55,6 +77,8 @@ pub struct Way<'a> {
     pub is_file: &'a dyn Fn(&str) -> bool,
     /// The heading whose text goes, and what a link to the note `to` has between its brackets.
     pub title: Option<(&'a str, &'a str)>,
+    /// The heading that the note `from` becomes in `to`.
+    pub becomes: Option<&'a str>,
 }
 
 /// `path` with no `.` and `..` in it, or nothing when it leaves the vault.
@@ -120,7 +144,12 @@ pub fn with_links_moved(text: &str, way: &Way) -> String {
     };
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     for link in &note.links {
-        let Some(at) = &link.subpath else { continue };
+        let Some(at) = &link.subpath else {
+            if let Some(heading) = way.becomes.filter(|_| (way.is_from)(&link.target)) {
+                edits.push((link.target_range.clone(), format!("#{heading}")));
+            }
+            continue;
+        };
         if link.target.is_empty() || (way.is_from)(&link.target) {
             let is_title = |title: &str| match at {
                 Subpath::Heading(name) => name.trim().to_lowercase() == title.to_lowercase(),
@@ -264,12 +293,6 @@ impl EditorView {
         Some(piece(ix..end, words.to_string(), Some(level)))
     }
 
-    /// Whether line `ix` is an item of a list.
-    pub fn is_item(&self, ix: usize) -> bool {
-        let list = self.list_of(ix);
-        list.is_some_and(|(first, list)| list.is_item(ix - first))
-    }
-
     /// The item that `held` says and the link that is all of it, or nothing after an edit.
     pub fn dragged_piece(
         &self,
@@ -392,6 +415,7 @@ impl EditorView {
             edit_gen: self.edit_gen,
             target,
             alias,
+            is_item,
         })
     }
 
@@ -407,18 +431,10 @@ impl EditorView {
         if link.edit_gen != self.edit_gen {
             return None;
         }
-        let words = link.alias.as_deref().unwrap_or(name);
+        let (words, text) = link.words_and_text(name, text);
         let line = self.line_text(link.line);
         let start = self.editor.buffer().line_to_byte(link.line);
         let end = start + line.len();
-        let text = trimmed(text);
-        // A note that begins with its own title gives it back.
-        let title = text.strip_prefix("# ").filter(|_| link.alias.is_none());
-        let own = title.map(|rest| {
-            let (first, rest) = rest.split_once('\n').unwrap_or((rest, ""));
-            (heading_words(first), trimmed(rest))
-        });
-        let (words, text) = own.unwrap_or((words, text));
         let Some(mark) = parse_line_prefix(&line) else {
             let above = (self.first_line()..link.line).rev();
             let mut levels = above.filter(|ix| !self.is_verbatim(*ix));
@@ -489,6 +505,7 @@ mod tests {
             is_from: &|target| target == "X",
             is_file: &|file| files.contains(&file),
             title: Some(("My Plan", "Y")),
+            becomes: from.starts_with("Plans").then_some("Mine"),
         };
         with_links_moved(text, &way)
     }
@@ -526,6 +543,10 @@ mod tests {
             "![](c.png) ![](Plans/a.md)"
         );
         assert_eq!(moved("![](c.png)", "X.md", "Z.md"), "![](c.png)");
+        assert_eq!(
+            moved("[[X|me]] [[Y]]", "Plans/X.md", "Z.md"),
+            "[[#Mine|me]] [[Y]]"
+        );
         assert_eq!(
             moved("![](../../c.png)", "Plans/Y.md", "Z.md"),
             "![](../../c.png)"

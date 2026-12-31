@@ -9,6 +9,7 @@ use crate::editor::piece::{Piece, Way, with_links_moved};
 use crate::sidebar::tree::{folder_beside, folder_of, title};
 use crate::tasks_view::safe_stem;
 use crate::theme::{Color, window_font};
+use crate::vault::followed;
 
 const BOX_W: f32 = 380.0;
 const BOX_TOP: f32 = 120.0;
@@ -32,7 +33,7 @@ pub(super) struct OwnNote {
     /// The target of the link that `note` has in the place of `whole`.
     target: String,
     whole: String,
-    /// How many links with this target `note` has when `whole` is there.
+    /// How many links with this target `note` has in its other text.
     others: usize,
     path: String,
     /// The change that a rollback of takes the note away or puts it back.
@@ -53,7 +54,14 @@ impl OwnNote {
     /// Whether the note is there when `note` has the text `now`. An edit elsewhere in it does not
     /// matter.
     fn wanted(&self, now: &str) -> Option<bool> {
-        if links_to(now, &self.target) > self.others {
+        let (links, inside) = (
+            links_to(now, &self.target),
+            links_to(&self.whole, &self.target),
+        );
+        if links <= self.others + inside && inside > 0 && now.contains(&self.whole) {
+            return Some(false);
+        }
+        if links > self.others {
             return Some(true);
         }
         now.contains(&self.whole).then_some(false)
@@ -167,6 +175,7 @@ impl Workspace {
         text: &str,
         [from, to]: [&str; 2],
         heading: Option<&str>,
+        becomes: Option<&str>,
         cx: &App,
     ) -> String {
         let vault = self.vault.read(cx);
@@ -184,6 +193,7 @@ impl Workspace {
                 is_from: &|target| vault.resolve_link(target).is_some_and(|path| path == from),
                 is_file: &|file| vault.files.contains(file) || root.join(file).is_file(),
                 title: heading.map(|heading| (heading, own)),
+                becomes,
             },
         )
     }
@@ -202,7 +212,7 @@ impl Workspace {
             self.set_notice("The note changed. Try again.".into(), cx);
             return;
         };
-        let text = self.text_on_its_way(&text, [&note, &path], piece.heading_text(), cx);
+        let text = self.text_on_its_way(&text, [&note, &path], piece.heading_text(), None, cx);
         let made = (self.vault).update(cx, |v, cx| v.create_with_record(path, text, cx));
         cx.spawn(async move |this, cx| {
             let Some((path, record)) = made.await else {
@@ -241,6 +251,8 @@ impl Workspace {
     }
 
     fn keep_own_note(&mut self, own: OwnNote, source: Entity<EditorView>, cx: &mut Context<Self>) {
+        // An older step of the same note has a record that no rollback takes any more.
+        self.own_notes.retain(|old| old.path != own.path);
         if self.own_notes.len() == KEPT {
             self.own_notes.remove(0);
         }
@@ -250,9 +262,10 @@ impl Workspace {
     }
 
     pub(super) fn follow_own_notes(&mut self, change: &PathChange) {
-        if let PathChange::Moved(from, to) = change {
-            let moved = self.own_notes.iter_mut().filter(|own| own.note == *from);
-            moved.for_each(|own| own.note = to.clone());
+        for own in &mut self.own_notes {
+            if let Some(new) = followed(&own.note, std::slice::from_ref(change)) {
+                own.note = new;
+            }
         }
     }
 
@@ -311,7 +324,9 @@ impl Workspace {
                     own.is_busy = false;
                     let name = title(&path);
                     let why = match was_there {
-                        true => format!("The note {name} stays, because rnote could not save."),
+                        true => format!(
+                            "The note {name} stays, because rnote could not save or is not in sync."
+                        ),
                         false => format!("Cannot put the note {name} back now. It is in Trash."),
                     };
                     this.set_notice(why, cx);
@@ -389,9 +404,7 @@ impl Workspace {
             };
             let links = links.await;
             let body = rnote_core::strip_front_matter(&text).to_string();
-            if view.read_with(cx, |e, _| e.is_item(link.line))
-                && !rnote_core::secret_parts(&body).is_empty()
-            {
+            if link.is_item && !rnote_core::secret_parts(&body).is_empty() {
                 return say(
                     format!("{name} has a secret part, which cannot be in a list."),
                     cx,
@@ -432,11 +445,18 @@ impl Workspace {
                 }
             }
             let own = this.update(cx, |this, cx| {
-                let text = this.text_on_its_way(&body, [&path, &note], None, cx);
+                let text = this.text_on_its_way(
+                    &body,
+                    [&path, &note],
+                    None,
+                    link.heading(&name, &body),
+                    cx,
+                );
                 let whole = view.update(cx, |e, cx| e.bring_in(&link, &name, &text, cx))?;
                 Some(OwnNote {
                     note: note.clone(),
-                    others: links_to(&view.read(cx).text(), &link.target),
+                    others: links_to(&view.read(cx).text(), &link.target)
+                        .saturating_sub(links_to(&whole, &link.target)),
                     target: link.target.clone(),
                     whole,
                     path: path.clone(),
@@ -470,7 +490,9 @@ impl Workspace {
                 };
                 is_in.then(|| this.vault.update(cx, trash))
             });
-            let Ok(Some(gone)) = gone else { return };
+            let Ok(Some(gone)) = gone else {
+                return say(format!("The text changed, so the note {name} stays."), cx);
+            };
             let Some(record) = gone.await else { return };
             this.update(cx, |this, cx| {
                 this.set_notice(format!("Brought {name} back. The note is in Trash."), cx);
@@ -626,5 +648,13 @@ mod tests {
         ] {
             assert_eq!(own.wanted(now), want, "{now}");
         }
+        // The text links to its own note.
+        let own = OwnNote {
+            whole: "## a\n\n[[a]]".into(),
+            others: 0,
+            ..own
+        };
+        assert_eq!(own.wanted("x\n[[a]]\n"), Some(true));
+        assert_eq!(own.wanted("x\n## a\n\n[[a]]\n"), Some(false));
     }
 }
