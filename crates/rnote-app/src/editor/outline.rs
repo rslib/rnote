@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use super::blocks::heading_level;
+use super::layout::is_break;
 use super::markdown_edit::{LinePrefix, PrefixKind, parse_line_prefix};
 
 /// How far a tab goes at most.
@@ -137,6 +138,9 @@ fn kind_of(text: &str) -> Kind {
     if text.trim().is_empty() {
         return Kind::Blank;
     }
+    if is_break(text) {
+        return Kind::Text;
+    }
     let text = &text[indent_len(text)..];
     let (mark, number) = match parse_line_prefix(text).map(|p| (p.len, p.kind)) {
         // Of the prefix only the dot and the space are no digits.
@@ -165,8 +169,7 @@ pub fn content_column(line: &str) -> Option<usize> {
 /// True for a line that goes on with the paragraph above it, wherever it starts.
 fn is_wrapped(text: &str) -> bool {
     let text = text.trim();
-    let is_rule = text.len() > 2 && text.bytes().all(|b| matches!(b, b'-' | b'*' | b'_' | b' '));
-    heading_level(text).is_none() && !text.starts_with(['>', '|']) && !is_rule
+    heading_level(text).is_none() && !text.starts_with(['>', '|']) && !is_break(text)
 }
 
 impl Outline {
@@ -234,6 +237,41 @@ impl Outline {
     /// The column where `text` starts.
     pub fn column(text: &str) -> usize {
         width_of(&text[..indent_len(text)])
+    }
+
+    pub fn is_item(&self, i: usize) -> bool {
+        self.lines[i].is_item()
+    }
+
+    /// The item that holds line `i`.
+    pub fn parent(&self, i: usize) -> Option<usize> {
+        self.lines[i].parent
+    }
+
+    /// How many items hold line `i`.
+    pub fn level(&self, i: usize) -> usize {
+        std::iter::successors(self.parent(i), |&i| self.parent(i)).count()
+    }
+
+    /// The line after the last one under item `i`.
+    pub fn end(&self, i: usize) -> usize {
+        self.ends[i]
+    }
+
+    /// Whether an item is under item `i`.
+    pub fn has_items(&self, i: usize) -> bool {
+        self.lines[i + 1..self.ends[i]].iter().any(Line::is_item)
+    }
+
+    /// How many items are under item `i`.
+    pub fn count_under(&self, i: usize) -> usize {
+        let under = &self.lines[i + 1..self.ends[i]];
+        under.iter().filter(|line| line.is_item()).count()
+    }
+
+    /// The bytes in front of line `i` that say which item holds it.
+    pub fn lead(&self, i: usize) -> usize {
+        self.lines[i].indent
     }
 
     pub fn len(&self) -> usize {
@@ -370,6 +408,42 @@ impl Outline {
                 }
             }
         }
+        self.finish(plan)
+    }
+
+    /// Puts the text of item `i` from the byte `at` on in a new item, the first one under it.
+    pub fn opened(&self, i: usize, at: usize) -> Option<Changed> {
+        let line = &self.lines[i];
+        let next = (i + 1..self.ends[i]).find(|&j| self.lines[j].is_item());
+        let like = next.map_or(line, |j| &self.lines[j]);
+        let mark = like.mark(&parse_line_prefix(&like.text)?);
+        let new = self.lines.len();
+        let mut plan = self.plan();
+        plan.lines.push(Line {
+            text: format!("{mark}{}", &line.text[at..]),
+            kind: kind_of(&format!("{mark}x")),
+            parent: Some(i),
+            ..like.clone()
+        });
+        plan.lines[i].text.truncate(at);
+        plan.order.insert(i + 1, new);
+        if next.is_none() {
+            plan.placed.insert(new);
+            plan.fitted.insert(i);
+        }
+        self.finish(plan)
+    }
+
+    /// Puts a new item with no text after item `i` and all under it.
+    pub fn followed(&self, i: usize) -> Option<Changed> {
+        let line = &self.lines[i];
+        let mark = line.mark(&parse_line_prefix(&line.text)?);
+        let mut plan = self.plan();
+        plan.order.insert(self.ends[i], self.lines.len());
+        plan.lines.push(Line {
+            text: mark,
+            ..line.clone()
+        });
         self.finish(plan)
     }
 

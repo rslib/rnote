@@ -6,7 +6,7 @@ use gpui_kit::{FontWeight, Hsla, Pixels, SharedString, px};
 use rnote_client::script::theme::{Fit, Ink, Picture, PictureFile, StyleLook, WordRules, Words};
 
 use crate::style::{HEADING_BODY, HEADING_LINE, HEADING_SPACE, HEADINGS, TITLE_LINE};
-use crate::theme::{Look, Skin, family, fill, tint};
+use crate::theme::{ListLines, Look, Skin, family, fill, tint};
 
 /// The room beside the words in the box of a code block, in px.
 const CODE_ROOM: f32 = 16.0;
@@ -76,6 +76,9 @@ pub struct EditorStyle {
     /// skin sets them.
     pub task_side: Option<Pixels>,
     pub task_indent: Option<Pixels>,
+    /// When the lines of a list show, and their color: at rest, around the pointer and under it.
+    pub list_lines: ListLines,
+    pub list_inks: [Hsla; 3],
     /// The fold buttons show only while the pointer is in the note.
     pub hides_folds: bool,
     /// The height of a line with no words, when the skin sets it.
@@ -292,6 +295,8 @@ impl EditorStyle {
             task_space: px(task.space.unwrap_or(0.0)),
             task_side: task.size.map(px),
             task_indent: task.indent.map(px),
+            list_lines: look.list_lines,
+            list_inks: [fill(p.line), tint(p.muted, 0.55), fill(p.accent)],
             hides_folds: words.hides_folds,
             blank_height: words.gap.map(px),
             done: ink(words.of(Words::Done).color).unwrap_or(fill(p.muted)),

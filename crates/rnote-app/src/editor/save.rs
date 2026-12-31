@@ -94,6 +94,7 @@ impl EditorView {
         self.map_marks(&edits);
         self.text_changed();
         self.clamp_selections();
+        self.reveal_caret();
         self.base = hash;
         self.base_text = self.editor.buffer().clone();
         cx.notify();
@@ -224,6 +225,7 @@ impl EditorView {
         self.map_marks(&edits);
         self.text_changed();
         self.clamp_selections();
+        self.reveal_caret();
         self.base = theirs_hash;
         let same = merged.text == theirs_text;
         self.base_text = if same {

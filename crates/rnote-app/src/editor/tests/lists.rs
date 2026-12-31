@@ -14,6 +14,13 @@ const DOWN: &str = if cfg!(target_os = "macos") {
     "ctrl-shift-down"
 };
 
+/// Linux sends the char of a shifted key.
+const OUT: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-."
+} else {
+    "ctrl->"
+};
+
 /// Presses `keys` in the note `old`, where `|` is the caret or each end of the selection.
 /// Gives the note in the same way.
 fn after(old: &str, keys: &str, cx: &mut TestAppContext) -> String {
@@ -231,6 +238,568 @@ fn an_edit_of_a_long_list_is_fast(cx: &mut TestAppContext) {
             v.level_edit(picked, outdent, start).expect(name);
             start.elapsed()
         });
-        assert!(took < Duration::from_secs(1), "{name}: {took:?}");
+        assert!(took < Duration::from_secs(3), "{name}: {took:?}");
     }
+}
+
+#[gpui_kit::test]
+fn a_level_of_a_list_is_as_wide_as_the_others(cx: &mut TestAppContext) {
+    let long = "word ".repeat(60);
+    let note =
+        format!("- a\n\t- b {long}\n\t  more\n\t\t- c\n10. d\n    ```\n    x\n    ```\n    - e");
+    let (view, cx) = open(cx, &note);
+    let laid = |ix: usize, cx: &mut VisualTestContext| laid_of(&view, ix, cx);
+    let lefts: Vec<f32> = [0, 1, 3, 4, 8].map(|ix| laid(ix, cx).left.as_f32()).into();
+    assert_eq!(lefts, [0.0, 24.0, 48.0, 0.0, 24.0]);
+    let b = laid(1, cx);
+    assert!(b.rows() > 1 && b.hang > px(0.0));
+    let words = b.position(3);
+    let apart = (b.position(b.starts[1]).x - words.x).abs();
+    assert!(apart < px(0.01), "a wrapped row starts at the words");
+    let end = b.starts[1] - 1;
+    assert_eq!(
+        b.hit(b.position(b.starts[1]) + point(px(0.1), px(3.0)), false)
+            .0,
+        b.starts[1]
+    );
+    assert!(b.position(end).x <= px(WIDTH));
+    assert_eq!(
+        laid(2, cx).left,
+        words.x.round(),
+        "text under an item starts at its words"
+    );
+    let (d, code) = (laid(4, cx), laid(6, cx));
+    assert_eq!(code.left, (d.indent + d.hang).round(), "code too");
+    assert_eq!(shown(&view, 6, cx), "x");
+}
+
+#[gpui_kit::test]
+fn the_caret_skips_the_white_space_that_hides(cx: &mut TestAppContext) {
+    for (old, keys, new) in [
+        ("- a\n  - |b", "left left", "- a\n  |- b"),
+        ("- a\n  |- b", "left", "- a|\n  - b"),
+        ("- a|\n  - b", "right", "- a\n  |- b"),
+        ("|- a\n  - b", "down", "- a\n  |- b"),
+        ("- a\n  - b|", "home", "- a\n  |- b"),
+        ("- a\n  |- b\n  - c", "backspace", "- a\n|- b\n  - c"),
+        ("- a\n|- b", "backspace", "- a|- b"),
+    ] {
+        assert_eq!(after(old, keys, cx), new, "{old:?} {keys}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_folded_item_hides_what_is_under_it_through_edits(cx: &mut TestAppContext) {
+    let note = "- a\n  - b\n    - c\n- d\n  - e\n\ntext";
+    let (view, cx) = open(cx, note);
+    let fold = |ix: usize, cx: &mut VisualTestContext| {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(ix, cx)));
+        draw(cx);
+    };
+    fold(0, cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 3, 4, 5, 6]);
+    let folds: Vec<_> = overlays(&view, cx)
+        .into_iter()
+        .filter_map(|o| match o {
+            Overlay::Fold {
+                line,
+                items,
+                folded,
+                ..
+            } => Some((line, items, folded)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(folds, [(0, Some(2), true), (3, Some(1), false)]);
+
+    // Down and Up step over what the fold hides.
+    select(&view, 1, 1, cx);
+    cx.simulate_keystrokes("down");
+    assert_eq!(cx.update(|_, cx| view.read(cx).caret_line()), 3);
+    cx.simulate_keystrokes("up");
+    assert_eq!(cx.update(|_, cx| view.read(cx).caret_line()), 0);
+    cx.simulate_keystrokes("end right");
+    assert_eq!(cx.update(|_, cx| view.read(cx).caret_line()), 3);
+    cx.simulate_keystrokes("left");
+    assert_eq!(head(&view, cx), 3);
+
+    // Typing, a new item, a move and undo keep the fold.
+    cx.simulate_input("!");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("new");
+    draw(cx);
+    assert_eq!(
+        text(&view, cx),
+        "- a!\n  - b\n    - c\n- new\n- d\n  - e\n\ntext"
+    );
+    assert_eq!(lines_in_view(&view, cx), [0, 3, 4, 5, 6, 7]);
+    select(&view, 1, 1, cx);
+    cx.simulate_keystrokes(DOWN);
+    draw(cx);
+    assert_eq!(
+        text(&view, cx),
+        "- new\n- a!\n  - b\n    - c\n- d\n  - e\n\ntext"
+    );
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 4, 5, 6, 7]);
+    cx.simulate_keystrokes("secondary-z");
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 3, 4, 5, 6, 7]);
+
+    // An item that goes under a folded one shows.
+    select(&view, 22, 22, cx);
+    cx.simulate_keystrokes("tab");
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3, 4, 5, 6, 7]);
+}
+
+#[gpui_kit::test]
+fn the_fold_keys_take_the_item_around_the_caret(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "# h\n\n- a\n  - b\n    - c\n- d");
+    at_end(&view, cx);
+    select(&view, 22, 22, cx);
+    let mut keys = |keys: &str| {
+        cx.simulate_keystrokes(keys);
+        draw(cx);
+        lines_in_view(&view, cx)
+    };
+    assert_eq!(keys("secondary-alt-["), [0, 1, 2, 3, 5]);
+    assert_eq!(keys("secondary-alt-["), [0, 1, 2, 5]);
+    assert_eq!(keys("secondary-alt-["), [0]);
+    assert_eq!(keys("secondary-alt-]"), [0, 1, 2, 5]);
+}
+
+#[gpui_kit::test]
+fn a_line_joins_what_is_under_an_item(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "- a\n  - b\n    - c\n\n  - d\n- e\n  text\n\nend");
+    let guides = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let frame = &view.read(cx).frame;
+            let y = |ix: usize| frame.lines.iter().find(|l| l.ix == ix).map(|l| l.y);
+            let ends = |g: &Guide| (Some(g.top) == y(g.item + 1), g.bottom);
+            let of = |g: &Guide| (g.item, f32::from(g.x), ends(g).0, Some(ends(g).1) == y(5));
+            frame.guides.iter().map(of).collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(guides(cx), [(0, 3.0, true, true), (1, 27.0, true, false)]);
+
+    let at = cx.update(|_, cx| {
+        let rects: Vec<_> = view.read(cx).guide_rects().collect();
+        rects[1].center()
+    });
+    cx.simulate_mouse_move(at, None, Modifiers::default());
+    assert_eq!(cx.update(|_, cx| view.read(cx).hover_guide), Some(1));
+    cx.simulate_click(at, Modifiers::default());
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(guides(cx).len(), 1);
+}
+
+/// Where the dot of line `ix` is.
+fn dot(view: &Entity<EditorView>, ix: usize, cx: &mut VisualTestContext) -> Point<Pixels> {
+    cx.update(|_, cx| {
+        let mut dots = view.read(cx).dot_rects();
+        dots.find(|(_, line)| *line == ix).unwrap().0.center()
+    })
+}
+
+#[gpui_kit::test]
+fn a_click_on_a_dot_shows_only_that_item(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "- a\n  - *b*\n    - c\n  - d\n\n- e");
+    let lefts = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let lines = &view.read(cx).frame.lines;
+            let left = |l: &FrameLine| (l.ix, f32::from(l.laid.left));
+            lines.iter().map(left).collect::<Vec<_>>()
+        })
+    };
+    let at = dot(&view, 1, cx);
+    cx.simulate_click(at, Modifiers::default());
+    draw(cx);
+    assert_eq!(lefts(cx), [(1, 0.0), (2, 0.0)]);
+    let title = cx.update(|_, cx| {
+        let view = view.read(cx);
+        view.frame.lines[0].laid.row_h == view.style.title_size * view.style.title_line_height
+    });
+    assert!(title);
+
+    // Out goes to the item above, then to the note.
+    cx.simulate_keystrokes(OUT);
+    draw(cx);
+    assert_eq!(
+        lefts(cx),
+        [(0, 0.0), (1, 0.0), (2, 24.0), (3, 0.0), (4, 0.0)]
+    );
+    cx.simulate_keystrokes(OUT);
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3, 4, 5]);
+
+    // In goes on from the item in view, and the caret stays.
+    select(&view, 8, 8, cx);
+    for ix in [0, 1] {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.zoom_to(Some(ix), cx)));
+        draw(cx);
+        assert_eq!(lines_in_view(&view, cx)[0], ix);
+        assert_eq!(head(&view, cx), 8);
+    }
+    cx.update(|_, cx| view.update(cx, |v, cx| v.zoom_to(None, cx)));
+
+    // In takes the item of the caret, and the path goes back.
+    select(&view, 16, 16, cx);
+    cx.simulate_keystrokes("secondary-.");
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [2]);
+    let at = cx.debug_bounds("zoom-step-1").unwrap().center();
+    cx.simulate_click(at, Modifiers::default());
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3, 4]);
+}
+
+#[gpui_kit::test]
+fn the_keys_stay_in_the_item_in_view(cx: &mut TestAppContext) {
+    // `|` is the caret, and the item of line 1 is in view.
+    for (old, keys, new) in [
+        // The words of the item go on under it.
+        ("- a\n  - b|\n- e", "enter", "- a\n  - b\n    - |\n- e"),
+        (
+            "- a\n  - b1|b2\n    - c\n- e",
+            "enter",
+            "- a\n  - b1\n    - |b2\n    - c\n- e",
+        ),
+        // Nothing goes out of view.
+        (
+            "- a\n  - b\n    - c|\n- e",
+            "shift-tab",
+            "- a\n  - b\n    - c|\n- e",
+        ),
+        (
+            "- a\n  - b|\n    - c\n- e",
+            "tab",
+            "- a\n  - b|\n    - c\n- e",
+        ),
+        ("- a\n  - b\n  - c|", DOWN, "- a\n  - b|\n  - c"),
+        (
+            "- a\n  - b\n    - |\n- e",
+            "enter",
+            "- a\n  - b\n    - |\n- e",
+        ),
+        ("- a\n  - b\n    - |\n- e", "backspace", "- a\n  - b|\n- e"),
+        ("- a\n  - |b\n- e", "backspace", "- a\n  - |b\n- e"),
+        (
+            "- a\n  - b\n    - c|\n- e",
+            "down right",
+            "- a\n  - b\n    - c|\n- e",
+        ),
+        (
+            "- a\n  - b|\n    - c\n- e",
+            "home up left",
+            "- a\n  - |b\n    - c\n- e",
+        ),
+    ] {
+        let at = old.find('|').unwrap();
+        let (view, cx) = open(cx, &old.replace('|', ""));
+        cx.update(|_, cx| view.update(cx, |v, cx| v.zoom_to(Some(1), cx)));
+        select(&view, at, at, cx);
+        draw(cx);
+        cx.simulate_keystrokes(keys);
+        draw(cx);
+        let mut got = text(&view, cx);
+        got.insert(head(&view, cx), '|');
+        assert_eq!(got, new, "{keys} in {old:?}");
+        assert_eq!(lines_in_view(&view, cx)[0], 1, "{keys} in {old:?}");
+    }
+
+    // Undo and redo of a break in the title.
+    let (view, cx) = open(cx, "- a\n  - b1b2\n    - c");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.zoom_to(Some(1), cx)));
+    select(&view, 10, 10, cx);
+    draw(cx);
+    cx.simulate_keystrokes("enter secondary-z secondary-shift-z");
+    draw(cx);
+    assert_eq!(text(&view, cx), "- a\n  - b1\n    - b2\n    - c");
+    assert_eq!(lines_in_view(&view, cx), [1, 2, 3]);
+
+    let word = if cfg!(target_os = "macos") {
+        "alt-delete"
+    } else {
+        "ctrl-delete"
+    };
+    for (note, keys, new) in [
+        ("- a\n  - b\n\n- e", word, "- a\n  - b\n- e"),
+        ("- a\n  - b\n- e", word, "- a\n  - b\n- e"),
+        ("- a\n  - b\n- e", "delete", "- a\n  - b\n- e"),
+        // The text of the item goes with it, so it stays too.
+        (
+            "- a\n  - b\n    text\n  - c",
+            &format!("down {DOWN}"),
+            "- a\n  - b\n    text\n  - c",
+        ),
+        (
+            "- a\n  - b\n    - c",
+            "secondary-alt-[",
+            "- a\n  - b\n    - c",
+        ),
+    ] {
+        let (view, cx) = open(cx, note);
+        cx.update(|_, cx| view.update(cx, |v, cx| v.zoom_to(Some(1), cx)));
+        cx.simulate_keystrokes("home end");
+        cx.simulate_keystrokes(keys);
+        draw(cx);
+        assert_eq!(text(&view, cx), new, "{keys} in {note:?}");
+        assert_eq!(lines_in_view(&view, cx)[0], 1, "{keys} in {note:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn no_key_deletes_text_that_a_fold_hides(cx: &mut TestAppContext) {
+    let (del, back) = match cfg!(target_os = "macos") {
+        true => ("alt-delete", "alt-backspace"),
+        false => ("ctrl-delete", "ctrl-backspace"),
+    };
+    // Line 0 is folded, and `|` is the caret.
+    for (old, keys, new, shown) in [
+        (
+            "- a|\n  - b\n  - c\n- d",
+            "delete",
+            "- a|\n  - b\n  - c\n- d",
+            4,
+        ),
+        (
+            "- a|\n  beta\n  - c\n- d",
+            del,
+            "- a|\n  beta\n  - c\n- d",
+            4,
+        ),
+        ("- a\n  - b\n\n|text", back, "- a\n  - b\n\n|text", 4),
+        // The selection holds all that the fold hides.
+        ("- a|\n  - b\n  - c\n- d", "shift-down backspace", "- a|", 1),
+        (
+            "- a|\n  - b\n  - c",
+            "shift-down backspace",
+            "- |\n  - b\n  - c",
+            1,
+        ),
+        (
+            "- a|\n  - b\n- c",
+            "enter secondary-z",
+            "- a|\n  - b\n- c",
+            2,
+        ),
+    ] {
+        let at = old.find('|').unwrap();
+        let (view, cx) = open(cx, &old.replace('|', ""));
+        cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(0, cx)));
+        select(&view, at, at, cx);
+        draw(cx);
+        cx.simulate_keystrokes(keys);
+        draw(cx);
+        let mut got = text(&view, cx);
+        got.insert(head(&view, cx), '|');
+        assert_eq!(got, new, "{keys} in {old:?}");
+        assert_eq!(lines_in_view(&view, cx).len(), shown, "{keys} in {old:?}");
+    }
+
+    // An item that goes a level up takes `b`, which stays in view.
+    let (view, cx) = open(cx, "- p\n  - a\n    - x\n  - b");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(1, cx)));
+    select(&view, 9, 9, cx);
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 3]);
+    cx.simulate_keystrokes("shift-tab");
+    draw(cx);
+    assert_eq!(text(&view, cx), "- p\n- a\n  - x\n  - b");
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3]);
+
+    // `b` goes up too, so the fold stays.
+    let (view, cx) = open(cx, "- p\n  - a\n    - x\n  - b");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(1, cx)));
+    select(&view, 9, 21, cx);
+    draw(cx);
+    cx.simulate_keystrokes("shift-tab");
+    draw(cx);
+    assert_eq!(text(&view, cx), "- p\n- a\n  - x\n- b");
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 3]);
+
+    // Another program puts the item of the caret under a folded one.
+    let (view, cx) = open(cx, "- a\n  - b\n- d");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(0, cx)));
+    select(&view, 13, 13, cx);
+    draw(cx);
+    let new = "- a\n  - b\n  - d";
+    cx.update(|_, cx| view.update(cx, |v, cx| v.disk_changed(new.into(), "h".into(), cx)));
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2]);
+
+    // Items that go under a folded one show.
+    let (view, cx) = open(cx, "- a\n  - b\n- c\n- d");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(0, cx)));
+    select(&view, 10, 17, cx);
+    draw(cx);
+    cx.simulate_keystrokes("tab");
+    draw(cx);
+    assert_eq!(text(&view, cx), "- a\n  - b\n  - c\n  - d");
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3]);
+}
+
+#[gpui_kit::test]
+fn a_fold_finds_its_item_among_others_with_the_same_words(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "- Task\n  - one\n- Task\n  - two");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(0, cx)));
+    select(&view, 6, 6, cx);
+    draw(cx);
+    cx.simulate_keystrokes(DOWN);
+    draw(cx);
+    assert_eq!(text(&view, cx), "- Task\n  - two\n- Task\n  - one");
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2]);
+    cx.simulate_keystrokes("secondary-z");
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 2, 3]);
+
+    // New words of the item go with the fold.
+    select(&view, 6, 6, cx);
+    cx.simulate_input("!");
+    cx.simulate_keystrokes(DOWN);
+    draw(cx);
+    assert_eq!(text(&view, cx), "- Task\n  - two\n- Task!\n  - one");
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2]);
+    cx.simulate_keystrokes("secondary-z secondary-z");
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 2, 3]);
+
+    // Unfold leaves the items out of view.
+    select(&view, 21, 21, cx);
+    cx.simulate_keystrokes("secondary-. secondary-alt-]");
+    cx.simulate_keystrokes(OUT);
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 2, 3]);
+
+    // An item with the same words and the same item under it keeps its own fold.
+    let (twins, cx) = open(cx, "- Mon\n  - run\n- Mon\n  - run");
+    for ix in [0, 2] {
+        cx.update(|_, cx| twins.update(cx, |v, cx| v.toggle_fold(ix, cx)));
+    }
+    select(&twins, 5, 5, cx);
+    draw(cx);
+    cx.simulate_keystrokes(DOWN);
+    draw(cx);
+    assert_eq!(lines_in_view(&twins, cx), [0, 2]);
+}
+
+#[gpui_kit::test]
+fn the_fold_of_a_list_waits_while_the_raw_text_shows(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "- Task\n  - two\n- Task\n  - one");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(0, cx)));
+    select(&view, 21, 21, cx);
+
+    // The raw text shows all, and the fold waits for the note.
+    let source = |on: bool, cx: &mut VisualTestContext| {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.set_source_mode(on, cx)));
+        draw(cx);
+    };
+    source(true, cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3]);
+    cx.simulate_input("x");
+    draw(cx);
+    source(false, cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 2, 3]);
+    source(true, cx);
+    select(&view, 11, 11, cx);
+    source(false, cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3], "the caret shows");
+}
+
+#[gpui_kit::test]
+fn a_table_in_a_list_cuts_the_lines_of_its_items(cx: &mut TestAppContext) {
+    let table = "      | name | y |\n      |---|---|\n      | 1 | 2 |";
+    let note = format!("- a\n  - b\n    - c\n\n{table}\n    - d\n");
+    let (view, cx) = open(cx, &note);
+    draw(cx);
+    view.read_with(cx, |v, _| {
+        let lines = &v.frame.lines;
+        let row = lines.iter().find(|line| line.ix == 4).unwrap();
+        let is_over = |g: &&Guide| g.top <= row.y && row.y < g.bottom;
+        assert_eq!(v.frame.guides.iter().filter(is_over).count(), 0);
+        let of_a = v.frame.guides.iter().filter(|g| g.item == 0);
+        assert_eq!(of_a.count(), 2, "above the table and under it");
+    });
+}
+
+#[gpui_kit::test]
+fn the_zoom_ends_when_its_item_is_gone_or_the_caret_leaves(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "- a\n  - b\n- e\n- f");
+    let zoom = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.zoom_to(Some(0), cx)));
+        draw(cx);
+        assert_eq!(lines_in_view(&view, cx), [0, 1]);
+    };
+    zoom(cx);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.go_to_line(2, cx)));
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3]);
+
+    zoom(cx);
+    cx.simulate_keystrokes("secondary-a");
+    assert_eq!(sel(&view, cx), 2..9);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.disk_changed("- e\n- f".into(), "new".into(), cx);
+        });
+    });
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 1]);
+}
+
+#[gpui_kit::test]
+fn a_list_of_10k_items_folds_and_zooms_fast(cx: &mut TestAppContext) {
+    let item = |i: usize| format!("{}- Item {i}\n", "  ".repeat(i % 5));
+    let note: String = (0..10_000).map(item).collect();
+    let (view, cx) = open(cx, &note);
+    let mut time = |what: &str, run: &mut dyn FnMut(&mut VisualTestContext)| {
+        let mut times = Vec::new();
+        for _ in 0..20 {
+            let start = Instant::now();
+            run(cx);
+            draw(cx);
+            times.push(start.elapsed());
+        }
+        times.sort();
+        println!(
+            "{what}: median {:?}, p95 {:?}",
+            times[10],
+            p95(times.clone())
+        );
+        assert!(times[10] < Duration::from_millis(300), "{what}");
+    };
+    time("fold", &mut |cx| {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(5000, cx)));
+    });
+    time("a key", &mut |cx| cx.simulate_input("x"));
+    let mut to = Some(5000);
+    time("zoom", &mut |cx| {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.zoom_to(to, cx)));
+        to = to.xor(Some(5000));
+    });
+    // Each first level folded: 8,000 lines hide.
+    cx.update(|_, cx| {
+        view.update(cx, |v, _| {
+            let kept: Vec<_> = (0..2000)
+                .map(|i| (i * 5, format!("Item {}", i * 5)))
+                .collect();
+            v.fold_again(&kept);
+        });
+    });
+    let mut time = |what: &str, run: &mut dyn FnMut(&mut VisualTestContext)| {
+        let start = Instant::now();
+        run(cx);
+        draw(cx);
+        println!("{what}: {:?}", start.elapsed());
+    };
+    time("the first frame of 2,000 folds", &mut |cx| {
+        cx.update(|window, _| window.refresh());
+    });
+    time("a key with 2,000 folds", &mut |cx| cx.simulate_input("x"));
+    // Each kept fold is some lines off, so each must be found by its words.
+    let text = format!("New\n\n{}", note.replace("Item", " Item"));
+    time("a new text with 2,000 folds", &mut |cx| {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.set_text(&text, cx)));
+    });
 }

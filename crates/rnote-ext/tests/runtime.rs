@@ -11,8 +11,8 @@ use rnote_ext::{
     PointerEvent, RNOTE_DTS, SkinAsk, StatusAlign, StatusSpec, SurfaceKind, UiNode, VaultConfig,
     WorkspaceAction, config_edit, strip_typescript_module,
     theme::{
-        BASES, Color, ColorName, Kind, STYLE_NAMES, Setting, SizeName, SkinNode, SkinNodeKind,
-        SkinPart, TABLE, ThemeCall, ThemeValues, WordRules,
+        BASES, Color, ColorName, Kind, LIST_LINES, STYLE_NAMES, Setting, SizeName, SkinNode,
+        SkinNodeKind, SkinPart, TABLE, ThemeCall, ThemeValues, WordRules,
     },
 };
 use serde_json::{Value, json};
@@ -2822,6 +2822,10 @@ fn the_types_and_the_docs_have_every_name_of_the_theme() {
             Kind::Mode => (&mut patch, names(&["system", "light", "dark"]).join(" | ")),
             Kind::Base => (&mut patch, names(&bases).join(" | ")),
             Kind::Colors => (&mut patch, "ThemeColors".into()),
+            Kind::ListLines => {
+                let all = LIST_LINES.map(|lines| lines.0);
+                (&mut patch, names(&all).join(" | "))
+            }
             Kind::Font(..) => (&mut patch, "string".into()),
             Kind::Size {
                 min, max, default, ..

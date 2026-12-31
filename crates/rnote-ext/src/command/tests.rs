@@ -413,7 +413,7 @@ async fn a_command_without_its_time_runs_again_in_the_next_load() {
         ..sh(run)
     };
     let slow = "sleep 0.5; echo done";
-    let short = Duration::from_millis(50);
+    let short = Duration::from_millis(250);
     let late = p.run(load(slow, short)).await;
     assert_eq!(reason(late), Reason::TimedOut);
     assert_eq!(p.run(load(slow, COMMAND_TIME)).await.unwrap(), "done");

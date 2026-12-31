@@ -1,13 +1,26 @@
 //! The keys of a list: they change an item together with the ones under it.
 
 use std::ops::Range;
+use std::rc::Rc;
 use std::time::Instant;
+
+use gpui_kit::{Bounds, Pixels, Point, Window, fill, point, px, size};
 
 use rnote_editor::{Replace, Selection, Selections, changed_range};
 
-use super::EditorView;
+use super::layout::{Place, Show};
 use super::markdown_edit::{is_list_line, parse_line_prefix};
 use super::outline::{Changed, Outline};
+use super::{EditorView, FrameLine, Guide};
+use crate::theme::ListLines;
+
+/// The px from one level of a list to the next.
+pub(super) const LEVEL_W: u32 = 24;
+
+/// From the left of an item to the middle of its dot, in px.
+const DOT_X: f32 = 3.0;
+/// The room around the line of an item that takes a click, in px.
+const GUIDE_HIT: f32 = 13.0;
 
 type Edits = Option<Vec<Replace>>;
 
@@ -30,15 +43,256 @@ impl EditorView {
             is_in.then_some((text, code))
         };
         let middle = read(line)?;
-        let mut lines: Vec<_> = (self.first_visible_line()..line)
-            .rev()
-            .map_while(read)
-            .collect();
+        let mut lines: Vec<_> = (self.first_line()..line).rev().map_while(read).collect();
         let first = line - lines.len();
         lines.reverse();
         lines.push(middle);
         lines.extend((line + 1..self.editor.buffer().line_count()).map_while(read));
         Some((first, Outline::new(lines)))
+    }
+
+    /// The list that line `ix` is in, with its first line. It keeps the list until the text
+    /// changes.
+    pub(super) fn list_of(&self, ix: usize) -> Option<(usize, Rc<Outline>)> {
+        let holds =
+            |(first, list): &&(usize, Rc<Outline>)| (*first..first + list.len()).contains(&ix);
+        if let Some(known) = self.lists.borrow().iter().find(holds) {
+            return Some(known.clone());
+        }
+        let (first, list) = self.outline_at(ix)?;
+        let list = (first, Rc::new(list));
+        self.lists.borrow_mut().push(list.clone());
+        Some(list)
+    }
+
+    /// The byte after the hidden white space in front of line `ix`, when it is under an item.
+    fn lead_end(&self, ix: usize) -> Option<usize> {
+        let start = self.editor.buffer().line_to_byte(ix);
+        if self.source_mode {
+            return None;
+        }
+        let text = self.line_text(ix);
+        if self.is_zoomed_item(ix) {
+            return Some(start + parse_line_prefix(&text)?.len);
+        }
+        if !text.starts_with([' ', '\t']) {
+            return None;
+        }
+        let (first, list) = self.list_of(ix)?;
+        list.parent(ix - first)?;
+        Some(start + list.lead(ix - first))
+    }
+
+    /// Puts each caret that is in hidden white space after it.
+    pub(super) fn settle_in_lists(&mut self) {
+        let buf = self.editor.buffer();
+        let settle = |s: &Selection| {
+            let end = s
+                .is_empty()
+                .then(|| self.lead_end(buf.byte_to_line(s.head)))??;
+            (s.head < end).then_some(Selection::cursor(end))
+        };
+        let sels = self.editor.selections();
+        if sels.iter().any(|s| settle(s).is_some()) {
+            let list = sels.iter().map(|s| settle(s).unwrap_or(*s)).collect();
+            self.editor.set_selections(Selections::new(list));
+        }
+    }
+
+    /// The line of the caret when it is right after the hidden white space.
+    fn line_led(&self) -> Option<usize> {
+        let at = self.single_caret()?;
+        let ix = self.editor.buffer().byte_to_line(at);
+        (self.lead_end(ix)? == at).then_some(ix)
+    }
+
+    /// Left from the start of the words of a line under an item goes to the line above.
+    pub(super) fn left_in_list(&mut self) -> bool {
+        let Some(ix) = self.line_led().filter(|ix| *ix > self.first_visible_line()) else {
+            return false;
+        };
+        let above = self.editor.buffer().line_to_byte(ix - 1) + self.line_text(ix - 1).len();
+        let above = Selections::new(vec![Selection::cursor(above)]);
+        self.editor.set_selections(above);
+        true
+    }
+
+    /// Backspace in front of an item under another one puts it one level up. After
+    /// the mark of an item with no words it takes the item away.
+    pub(super) fn backspace_in_list(&mut self, now: Instant) -> Option<Edits> {
+        if let Some((at, ix, start, line)) = self.caret_in_prose()
+            && at == start + line.len()
+            && parse_line_prefix(&line).is_some_and(|mark| mark.len == line.len())
+            && ix > self.first_visible_line()
+            && let Some((first, list)) = self.list_of(ix)
+            && ix > first
+            && list.is_item(ix - first)
+            && list.end(ix - first) == ix - first + 1
+        {
+            let above = start - 1;
+            return Some(self.replace_select(above..at, "", above..above, now));
+        }
+        let ix = self.line_led()?;
+        let (first, list) = self.list_of(ix)?;
+        if !list.is_item(ix - first) {
+            return None;
+        }
+        if let Some(zoomed) = self.zoomed() {
+            if zoomed.start == ix {
+                return Some(None);
+            }
+            if list.parent(ix - first) == Some(zoomed.start - first) {
+                // One level up is out of view, so its words go to the line above.
+                let buf = self.editor.buffer();
+                let above = buf.line_to_byte(ix - 1) + self.line_text(ix - 1).len();
+                let words = buf.line_to_byte(ix) + parse_line_prefix(&self.line_text(ix))?.len;
+                return Some(self.replace_select(above..words, "", above..above, now));
+            }
+        }
+        Some(self.level_edit(&[ix], true, now))
+    }
+
+    /// The line of each item that holds other ones, along `lines`, which are in view.
+    pub(super) fn guides_for(&self, lines: &[FrameLine]) -> Vec<Guide> {
+        let mut guides: Vec<Guide> = Vec::new();
+        if self.source_mode || self.style.list_lines == ListLines::None {
+            return guides;
+        }
+        // The end of the last row at the left edge, such as a table, which no line crosses.
+        let mut cut = px(f32::MIN);
+        for line in lines {
+            let start = self.verbatim_range(line.ix).map_or(line.ix, |r| r.start);
+            // A line at the left edge that is no item is in no list.
+            if line.laid.left == px(0.0) {
+                if !self.line_text(line.ix).trim().is_empty() {
+                    cut = line.y + line.laid.height();
+                }
+                continue;
+            }
+            let Some((first, list)) = self.list_of(start) else {
+                continue;
+            };
+            let above = self.levels_above();
+            let mut holder = list.parent(start - first);
+            while let Some(i) = holder {
+                holder = list.parent(i);
+                let level = list.level(i);
+                if level < above {
+                    break;
+                }
+                let bottom = line.y + line.laid.height() - line.laid.extra;
+                let item = first + i;
+                let mut same = guides.iter_mut();
+                if let Some(guide) = same.find(|g| g.item == item && g.bottom > cut) {
+                    guide.bottom = bottom;
+                } else if list.has_items(i) {
+                    guides.push(Guide {
+                        item,
+                        x: px((level - above) as f32 * LEVEL_W as f32 + DOT_X),
+                        top: line.y,
+                        bottom,
+                    });
+                }
+            }
+            if line.laid.extra > px(0.0) {
+                cut = line.y + line.laid.height();
+            }
+        }
+        guides
+    }
+
+    /// The part of the window around each line of an item that takes a click.
+    pub(super) fn guide_rects(&self) -> impl Iterator<Item = Bounds<Pixels>> {
+        let o = self.frame.bounds.origin;
+        self.frame.guides.iter().map(move |guide| {
+            let at = point(o.x + guide.x - px(GUIDE_HIT / 2.0), o.y + guide.top);
+            Bounds::new(at, size(px(GUIDE_HIT), guide.bottom - guide.top))
+        })
+    }
+
+    /// The item whose line is under the window point `at`.
+    pub(super) fn guide_at(&self, at: Point<Pixels>) -> Option<usize> {
+        let hit = self.guide_rects().position(|rect| rect.contains(&at))?;
+        Some(self.frame.guides[hit].item)
+    }
+
+    pub(super) fn paint_guides(&self, window: &mut Window) {
+        let o = self.frame.bounds.origin;
+        let [soft, near, on] = self.style.list_inks;
+        // The innermost item around the pointer, which the lines have last.
+        let around = self.hover_line.and_then(|ix| {
+            let y = self.frame.lines.iter().find(|line| line.ix == ix)?.y;
+            let is_around = |guide: &&Guide| {
+                guide.item == ix || guide.item < ix && guide.top <= y && y < guide.bottom
+            };
+            let around = self.frame.guides.iter().filter(is_around);
+            around.map(|guide| guide.item).max()
+        });
+        for guide in &self.frame.guides {
+            let is_on = self.hover_guide == Some(guide.item);
+            let ink = if is_on {
+                on
+            } else if around == Some(guide.item) {
+                near
+            } else if self.style.list_lines == ListLines::Soft {
+                soft
+            } else {
+                continue;
+            };
+            let at = point(o.x + guide.x, o.y + guide.top);
+            let line = Bounds::new(
+                at,
+                size(px(if is_on { 2.0 } else { 1.0 }), guide.bottom - guide.top),
+            );
+            window.paint_quad(fill(line, ink));
+        }
+    }
+
+    /// Where line `ix` goes, whose text is `text`: each level of a list is as wide as the others.
+    pub(super) fn place_in_list(
+        &mut self,
+        ix: usize,
+        text: &str,
+        show: &Show,
+        window: &Window,
+    ) -> Place {
+        let is_code = matches!(show, Show::Code(_));
+        let is_text = matches!(show, Show::Preview | Show::Marks | Show::Embed(_));
+        if is_text && self.is_zoomed_item(ix) {
+            return Place {
+                lead: parse_line_prefix(text).map_or(0, |mark| mark.len),
+                is_title: true,
+                left: 0,
+            };
+        }
+        let is_led = text.starts_with([' ', '\t']) || is_code;
+        if !is_led || self.source_mode || !(is_code || is_text) {
+            return Place::default();
+        }
+        // An empty line of code is where its block is.
+        let start = self.verbatim_range(ix).map_or(ix, |code| code.start);
+        let Some((first, list)) = self.list_of(start) else {
+            return Place::default();
+        };
+        let Some(parent) = list.parent(start - first) else {
+            return Place::default();
+        };
+        let lead = list.lead(ix - first).min(text.len());
+        if list.is_item(ix - first) {
+            let level = list.level(ix - first).saturating_sub(self.levels_above());
+            return Place {
+                left: LEVEL_W * level as u32,
+                lead,
+                is_title: false,
+            };
+        }
+        let holder = self.laid(first + parent, window);
+        let left = f32::from(holder.indent + holder.hang).round() as u32;
+        Place {
+            left,
+            lead,
+            is_title: false,
+        }
     }
 
     /// Moves the items of `lines` one level in or out.
@@ -50,11 +304,19 @@ impl EditorView {
             let end = first + list.len();
             let (here, after) = rest.split_at(rest.partition_point(|&l| l < end));
             rest = after;
-            let picked: Vec<usize> = here.iter().map(|l| l - first).collect();
+            let zoomed = self.zoomed().map(|lines| lines.start - first);
+            let stays = |i: &usize| {
+                zoomed.is_some_and(|z| *i == z || outdent && list.parent(*i) == Some(z))
+            };
+            let picked = here.iter().map(|l| l - first).filter(|i| !stays(i));
+            let picked: Vec<usize> = picked.collect();
             let changed = match outdent {
                 true => list.outdented(&picked),
                 false => list.indented(&picked),
             };
+            if outdent && changed.is_some() {
+                self.unfold_for_new(first, &list, &picked);
+            }
             edits.extend(changed.map_or(Vec::new(), |c| self.line_changes(first, &c)));
         }
         if edits.is_empty() {
@@ -92,9 +354,41 @@ impl EditorView {
         }
         let (first, list) = self.outline_at(*ix)?;
         let item = ix - first;
-        if line[prefix.len..].trim().is_empty() {
-            let edits = self.line_changes(first, &list.left(item)?);
+        let zoomed = self.zoomed().map(|lines| lines.start - first);
+        if zoomed == Some(item) {
+            let mut changed = list.opened(item, column)?;
+            let mut new = changed.lines.remove(item + 1);
+            new.truncate(new.len() - (line.len() - column));
+            changed.lines[item].push_str(&line[column..]);
+            let mut edits = vec![(at..at, format!("\n{new}"))];
+            edits.extend(self.line_changes(first, &changed));
+            edits.sort_by_key(|(at, _)| at.start);
             return Some(self.apply_line_edits(edits, now));
+        }
+        if line[prefix.len..].trim().is_empty() {
+            if zoomed.is_some_and(|z| list.parent(item) == Some(z)) {
+                return Some(None);
+            }
+            let edits = self.line_changes(first, &list.left(item)?);
+            self.unfold_for_new(first, &list, &[item]);
+            return Some(self.apply_line_edits(edits, now));
+        }
+        if line[column..].trim().is_empty()
+            && let Some(last) = self.fold_end(*ix)
+        {
+            // What the fold hides stays under its item.
+            let mut changed = list.followed(item)?;
+            let new = changed.lines.remove(last - first + 1);
+            let end = self.editor.buffer().line_to_byte(last) + self.line_text(last).len();
+            let mut edits = vec![(end..end, format!("\n{new}"))];
+            edits.extend(self.line_changes(first, &changed));
+            edits.sort_by_key(|(at, _)| at.start);
+            let plan: Vec<Replace> = edits.iter().map(|(r, t)| (r.clone(), t.len())).collect();
+            let mut caret = Selections::new(vec![Selection::cursor(end)]);
+            for (at, len) in plan.iter().rev() {
+                caret.map_edit(at.clone(), *len);
+            }
+            return Some(self.edit_with(plan, |ed| ed.apply_edits(edits, Some(caret), now)));
         }
         let mut changed = list.broken(item, column)?;
         let mut new = changed.lines.remove(item + 1);
@@ -123,6 +417,14 @@ impl EditorView {
             return None;
         }
         let picked: Vec<usize> = lines.iter().map(|l| l - first).collect();
+        // The item in view and its own text stay.
+        if let Some(zoomed) = self.zoomed().map(|lines| lines.start - first)
+            && picked
+                .iter()
+                .any(|&i| i == zoomed || !list.is_item(i) && list.parent(i) == Some(zoomed))
+        {
+            return None;
+        }
         let changed = list.moved(&picked, down)?;
         let buf = self.editor.buffer();
         let old = |n: usize| self.line_text(first + n);

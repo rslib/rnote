@@ -27,8 +27,8 @@ mod mac {
     use serde_json::{Value, json};
 
     use crate::{
-        Args, BLOCKS_NOTE, Check, Env, LONG_LINES, Row, SECRET_NOTE, call, cpu_ns, rss, rusage,
-        start_mcp, try_rusage,
+        Args, BLOCKS_NOTE, Check, Env, LIST_NOTE, LONG_LINES, Row, SECRET_NOTE, call, cpu_ns, rss,
+        rusage, start_mcp, try_rusage,
     };
 
     /// The longest the app may take to print its next line.
@@ -201,9 +201,12 @@ mod mac {
         };
         let blocks = note(BLOCKS_NOTE, rnote_bench::blocks_note());
         let secret = note(SECRET_NOTE, rnote_bench::secret_note(LONG_LINES));
+        let list = note(LIST_NOTE, rnote_bench::list_note(LONG_LINES));
         row("app key, panel open", a.note(), "ms", app.case("panel"));
         let got = blocks.and_then(|()| app.case(&format!("blocks {BLOCKS_NOTE}")));
         row("app key, math and tables", BLOCKS_NOTE, "ms", got);
+        let got = list.and_then(|()| app.case(&format!("list {LIST_NOTE}")));
+        row("app key, long list", LIST_NOTE, "ms", got);
         let got = secret.and_then(|()| app.case(&format!("secret {SECRET_NOTE}")));
         row("app key, secret part", SECRET_NOTE, "ms", got);
         let got = marks(app, a, env, rt);

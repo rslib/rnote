@@ -286,6 +286,7 @@ impl ThemeValues {
             Part::Color { dark, name } => self.colors(dark)[name as usize].hex().into(),
             Part::Font(name) => self.font(name).unwrap_or(name.default_name()).into(),
             Part::Size(name) => size_value(self.size(name)),
+            Part::ListLines => self.get(part).unwrap_or_else(|| LIST_LINES[0].0.into()),
         }
     }
 }

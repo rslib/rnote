@@ -172,6 +172,7 @@ fn a_long_line_wraps_to_the_width() {
             false,
             None,
             &layout::Show::Marks,
+            layout::Place::default(),
             px(100_000.0),
             &style,
             window,
@@ -212,6 +213,7 @@ fn a_box_behind_words_has_one_part_for_each_row() {
                 false,
                 None,
                 &layout::Show::Preview,
+                layout::Place::default(),
                 px(150.),
                 &style,
                 window,
@@ -799,7 +801,7 @@ fn styled_as(
 ) -> Vec<(gpui_kit::Hsla, Option<gpui_kit::Hsla>, gpui_kit::Font)> {
     let style = EditorStyle::sample();
     let m = super::layout::line_marks(text, &show);
-    let runs = super::layout::runs(text, false, &m, marked, &show, &style).runs;
+    let runs = super::layout::runs(text, false, &m, marked, &show, Default::default(), &style).runs;
     runs.iter()
         .flat_map(|r| {
             std::iter::repeat_n(
@@ -2161,11 +2163,11 @@ fn the_caret_line_keeps_all_marks() {
 }
 
 #[test]
-fn a_list_line_shows_a_bullet_and_a_click_on_it_lands_after_the_mark() {
+fn a_list_line_shows_a_bullet_and_a_click_after_it_lands_there() {
     let mut cx = text_cx();
     let (view, cx) = open(&mut cx, "x\n- item\n  * deep\n- [ ] task\n- [x] done");
     assert_eq!(shown(&view, 1, cx), "\u{2022} item");
-    assert_eq!(shown(&view, 2, cx), "  \u{2022} deep");
+    assert_eq!(shown(&view, 2, cx), "\u{2022} deep");
     assert_eq!(
         shown(&view, 3, cx),
         "\u{2003}task",
@@ -2181,7 +2183,7 @@ fn a_list_line_shows_a_bullet_and_a_click_on_it_lands_after_the_mark() {
         let v = view.read(cx);
         let l = v.frame.lines.iter().find(|l| l.ix == 1).expect("line 1");
         point(
-            v.frame.bounds.origin.x + px(1.0),
+            v.frame.bounds.origin.x + l.laid.hang + px(1.0),
             v.frame.bounds.origin.y + l.y + l.laid.row_h / 2.0,
         )
     });
@@ -2383,6 +2385,8 @@ fn verbatim_lines_pair_fences_and_find_the_front_matter() {
     assert_eq!(deep, vec![3..6; 1], "a fence under a list item");
     let mixed = v("- a\n\t- b\n\t\t```\n\t\tx\n        ```\n- c");
     assert_eq!(mixed, vec![2..5; 1], "tabs and spaces");
+    let one = v(" ```\n code\n    ```\n more\n ```\nend");
+    assert_eq!(one, vec![0..5; 1], "four spaces close nothing");
     assert_eq!(
         v("- a\n\n        ```\n- b"),
         Vec::<std::ops::Range<usize>>::new()
@@ -2426,10 +2430,13 @@ fn verbatim_by_lines(t: &str) -> Vec<std::ops::Range<usize>> {
         (n >= 3 && !tick).then(|| (l.len() - s.len(), c, n, s[n..].trim().is_empty()))
     };
     // The only item in the notes of the test is `- a`, whose text starts at column 2.
+    let column = |ix: usize| {
+        let white = lines[ix].bytes().take_while(|b| matches!(b, b' ' | b'\t'));
+        white.fold(0, |at, b| if b == b'\t' { at + 4 - at % 4 } else { at + 1 })
+    };
     let is_in_item = |ix: usize| {
         let mut above = lines[..ix].iter().rev();
-        above.find(|l| !l.starts_with([' ', '\t'])) == Some(&"- a")
-            && matches!(lines[ix].find(['`', '~']), Some(4))
+        column(ix) >= 2 && above.find(|l| !l.starts_with([' ', '\t'])) == Some(&"- a")
     };
     let mut out = Vec::new();
     let mut from = 0;
@@ -2444,8 +2451,15 @@ fn verbatim_by_lines(t: &str) -> Vec<std::ops::Range<usize>> {
             continue;
         };
         match open {
-            None if lead <= 3 || is_in_item(ix) => open = Some((ix, lead, c, n)),
-            Some((s, first, oc, on)) if c == oc && n >= on && bare && lead <= first + 3 => {
+            None => {
+                let far = if is_in_item(ix) { 5 } else { 3 };
+                if lead <= 3 || column(ix) <= far {
+                    open = Some((ix, far, c, n));
+                }
+            }
+            Some((s, far, oc, on))
+                if c == oc && n >= on && bare && (lead <= 3 || column(ix) <= far) =>
+            {
                 out.push(s..ix + 1);
                 open = None;
             }
@@ -2623,7 +2637,7 @@ fn a_hidden_task_line_draws_a_box_for_its_mark() {
     let (view, cx) = open(&mut cx, "x\n- [ ] buy\n+ [x] done\n  * [X] deep");
     assert_eq!(shown(&view, 1, cx), "\u{2003}buy");
     assert_eq!(shown(&view, 2, cx), "\u{2003}done");
-    assert_eq!(shown(&view, 3, cx), "  \u{2003}deep");
+    assert_eq!(shown(&view, 3, cx), "\u{2003}deep");
     assert_eq!(checked(&view, 1, cx), Some(false));
     assert_eq!(checked(&view, 2, cx), Some(true));
     assert_eq!(checked(&view, 3, cx), Some(true));
@@ -3855,7 +3869,7 @@ fn cmd_alt_brackets_fold_and_unfold_the_heading_at_the_caret(cx: &mut TestAppCon
 
     let fold = overlays(&view, cx).into_iter().find_map(|o| match o {
         Overlay::Fold {
-            heading: 0, folded, ..
+            line: 0, folded, ..
         } => Some(folded),
         _ => None,
     });
@@ -3904,7 +3918,7 @@ fn go_to_line_unfolds_the_heading_over_a_folded_line(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn an_edit_that_changes_the_line_count_drops_the_folds(cx: &mut TestAppContext) {
+fn a_fold_goes_with_its_heading_through_a_change_of_the_text(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, FOLDING);
     cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(0, cx)));
     draw(cx);
@@ -3915,7 +3929,7 @@ fn an_edit_that_changes_the_line_count_drops_the_folds(cx: &mut TestAppContext) 
         })
     });
     draw(cx);
-    assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 6, 7]);
 }
 
 #[gpui_kit::test]
@@ -3924,9 +3938,7 @@ fn a_folded_heading_shows_its_dots_and_a_heading_without_lines_no_button(cx: &mu
     let folds: Vec<(usize, bool)> = overlays(&view, cx)
         .into_iter()
         .filter_map(|o| match o {
-            Overlay::Fold {
-                heading, folded, ..
-            } => Some((heading, folded)),
+            Overlay::Fold { line, folded, .. } => Some((line, folded)),
             _ => None,
         })
         .collect();
@@ -3937,7 +3949,7 @@ fn a_folded_heading_shows_its_dots_and_a_heading_without_lines_no_button(cx: &mu
         matches!(
             o,
             Overlay::Fold {
-                heading: 2,
+                line: 2,
                 folded: true,
                 ..
             }

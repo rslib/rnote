@@ -1485,6 +1485,26 @@ fn closing_during_a_move_releases_the_new_path(cx: &mut gpui_kit::TestAppContext
 }
 
 #[gpui_kit::test]
+fn the_folds_of_a_note_follow_its_file(cx: &mut gpui_kit::TestAppContext) {
+    use crate::workspace::windows::setup;
+    let v = setup(cx);
+    let folds = |v: &Vault| v.state.folds.keys().cloned().collect::<Vec<_>>();
+    cx.update(|cx| {
+        v.update(cx, |v, cx| {
+            for path in ["A.md", "Sea/B.md", "Sea/C.md"] {
+                v.keep_folds(path, vec![(0, "Item".into())], cx);
+            }
+            v.moved("A.md", "D.md", false, cx);
+            v.moved("Sea", "Reef", false, cx);
+            assert_eq!(folds(v), ["D.md", "Reef/B.md", "Reef/C.md"]);
+            v.forget("D.md", cx);
+            v.moved("Reef/B.md", "Reef/B.md.enc", false, cx);
+            assert_eq!(folds(v), ["Reef/C.md"]);
+        });
+    });
+}
+
+#[gpui_kit::test]
 fn sealing_from_the_sidebar_leaves_no_body(cx: &mut gpui_kit::TestAppContext) {
     use crate::workspace::windows::{setup, window};
     let v = setup(cx);

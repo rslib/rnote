@@ -515,6 +515,8 @@ impl Workspace {
                 let hash = vault.update(cx, |v, cx| {
                     v.sealing.remove(&path);
                     cx.refresh_windows();
+                    // The words of a fold can be in the part.
+                    v.keep_folds(&path, Vec::new(), cx);
                     let Some(hash) = reply
                         .ok()
                         .and_then(|r| r.hash)

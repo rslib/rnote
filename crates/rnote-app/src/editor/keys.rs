@@ -321,24 +321,29 @@ impl EditorView {
             return true;
         }
         if let Some(mo) = motion {
-            if self.move_in_grid(mo, shift) {
-                // The caret went from cell to cell.
+            let is_left = matches!(mo, Motion::CharLeft | Motion::WordLeft) && !shift;
+            if self.move_in_grid(mo, shift) || is_left && self.left_in_list() {
+                // The caret went from cell to cell, or past white space that hides.
             } else if shift {
                 self.editor.extend_by(mo);
             } else {
                 self.editor.move_by(mo);
             }
+            self.step_over_fold(mo);
             self.clamp_selections();
             self.after_move(cx);
             return true;
         }
         let delete = |this: &mut Self, m: Motion, f: fn(&mut Editor, Instant) -> bool| {
+            if this.keeps_hidden(m) {
+                return None;
+            }
             let plan = this.planned_edits(Some(m), 0);
             this.edit_with(plan, |ed| f(ed, now))
         };
         let backspace = |this: &mut Self, m: Motion, f: fn(&mut Editor, Instant) -> bool| {
             this.clamp_selections();
-            let min = this.first_visible_byte();
+            let min = this.first_shown_byte();
             let mut pinned_at_min = false;
             if min > 0 {
                 let mut movable = Vec::new();
@@ -413,15 +418,20 @@ impl EditorView {
                 backspace(self, Motion::CharLeft, Editor::backspace)
             }
             "backspace" if by_word => backspace(self, Motion::WordLeft, Editor::backspace_word),
-            "backspace" => self
-                .pair_backspace(now)
-                .or_else(|| backspace(self, Motion::CharLeft, Editor::backspace)),
+            "backspace" => match self.pair_backspace(now) {
+                Some(edits) => Some(edits),
+                None => match self.backspace_in_list(now) {
+                    Some(edits) => edits,
+                    None => backspace(self, Motion::CharLeft, Editor::backspace),
+                },
+            },
             "delete" if by_word => delete(self, Motion::WordRight, Editor::delete_word_forward),
             "delete" => delete(self, Motion::CharRight, Editor::delete_forward),
             "enter" if !cmd => self.enter_edit(now),
             _ => return false,
         };
         self.edited(edits, cx);
+        cx.notify();
         true
     }
 }

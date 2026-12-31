@@ -232,6 +232,8 @@ declare module "rnote" {
     rowHeight?: number;
     /** Corner radius in px. From 0 to 12. The default is 6. */
     radius?: number;
+    /** The lines between the items of a list: always soft, only under the mouse or none. */
+    listLines?: "soft" | "hover" | "none";
   }
 
   /** The colors that rnote has now without the config. */
@@ -1158,6 +1160,8 @@ declare module "rnote/skin" {
     | "toggle-vault-bar"
     | "trash-note"
     | "whats-new"
+    | "zoom-in-item"
+    | "zoom-out-item"
     | "zoom-window"
     | `ext:${string}`;
   /** A switch of the window. A click on a box with it in `press` turns it. */

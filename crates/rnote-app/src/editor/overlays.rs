@@ -17,7 +17,7 @@ use super::pdf_embed::HighlightEmbed;
 use super::style::EditorStyle;
 use super::{
     EMBED_BOARD_H, EMBED_IMAGE_H, EMBED_NOTE_ROW, EditorEvent, EditorView, FOLD_GAP, FOLD_W,
-    FrameLine, blocks, custom_blocks, math_render, pdf_embed,
+    FrameLine, blocks, custom_blocks, markdown_edit, math_render, pdf_embed,
 };
 
 use crate::theme::{self, Skin};
@@ -66,9 +66,12 @@ pub(super) enum Overlay {
         row_h: Pixels,
         lang: Option<SharedString>,
     },
-    /// A heading with lines under it: the fold button, and when folded a `...` after its text.
+    /// A heading or a list item with lines under it: the fold button at `x`, and when folded a
+    /// `...` or the count of `items` under it after its text.
     Fold {
-        heading: usize,
+        line: usize,
+        x: Pixels,
+        items: Option<usize>,
         y: Pixels,
         row_h: Pixels,
         folded: bool,
@@ -232,7 +235,9 @@ pub(super) fn build_overlays(
                 );
             }
             Overlay::Fold {
-                heading,
+                line: ix,
+                x,
+                items,
                 y,
                 row_h,
                 folded,
@@ -243,27 +248,29 @@ pub(super) fn build_overlays(
                     el.cursor(CursorStyle::PointingHand).on_mouse_down(
                         MouseButton::Left,
                         move |_, _, cx| {
-                            v.update(cx, |this, cx| this.toggle_fold(heading, cx));
+                            v.update(cx, |this, cx| this.toggle_fold(ix, cx));
                             cx.stop_propagation();
                         },
                     )
                 };
+                let is_near = view.read(cx).hover_line == Some(ix);
                 let glyph = if folded { "\u{25b8}" } else { "\u{25be}" };
                 let button = small(row_h)
-                    .id(("rnote-fold", heading))
+                    .id(("rnote-fold", ix))
                     .w(px(FOLD_W))
                     .justify_center()
-                    .when(is_quiet && !folded, |d| {
+                    .when((is_quiet || items.is_some() && !is_near) && !folded, |d| {
                         d.opacity(0.0).hover(|d| d.opacity(1.0))
                     })
                     .child(glyph);
                 let button = toggle(button);
-                let at = point(o.x - px(FOLD_W + FOLD_GAP), o.y + y);
+                let at = point(o.x + x, o.y + y);
                 place((window, cx), button.into_any_element(), at, line, false);
                 if folded {
-                    let dots = small(row_h)
-                        .id(("rnote-fold-dots", heading))
-                        .child("\u{2026}");
+                    let dots = small(row_h).id(("rnote-fold-dots", ix)).child(match items {
+                        Some(count) => format!("+{count}"),
+                        None => "\u{2026}".to_string(),
+                    });
                     let dots = toggle(dots);
                     let at = point(o.x + end.x + px(FOLD_DOTS_GAP), o.y + end.y);
                     place((window, cx), dots.into_any_element(), at, line, false);
@@ -545,20 +552,31 @@ impl EditorView {
                     block,
                 });
             }
-            let Some(level) = blocks::heading_level(&text) else {
+            if self.is_zoomed_item(l.ix) {
                 continue;
+            }
+            let folded = self.is_folded(l.ix);
+            let mut items = None;
+            let foldable = if let Some(level) = blocks::heading_level(&text) {
+                folded
+                    || (l.ix + 1 < count && {
+                        let next = self.line_text(l.ix + 1);
+                        self.is_verbatim(l.ix + 1)
+                            || blocks::heading_level(&next).is_none_or(|n| n > level)
+                    })
+            } else if !self.source_mode && markdown_edit::is_list_line(&text) {
+                let list = self.list_of(l.ix);
+                items = list.map(|(first, list)| list.count_under(l.ix - first));
+                self.lines_under(l.ix).is_some()
+            } else {
+                false
             };
-            let folded = self.folds.iter().flatten().any(|(h, _)| *h == l.ix);
-            let foldable = folded
-                || (l.ix + 1 < count && {
-                    let next = self.line_text(l.ix + 1);
-                    self.is_verbatim(l.ix + 1)
-                        || blocks::heading_level(&next).is_none_or(|n| n > level)
-                });
             if foldable {
                 let end = l.laid.position_at(l.laid.len(), false);
                 out.push(Overlay::Fold {
-                    heading: l.ix,
+                    line: l.ix,
+                    x: l.laid.left - px(FOLD_W + FOLD_GAP),
+                    items,
                     y: l.y + l.laid.pad_top,
                     row_h: l.laid.row_h,
                     folded,

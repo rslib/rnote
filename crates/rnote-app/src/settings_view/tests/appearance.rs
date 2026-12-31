@@ -52,6 +52,7 @@ fn part(view: &Entity<SettingsView>, name: &str, cx: &TestAppContext) -> String 
         let value = match &row.value {
             PartValue::Color { color, .. } => color.hex(),
             PartValue::Font(font) => font.to_string(),
+            PartValue::ListLines(lines) => format!("{lines:?}"),
             PartValue::Size => v
                 .look
                 .values()

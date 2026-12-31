@@ -1121,6 +1121,18 @@ impl Vault {
         main.then(|| self.windows.first().cloned()).flatten()
     }
 
+    /// Keeps the folded lines of the note at `path` for the next time it opens.
+    pub fn keep_folds(&mut self, path: &str, folds: Vec<(usize, String)>, cx: &mut App) {
+        if self.state.folds.get(path).map_or(&[][..], Vec::as_slice) == folds {
+            return;
+        }
+        match folds.is_empty() {
+            true => self.state.folds.remove(path),
+            false => self.state.folds.insert(path.to_string(), folds),
+        };
+        self.persist(cx);
+    }
+
     /// Saves the vault's state, with `layout` as the main window's when it is given.
     pub fn keep_state(&mut self, layout: Option<Layout>, cx: &mut App) {
         if let Some(l) = layout {
@@ -2332,6 +2344,12 @@ impl Vault {
         {
             *last = next;
         }
+        let folds = std::mem::take(&mut self.state.folds).into_iter();
+        // The words of a note that is secret now stay out of the state.
+        let folds = folds
+            .map(|(path, folds)| (renamed(&path, from, to).unwrap_or(path), folds))
+            .filter(|(path, _)| path != to || !to.ends_with(".enc"));
+        self.state.folds = folds.collect();
         if !self.notes.contains_key(from) {
             let children: Vec<_> = self
                 .notes
@@ -2452,6 +2470,7 @@ impl Vault {
         if self.state.last_note.as_deref() == Some(path) {
             self.state.last_note = None;
         }
+        self.state.folds.remove(path);
         self.persist(cx);
         cx.notify();
     }

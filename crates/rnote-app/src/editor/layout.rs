@@ -492,6 +492,8 @@ pub const QUOTE_BAR: Pixels = px(2.0);
 pub const QUOTE_INDENT: Pixels = px(12.0);
 /// The room for the line under a heading, which is in its middle.
 pub const HEAD_LINE_ROOM: Pixels = px(7.0);
+/// The room under the title of an item in view.
+const TITLE_ROOM: Pixels = px(12.0);
 
 /// A mark at the start of a line, after the indent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -568,7 +570,7 @@ pub fn task_mark(text: &str) -> Option<usize> {
 
 /// What a line shows when its marks hide, and the byte maps both ways.
 pub struct Shown {
-    text: String,
+    pub text: String,
     attr: Vec<Attr>,
     /// For each source byte and the end, its display byte.
     to_disp: Vec<u32>,
@@ -655,6 +657,17 @@ pub enum Show {
     Separator,
 }
 
+/// Where a line of a list goes. The default is the left edge, with all its white space.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Place {
+    /// The px from the left edge.
+    pub left: u32,
+    /// The bytes of white space in front, which hide.
+    pub lead: usize,
+    /// The line is the title of the page: the item that the note is zoomed in to.
+    pub is_title: bool,
+}
+
 impl Show {
     fn previews(&self) -> bool {
         matches!(self, Show::Preview | Show::Embed(_))
@@ -736,25 +749,27 @@ pub fn verbatim_lines(buf: &Buffer) -> Vec<Range<usize>> {
         });
     }
     lines.sort_unstable();
-    let column = |ix: usize| Outline::column(&rope.line(ix).to_string());
-    // The two fences can have other white space.
-    let is_near = |ix, start, lead, first| {
-        lead <= first + FENCE_LEAD || column(ix) <= column(start) + FENCE_LEAD
-    };
+    // The first line, how far to the right the last one may start, the char and its count.
     let mut open: Option<(usize, usize, char, usize)> = None;
     for ix in lines {
         let Some((lead, c, n, bare)) = fence_of(chars(ix)) else {
             continue;
         };
+        let column = || Outline::column(&rope.line(ix).to_string());
         match open {
-            None if lead <= FENCE_LEAD || is_in_item(buf, ix) => open = Some((ix, lead, c, n)),
-            Some((start, first, oc, on))
-                if c == oc && n >= on && bare && is_near(ix, start, lead, first) =>
-            {
-                out.push(start..ix + 1);
-                open = None;
+            None => {
+                let far = item_column(buf, ix) + FENCE_LEAD;
+                if lead <= FENCE_LEAD || column() <= far {
+                    open = Some((ix, far, c, n));
+                }
             }
-            _ => {}
+            Some((start, far, oc, on)) if c == oc && n >= on && bare => {
+                if lead <= FENCE_LEAD || column() <= far {
+                    out.push(start..ix + 1);
+                    open = None;
+                }
+            }
+            Some(_) => {}
         }
     }
     if let Some((start, ..)) = open {
@@ -763,19 +778,19 @@ pub fn verbatim_lines(buf: &Buffer) -> Vec<Range<usize>> {
     out
 }
 
-/// True when line `ix` starts at the text of a list item over it, or up to 3 columns further.
-fn is_in_item(buf: &Buffer, ix: usize) -> bool {
+/// The column of the text of the list item that holds line `ix`, or 0.
+fn item_column(buf: &Buffer, ix: usize) -> usize {
     let rope = buf.rope();
     let column = Outline::column(&rope.line(ix).to_string());
-    for above in (0..ix).rev() {
+    for above in (0..ix).rev().take_while(|_| column > 0) {
         let line = rope.line(above).to_string();
         match outline::content_column(&line) {
-            Some(content) if content <= column => return column - content <= FENCE_LEAD,
-            None if !line.starts_with(char::is_whitespace) => return false,
+            Some(content) if content <= column => return content,
+            None if !line.starts_with(char::is_whitespace) => return 0,
             _ => {}
         }
     }
-    false
+    0
 }
 
 /// True when `text` is a code fence line, as `verbatim_lines` finds them.
@@ -941,13 +956,15 @@ fn link_attrs(text: &str, m: &LineMarks, attr: &mut [Attr]) {
 }
 
 /// Styles one line. In `Show::Preview` its marks hide and a list or quote mark turns
-/// into a sign; the runs then cover the text that `shown` gives.
+/// into a sign; the runs then cover the text that `shown` gives. The first bytes always hide,
+/// as `place` says.
 pub fn runs(
     text: &str,
     first: bool,
     m: &LineMarks,
     marked: Option<Range<usize>>,
     show: &Show,
+    place: Place,
     style: &EditorStyle,
 ) -> Styled {
     let reveal = !show.previews();
@@ -963,6 +980,11 @@ pub fn runs(
             let (f, ink) = head_font(&style.heads[i + 1]);
             let size = style.heading_sizes[i];
             (size, size * style.heading_line_heights[i], f, ink)
+        }
+        _ if place.is_title => {
+            let (f, ink) = head_font(&style.heads[0]);
+            let size = style.title_size;
+            (size, size * style.title_line_height, f, ink)
         }
         _ if matches!(show, Show::Code(_)) => {
             let size = style.code_size();
@@ -1045,6 +1067,7 @@ pub fn runs(
     let lead = (!rule && parsed && m.kind == LineKind::Body)
         .then(|| lead(text))
         .flatten()
+        .filter(|_| !place.is_title)
         .filter(|(_, k)| !reveal || matches!(k, Lead::Task | Lead::Ordered));
     if let Some((r, k)) = &lead {
         let quote = !reveal && *k == Lead::Quote;
@@ -1107,7 +1130,15 @@ pub fn runs(
             .filter(|_| !reveal)
             .and_then(|(r, k)| k.sign().map(|s| (r.clone(), s.to_string(), muted_sign))),
     };
-    let shown = (!reveal && (sign.is_some() || attr.iter().any(|a| a.hide))).then(|| {
+    let lead_len = place.lead;
+    if lead_len > 0 {
+        if reveal {
+            set(&mut attr, 0..text.len(), &|a| a.hide = false);
+        }
+        set(&mut attr, 0..lead_len, &|a| a.hide = true);
+    }
+    let hides = !reveal && (sign.is_some() || attr.iter().any(|a| a.hide));
+    let shown = (hides || lead_len > 0).then(|| {
         let sign = sign.as_ref().map(|(r, s, a)| (r.clone(), s.as_str(), *a));
         shown(text, &attr, sign)
     });
@@ -1269,7 +1300,7 @@ fn run(len: usize, a: Attr, (base, ink): (&Font, Hsla), style: &EditorStyle) -> 
 
 /// True when the line is only a thematic break: up to 3 spaces, then 3 or more of one of
 /// `*`, `-` and `_`, with spaces or tabs between.
-fn is_break(text: &str) -> bool {
+pub fn is_break(text: &str) -> bool {
     let t = text.trim_start_matches(' ');
     let Some(c) = t.chars().next().filter(|c| matches!(c, '*' | '-' | '_')) else {
         return false;
@@ -1384,6 +1415,10 @@ pub struct LaidLine {
     pub is_code: bool,
     /// Where the text starts, right of a quote bar or a wide task box.
     pub indent: Pixels,
+    /// The left edge of the line, further in for a list under an item.
+    pub left: Pixels,
+    /// The width of the mark of a list item. The rows after the first one start past it.
+    pub hang: Pixels,
     /// A task mark drawn as a box.
     pub task: Option<TaskBox>,
     /// The line heads a callout: its bar takes the callout's color.
@@ -1419,6 +1454,8 @@ impl LaidLine {
             line: None,
             is_code: false,
             indent: px(0.0),
+            left: px(0.0),
+            hang: px(0.0),
             task: None,
             callout: None,
             extra: px(0.0),
@@ -1434,12 +1471,15 @@ impl LaidLine {
     }
 
     /// Styles and wraps `text` at `width`; `first` when it is the note's first line.
-    /// `show` says how the marks draw. An empty line is not shaped.
+    /// `show` says how the marks draw and `place` where a line of a list goes. An empty line is
+    /// not shaped.
+    #[allow(clippy::too_many_arguments)]
     pub fn shape(
         text: &str,
         first: bool,
         marked: Option<Range<usize>>,
         show: &Show,
+        place: Place,
         width: Pixels,
         style: &EditorStyle,
         window: &Window,
@@ -1457,17 +1497,19 @@ impl LaidLine {
         }
         let m = line_marks(text, show);
         let is_code = matches!(show, Show::Code(_));
+        let left = px(place.left as f32);
         if m.kind == LineKind::Blank {
             let mut blank = LaidLine::blank(style);
             if is_code {
                 blank.row_h = style.code_size() * style.line_height;
                 blank.caret_h = style.caret_height(style.code_size());
-                (blank.is_code, blank.indent) = (true, style.code.indent);
+                (blank.is_code, blank.left) = (true, left);
+                blank.indent = left + style.code.indent;
             }
             return blank;
         }
-        let st = runs(text, first, &m, marked, show, style);
-        let pad_top = if show.parses() {
+        let st = runs(text, first, &m, marked, show, place, style);
+        let pad_top = if show.parses() && !place.is_title {
             space_above(text, first, &m, style)
         } else {
             px(0.0)
@@ -1498,7 +1540,17 @@ impl LaidLine {
             Some(s) => (s.text, s.to_disp, s.to_src),
             None => (text.to_string(), Vec::new(), Vec::new()),
         };
-        let (wrapped, shown_starts) = wrap(shown, st.size, &st.runs, width - sides, window);
+        let shown = SharedString::from(shown);
+        let width = width - left - sides;
+        let (mut wrapped, mut shown_starts) = wrap(shown.clone(), st.size, &st.runs, width, window);
+        let mark = lead(text).filter(|(_, k)| parses && *k != Lead::Quote && !place.is_title);
+        let hang = mark.map_or(px(0.0), |(mark, _)| {
+            let end = to_disp.get(mark.end).map_or(mark.end, |&d| d as usize);
+            wrapped.unwrapped_layout.x_for_index(end)
+        });
+        if hang > px(0.0) && shown_starts.len() > 1 {
+            (wrapped, shown_starts) = wrap(shown, st.size, &st.runs, width - hang, window);
+        }
         let mut l = LaidLine {
             wrapped,
             starts: Vec::new(),
@@ -1509,10 +1561,12 @@ impl LaidLine {
             is_quoted,
             line: line.filter(|_| parses),
             is_code,
-            indent,
+            indent: left + indent,
+            left,
+            hang,
             task: None,
             callout: st.callout,
-            extra: show.extra(),
+            extra: show.extra() + if place.is_title { TITLE_ROOM } else { px(0.0) },
             len: text.len(),
             shown_starts,
             to_disp,
@@ -1577,7 +1631,7 @@ impl LaidLine {
                 Some(s) => (s.text, s.to_disp, s.to_src),
                 None => (words.to_string(), Vec::new(), Vec::new()),
             };
-            let (wrapped, shown_starts) = wrap(shown, st.size, &st.runs, room, window);
+            let (wrapped, shown_starts) = wrap(shown.into(), st.size, &st.runs, room, window);
             let mut laid = LaidLine {
                 wrapped,
                 row_h: st.row_h,
@@ -1688,7 +1742,10 @@ impl LaidLine {
     /// Where the words of row `row` start.
     fn row_x(&self, row: usize) -> Pixels {
         if self.side == Side::Left {
-            return self.indent;
+            return match row {
+                0 => self.indent,
+                _ => self.indent + self.hang,
+            };
         }
         let ul = &self.wrapped.unwrapped_layout;
         let start = self.shown_starts[row];
@@ -1831,13 +1888,18 @@ impl LaidLine {
                 false => line.paint(at, self.row_h, left, None, window, cx),
             };
         };
-        if self.side == Side::Left {
+        let is_hung = self.hang > px(0.0) && self.rows() > 1;
+        if self.side == Side::Left && !is_hung {
             return draw(self.indent, window);
         }
         // Each row has a place of its own, so each paints alone.
         for row in 0..self.rows() {
             let top = at + point(px(0.0), self.row_h * row as f32);
-            let bounds = Bounds::new(top, size(self.room, self.row_h));
+            let room = match is_hung {
+                true => self.wrapped.width() + self.indent + self.hang,
+                false => self.room,
+            };
+            let bounds = Bounds::new(top, size(room, self.row_h));
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
                 draw(self.row_x(row), window);
             });
@@ -1900,7 +1962,7 @@ impl LaidLine {
 
 /// Shapes `text` in `width`, and gives the byte where each row starts.
 fn wrap(
-    text: String,
+    text: SharedString,
     font_size: Pixels,
     runs: &[TextRun],
     width: Pixels,
@@ -1908,13 +1970,10 @@ fn wrap(
 ) -> (WrappedLine, Vec<usize>) {
     // shape_text fails only on a text system error; an empty line keeps the
     // editor usable and the next frame shapes again.
-    let lines = window.text_system().shape_text(
-        SharedString::from(text),
-        font_size,
-        runs,
-        Some(width.max(px(1.0))),
-        None,
-    );
+    let lines =
+        window
+            .text_system()
+            .shape_text(text, font_size, runs, Some(width.max(px(1.0))), None);
     let line = lines.ok().and_then(|v| v.into_iter().next());
     let line = line.unwrap_or_default();
     let glyph = |b: &gpui_kit::WrapBoundary| line.runs().get(b.run_ix)?.glyphs.get(b.glyph_ix);
@@ -2009,8 +2068,8 @@ pub fn cell_needs(
 }
 
 /// The text, the marked range, whether it is the note's first line and how its
-/// marks show.
-type Key = (String, Option<Range<usize>>, bool, Show);
+/// marks show, and its place in a list.
+type Key = (String, Option<Range<usize>>, bool, Show, Place);
 
 /// Shaped lines by their text. An entry lives while a frame uses it, plus one frame.
 #[derive(Default)]
@@ -2040,9 +2099,10 @@ impl LineCache {
         marked: Option<Range<usize>>,
         first: bool,
         show: Show,
+        place: Place,
         shape: impl FnOnce(&str, Option<Range<usize>>) -> LaidLine,
     ) -> Rc<LaidLine> {
-        let key = (text, marked, first, show);
+        let key = (text, marked, first, show, place);
         if let Some(l) = self.now.get(&key) {
             return l.clone();
         }
@@ -2069,7 +2129,7 @@ mod tests {
     fn lay(text: &str, show: Show) -> (String, Vec<TextRun>) {
         let style = EditorStyle::sample();
         let m = line_marks(text, &show);
-        let st = runs(text, false, &m, None, &show, &style);
+        let st = runs(text, false, &m, None, &show, Place::default(), &style);
         (
             st.shown.map_or_else(|| text.to_string(), |s| s.text),
             st.runs,
@@ -2098,7 +2158,7 @@ mod tests {
     /// The words of `text` that have a color of a rule, and those with a box behind them.
     fn worn(text: &str, show: &Show, style: &EditorStyle) -> (Vec<String>, Vec<String>) {
         let m = line_marks(text, show);
-        let st = runs(text, false, &m, None, show, style);
+        let st = runs(text, false, &m, None, show, Place::default(), style);
         let colors: Vec<Hsla> = style.words.looks.iter().filter_map(|l| l.color).collect();
         let shown = st.shown.map_or_else(|| text.to_string(), |s| s.text);
         let (mut at, mut words) = (0, Vec::new());
@@ -2184,7 +2244,7 @@ mod tests {
         let text = "x `\u{e9}`";
         for show in [Show::Preview, Show::Marks] {
             let m = line_marks(text, &show);
-            let st = runs(text, false, &m, None, &show, &style);
+            let st = runs(text, false, &m, None, &show, Place::default(), &style);
             let shown = st.shown.map_or_else(|| text.to_string(), |s| s.text);
             let mut at = 0;
             for run in &st.runs {
@@ -2202,7 +2262,15 @@ mod tests {
             ("TODO", json!({ "fill": "#00ff00" })),
         ]);
         let m = line_marks("TODO a", &Show::Preview);
-        let st = runs("TODO a", false, &m, None, &Show::Preview, &style);
+        let st = runs(
+            "TODO a",
+            false,
+            &m,
+            None,
+            &Show::Preview,
+            Place::default(),
+            &style,
+        );
         let boxes: Vec<_> = st.boxes.iter().map(|b| (b.at.clone(), b.fill)).collect();
         let looks = &style.words.looks;
         assert_eq!(boxes, [(0..6, looks[1].fill), (0..4, looks[2].fill)]);
@@ -2223,7 +2291,15 @@ mod tests {
         ]);
         let text = "a TODO";
         let m = line_marks(text, &Show::Preview);
-        let st = runs(text, false, &m, None, &Show::Preview, &style);
+        let st = runs(
+            text,
+            false,
+            &m,
+            None,
+            &Show::Preview,
+            Place::default(),
+            &style,
+        );
         let run = &st.runs[1];
         assert_eq!(Some(run.color), style.words.looks[1].color);
         assert_eq!(run.font.weight, style.strong_weight);
@@ -2237,7 +2313,15 @@ mod tests {
     fn a_rule_can_take_bold_away() {
         let style = worded(&[("TODO", json!({ "color": "#ff0000", "bold": false }))]);
         let m = line_marks("**TODO a**", &Show::Preview);
-        let st = runs("**TODO a**", false, &m, None, &Show::Preview, &style);
+        let st = runs(
+            "**TODO a**",
+            false,
+            &m,
+            None,
+            &Show::Preview,
+            Place::default(),
+            &style,
+        );
         assert_eq!(st.runs[0].font.weight, FontWeight::NORMAL);
         assert_eq!(st.runs[1].font.weight, style.strong_weight);
     }
@@ -2320,7 +2404,7 @@ mod tests {
         for level in 1..=6 {
             let text = format!("{} Plan", "#".repeat(level));
             let m = line_marks(&text, &Show::Preview);
-            let styled = runs(&text, false, &m, None, &Show::Preview, &s);
+            let styled = runs(&text, false, &m, None, &Show::Preview, Place::default(), &s);
             assert_eq!(styled.runs[0].font.family, "Georgia", "H{level}");
         }
     }
@@ -2482,7 +2566,7 @@ mod tests {
         let s = EditorStyle::sample();
         let text = "As [see @smith2024, p. 3; -@{a--b}] says.";
         let m = marks(text);
-        let shown = runs(text, false, &m, None, &Show::Preview, &s);
+        let shown = runs(text, false, &m, None, &Show::Preview, Place::default(), &s);
         assert_eq!(
             shown.shown.expect("marks hide").text,
             "As [see smith2024, p. 3; -a--b] says."
@@ -2505,7 +2589,7 @@ mod tests {
             "[; ]".len(),
             "only the brackets and what splits the keys"
         );
-        let raw = runs(text, false, &m, None, &Show::Marks, &s);
+        let raw = runs(text, false, &m, None, &Show::Marks, Place::default(), &s);
         assert!(raw.shown.is_none(), "the caret line shows the source");
     }
 
@@ -2513,7 +2597,15 @@ mod tests {
     fn an_emphasis_mark_inside_a_key_stays_part_of_the_key() {
         let s = EditorStyle::sample();
         let text = "[@_a_] *b*";
-        let shown = runs(text, false, &marks(text), None, &Show::Preview, &s);
+        let shown = runs(
+            text,
+            false,
+            &marks(text),
+            None,
+            &Show::Preview,
+            Place::default(),
+            &s,
+        );
         assert_eq!(shown.shown.expect("marks hide").text, "[_a_] b");
     }
 

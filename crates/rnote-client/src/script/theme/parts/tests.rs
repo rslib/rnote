@@ -27,7 +27,7 @@ fn each_part_has_its_place_in_a_config() {
     let all: Vec<Part> = Part::all().collect();
     assert_eq!(
         all.len(),
-        2 + 2 * COLOR_COUNT + FONT_COUNT + SIZE_COUNT,
+        3 + 2 * COLOR_COUNT + FONT_COUNT + SIZE_COUNT,
         "every name of the table and each color twice"
     );
     assert_eq!(PAGE.path(), "theme.dark.page");

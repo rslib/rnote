@@ -10,6 +10,7 @@ mod completion;
 pub(crate) mod custom_blocks;
 mod find;
 pub(crate) mod flame;
+mod folds;
 mod grid;
 pub(crate) mod highlights;
 mod ime;
@@ -35,9 +36,10 @@ pub(crate) mod svg;
 mod table;
 #[cfg(test)]
 mod tests;
+mod zoom;
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -59,6 +61,7 @@ use rnote_editor::motion::{self, Motion};
 use rnote_editor::{Buffer, Conflict, Editor, Replace, Selection, Selections, changed_range};
 use rnote_pdf::PdfService;
 
+use self::outline::Outline;
 use crate::context_menu::{Items, open_menu};
 use crate::drawn::{object_fit, paint_picture, picture_of};
 use crate::style::{
@@ -66,7 +69,7 @@ use crate::style::{
 };
 use crate::theme::{self, Look, Skin};
 use blocks::{CalloutKind, EmbedKind};
-pub use commands::{Format, MoveItem, PastePlain};
+pub use commands::{Format, MoveItem, PastePlain, Zoom};
 pub(crate) use completion::NoteChoice;
 use completion::{CompletionItem, CompletionState};
 use custom_blocks::{BlockCache, BlockConfig, BlockContext, BlockRegistry, RenderedBlock};
@@ -223,6 +226,8 @@ pub enum EditorEvent {
     },
     /// The `slash` command of this name was taken from the `/` popup.
     RunExtSlash(String),
+    /// A list item or a heading was folded or unfolded: `kept_folds` has them all.
+    Folded,
     /// The badge of a change mark was clicked: open review at `change_id`.
     ClickMarginMark {
         change_id: i64,
@@ -294,6 +299,17 @@ struct Frame {
     /// The badges of the changes, with the change of each.
     badges: Vec<(Hitbox, i64)>,
     overlays: Vec<Overlay>,
+    guides: Vec<Guide>,
+}
+
+/// The line down from the dot of an item, along all that is under it.
+#[derive(Debug, Clone, PartialEq)]
+struct Guide {
+    /// The line of the text that the item is on.
+    item: usize,
+    x: Pixels,
+    top: Pixels,
+    bottom: Pixels,
 }
 
 /// The source editor of one note.
@@ -385,12 +401,20 @@ pub struct EditorView {
     verbatim: OnceCell<Vec<Range<usize>>>,
     /// The line ranges of `$$` blocks; None after the text changed.
     math: Option<Vec<Range<usize>>>,
-    /// The headings (from line 0) whose lines under them are folded away.
-    folded_headings: HashSet<usize>,
-    /// The line count when a heading last folded: another count drops the folds.
-    folded_lines: usize,
-    /// Each folded heading with its folded lines; None after a change.
-    folds: Option<Vec<(usize, Range<usize>)>>,
+    folded: Vec<folds::Fold>,
+    /// The item that shows in place of the whole note.
+    zoom: Option<folds::Fold>,
+    /// What `folded` hides; None after a change.
+    folds: Option<folds::Hidden>,
+    /// The line under the pointer.
+    hover_line: Option<usize>,
+    /// The item whose line of the list is under the pointer.
+    hover_guide: Option<usize>,
+    /// The item whose dot is under the pointer, and the one whose dot the mouse went down on.
+    hover_dot: Option<usize>,
+    pressed_dot: Option<usize>,
+    /// The lists that were in view since the last change, each with its first line.
+    lists: RefCell<Vec<(usize, Rc<Outline>)>>,
     /// The marks in the left margin; an edit clears the change marks over its lines.
     margin_marks: Vec<MarginMark>,
     embed: EmbedContext,
@@ -539,9 +563,14 @@ impl EditorView {
             active: false,
             verbatim: OnceCell::new(),
             math: None,
-            folded_headings: HashSet::new(),
-            folded_lines: 0,
+            folded: Vec::new(),
+            zoom: None,
+            hover_line: None,
+            hover_guide: None,
+            hover_dot: None,
+            pressed_dot: None,
             folds: None,
+            lists: RefCell::default(),
             margin_marks: Vec::new(),
             embed: EmbedContext::default(),
             embed_images: HashMap::new(),
@@ -675,6 +704,7 @@ impl EditorView {
         }
         let prev_min_line = self.first_visible_line();
         self.source_mode = on;
+        self.folds = None;
         let min_line = self.first_visible_line();
         if self.top_line < min_line {
             let at_top = self.top_line == 0 && self.offset <= -self.head_h + px(0.5);
@@ -684,6 +714,7 @@ impl EditorView {
             self.top_line = min_line;
         }
         self.clamp_selections();
+        self.reveal_caret();
         if self.find_open {
             let from = self.selection_range().map_or(0, |r| r.start);
             let min = self.first_visible_byte();
@@ -731,8 +762,15 @@ impl EditorView {
         })
     }
 
-    /// The first line shown in the editor, skipping hidden front matter when a body follows it.
+    /// The first line shown in the editor: after hidden front matter, or the item that the note
+    /// is zoomed in to.
     pub fn first_visible_line(&self) -> usize {
+        let zoomed = self.zoom.as_ref().and_then(|_| self.zoomed());
+        zoomed.map_or_else(|| self.first_line(), |lines| lines.start)
+    }
+
+    /// The first line of the note, skipping hidden front matter when a body follows it.
+    fn first_line(&self) -> usize {
         if !self.hide_front_matter || self.source_mode {
             return 0;
         }
@@ -744,34 +782,33 @@ impl EditorView {
         self.editor.buffer().line_to_byte(self.first_visible_line())
     }
 
+    fn first_byte(&self) -> usize {
+        self.editor.buffer().line_to_byte(self.first_line())
+    }
+
     /// Puts each selection where an edit may be: in the text that shows, and in the cells.
     fn clamp_selections(&mut self) {
+        self.settle_zoom();
         self.fit_selections();
         self.clamp_to_shown();
         self.settle_carets();
+        self.settle_in_lists();
     }
 
     fn clamp_to_shown(&mut self) {
-        if !self.hide_front_matter {
+        if !self.hide_front_matter && self.zoom.is_none() {
             return;
         }
-        let min = self.first_visible_byte();
-        if min == 0
-            || self
-                .editor
-                .selections()
-                .iter()
-                .all(|s| s.anchor >= min && s.head >= min)
-        {
+        let (min, max) = (self.first_shown_byte(), self.end_visible_byte());
+        let is_in = |s: &Selection| min <= s.start() && s.end() <= max;
+        if self.editor.selections().iter().all(is_in) {
             return;
         }
-        let list = self
-            .editor
-            .selections()
-            .iter()
-            .map(|s| Selection::new(s.anchor.max(min), s.head.max(min)))
-            .collect();
-        self.editor.set_selections(Selections::new(list));
+        let clamp = |at: usize| at.clamp(min, max.max(min));
+        let list = self.editor.selections().iter();
+        let list = list.map(|s| Selection::new(clamp(s.anchor), clamp(s.head)));
+        let list = Selections::new(list.collect());
+        self.editor.set_selections(list);
     }
 
     /// Scrolls so `line` is at the top; the first visible line shows the head too.
@@ -867,7 +904,7 @@ impl EditorView {
 
     /// Puts the caret at the start of `line` (0-based) and scrolls it into view.
     pub fn go_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
-        let line = line.max(self.first_visible_line());
+        let line = line.max(self.first_line());
         let at = self.editor.buffer().line_to_byte(line);
         self.go_to_byte(at, cx);
     }
@@ -876,7 +913,7 @@ impl EditorView {
     /// hidden, and scrolls to it.
     pub fn go_to_byte(&mut self, at: usize, cx: &mut Context<Self>) {
         let buf = self.editor.buffer();
-        let first = self.first_visible_line();
+        let first = self.first_line();
         let mut at = at.min(buf.len());
         let mut line = buf.byte_to_line(at);
         if line < first {
@@ -961,6 +998,7 @@ impl EditorView {
     /// text it covered, moved by what went in before it.
     pub fn insert_at(&mut self, offset: usize, text: &str, cx: &mut Context<Self>) {
         let at = self.snap(offset);
+        self.leave_zoom_for(self.editor.buffer().byte_to_line(at));
         let kept = self.editor.selections().clone();
         self.editor
             .set_selections(Selections::new(vec![Selection::new(at, at)]));
@@ -1031,7 +1069,7 @@ impl EditorView {
             s.select_all(window, cx);
         });
         self.find_open = true;
-        let min = self.first_visible_byte();
+        let min = self.first_byte();
         self.find_origin = sel.start.max(min);
         self.find
             .search_min(&self.editor.text(), &query, self.find_origin, min);
@@ -1050,7 +1088,7 @@ impl EditorView {
 
     /// The query changed: select the first match from where the field opened.
     fn find_typed(&mut self, query: &str, cx: &mut Context<Self>) {
-        let min = self.first_visible_byte();
+        let min = self.first_byte();
         self.find
             .search_min(&self.editor.text(), query, self.find_origin.max(min), min);
         if let Some(r) = self.find.current_range() {
@@ -1061,7 +1099,7 @@ impl EditorView {
 
     /// Selects the next (or previous) match of the last query, wrapping.
     fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let min = self.first_visible_byte();
+        let min = self.first_byte();
         let sel = self.selection_range().unwrap_or(min..min);
         if !self.find_open {
             self.find
@@ -1074,7 +1112,7 @@ impl EditorView {
     }
 
     fn select_match(&mut self, r: Range<usize>, cx: &mut Context<Self>) {
-        let min = self.first_visible_byte();
+        let min = self.first_byte();
         let start = r.start.max(min);
         let end = r.end.max(start);
         self.reveal_line(self.editor.buffer().byte_to_line(start));
@@ -1090,13 +1128,11 @@ impl EditorView {
         self.verbatim.take();
         self.math = None;
         self.folds = None;
+        self.lists.take();
         self.grids.forget();
-        if self.editor.buffer().line_count() != self.folded_lines {
-            self.folded_headings.clear();
-        }
         self.completion = None;
         if self.find_open {
-            let min = self.first_visible_byte();
+            let min = self.first_byte();
             let from = self.selection_range().map_or(min, |r| r.start.max(min));
             self.find.refresh_min(&self.editor.text(), from, min);
         }
@@ -1116,7 +1152,7 @@ impl EditorView {
     /// height of a line that is not in view do not count.
     pub fn shown_part(&self) -> (f32, f32) {
         let first = self.first_visible_line();
-        let count = self.editor.buffer().line_count().saturating_sub(first);
+        let count = self.end_visible_line().saturating_sub(first);
         let lines = &self.frame.lines;
         // The lines at the top and at the bottom count only for what shows of them.
         let part_of = |line: &FrameLine, hidden: Pixels| {
@@ -1142,7 +1178,7 @@ impl EditorView {
     /// Scrolls so the line at `part` of the note, from 0 to 1, is at the top.
     pub fn scroll_to_part(&mut self, part: f32, cx: &mut Context<Self>) {
         let first = self.first_visible_line();
-        let count = self.editor.buffer().line_count().saturating_sub(first);
+        let count = self.end_visible_line().saturating_sub(first);
         self.scroll_to_line(first + (count as f32 * part.clamp(0.0, 1.0)) as usize, cx);
     }
 
@@ -1316,10 +1352,13 @@ impl EditorView {
             Some(row) => row,
             None => self.show_of(ix, &text, start..end),
         };
+        let place = self.place_in_list(ix, &text, &show, window);
         let (width, style) = (self.laid_width, &self.style);
-        self.cache.get(text, marked, ix == 0, show.clone(), |t, m| {
-            LaidLine::shape(t, ix == 0, m, &show, width, style, window)
-        })
+        let first = ix == 0;
+        self.cache
+            .get(text, marked, first, show.clone(), place, |t, m| {
+                LaidLine::shape(t, first, m, &show, place, width, style, window)
+            })
     }
 
     /// How line `ix`, whose text is `text` and whose bytes are `line`, draws.
@@ -1584,37 +1623,9 @@ impl EditorView {
         Some((h + EMBED_GAP) as u32)
     }
 
-    /// The lines of each fold: the verbatim lines, then each folded heading's range.
-    fn ensure_folds(&mut self) {
-        if self.folds.is_some() {
-            return;
-        }
-        let mut folds = Vec::new();
-        if !self.folded_headings.is_empty() {
-            let text = self.editor.text();
-            let lines: Vec<&str> = text.split('\n').collect();
-            let verbatim = self.verbatim_or_scan();
-            let mut heads: Vec<usize> = self.folded_headings.iter().copied().collect();
-            heads.sort_unstable();
-            folds.extend(
-                heads.into_iter().filter_map(|h| {
-                    blocks::heading_fold_range(&lines, h, verbatim).map(|r| (h, r))
-                }),
-            );
-        }
-        self.folds = Some(folds);
-    }
-
     fn verbatim_or_scan(&self) -> &[Range<usize>] {
         self.verbatim
             .get_or_init(|| layout::verbatim_lines(self.editor.buffer()))
-    }
-
-    /// True when a fold hides line `ix`.
-    fn is_hidden(&self, ix: usize) -> bool {
-        self.folds
-            .as_deref()
-            .is_some_and(|f| f.iter().any(|(_, r)| r.contains(&ix)))
     }
 
     /// The height of line `ix` in the flow: none when a fold hides it.
@@ -1630,97 +1641,6 @@ impl EditorView {
             px(0.0)
         } else {
             self.laid(ix, window).height() + self.make_height(ix)
-        }
-    }
-
-    /// Unfolds each heading whose folded lines hold line `ix`.
-    fn reveal_line(&mut self, ix: usize) {
-        if self.folded_headings.is_empty() {
-            return;
-        }
-        self.ensure_folds();
-        let open: Vec<usize> = self
-            .folds
-            .iter()
-            .flatten()
-            .filter(|(_, r)| r.contains(&ix))
-            .map(|(h, _)| *h)
-            .collect();
-        if open.is_empty() {
-            return;
-        }
-        for h in open {
-            self.folded_headings.remove(&h);
-        }
-        self.folds = None;
-        self.frame.stale = true;
-    }
-
-    /// A caret that a move put on a folded line unfolds it.
-    fn reveal_caret(&mut self) {
-        if let Some(at) = self.single_caret() {
-            self.reveal_line(self.editor.buffer().byte_to_line(at));
-        }
-    }
-
-    /// Folds the lines under heading `heading_line` (from 0) or, when they are folded,
-    /// shows them again. A line that is no heading, or a heading with nothing under it,
-    /// changes nothing.
-    pub fn toggle_fold(&mut self, heading_line: usize, cx: &mut Context<Self>) {
-        if self.folded_headings.remove(&heading_line) {
-            self.folds = None;
-            self.frame.stale = true;
-            cx.notify();
-            return;
-        }
-        let text = self.editor.text();
-        let lines: Vec<&str> = text.split('\n').collect();
-        let verbatim = self.verbatim_or_scan();
-        if let Some(range) = blocks::heading_fold_range(&lines, heading_line, verbatim) {
-            self.fold(heading_line, range, cx);
-        }
-    }
-
-    fn fold(&mut self, heading: usize, range: Range<usize>, cx: &mut Context<Self>) {
-        self.folded_headings.insert(heading);
-        self.folded_lines = self.editor.buffer().line_count();
-        self.folds = None;
-        self.frame.stale = true;
-        let buf = self.editor.buffer();
-        if self.editor.selections().iter().any(|s| {
-            let lo = buf.byte_to_line(s.start());
-            let hi = buf.byte_to_line(s.end());
-            lo < range.end && hi >= range.start
-        }) {
-            let at = buf.line_to_byte(heading) + self.line_text(heading).len();
-            self.editor
-                .set_selections(Selections::new(vec![Selection::cursor(at)]));
-            self.autoscroll = true;
-        }
-        cx.notify();
-    }
-
-    /// Cmd+Alt+[ folds the nearest heading at or above the caret that has lines under it
-    /// and is not folded; Cmd+Alt+] unfolds the nearest folded one.
-    fn fold_at_caret(&mut self, fold: bool, cx: &mut Context<Self>) {
-        let line = self.editor.buffer().byte_to_line(self.head());
-        if !fold {
-            if let Some(h) = (0..=line).rev().find(|h| self.folded_headings.contains(h)) {
-                self.toggle_fold(h, cx);
-            }
-            return;
-        }
-        let text = self.editor.text();
-        let lines: Vec<&str> = text.split('\n').collect();
-        let verbatim = self.verbatim_or_scan();
-        let found = (self.first_visible_line()..=line).rev().find_map(|ix| {
-            if self.folded_headings.contains(&ix) {
-                return None;
-            }
-            blocks::heading_fold_range(&lines, ix, verbatim).map(|r| (ix, r))
-        });
-        if let Some((h, range)) = found {
-            self.fold(h, range, cx);
         }
     }
 
@@ -1814,7 +1734,7 @@ impl EditorView {
             self.laid_width = width;
         }
         self.cache.begin_frame();
-        let count = self.editor.buffer().line_count();
+        let count = self.end_visible_line();
         let min_line = self.first_visible_line();
         self.top_line = self.top_line.max(min_line).min(count.saturating_sub(1));
         let view_h = bounds.size.height;
@@ -1844,10 +1764,8 @@ impl EditorView {
         }
 
         // A fold that grew over the top line leaves the view at the heading above it.
-        if self.is_hidden(self.top_line) {
-            while self.top_line > min_line && self.is_hidden(self.top_line) {
-                self.top_line -= 1;
-            }
+        if let Some(hidden) = self.hidden_at(self.top_line) {
+            self.top_line = (hidden.start - 1).max(min_line);
             self.offset = px(0.0);
         }
 
@@ -1866,8 +1784,8 @@ impl EditorView {
         let mut y = -self.offset;
         let mut ix = self.top_line;
         while ix < count && y < view_h {
-            if self.is_hidden(ix) {
-                ix += 1;
+            if let Some(hidden) = self.hidden_at(ix) {
+                ix = hidden.end;
                 continue;
             }
             let laid = self.laid(ix, window);
@@ -1902,6 +1820,7 @@ impl EditorView {
             let y = view_h + px(10_000.);
             overlays.push(Overlay::Part { at: live, y });
         }
+        let guides = self.guides_for(&lines);
         self.frame = Frame {
             bounds,
             lines,
@@ -1911,6 +1830,7 @@ impl EditorView {
             hitbox: None,
             badges: Vec::new(),
             overlays,
+            guides,
         };
     }
 
@@ -2253,6 +2173,8 @@ impl EditorView {
         self.text_changed();
         self.upstream = false;
         self.map_marks(edits);
+        self.settle_zoom();
+        self.follow_caret();
         self.last_head = self.head();
         self.clear_edited_marks(edits);
         self.clamp_selections();
@@ -2272,6 +2194,7 @@ impl EditorView {
     fn after_move(&mut self, cx: &mut Context<Self>) {
         self.skip_parts();
         self.settle_carets();
+        self.settle_in_lists();
         self.reveal_caret();
         self.refresh_completion(false, cx);
         self.upstream = false;
@@ -2308,6 +2231,7 @@ impl EditorView {
         self.find_origin = origin.iter().next().map_or(0, |s| s.head);
         self.tables.map(self.editor.buffer(), edits);
         self.grids.map(edits);
+        self.map_folds(edits);
         self.conflicts
             .retain_mut(|c| match map_through(&c.range_in_merged, edits) {
                 Some(r) => {
@@ -2603,7 +2527,9 @@ impl EditorView {
             };
             let top = bounds.origin.y + first.y - above;
             let height = last.y + last.laid.height() - first.y + above + below;
-            let at = Bounds::new(point(bounds.origin.x, top), size(self.laid_width, height));
+            let left = first.laid.left;
+            let at = point(bounds.origin.x + left, top);
+            let at = Bounds::new(at, size(self.laid_width - left, height));
             let edge = if look.border.is_some() {
                 px(1.0)
             } else {
@@ -2687,6 +2613,8 @@ impl EditorView {
             if let Some(look) = style.quote_box {
                 self.paint_quote_boxes(look, bounds, window);
             }
+            self.paint_guides(window);
+            self.paint_dot(window);
             // Under the selection, so a selected highlight still shows as selected.
             for l in &self.frame.lines {
                 self.in_grid(l, window, |window| {
@@ -2711,7 +2639,8 @@ impl EditorView {
                 }
                 if l.laid.quote && (l.bar.is_some() || style.quote_box.is_none()) {
                     let h = l.laid.row_h * l.laid.rows() as f32;
-                    let bar = Bounds::new(point(o.x, top), size(layout::QUOTE_BAR, h));
+                    let at = point(o.x + l.laid.left, top);
+                    let bar = Bounds::new(at, size(layout::QUOTE_BAR, h));
                     let color = l.bar.map_or(style.quote_bar, |k| style.callout_color(k));
                     window.paint_quad(fill(bar, color));
                 }
@@ -3051,8 +2980,11 @@ impl Render for EditorView {
         let paint_view = view.clone();
         let field = self.render_find(cx);
         let popup = self.render_completion(cx);
-        let head = self.head.clone().map(|f| f(window, cx));
-        let foot = self.foot.clone().map(|f| f(window, cx));
+        let zoomed = self.zoom_decor(cx);
+        let foot = self.foot.clone().filter(|_| zoomed.is_none());
+        let head = zoomed.or_else(|| self.head.clone());
+        let head = head.map(|f| f(window, cx));
+        let foot = foot.map(|f| f(window, cx));
         let body = div()
             .id("rnote-editor")
             .track_focus(&self.focus)
@@ -3093,6 +3025,7 @@ impl Render for EditorView {
                     cx.notify();
                 }
                 if !hovered {
+                    this.hover_list(None, cx);
                     this.hover_at(None, false, cx);
                     this.hover_grid(None, cx);
                 }
@@ -3142,7 +3075,10 @@ impl Render for EditorView {
                             view.update(cx, |this, _| {
                                 this.set_head_h(head_h);
                                 this.layout(bounds, window);
-                                let boxes: Vec<_> = this.task_rects().map(|(b, ..)| b).collect();
+                                let boxes = this.task_rects().map(|(b, ..)| b);
+                                let boxes: Vec<_> = boxes.chain(this.guide_rects()).collect();
+                                let dots = this.dot_rects().map(|(b, _)| b);
+                                let boxes: Vec<_> = boxes.into_iter().chain(dots).collect();
                                 (
                                     this.frame.head_y,
                                     this.frame.foot_y,

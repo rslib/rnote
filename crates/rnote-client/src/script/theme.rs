@@ -78,6 +78,23 @@ const MODES: [(&str, Mode); 3] = [
     ("dark", Mode::Dark),
 ];
 
+/// When the lines that join the items of a list show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ListLines {
+    #[default]
+    Soft,
+    /// Only the one around the pointer.
+    Hover,
+    None,
+}
+
+/// The values of `listLines`, with their names in the settings.
+pub const LIST_LINES: [(&str, &str, ListLines); 3] = [
+    ("soft", "Soft", ListLines::Soft),
+    ("hover", "Under the mouse", ListLines::Hover),
+    ("none", "None", ListLines::None),
+];
+
 /// The names of the colors, in the order of `TABLE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorName {
@@ -231,6 +248,7 @@ pub enum Kind {
         step: f32,
         unit: &'static str,
     },
+    ListLines,
     /// A name inside `light` and `dark`.
     Color(ColorName, ColorDefault),
 }
@@ -300,7 +318,7 @@ const fn fixed(name: ColorName, light: u32, dark: u32) -> Kind {
 
 /// Every name of `theme()`. The names of the colors come last.
 #[rustfmt::skip]
-pub const TABLE: [Setting; 15 + COLOR_COUNT] = [
+pub const TABLE: [Setting; 16 + COLOR_COUNT] = [
     set("mode", "Light, dark or the same as the system.", Kind::Mode).shown("Mode", ""),
     set("base", "The built-in theme to start with.", Kind::Base).shown("Theme", ""),
     set("light", "Colors for light mode.", Kind::Colors),
@@ -316,6 +334,7 @@ pub const TABLE: [Setting; 15 + COLOR_COUNT] = [
     set("uiSize", "Text size in px for the sidebar, tabs and menus.", px(SizeName::Ui, 12.0, 16.0, 13.0, 1.0)).shown("Sidebar text", ""),
     set("rowHeight", "Sidebar row height in px. It grows to fit the text if needed.", px(SizeName::Row, 24.0, 36.0, 28.0, 1.0)).shown("Row height", ""),
     set("radius", "Corner radius in px.", px(SizeName::Radius, 0.0, 12.0, 6.0, 1.0)).shown("Corners", ""),
+    set("listLines", "The lines between the items of a list: always soft, only under the mouse or none.", Kind::ListLines).shown("List lines", "between the items of a list"),
     set("page", "The note and its tabs.", main(0)).shown("Page", "the note and its tabs"),
     set("sidebar", "The note list. The default is `page`.", Kind::Color(ColorName::Sidebar, ColorDefault::Page)).shown("Sidebar", "the list of notes"),
     set("text", "Text, icons and buttons.", main(1)).shown("Text", "words, icons and buttons"),
@@ -438,6 +457,7 @@ pub type Colors = [Option<Color>; COLOR_COUNT];
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ThemeValues {
     pub mode: Mode,
+    list_lines: Option<ListLines>,
     base: Option<&'static Base>,
     light: Colors,
     dark: Colors,
@@ -599,6 +619,10 @@ impl ThemeValues {
                     ));
                 }
             },
+            Kind::ListLines => match LIST_LINES.iter().find(|(name, ..)| value == name) {
+                Some((.., lines)) => self.list_lines = Some(*lines),
+                None => problem(unknown("listLines", value, LIST_LINES.iter().map(|l| l.0))),
+            },
             Kind::Color(..) => {}
         }
     }
@@ -613,6 +637,10 @@ impl ThemeValues {
             });
             default.expect("each size is in the table")
         })
+    }
+
+    pub fn list_lines(&self) -> ListLines {
+        self.list_lines.unwrap_or_default()
     }
 
     /// The font that the config names, or `None` for the default.
