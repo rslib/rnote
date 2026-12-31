@@ -287,7 +287,7 @@ pub fn restarts_at(end: Instant, cx: &App) -> bool {
     matches!(cx.global::<Updates>().now, Now::Restarting(now) if now == end)
 }
 
-fn is_restarting(cx: &App) -> bool {
+pub fn is_restarting(cx: &App) -> bool {
     let now = cx.try_global::<Updates>().map(|updates| &updates.now);
     matches!(now, Some(Now::Restarting(_)))
 }

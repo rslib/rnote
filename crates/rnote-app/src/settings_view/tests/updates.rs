@@ -171,6 +171,12 @@ fn the_x_works_while_the_notes_are_saved(cx: &mut TestAppContext) {
         crate::shell::quit_to_update(end, cx);
         crate::updates::stop_restart(cx);
     });
+    // One that ends in that time does not stay at its last second.
+    cx.update(|cx| {
+        crate::updates::restart(cx);
+        crate::shell::quit_to_update(cx.background_executor().now(), cx);
+        assert!(!crate::updates::is_restarting(cx));
+    });
     // A second countdown takes its own time.
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(1));

@@ -175,7 +175,7 @@ pub struct Lock(#[allow(dead_code)] File);
 impl Lock {
     /// `data` is the data folder of rnote. `None` when another program has the lock.
     pub fn take(data: &Path) -> io::Result<Option<Self>> {
-        match Self::lock(data, libc::LOCK_NB) {
+        match Self::open(data, libc::LOCK_NB) {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
             done => done.map(Some),
         }
@@ -183,10 +183,10 @@ impl Lock {
 
     /// Waits until the other program is done.
     pub fn wait(data: &Path) -> io::Result<Self> {
-        Self::lock(data, 0)
+        Self::open(data, 0)
     }
 
-    fn lock(data: &Path, how: i32) -> io::Result<Self> {
+    fn open(data: &Path, how: i32) -> io::Result<Self> {
         fs::create_dir_all(data)?;
         let file = File::create(data.join("update.lock"))?;
         match unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | how) } {

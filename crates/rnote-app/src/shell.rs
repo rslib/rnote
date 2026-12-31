@@ -699,6 +699,10 @@ pub fn quit_to_update(end: Instant, cx: &mut App) {
 fn leave(to_update: Option<Instant>, cx: &mut App) {
     let attempt = &mut cx.default_global::<QuitAttempt>().0;
     if attempt.busy {
+        // Its countdown is over, and the arrow can start a new one.
+        if to_update.is_some() {
+            updates::stop_restart(cx);
+        }
         return;
     }
     attempt.busy = true;
