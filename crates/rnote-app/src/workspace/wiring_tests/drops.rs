@@ -96,6 +96,48 @@ fn an_item_dropped_on_a_note_goes_to_its_last_list(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_note_with_its_folder_is_one_row(cx: &mut TestAppContext) {
+    let notes = [
+        ("A.md", "a"),
+        ("X.md", "x"),
+        ("X/a.md", "in"),
+        ("z.md", "z"),
+    ];
+    let (d, _) = open_vault(&notes, cx);
+    let vcx = &mut VisualTestContext::from_window(d.w.into(), cx);
+    let current = |vcx: &mut VisualTestContext| {
+        d.ws.read_with(vcx, |w, _| w.layout.current().map(str::to_string))
+    };
+    let click_at = |at: Point<Pixels>, vcx: &mut VisualTestContext| {
+        vcx.simulate_click(at, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    assert!(vcx.debug_bounds("row-X").is_none(), "the folder has no row");
+    let fold = vcx.debug_bounds("fold-X.md").unwrap().center();
+    click_at(fold, vcx);
+    assert!(vcx.debug_bounds("row-X/a.md").is_some());
+    assert_eq!(
+        current(vcx).as_deref(),
+        Some("A.md"),
+        "the arrow opens no note"
+    );
+    click_at(fold, vcx);
+    assert!(vcx.debug_bounds("row-X/a.md").is_none());
+    let name = row("X.md", vcx);
+    click_at(name, vcx);
+    assert_eq!(current(vcx).as_deref(), Some("X.md"));
+    // The note does not go into its own folder, and another one does.
+    drag(name, fold, vcx);
+    let from = row("z.md", vcx);
+    drag(from, name, vcx);
+    wait(&d, vcx, "the note to move", |_| {
+        on_disk(&d, "X/z.md") == "z"
+    });
+    assert_eq!(on_disk(&d, "X.md"), "x");
+}
+
+#[gpui_kit::test]
 fn an_item_dropped_on_a_folder_is_a_note_there(cx: &mut TestAppContext) {
     let notes = [
         ("A.md", "- a\n- [ ] do *b*\n  - c\n- [[Old]]\n"),

@@ -48,6 +48,8 @@ use tree::{Row, RowKind};
 
 /// The fill of the open row, as text at this strength.
 const ROW_FILL: f32 = 0.06;
+/// The width of the place in a row that shows and hides the notes under a note.
+const FOLD_W: f32 = 40.0;
 const EXT_SECTION_H: f32 = 240.0;
 /// The engine keeps no copy of a larger file that goes to the Trash.
 const LARGE_FILE: u64 = 10 * 1024 * 1024;
@@ -157,10 +159,7 @@ impl Sidebar {
         cx: &mut App,
     ) -> Option<Rc<SkinNode>> {
         let row = &self.rows[ix];
-        let (count, is_unfolded) = match row.kind {
-            RowKind::Folder { count, open } => (count, open),
-            RowKind::Note => (0, false),
-        };
+        let (is_unfolded, count) = row.fold().unwrap_or_default();
         let data = serde_json::json!({
             "index": ix,
             "title": row.name,
@@ -168,7 +167,7 @@ impl Sidebar {
             "depth": row.depth,
             "isOpen": open == Some(row.path.as_str()),
             "isFocused": focused && self.selected.as_ref() == Some(&row.path),
-            "isFolder": matches!(row.kind, RowKind::Folder { .. }),
+            "isFolder": row.is_folder(),
             "isUnfolded": is_unfolded,
             "count": count,
             "isSecret": rnote_core::is_sealed_path(&row.path),
@@ -206,7 +205,7 @@ impl Sidebar {
     }
 
     fn index_of(&self, path: &str) -> Option<usize> {
-        self.rows.iter().position(|r| r.path == path)
+        self.rows.iter().position(|r| r.is_of(path))
     }
 
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -285,15 +284,26 @@ impl Sidebar {
                 self.vault
                     .update(cx, |v, cx| v.toggle_folder(&row.path, alt, cx));
             }
-            RowKind::Note if preview => {
+            RowKind::Note | RowKind::Pair { .. } if preview => {
                 self.workspace
                     .update(cx, |w, cx| w.preview_note(&row.path, cx));
             }
-            RowKind::Note => {
+            RowKind::Note | RowKind::Pair { .. } => {
                 self.workspace
                     .update(cx, |w, cx| w.open_note(&row.path, cx));
             }
         }
+    }
+
+    /// Shows or hides what is in the folder of the row, with all below it on `alt`.
+    fn toggle(&mut self, ix: usize, alt: bool, cx: &mut Context<Self>) {
+        let folder = self.rows.get(ix).and_then(|row| row.folder());
+        let Some(folder) = folder.map(str::to_string) else {
+            return;
+        };
+        self.select(ix, cx);
+        self.vault
+            .update(cx, |v, cx| v.toggle_folder(&folder, alt, cx));
     }
 
     fn on_up(&mut self, _: &TreeUp, _: &mut Window, cx: &mut Context<Self>) {
@@ -318,10 +328,10 @@ impl Sidebar {
         let Some(row) = self.selected_row().cloned() else {
             return;
         };
-        match row.kind {
-            RowKind::Folder { open: true, .. } => {
+        match (row.fold(), row.folder()) {
+            (Some((true, _)), Some(folder)) => {
                 self.vault
-                    .update(cx, |v, cx| v.set_folder_open(&row.path, false, cx));
+                    .update(cx, |v, cx| v.set_folder_open(folder, false, cx));
             }
             _ => {
                 if let Some((dir, _)) = row.path.rsplit_once('/')
@@ -337,17 +347,17 @@ impl Sidebar {
         let Some(row) = self.selected_row().cloned() else {
             return;
         };
-        match row.kind {
-            RowKind::Folder { open: false, .. } => {
+        match (row.fold(), row.folder()) {
+            (Some((false, _)), Some(folder)) => {
                 self.vault
-                    .update(cx, |v, cx| v.set_folder_open(&row.path, true, cx));
+                    .update(cx, |v, cx| v.set_folder_open(folder, true, cx));
             }
-            RowKind::Folder { open: true, .. } => {
+            (Some((true, _)), _) => {
                 if let Some(ix) = self.index_of(&row.path) {
                     self.select(ix + 1, cx);
                 }
             }
-            RowKind::Note => {
+            _ => {
                 self.workspace
                     .update(cx, |w, cx| w.open_note(&row.path, cx));
             }
@@ -394,7 +404,7 @@ impl Sidebar {
         let Some(row) = self.selected_row().cloned() else {
             return;
         };
-        if row.kind != RowKind::Note {
+        if row.is_folder() {
             return;
         }
         let input = cx.new(|cx| InputState::new(window, cx).default_value(row.name.clone()));
@@ -449,7 +459,7 @@ impl Sidebar {
         let Some(row) = self.selected_row().cloned() else {
             return;
         };
-        if row.kind == RowKind::Note {
+        if !row.is_folder() {
             self.ask_delete(&row.path, window, cx);
         }
     }
@@ -522,7 +532,7 @@ impl Sidebar {
         let row_h = dress.height(p.sizes.row_height);
         let peek = peeker(&self.vault);
         let selected = focused && self.selected.as_deref() == Some(row.path.as_str());
-        let folder = matches!(row.kind, RowKind::Folder { .. });
+        let folder = row.is_folder();
         let x = tree_icon_x(row.depth);
         let text_x = x + TREE_ICON + TREE_ICON_GAP;
         let lines = self.lines.get(ix).copied().unwrap_or_default();
@@ -563,7 +573,8 @@ impl Sidebar {
                 .into_any_element();
         }
         let is_open = open_path == Some(row.path.as_str());
-        let menu_open = matches!(row.kind, RowKind::Folder { open: true, .. });
+        let fold = row.fold();
+        let menu_open = fold.is_some_and(|(open, _)| open);
         let selector = format!("row-{}", row.path);
         let is_drawn = self.is_file_drawn(cx);
         let tree = match is_drawn {
@@ -594,21 +605,18 @@ impl Sidebar {
                     p,
                 ))
             })
-            .when_some(
-                match row.kind {
-                    RowKind::Folder { count, .. } => Some(count),
-                    RowKind::Note => None,
-                },
-                |d, count| {
-                    d.child(
-                        dress
-                            .quiet(div())
-                            .flex_none()
-                            .text_size(px(p.sizes.small()))
-                            .child(count.to_string()),
-                    )
-                },
-            );
+            .when_some(fold, |d, (open, count)| {
+                let small = px(p.sizes.small());
+                let arrow = match open {
+                    true => IconName::ChevronDown,
+                    false => IconName::ChevronRight,
+                };
+                let quiet = |el: Div| dress.quiet(el).flex_none();
+                d.when(!folder, |d| {
+                    d.child(quiet(div()).child(Icon::new(arrow).size(small)))
+                })
+                .child(quiet(div()).text_size(small).child(count.to_string()))
+            });
         let row_el = h_flex()
             .id(("row", ix))
             .relative()
@@ -673,9 +681,13 @@ impl Sidebar {
                     let items = match (folder, menu_open) {
                         (true, true) => Items::default().action("Fold", TreeToggle),
                         (true, false) => Items::default().action("Unfold", TreeToggle),
-                        (false, _) => Items::default()
-                            .action("Rename", TreeRename)
-                            .action("Move to Trash...", TreeDelete),
+                        (false, _) => match fold {
+                            Some((true, _)) => Items::default().action("Fold", TreeLeft),
+                            Some((false, _)) => Items::default().action("Unfold", TreeRight),
+                            None => Items::default(),
+                        }
+                        .action("Rename", TreeRename)
+                        .action("Move to Trash...", TreeDelete),
                     };
                     cx.stop_propagation();
                     open_menu(&this.workspace.downgrade(), items, ev.position, window, cx);
@@ -700,6 +712,26 @@ impl Sidebar {
                 });
                 d.hoverable_tooltip(move |_, cx| peek(&path, cx))
                     .tooltip_show_delay(LIST_PEEK)
+            })
+            .when(!folder && fold.is_some(), |d| {
+                // Over the arrow and the count, also in a row that a skin draws.
+                let selector = format!("fold-{}", row.path);
+                d.child(
+                    div()
+                        .id(("fold", ix))
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .h_full()
+                        .w(px(FOLD_W))
+                        .debug_selector(|| selector)
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            window.focus(&this.focus, cx);
+                            this.workspace.update(cx, |w, _| w.focus_note = false);
+                            this.toggle(ix, ev.modifiers().alt, cx);
+                        })),
+                )
             });
         div()
             .w_full()

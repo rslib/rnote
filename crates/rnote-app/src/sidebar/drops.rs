@@ -8,7 +8,7 @@ use gpui_kit::{
 };
 
 use super::Sidebar;
-use super::tree::{RowKind, parent, title};
+use super::tree::{self, parent, title};
 use crate::editor::drag::DraggedItem;
 use crate::theme::{Skin, tint};
 
@@ -42,6 +42,13 @@ pub(super) enum Drop {
     Note(String),
 }
 
+impl Drop {
+    fn path(&self) -> &str {
+        let (Drop::Folder(path) | Drop::Note(path)) = self;
+        path
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Drops {
     on: Option<Drop>,
@@ -61,9 +68,10 @@ impl Sidebar {
             return;
         }
         let closed = self.rows.iter().find(|row| {
-            row.is_closed_folder() && on.as_ref() == Some(&Drop::Folder(row.path.clone()))
+            let is_on = on.as_ref().is_some_and(|on| row.is_of(on.path()));
+            is_on && matches!(row.fold(), Some((false, _)))
         });
-        let folder = closed.map(|row| row.path.clone());
+        let folder = closed.and_then(|row| row.folder().map(str::to_string));
         self.drops.opens = folder.map(|folder| {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(OPEN_AFTER).await;
@@ -83,7 +91,7 @@ impl Sidebar {
     /// Whether the row `path` takes what the mouse holds now.
     pub(super) fn takes_drop(&self, path: &str, cx: &Context<Self>) -> bool {
         let on = self.drops.on.as_ref().filter(|_| cx.has_active_drag());
-        on.is_some_and(|(Drop::Folder(on) | Drop::Note(on))| on == path)
+        on.is_some_and(|on| on.path() == path || tree::folder_of(path) == Some(on.path()))
     }
 
     /// The list of files `list` with what it takes from the mouse. Each row is `row_h` px high.
@@ -108,9 +116,7 @@ impl Sidebar {
                     let is_in = e.bounds.contains(&at) && !held.stays;
                     let row = this.row_at(at, e.bounds, row_h).map(|ix| &this.rows[ix]);
                     let on = match row {
-                        Some(row) if row.kind != RowKind::Note => {
-                            Some(Drop::Folder(row.path.clone()))
-                        }
+                        Some(row) if row.is_folder() => Some(Drop::Folder(row.path.clone())),
                         Some(row) => {
                             let path = row.path.clone();
                             let takes =
@@ -129,12 +135,16 @@ impl Sidebar {
                 cx.listener(move |this, e: &DragMoveEvent<DraggedNote>, _, cx| {
                     let at = e.event.position;
                     let row = this.row_at(at, e.bounds, row_h).map(|ix| &this.rows[ix]);
-                    let folder = match row {
-                        Some(row) if row.kind != RowKind::Note => row.path.clone(),
-                        Some(row) => parent(&row.path).to_string(),
-                        None => String::new(),
-                    };
-                    let is_other = e.bounds.contains(&at) && parent(&e.drag(cx).path) != folder;
+                    let held = &e.drag(cx).path;
+                    // A note does not go into its own folder.
+                    let folder = row.map_or("", |row| {
+                        let folder = row.folder().filter(|_| *row.path != **held);
+                        folder.unwrap_or(parent(&row.path))
+                    });
+                    let folder = folder.to_string();
+                    let own = tree::folder_of(held).map(|own| format!("{own}/"));
+                    let is_own = own.is_some_and(|own| format!("{folder}/").starts_with(&own));
+                    let is_other = e.bounds.contains(&at) && parent(held) != folder && !is_own;
                     this.drop_on(is_other.then_some(Drop::Folder(folder)), cx);
                 }),
             )
