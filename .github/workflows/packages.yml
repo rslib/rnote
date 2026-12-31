@@ -1,6 +1,7 @@
 name: packages
 
-# Builds and tries the packages of the commit that a nightly or a release asks for.
+# Builds and tries the packages of the commit that a nightly or a release asks for. It keeps no
+# cache, because one night of them would push out the ones that the pull requests use.
 on:
   workflow_call:
     inputs:
@@ -40,7 +41,6 @@ jobs:
           libxcb1-dev libfontconfig-dev libfreetype-dev patchelf file
           libvulkan1 mesa-vulkan-drivers xvfb xauth
       - run: rustup toolchain install stable --profile minimal
-      - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked --workspace --bins
         env:
           RNOTE_RELEASE: ${{ inputs.release }}

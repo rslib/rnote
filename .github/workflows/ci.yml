@@ -35,6 +35,11 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $LINUX_PACKAGES
       - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt
       - uses: Swatinem/rust-cache@v2
+        with:
+          # A cache of a pull request helps no other one, and all caches share 10 GB.
+          save-if: ${{ github.ref == 'refs/heads/trunk' }}
+          # Else a test that fails on trunk leaves the next pull requests without one.
+          cache-on-failure: true
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
@@ -48,4 +53,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $LINUX_PACKAGES
       - run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/trunk' }}
+          cache-on-failure: true
       - run: cargo run --release -p rnote-bench -- --notes 5000
