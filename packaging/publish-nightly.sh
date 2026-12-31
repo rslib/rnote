@@ -32,9 +32,10 @@ set_tag() {
 # old one with this tag goes, so the link is away only for a moment.
 publish() {
   gh release create "$next" --draft --prerelease --title "$2" --notes "$3" rnote-* latest.json SHA256SUMS
-  if releases '.[] | select(.isDraft | not) | .tagName' | grep -x "$1" > /dev/null; then
-    gh release delete "$1" --yes
-  fi
+  # A list that fails must stop the script here, so this is not in the `if` or with `local`.
+  local published
+  published=$(again releases '.[] | select(.isDraft | not) | .tagName')
+  if grep -qx "$1" <<< "$published"; then gh release delete "$1" --yes; fi
   # The tag moves after the delete. The plan of the next night compares it, and must not see it on the old release.
   again set_tag "$1"
   again gh release edit "$next" --tag "$1" --draft=false
