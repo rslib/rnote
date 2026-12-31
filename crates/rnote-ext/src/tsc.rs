@@ -153,7 +153,6 @@ fn unpack(bytes: &[u8], to: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
 
     const HOUR: Duration = Duration::from_secs(3600);
@@ -230,9 +229,8 @@ mod tests {
     #[test]
     fn no_internet_is_a_plain_reason() {
         let dir = tempfile::tempdir().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/", listener.local_addr().unwrap());
-        drop(listener);
+        // No program listens on port 1, and another test can take a port that was free.
+        let url = "http://127.0.0.1:1/".to_string();
         let package = Package { url, sha512: "" };
         let why = find_in(dir.path(), &package, HOUR, || {}).unwrap_err();
         assert!(why.contains("there is no connection"), "{why}");
