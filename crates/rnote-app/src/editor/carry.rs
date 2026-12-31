@@ -8,7 +8,7 @@ use gpui_kit::Context;
 use rnote_editor::{Buffer, Selection, Selections};
 
 use super::drag::{DraggedItem, DropPlace};
-use super::layout::code_and_math;
+use super::layout::{block_lead, code_and_math};
 use super::markdown_edit::{is_list_line, parse_line_prefix};
 use super::outline::{Changed, Outline};
 use super::{EditorEvent, EditorView, blocks};
@@ -38,10 +38,7 @@ pub fn with_item_at_end(text: &str, item: &[String]) -> String {
     let lines: Vec<&str> = text.split('\n').collect();
     let line = |ix: usize| lines[ix].trim_end_matches('\r').to_string();
     let block_of = |ix: usize| blocks.iter().find(|block| block.contains(&ix));
-    let code_indent = |ix: usize| {
-        let fence = line(block_of(ix)?.start);
-        Some(fence[..fence.len() - fence.trim_start().len()].to_string())
-    };
+    let code_indent = |ix: usize| Some(block_lead(block_of(ix)?.start, line));
     let is_item = |ix: &usize| block_of(*ix).is_none() && is_list_line(lines[*ix]);
     let last = (0..lines.len()).rev().find(is_item);
     let list = last.and_then(|ix| Outline::around(ix, 0..lines.len(), line, code_indent));
@@ -276,7 +273,8 @@ impl EditorView {
                 self.math_range(above, &text),
                 self.grid_at(above).map(|grid| grid.lines.clone()),
             ];
-            let around = blocks.into_iter().flatten().find(|r| r.contains(&below));
+            let mut around = blocks.into_iter().flatten().chain(self.block_under(above));
+            let around = around.find(|r| r.contains(&below));
             if let Some(block) = around {
                 gap = block.end;
                 continue;

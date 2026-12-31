@@ -53,6 +53,54 @@ fn the_keys_of_a_list_take_all_under_an_item(cx: &mut TestAppContext) {
         ("- a\n  - |b\n    - c", "shift-tab", "- a\n- |b\n  - c"),
         ("1. a\n2. b|\n3. c", "tab", "1. a\n   1. b|\n2. c"),
         ("- a|\n- b", "tab", "- a|\n- b"),
+        // A new line stays in the block that an item opens.
+        ("- ```js|", "enter", "- ```js\n  |"),
+        (
+            "- a\n  1. ```js|\n     b\n     ```",
+            "enter",
+            "- a\n  1. ```js\n     |\n     b\n     ```",
+        ),
+        ("- $$|\n- b", "enter", "- $$\n  |\n- b"),
+        (
+            "- ```\n  a|b\n  ```\n- c",
+            "enter",
+            "- ```\n  a\n  |b\n  ```\n- c",
+        ),
+        (
+            "- ```\n  |a\n  ```\n- c",
+            "enter",
+            "- ```\n  \n  |a\n  ```\n- c",
+        ),
+        ("- $$\n  a|\n  $$", "enter", "- $$\n  a\n  |\n  $$"),
+        (
+            "- ```\n  a\n  ```|\n- c",
+            "enter",
+            "- ```\n  a\n  ```\n|\n- c",
+        ),
+        ("- ```|js", "enter", "- ```\n- |js"),
+        // Also while the block has no end yet, but not after its end.
+        ("- $$\n  a|", "enter", "- $$\n  a\n  |"),
+        ("- $$\n  a\n  |\n- b", "enter", "- $$\n  a\n  \n  |\n- b"),
+        (
+            "- ```js\n  a\n  |\n- b",
+            "enter",
+            "- ```js\n  a\n  \n  |\n- b",
+        ),
+        ("- ```js\n  |\n- b", "enter", "- ```js\n  \n  |\n- b"),
+        ("- ```\n\t|a\n  ```", "enter", "- ```\n\t\n\t|a\n  ```"),
+        (
+            "- ```\n  a\n  ```\n  b|",
+            "enter",
+            "- ```\n  a\n  ```\n  b\n|",
+        ),
+        // An item in the code of another block opens nothing.
+        (
+            "- a\n    ```\n  - ```\n    ```\n    b|",
+            "enter",
+            "- a\n    ```\n  - ```\n    ```\n    b\n|",
+        ),
+        ("- $$\n  a\n  $$\n  |", "enter", "- $$\n  a\n  $$\n  \n|"),
+        ("- $$\n  - b|", "enter", "- $$\n  - b\n  - |"),
         // A line of math is no item.
         ("$$\n+ b|\n$$", "enter", "$$\n+ b\n|\n$$"),
         (
@@ -560,6 +608,15 @@ fn the_keys_stay_in_the_item_in_view(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn enter_on_a_folded_item_of_code_makes_the_next_item(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "- ```js\n  a\n  ```\n- b");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(0, cx)));
+    select(&view, 7, 7, cx);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(text(&view, cx), "- ```js\n  a\n  ```\n- \n- b");
+}
+
+#[gpui_kit::test]
 fn no_key_deletes_text_that_a_fold_hides(cx: &mut TestAppContext) {
     let (del, back) = match cfg!(target_os = "macos") {
         true => ("alt-delete", "alt-backspace"),
@@ -955,7 +1012,14 @@ fn a_drag_loses_no_words_in_a_random_note(cx: &mut TestAppContext) {
                     let most = if is_under { depth + 1 } else { 0 };
                     let lead = "   ".repeat(rng.random_range(0..=most));
                     let block = [fence.into(), format!("{words}{n}"), fence.into()];
-                    lines.extend(block.map(|line: String| format!("{lead}{line}")));
+                    if rng.random_bool(0.3) {
+                        // On the line of an item.
+                        lines.push(format!("{lead}- {fence}"));
+                        let under = block.into_iter().skip(1);
+                        lines.extend(under.map(|line| format!("{lead}  {line}")));
+                    } else {
+                        lines.extend(block.map(|line: String| format!("{lead}{line}")));
+                    }
                 }
                 4 => lines.push(String::new()),
                 5 => lines.push(format!("# w{n}")),

@@ -508,6 +508,7 @@ impl EditorView {
                 }
                 if r.start == l.ix
                     && !self.reveals(l.start..l.start + text.len())
+                    && self.item_fence(&r).is_none()
                     && let Some(lang) = self.code_fence(&r)
                     && self.block_close(&r, lang.as_deref()).is_none()
                 {
@@ -550,6 +551,18 @@ impl EditorView {
                 out.push(Overlay::Embed {
                     y: l.y + l.laid.height() - l.laid.extra,
                     block,
+                });
+            }
+            if !self.reveals(l.start..l.start + text.len())
+                && let Some(r) = self.block_under(l.ix)
+                && self.is_verbatim(r.start)
+                && let Some(lang) = self.code_fence(&r)
+            {
+                out.push(Overlay::Code {
+                    fence: r.start,
+                    y: l.y + l.laid.pad_top,
+                    row_h: l.laid.row_h,
+                    lang,
                 });
             }
             if self.is_zoomed_item(l.ix) {

@@ -676,6 +676,9 @@ pub struct Styled {
 pub enum Show {
     /// The marks hide, and a list or quote mark turns into a sign.
     Preview,
+    /// As `Preview` for an item whose text opens a block of code or math, such as `- ```js`. The
+    /// text hides when `drawn`.
+    Opener { drawn: bool },
     /// The marks show, muted: the line holds the caret, a selection or IME text.
     Marks,
     /// The line is in the front matter: no mark is styled.
@@ -711,12 +714,12 @@ pub struct Place {
 
 impl Show {
     fn previews(&self) -> bool {
-        matches!(self, Show::Preview | Show::Embed(_))
+        matches!(self, Show::Preview | Show::Opener { .. } | Show::Embed(_))
     }
 
     /// True when the line's Markdown marks are parsed.
-    fn parses(&self) -> bool {
-        matches!(self, Show::Preview | Show::Marks | Show::Embed(_))
+    pub fn parses(&self) -> bool {
+        self.previews() || *self == Show::Marks
     }
 
     fn extra(&self) -> Pixels {
@@ -792,8 +795,18 @@ pub fn verbatim_lines(buf: &Buffer) -> Vec<Range<usize>> {
     lines.sort_unstable();
     // The first line, how far to the right the last one may start, the char and its count.
     let mut open: Option<(usize, usize, char, usize)> = None;
+    let mut done = 0;
     for ix in lines {
+        if ix < done {
+            continue;
+        }
         let Some((lead, c, n, bare)) = fence_of(chars(ix)) else {
+            if open.is_none()
+                && let Some(block) = fence_in_item(buf, ix)
+            {
+                done = block.end;
+                out.push(block);
+            }
             continue;
         };
         let column = || Outline::column(&rope.line(ix).to_string());
@@ -817,6 +830,90 @@ pub fn verbatim_lines(buf: &Buffer) -> Vec<Range<usize>> {
         out.push(start..usize::MAX);
     }
     out
+}
+
+/// The lines of the code whose fence opens on the line `ix` of an item, such as `- ```js`. The
+/// line itself is not one of them, because it stays an item. The code ends with the item.
+fn fence_in_item(buf: &Buffer, ix: usize) -> Option<Range<usize>> {
+    let rope = buf.rope();
+    let line = rope.line(ix).to_string();
+    let item = outline::item_text(&line)?;
+    let (0, c, n, _) = fence_of(item.text.chars().peekable())? else {
+        return None;
+    };
+    let far = Outline::column(&item.lead) + FENCE_LEAD;
+    let mut end = ix + 1;
+    for under in ix + 1..buf.line_count() {
+        let text = rope.line(under).to_string();
+        if text.trim().is_empty() {
+            continue;
+        }
+        let column = Outline::column(&text);
+        if column < item.least {
+            return (end > ix + 1).then_some(ix + 1..end);
+        }
+        end = under + 1;
+        let closes = |(_, oc, on, bare)| oc == c && on >= n && bare && column <= far;
+        if fence_of(text.chars().peekable()).is_some_and(closes) {
+            return Some(ix + 1..end);
+        }
+    }
+    (ix + 1 < buf.line_count()).then_some(ix + 1..usize::MAX)
+}
+
+/// As [`fence_in_item`] for `- $$`, which starts no block when it does not close in the item.
+fn math_in_item(
+    buf: &Buffer,
+    ix: usize,
+    is_verbatim: impl Fn(usize) -> bool,
+) -> Option<Range<usize>> {
+    let rope = buf.rope();
+    let line = rope.line(ix).to_string();
+    let item = outline::item_text(&line).filter(|item| item.text.trim() == "$$")?;
+    for under in ix + 1..buf.line_count() {
+        let text = rope.line(under).to_string();
+        if text.trim().is_empty() {
+            continue;
+        }
+        if Outline::column(&text) < item.least || is_verbatim(under) {
+            return None;
+        }
+        if text.trim() == "$$" {
+            return Some(ix + 1..under + 1);
+        }
+    }
+    None
+}
+
+/// The line above the block of code or math that starts at `start`, when it is an item that
+/// opens the block. `line` gives the text of a line.
+fn opener_above(start: usize, line: &impl Fn(usize) -> String) -> Option<String> {
+    let above = line(start.checked_sub(1)?);
+    let item = outline::item_text(&above)?;
+    let first = line(start);
+    // Math holds no code, so a fence under `$$` is one of its own.
+    let opens_math = item.text.trim() == "$$" && !is_fence_line(&first);
+    if !opens_math && !is_fence_line(item.text) {
+        return None;
+    }
+    let is_under = first.trim().is_empty() || Outline::column(&first) >= item.least;
+    is_under.then_some(above)
+}
+
+/// The fence or `$$` of the block that starts at `start`, when it is on the line of an item.
+pub fn item_fence(start: usize, line: impl Fn(usize) -> String) -> Option<String> {
+    let above = opener_above(start, &line)?;
+    outline::item_text(&above).map(|item| item.text.to_string())
+}
+
+/// The white space in front of the block of code or math that starts at `start`.
+pub fn block_lead(start: usize, line: impl Fn(usize) -> String) -> String {
+    if let Some(above) = opener_above(start, &line) {
+        return outline::item_text(&above).map_or_else(String::new, |item| item.lead);
+    }
+    let mut first = line(start);
+    first.truncate(first.len() - first.trim_start().len());
+    first
 }
 
 /// The column of the text of the list item that holds line `ix`, or 0.
@@ -851,10 +948,21 @@ pub fn math_lines(buf: &Buffer, verbatim: &[Range<usize>]) -> Vec<Range<usize>> 
         verbatim.get(i).is_some_and(|r| r.start <= ix)
     };
     let mut out = Vec::new();
-    let mut open = None;
+    let (mut open, mut done) = (None, 0);
     for ix in 0..buf.line_count() {
         let line = rope.line(ix);
-        if line.len_bytes() > 16 || verbatim_at(ix) || line.to_string().trim() != "$$" {
+        if ix < done || line.len_bytes() > 16 || verbatim_at(ix) {
+            continue;
+        }
+        let line = line.to_string();
+        if line.trim() != "$$" {
+            if open.is_none()
+                && line.trim_end().ends_with("$$")
+                && let Some(block) = math_in_item(buf, ix, verbatim_at)
+            {
+                done = block.end;
+                out.push(block);
+            }
             continue;
         }
         match open.take() {
@@ -872,8 +980,8 @@ pub fn code_and_math(buf: &Buffer) -> Vec<Range<usize>> {
     blocks
 }
 
-/// Calls `f` with each line whose first char after spaces or tabs is `c`, in order,
-/// until `f` gives false. It finds `c` and the line ends with `str::find` per rope chunk and
+/// Calls `f` with each line whose first char after spaces or tabs, or after what can be the mark
+/// of an item, is `c`, in order, until `f` gives false. It finds `c` and the line ends with `str::find` per rope chunk and
 /// looks up a line only for a hit, so the cost is about two fast passes over the text.
 fn each_line_led_by(buf: &Buffer, c: char, mut f: impl FnMut(usize) -> bool) {
     let rope = buf.rope();
@@ -887,15 +995,25 @@ fn each_line_led_by(buf: &Buffer, c: char, mut f: impl FnMut(usize) -> bool) {
             while k > 0 && matches!(b[k - 1], b' ' | b'\t') {
                 k -= 1;
             }
-            let led = match k {
+            let (before, spaces) = match k {
                 0 => {
                     let mut j = at;
                     while j > 0 && matches!(rope.byte(j - 1), b' ' | b'\t') {
                         j -= 1;
                     }
-                    j == 0 || rope.byte(j - 1) == b'\n'
+                    (j.checked_sub(1).map(|j| rope.byte(j)), at + p - j)
                 }
-                _ => b[k - 1] == b'\n',
+                _ => (Some(b[k - 1]), p - k),
+            };
+            let led = match before {
+                None | Some(b'\n') => true,
+                // Prose such as `**a** `b`` gets here on many lines, so a lookup is only for a
+                // fence, or at the end of a chunk.
+                Some(b'-' | b'*' | b'+' | b'.') => {
+                    let is_same = |x: &u8| *x == b[p];
+                    spaces > 0 && b[p..].iter().take(3).all(is_same)
+                }
+                _ => false,
             };
             if led && !f(buf.byte_to_line(at + p)) {
                 return;
@@ -1068,6 +1186,15 @@ pub fn runs(
         set(&mut attr, 0..text.len(), &|a| a.muted = true);
     }
     match show {
+        Show::Opener { drawn } => {
+            let len = outline::item_text(text).map_or(0, |item| item.text.len());
+            set(&mut attr, text.len() - len..text.len(), &|a| {
+                a.mono = true;
+                a.muted = true;
+                a.shut = true;
+                a.hide = *drawn;
+            });
+        }
         Show::Code(lang) => {
             set(&mut attr, 0..text.len(), &|a| a.mono = true);
             if is_fence_line(text) {

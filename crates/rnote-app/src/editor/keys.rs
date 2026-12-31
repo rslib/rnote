@@ -1,18 +1,83 @@
 //! The keys of a note and the edits they make.
 
+use std::ops::Range;
 use std::time::Instant;
 
 use gpui_kit::{Context, KeyDownEvent, Window};
 use rnote_editor::motion::{self, Motion};
 use rnote_editor::{Editor, Replace, Selection, Selections};
 
-use super::markdown_edit::EnterAction;
-use super::{EditorView, markdown_edit};
+use super::markdown_edit::{EnterAction, is_list_line};
+use super::outline::Outline;
+use super::{EditorView, layout, markdown_edit, outline};
 
 /// What Tab inserts; spaces shape the same in every font.
 const TAB: &str = "    ";
 
 impl EditorView {
+    /// The white space that keeps a new line at the caret in the block of code or math that an
+    /// item opens on its line, because a line further to the left ends the block.
+    fn lead_in_item_block(&mut self) -> Option<String> {
+        let at = self.single_caret()?;
+        let (ix, start, text) = self.line_at(at);
+        let (before, after) = text.split_at_checked(at - start)?;
+        let is_at_end = after.trim().is_empty();
+        let opener = match self.verbatim_range(ix).or_else(|| self.math_block(ix)) {
+            Some(block) => {
+                self.item_fence(&block)?;
+                if is_at_end && ix + 1 == block.end && self.closes(&block) {
+                    return None;
+                }
+                block.start - 1
+            }
+            None => self.open_item(ix).filter(|&o| o < ix || is_at_end)?,
+        };
+        self.ensure_folds();
+        if self.is_folded(opener) {
+            return None;
+        }
+        // What is left of the white space goes along with the text.
+        if before.trim().is_empty() && !is_at_end {
+            return Some(before.to_string());
+        }
+        outline::item_text(&self.line_text(opener)).map(|item| item.lead)
+    }
+
+    /// Whether the last line of `block` is the fence or the `$$` that closes it.
+    fn closes(&self, block: &Range<usize>) -> bool {
+        let is_last = |ix: usize| {
+            let text = self.line_text(ix);
+            layout::is_fence_line(&text) || text.trim() == "$$"
+        };
+        block.end <= self.editor.buffer().line_count() && is_last(block.end - 1)
+    }
+
+    /// The item that opens a block of code or math on its line, when the block has no end yet and
+    /// line `ix`, which is in no block, is the opener or under it.
+    fn open_item(&self, ix: usize) -> Option<usize> {
+        let mut left = usize::MAX;
+        for above in (self.first_line()..=ix).rev() {
+            let text = self.line_text(above);
+            if text.trim().is_empty() {
+                continue;
+            }
+            if let Some(item) = outline::item_text(&text)
+                && (layout::is_fence_line(item.text) || item.text.trim() == "$$")
+                && left >= item.least
+                && !self.is_verbatim(above)
+                && self.math_block(above).is_none()
+            {
+                let block = self.block_under(above).filter(|_| above < ix);
+                return block.is_none_or(|b| !self.closes(&b)).then_some(above);
+            }
+            left = left.min(Outline::column(&text));
+            if left == 0 || (above == ix && is_list_line(&text)) {
+                return None;
+            }
+        }
+        None
+    }
+
     /// Enter: continues or leaves a list, task or quote, else breaks the line.
     fn enter_edit(&mut self, now: Instant) -> Option<Vec<Replace>> {
         if self.part_edge().is_some() {
@@ -20,6 +85,11 @@ impl EditorView {
         }
         if let Some(edits) = self.enter_in_grid(now) {
             return edits;
+        }
+        if let Some(lead) = self.lead_in_item_block() {
+            let text = format!("\n{lead}");
+            let plan = self.planned_edits(None, text.len());
+            return self.edit_with(plan, |ed| ed.insert(&text, now));
         }
         let caret = self.caret_in_prose();
         let Some(caret) = caret.filter(|(_, ix, ..)| self.math_block(*ix).is_none()) else {

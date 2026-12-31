@@ -12,6 +12,7 @@ use gpui_kit::{
 
 use crate::board_view::TEXT_MIN_PX;
 use crate::editor::blocks::heading_level;
+use crate::editor::outline::{Outline, item_text};
 use crate::theme::{Fonts, Skin, fill, tint};
 
 /// The most source lines a card previews, fence lines included.
@@ -299,9 +300,25 @@ fn is_fence_line(line: &str) -> bool {
 pub fn parse_rows(src: &str) -> Vec<Row> {
     let mut rows: Vec<Row> = Vec::new();
     let mut in_fence = false;
+    // The least column of the code and the white space in front, when an item opened it.
+    let mut in_item: Option<(usize, String)> = None;
     for line in src.lines().take(MAX_LINES) {
+        let is_out = |(least, _): &(usize, String)| Outline::column(line) < *least;
+        if in_fence && !line.trim().is_empty() && in_item.as_ref().is_some_and(is_out) {
+            in_fence = false;
+        }
+        let lead = in_item.as_ref().filter(|_| in_fence);
+        let line = lead.map_or(line, |(_, lead)| line.strip_prefix(lead).unwrap_or(line));
         if is_fence_line(line) {
             in_fence = !in_fence;
+            in_item = None;
+            continue;
+        }
+        let opener = item_text(line).filter(|item| !in_fence && is_fence_line(item.text));
+        if let Some(item) = opener {
+            rows.push(parse_line(&line[..line.len() - item.text.len()]));
+            in_fence = true;
+            in_item = Some((item.least, item.lead));
             continue;
         }
         let line = line.trim_end();
@@ -747,6 +764,23 @@ mod tests {
         let open = parse_rows("```\nnever closed");
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].block, Block::Code("never closed".into()));
+    }
+
+    #[test]
+    fn a_fence_on_the_line_of_an_item_ends_with_the_item() {
+        for src in [
+            "- ```js\n  let a;\n  ```\n- b",
+            "- ```js\n  let a;\n- b",
+            "  - ```js\n    let a;\n    ```\n- b",
+        ] {
+            let blocks: Vec<_> = parse_rows(src).into_iter().map(|r| r.block).collect();
+            let want = [
+                Block::Bullet(String::new()),
+                Block::Code("let a;".into()),
+                Block::Bullet("b".into()),
+            ];
+            assert_eq!(blocks, want, "{src}");
+        }
     }
 
     #[test]

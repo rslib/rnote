@@ -8,7 +8,7 @@ use gpui_kit::{Bounds, Pixels, Point, Window, fill, point, px, size};
 
 use rnote_editor::{Replace, Selection, Selections, changed_range};
 
-use super::layout::{Place, Show};
+use super::layout::{self, Place, Show};
 use super::markdown_edit::{is_list_line, parse_line_prefix};
 use super::outline::{Changed, Outline};
 use super::{EditorView, FrameLine, Guide};
@@ -28,9 +28,19 @@ impl EditorView {
     /// The white space in front of the block of code or math that holds line `ix`.
     fn code_indent(&self, ix: usize) -> Option<String> {
         let block = self.verbatim_range(ix).or_else(|| self.math_block(ix))?;
-        let mut fence = self.line_text(block.start);
-        fence.truncate(fence.len() - fence.trim_start().len());
-        Some(fence)
+        Some(layout::block_lead(block.start, |ix| self.line_text(ix)))
+    }
+
+    /// The first line with text of the code that holds line `ix`, or `ix`. An empty line of code
+    /// is where its block is.
+    fn code_start(&self, ix: usize) -> usize {
+        let Some(code) = self.verbatim_range(ix) else {
+            return ix;
+        };
+        let mut lines = code.start..code.end.min(self.editor.buffer().line_count());
+        lines
+            .find(|ix| !self.line_text(*ix).trim().is_empty())
+            .unwrap_or(ix)
     }
 
     /// Whether line `ix` starts as an item and is not in code or math.
@@ -159,7 +169,7 @@ impl EditorView {
         // The end of the last row at the left edge, such as a table, which no line crosses.
         let mut cut = px(f32::MIN);
         for line in lines {
-            let start = self.verbatim_range(line.ix).map_or(line.ix, |r| r.start);
+            let start = self.code_start(line.ix);
             // A line at the left edge that is no item is in no list.
             if line.laid.left == px(0.0) {
                 if !self.line_text(line.ix).trim().is_empty() {
@@ -255,7 +265,7 @@ impl EditorView {
         window: &Window,
     ) -> Place {
         let is_code = matches!(show, Show::Code(_));
-        let is_text = matches!(show, Show::Preview | Show::Marks | Show::Embed(_));
+        let is_text = show.parses();
         if is_text && self.is_zoomed_item(ix) {
             return Place {
                 lead: parse_line_prefix(text).map_or(0, |mark| mark.len),
@@ -267,8 +277,7 @@ impl EditorView {
         if !is_led || self.source_mode || !(is_code || is_text) {
             return Place::default();
         }
-        // An empty line of code is where its block is.
-        let start = self.verbatim_range(ix).map_or(ix, |code| code.start);
+        let start = self.code_start(ix);
         let Some((first, list)) = self.list_of(start) else {
             return Place::default();
         };
