@@ -93,6 +93,12 @@ fn the_keys_of_a_list_take_all_under_an_item(cx: &mut TestAppContext) {
             "enter",
             "- ```\n  a\n  ```\n  b\n|",
         ),
+        // An item in the code of another block opens nothing.
+        (
+            "- a\n    ```\n  - ```\n    ```\n    b|",
+            "enter",
+            "- a\n    ```\n  - ```\n    ```\n    b\n|",
+        ),
         ("- $$\n  a\n  $$\n  |", "enter", "- $$\n  a\n  $$\n  \n|"),
         ("- $$\n  - b|", "enter", "- $$\n  - b\n  - |"),
         // A line of math is no item.

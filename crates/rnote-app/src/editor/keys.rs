@@ -17,7 +17,7 @@ const TAB: &str = "    ";
 impl EditorView {
     /// The white space that keeps a new line at the caret in the block of code or math that an
     /// item opens on its line, because a line further to the left ends the block.
-    fn lead_in_item_block(&self) -> Option<String> {
+    fn lead_in_item_block(&mut self) -> Option<String> {
         let at = self.single_caret()?;
         let (ix, start, text) = self.line_at(at);
         let (before, after) = text.split_at_checked(at - start)?;
@@ -32,6 +32,7 @@ impl EditorView {
             }
             None => self.open_item(ix).filter(|&o| o < ix || is_at_end)?,
         };
+        self.ensure_folds();
         if self.is_folded(opener) {
             return None;
         }
@@ -63,6 +64,8 @@ impl EditorView {
             if let Some(item) = outline::item_text(&text)
                 && (layout::is_fence_line(item.text) || item.text.trim() == "$$")
                 && left >= item.least
+                && !self.is_verbatim(above)
+                && self.math_block(above).is_none()
             {
                 let block = self.block_under(above).filter(|_| above < ix);
                 return block.is_none_or(|b| !self.closes(&b)).then_some(above);
