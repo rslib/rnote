@@ -815,6 +815,13 @@ fn a_dragged_item_goes_to_another_list_or_to_the_text(cx: &mut TestAppContext) {
             false,
             "p\nq\n\n- a\n\n$$\nx\n$$\nr\n\n- b",
         ),
+        (
+            "p\n$$x$$\nr\n\n- a\n- b",
+            4,
+            0,
+            false,
+            "p\n\n- a\n\n$$x$$\nr\n\n- b",
+        ),
         // The math under an item stays in one block.
         (
             "- a\n  $$\n  + b\n  $$\n- c\n- d",
