@@ -2003,3 +2003,33 @@ fn a_skin_that_cannot_draw_leaves_the_window_of_rnote() {
     });
     it.shot("broken");
 }
+
+#[test]
+fn a_note_with_its_folder_in_one_row() {
+    for mode in ["light", "dark"] {
+        let mut it = plain(mode, &[], PLANS);
+        let (cx, w) = &mut it;
+        w.update(cx, |shell, _, cx| {
+            let ws = shell.workspace().unwrap();
+            let vault = ws.read(cx).vault().clone();
+            vault.update(cx, |v, cx| {
+                let paths = [
+                    "Ideas.md",
+                    "Letters/Reef.md",
+                    "Plans.md",
+                    "Plans/Method.md",
+                    "Plans/Results.md",
+                    "Trip.md",
+                    "Trip/Boat.md",
+                ];
+                v.files = Arc::new(paths.iter().collect());
+                v.tree_rev += 1;
+                v.set_folder_open("Plans", true, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        point_at(&mut it, (600., 560.), &[]);
+        shoot(&mut it, &format!("pair-{mode}"));
+    }
+}
