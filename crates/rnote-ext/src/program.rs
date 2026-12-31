@@ -188,12 +188,17 @@ pub fn latest(args: impl Iterator<Item = OsString>) -> ! {
 pub fn update(args: impl Iterator<Item = OsString>) -> ! {
     use rnote_client::install::{Lock, Place};
     let channel = channel(args);
+    std::thread::spawn(|| {
+        std::thread::sleep(crate::update::LIMIT);
+        eprintln!("it took too long");
+        std::process::exit(1);
+    });
     let get = || {
         let place = Place::here().ok_or("this copy of rnote cannot replace itself")?;
-        let lock = Lock::take(&rnote_client::paths::data_dir())
+        let lock = Lock::wait(&rnote_client::paths::data_dir())
             .map_err(|e| format!("the files did not go on the disk: {e}"))?;
-        let lock = lock.ok_or("another rnote does it now")?;
-        crate::update::update(&place, channel, channel.folder(), &lock)
+        let than = rnote_client::release::time();
+        crate::update::update(&place, than, channel, channel.folder(), &lock)
     };
     tell(get().map(Some))
 }

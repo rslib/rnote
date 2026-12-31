@@ -5,7 +5,7 @@ use std::fs::{self, File, Permissions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::release::Release;
@@ -42,7 +42,7 @@ impl Place {
 
     fn of(exe: &Path) -> Option<Self> {
         let exe = exe.canonicalize().ok()?;
-        let folder = exe.parent()?;
+        let folder = folder_of(&exe)?;
         if let Some(app) = folder.ancestors().nth(2)
             && folder.ends_with("Contents/MacOS")
             && app.file_name().is_some_and(|name| name == APP)
@@ -117,6 +117,11 @@ impl Place {
 
     /// The release that waits to take the place of this one.
     pub fn ready(&self) -> Option<Release> {
+        // In a folder that all users share, another one can make it.
+        let folder = self.folder().symlink_metadata().ok()?;
+        if !folder.is_dir() || folder.uid() != unsafe { libc::geteuid() } {
+            return None;
+        }
         Release::read(&fs::read_to_string(self.folder().join(READY)).ok()?)
     }
 
@@ -149,12 +154,13 @@ impl Place {
         };
         for (done, (from, to)) in pairs.iter().enumerate() {
             if let Err(e) = put(from, to) {
+                // One that fails must not stop the rest.
                 for (from, to) in pairs[..done].iter().rev() {
-                    match from.exists() {
-                        true => put(from, to)?,
+                    let _ = match from.exists() {
+                        true => put(from, to),
                         // The old version had no such file.
-                        false => fs::rename(to, from)?,
-                    }
+                        false => fs::rename(to, from),
+                    };
                 }
                 return Err(e);
             }
@@ -169,14 +175,23 @@ pub struct Lock(#[allow(dead_code)] File);
 impl Lock {
     /// `data` is the data folder of rnote. `None` when another program has the lock.
     pub fn take(data: &Path) -> io::Result<Option<Self>> {
+        match Self::lock(data, libc::LOCK_NB) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            done => done.map(Some),
+        }
+    }
+
+    /// Waits until the other program is done.
+    pub fn wait(data: &Path) -> io::Result<Self> {
+        Self::lock(data, 0)
+    }
+
+    fn lock(data: &Path, how: i32) -> io::Result<Self> {
         fs::create_dir_all(data)?;
         let file = File::create(data.join("update.lock"))?;
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(Some(Self(file)));
-        }
-        match io::Error::last_os_error() {
-            e if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
-            e => Err(e),
+        match unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | how) } {
+            0 => Ok(Self(file)),
+            _ => Err(io::Error::last_os_error()),
         }
     }
 }
@@ -187,6 +202,15 @@ pub fn own_image(exe: &Path) -> Option<PathBuf> {
     let folder = PathBuf::from(std::env::var_os("APPDIR")?).canonicalize();
     let is_own = exe.canonicalize().ok()?.starts_with(folder.ok()?);
     is_own.then(|| std::env::var_os("APPIMAGE").map(PathBuf::from))?
+}
+
+/// The folder of the program `exe`. On Linux a change moves the files of a program that runs, so
+/// its own name is then the one in the folder of the update.
+pub fn folder_of(exe: &Path) -> Option<PathBuf> {
+    let folder = exe.parent()?;
+    let moved = folder.ancestors().nth(2);
+    let root = moved.filter(|moved| moved.ends_with(FOLDER) && folder.ends_with("next/bin"));
+    Some(root.map_or(folder.into(), |moved| moved.with_file_name("bin")))
 }
 
 fn can_write(path: &Path) -> bool {
@@ -217,7 +241,12 @@ fn put(from: &Path, to: &Path) -> io::Result<()> {
                 fs::rename(&old, to)?;
                 return Err(e);
             }
-            fs::rename(old, from)
+            if let Err(e) = fs::rename(&old, from) {
+                fs::rename(to, from)?;
+                fs::rename(&old, to)?;
+                return Err(e);
+            }
+            Ok(())
         }
         done => done,
     }
@@ -259,7 +288,8 @@ fn files(folder: &Path) -> io::Result<Vec<PathBuf>> {
             }
         }
     }
-    found.sort();
+    // The app is the last one. After a power cut in the middle, the old app updates again.
+    found.sort_by_key(|file| (file.ends_with("bin/rnote"), file.clone()));
     Ok(found)
 }
 
@@ -361,6 +391,14 @@ mod tests {
         place.clear(&lock).unwrap();
         place.clear(&lock).unwrap();
         assert!(!place.folder().exists());
+
+        let other = home(&dir).join("other");
+        write(
+            &other.join(READY),
+            &serde_json::to_string(&release(2)).unwrap(),
+        );
+        std::os::unix::fs::symlink(&other, place.folder()).unwrap();
+        assert_eq!(place.ready(), None, "somebody else put it there");
     }
 
     #[test]
@@ -407,6 +445,17 @@ mod tests {
         }
         assert!(!root.join("bin/a-new-one").exists());
         assert_eq!(read(&root.join("share/zoo")), "mine");
+    }
+
+    #[test]
+    fn a_program_that_moved_finds_the_ones_of_now() {
+        let folder = |exe: &str| folder_of(Path::new(exe)).unwrap();
+        let bin = Path::new("/home/me/.local/bin");
+        assert_eq!(folder("/home/me/.local/bin/rnote-mcp"), bin);
+        for name in ["rnote-mcp", "rnote-mcp (deleted)"] {
+            let exe = format!("/home/me/.local/.rnote-update/next/bin/{name}");
+            assert_eq!(folder(&exe), bin);
+        }
     }
 
     #[test]

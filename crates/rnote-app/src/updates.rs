@@ -29,6 +29,15 @@ pub struct Kept {
     /// The one that the user picked. Else it is the channel of this package.
     pub channel: Option<Channel>,
     pub answer: Option<Answer>,
+    pub failed: Option<Broken>,
+}
+
+/// A release that could not take the place of this one. rnote gets it again only when the user
+/// asks, because the next time ends the same way.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Broken {
+    pub time: u64,
+    pub why: String,
 }
 
 impl Default for Kept {
@@ -37,6 +46,7 @@ impl Default for Kept {
             automatic: true,
             channel: None,
             answer: None,
+            failed: None,
         }
     }
 }
@@ -187,14 +197,22 @@ pub fn newer(cx: &App) -> Option<&Release> {
 pub fn ready(cx: &App) -> Option<&Release> {
     let updates = cx.try_global::<Updates>()?;
     let ready = updates.ready.as_ref()?;
-    let is_good = ready.channel == channel(cx) && !matches!(updates.now, Now::Getting);
+    let is_newer = this(cx).is_some_and(|this| ready.time > this.time);
+    let is_good = is_newer && ready.channel == channel(cx) && !matches!(updates.now, Now::Getting);
     is_good.then_some(ready)
 }
 
 /// True when a newer release waits for the user, and not only for its download.
 pub fn has_news(cx: &App) -> bool {
     let comes_alone = kept(cx).automatic && can_update(cx);
-    ready(cx).is_some() || newer(cx).is_some() && !comes_alone
+    let did_fail = matches!(said(cx), Said::NotUpdated(_));
+    ready(cx).is_some() || did_fail || newer(cx).is_some() && !comes_alone
+}
+
+/// Why the newest release could not take the place of this one.
+fn broken(cx: &App) -> Option<&str> {
+    let failed = kept(cx).failed.as_ref()?;
+    (failed.time == newer(cx)?.time).then_some(&failed.why)
 }
 
 /// True when rnote can put a newer one in its place.
@@ -227,6 +245,9 @@ pub fn said(cx: &App) -> Said {
     if let Some(ready) = ready(cx) {
         return Said::Ready(ready.clone());
     }
+    if let Some(why) = broken(cx) {
+        return Said::NotUpdated(why.to_string().into());
+    }
     if let Some(newer) = newer(cx) {
         return Said::Newer(newer.clone());
     }
@@ -258,7 +279,12 @@ pub fn set_channel(channel: Channel, cx: &mut App) {
 /// True while a change of the files of an update must not begin.
 fn is_busy(cx: &App) -> bool {
     let now = cx.try_global::<Updates>().map(|updates| &updates.now);
-    matches!(now, Some(Now::Getting | Now::Restarting(_)))
+    matches!(now, Some(Now::Getting)) || is_restarting(cx)
+}
+
+pub fn is_restarting(cx: &App) -> bool {
+    let now = cx.try_global::<Updates>().map(|updates| &updates.now);
+    matches!(now, Some(Now::Restarting(_)))
 }
 
 fn keep(cx: &mut App, f: impl FnOnce(&mut Kept)) {
@@ -288,7 +314,7 @@ fn get_if_due(cx: &mut App) {
     let tried = cx.global::<Updates>().tried;
     let now = cx.background_executor().now();
     let is_old = |tried: Instant| now.duration_since(tried).as_secs() >= DAY;
-    if kept(cx).automatic && tried.is_none_or(is_old) {
+    if kept(cx).automatic && broken(cx).is_none() && tried.is_none_or(is_old) {
         get(cx);
     }
 }
@@ -317,18 +343,30 @@ fn check_with(ask: impl FnOnce(Channel) -> Option<Option<Release>> + Send + 'sta
             if channel(cx) != of {
                 return;
             }
+            // A countdown can have begun, and this must not stop it.
+            let waits = matches!(cx.global::<Updates>().now, Now::Asking);
             let Some(latest) = asked else {
-                return set_now(Now::Failed, cx);
+                if waits {
+                    set_now(Now::Failed, cx);
+                }
+                return;
             };
             // The file is away for a moment while a new nightly goes up.
             let latest = latest.or_else(|| answer(cx)?.latest.clone());
             keep_answer(latest, cx);
-            if kept(cx).automatic {
-                get(cx);
+            if waits {
+                set_now(Now::Idle, cx);
+                get_if_automatic(cx);
             }
         });
     })
     .detach();
+}
+
+fn get_if_automatic(cx: &mut App) {
+    if kept(cx).automatic && broken(cx).is_none() {
+        get(cx);
+    }
 }
 
 /// Downloads the release that is newer than this one and than the one that waits.
@@ -349,6 +387,9 @@ fn get_with(get: impl FnOnce(Channel) -> Result<Release, String> + Send + 'stati
         return;
     }
     let of = channel(cx);
+    if kept(cx).failed.is_some() {
+        keep(cx, |kept| kept.failed = None);
+    }
     cx.global_mut::<Updates>().tried = Some(cx.background_executor().now());
     set_now(Now::Getting, cx);
     let got = cx.background_executor().spawn(async move { get(of) });
@@ -392,7 +433,7 @@ pub fn restart(cx: &mut App) {
 }
 
 pub fn stop_restart(cx: &mut App) {
-    if let Some(Now::Restarting(_)) = cx.try_global::<Updates>().map(|updates| &updates.now) {
+    if is_restarting(cx) {
         set_now(Now::Idle, cx);
     }
 }
@@ -402,11 +443,22 @@ pub fn change(cx: &mut App) -> Result<PathBuf, String> {
     let ready = ready(cx).cloned().ok_or("no new version is ready")?;
     let updates = cx.global_mut::<Updates>();
     let place = updates.place.clone().ok_or("this copy cannot change")?;
-    // Its files are used up, also after an error.
-    updates.ready = None;
     let lock = Lock::take(&updates.data).map_err(|e| e.to_string())?;
     let lock = lock.ok_or("another rnote does it now")?;
-    place.change_to(&ready, &lock).map_err(|e| e.to_string())?;
+    // Its files are used up, also after an error.
+    updates.ready = None;
+    if place.ready().as_ref() != Some(&ready) {
+        return Err("the new version is not there any more".into());
+    }
+    if let Err(e) = place.change_to(&ready, &lock) {
+        let (time, why) = (ready.time, e.to_string());
+        let failed = Some(Broken {
+            time,
+            why: why.clone(),
+        });
+        keep(cx, |kept| kept.failed = failed);
+        return Err(why);
+    }
     Ok(place.program())
 }
 
@@ -429,7 +481,6 @@ fn keep_answer(latest: Option<Release>, cx: &mut App) {
         latest,
     };
     keep(cx, |kept| kept.answer = Some(answer));
-    set_now(Now::Idle, cx);
 }
 
 /// `None` when there is no answer, and `Some(None)` when the channel has no release.
@@ -522,6 +573,7 @@ pub(crate) mod tests {
     /// As after an answer of now.
     pub(crate) fn know(latest: Option<Release>, cx: &mut App) {
         keep_answer(latest, cx);
+        cx.refresh_windows();
     }
 
     /// A new `Saved` turns it on, and then a look asks GitHub.
@@ -678,6 +730,95 @@ pub(crate) mod tests {
         cx.executor().advance_clock(Duration::from_millis(4000));
         cx.run_until_parked();
         assert_eq!(cx.update(|cx| countdown(cx)).unwrap().1, 1);
+    }
+
+    #[gpui_kit::test]
+    fn an_answer_does_not_stop_a_restart(cx: &mut TestAppContext) {
+        let [old, new, newest] = [20, 21, 22].map(|time| release(Channel::Nightly, time));
+        for said_now in [None, Some(Some(newest))] {
+            cx.update(|cx| {
+                begin(Some(old.clone()), cx);
+                place(Some(new.clone()), cx);
+                check_with(move |_| said_now, cx);
+                restart(cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(cx.update(|cx| said(cx)), Said::Restarting);
+            assert!(cx.update(|cx| ready(cx).is_some()));
+            cx.update(stop_restart);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_package_that_cannot_change_is_not_got_again(cx: &mut TestAppContext) {
+        let new = release(Channel::Nightly, 21);
+        let start = |cx: &mut App| {
+            begin(Some(release(Channel::Nightly, 20)), cx);
+            place(None, cx)
+        };
+        cx.update(|cx| {
+            let root = start(cx);
+            let place = Place::Tree(root.clone());
+            wait_beside(&place, &new, cx);
+            // A file has the name of a folder that the new version needs.
+            std::fs::write(root.join("share"), "mine").unwrap();
+            std::fs::create_dir(place.next().join("share")).unwrap();
+            std::fs::write(place.next().join("share/icon"), "new").unwrap();
+            set_place(Some(place), Some(new.clone()), cx);
+            know(Some(new.clone()), cx);
+            keep(cx, |kept| kept.automatic = true);
+            before_quit(cx);
+            assert_eq!(
+                std::fs::read_to_string(root.join("bin/rnote")).unwrap(),
+                "old"
+            );
+            // The next start still knows it.
+            start(cx);
+            keep(cx, |kept| kept.automatic = true);
+            get_if_due(cx);
+            assert!(matches!(said(cx), Said::NotUpdated(_)) && has_news(cx));
+            assert!(kept(cx).failed.is_some());
+        });
+        // The user can still ask for it.
+        got(Ok(new.clone()), cx);
+        assert_eq!(cx.update(|cx| said(cx)), Said::Ready(new.clone()));
+        cx.update(by_hand);
+        let newest = release(Channel::Nightly, 22);
+        cx.update(|cx| {
+            keep(cx, |kept| {
+                kept.failed = Some(Broken {
+                    time: 21,
+                    why: "old".into(),
+                })
+            });
+            set_place(None, None, cx);
+            know(Some(newest.clone()), cx);
+            assert_eq!(said(cx), Said::Newer(newest));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_older_package_is_never_ready(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            begin(Some(release(Channel::Nightly, 20)), cx);
+            place(Some(release(Channel::Nightly, 19)), cx);
+            assert_eq!(ready(cx), None);
+            assert!(change(cx).is_err());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_busy_lock_keeps_what_waits(cx: &mut TestAppContext) {
+        let new = release(Channel::Nightly, 21);
+        cx.update(|cx| {
+            begin(Some(release(Channel::Nightly, 20)), cx);
+            place(Some(new.clone()), cx);
+            let lock = Lock::take(&cx.global::<Updates>().data).unwrap();
+            assert!(change(cx).is_err());
+            assert_eq!(ready(cx), Some(&new));
+            drop(lock);
+            assert!(change(cx).is_ok());
+        });
     }
 
     #[gpui_kit::test]

@@ -90,7 +90,7 @@ fn beside(exe: &Path, name: &str) -> Option<PathBuf> {
     [Some(exe), real.as_deref()]
         .into_iter()
         .flatten()
-        .filter_map(|exe| Some(exe.parent()?.join(name)))
+        .filter_map(|exe| Some(crate::install::folder_of(exe)?.join(name)))
         .find(|path| path.is_file())
 }
 

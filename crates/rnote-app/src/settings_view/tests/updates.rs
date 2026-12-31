@@ -161,6 +161,27 @@ fn a_text_that_cannot_be_saved_stops_the_update(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_x_works_while_the_notes_are_saved(cx: &mut TestAppContext) {
+    let (d, view, root) = ready(cx);
+    let mut restarted = cx.expect_restart();
+    type_folder(&d, &view, "Journal", cx);
+    cx.update(|cx| {
+        crate::updates::restart(cx);
+        crate::shell::quit_to_update(cx);
+        crate::updates::stop_restart(cx);
+    });
+    wait(&d, cx, "the write", |cx| {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(5));
+        config(&d).contains("\"Journal\"")
+    });
+    cx.executor().advance_clock(crate::updates::COUNTDOWN);
+    cx.run_until_parked();
+    assert_eq!(program(&root), "old");
+    assert!(restarted.try_recv().unwrap().is_none());
+}
+
+#[gpui_kit::test]
 fn an_update_that_fails_leaves_the_app_open(cx: &mut TestAppContext) {
     let (d, view, root) = ready(cx);
     let mut restarted = cx.expect_restart();

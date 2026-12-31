@@ -18,11 +18,15 @@ const SUMS: &str = "SHA256SUMS";
 const SHORT: Duration = Duration::from_secs(20);
 /// For the package, on a slow line.
 const LONG: Duration = Duration::from_secs(20 * 60);
+/// For all of it. A program of the system that hangs must not keep the lock.
+pub(crate) const LIMIT: Duration = Duration::from_secs(30 * 60);
 const MAX_PACKAGE: usize = 400 << 20;
 
-/// Leaves the newest release of `channel` ready beside `place`. `folder` is where its files are.
+/// Leaves the newest release of `channel` ready beside `place`. It must be newer than the time
+/// `than`. `folder` is where its files are.
 pub(crate) fn update(
     place: &Place,
+    than: u64,
     channel: Channel,
     folder: &str,
     lock: &Lock,
@@ -46,6 +50,13 @@ pub(crate) fn update(
         .and_then(|text| Release::read(&text))
         .filter(|release| release.channel == channel)
         .ok_or("the answer is not of a release")?;
+    if release.time <= than {
+        return Err("GitHub has no newer version now".into());
+    }
+    // Another copy of the app can have got it.
+    if let Some(ready) = place.ready().filter(|ready| *ready == release) {
+        return Ok(ready);
+    }
     let end = place.package();
     let name = names(&sums)
         .find(|name| name.ends_with(&end) && !name.contains('/'))
@@ -252,7 +263,7 @@ mod tests {
     }
 
     fn get(place: &Place, files: HashMap<String, Vec<u8>>, lock: &Lock) -> Result<Release, String> {
-        update(place, Channel::Nightly, &site(files), lock)
+        update(place, 8, Channel::Nightly, &site(files), lock)
     }
 
     #[test]
@@ -262,6 +273,10 @@ mod tests {
         let release = get(&place, publish(&place, archive(SAYS)), &home.lock).unwrap();
         assert_eq!(release.time, 9);
         assert_eq!(place.ready(), Some(release.clone()));
+        let mut only_text = publish(&place, Vec::new());
+        only_text.retain(|name, _| [SUMS, FILE].contains(&name.as_str()));
+        let again = get(&place, only_text, &home.lock);
+        assert_eq!(again, Ok(release.clone()), "it does not get it two times");
         let rnote = home.root.join("bin/rnote");
         assert_eq!(fs::read_to_string(&rnote).unwrap(), "old");
         place.change_to(&release, &home.lock).unwrap();
@@ -315,7 +330,10 @@ mod tests {
             assert!(!place.next().exists(), "{reason}");
         }
         let site = site(good());
-        assert!(update(&place, Channel::Stable, &site, &home.lock).is_err());
+        assert!(update(&place, 8, Channel::Stable, &site, &home.lock).is_err());
+        let why = update(&place, 9, Channel::Nightly, &site, &home.lock).unwrap_err();
+        assert!(why.contains("no newer version"), "{why}");
+        assert!(!place.next().exists());
     }
 
     #[cfg(target_os = "macos")]

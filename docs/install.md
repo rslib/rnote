@@ -91,7 +91,7 @@ When it's ready, you'll see an arrow in a circle next to the gear.
 2. rnote saves your notes, restarts as the new version and opens your tabs again.
 
 You don't have to click it.
-If you quit rnote instead, you'll have the new version the next time you open it.
+If you quit rnote instead, you'll have the new version the next time you open it, unless you turned off **Update automatically**.
 
 ### Update by hand
 
@@ -107,7 +107,7 @@ rnote downloads its files from GitHub without sending any information about you 
 GitHub still sees your IP address, as any website would.
 
 Before anything changes, rnote compares the download with `SHA256SUMS` from the same release and checks that the new version starts.
-If a check fails, you keep the version you have, and **About** tells you why.
+If something fails, you keep the version you have, and **About** tells you why.
 
 ## Edge cases
 

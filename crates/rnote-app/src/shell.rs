@@ -744,6 +744,9 @@ fn leave(to_update: bool, cx: &mut App) {
                 save_session(None, cx);
                 if smoke::armed(cx) {
                     smoke::mark(cx, "quit");
+                } else if to_update && !updates::is_restarting(cx) {
+                    // The user stopped it while the notes were saved.
+                    cx.default_global::<QuitAttempt>().0.busy = false;
                 } else if to_update {
                     match updates::change(cx) {
                         Ok(program) => {
