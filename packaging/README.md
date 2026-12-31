@@ -25,6 +25,8 @@ A version with a dash, such as `v1.0.0-beta.1`, becomes a prerelease, which the 
 ## Nightly
 
 The `nightly` workflow runs each night and makes nothing when nothing changed.
+Each build gets a release of its own, such as `nightly-2026-12-31-e07fd95`, and the last 7 stay.
+The release `nightly` has the same files as the newest one, so its link never changes.
 To get one now:
 
 ```bash
