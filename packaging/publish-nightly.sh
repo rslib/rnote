@@ -14,6 +14,32 @@ releases() {
   gh release list --limit 1000 --json tagName,isDraft,publishedAt --jq "$1"
 }
 
+again() {
+  local try
+  for try in 1 2 3; do
+    "$@" && return
+    sleep $((try * 5))
+  done
+  "$@"
+}
+
+set_tag() {
+  gh api -X PATCH "repos/$GH_REPO/git/refs/tags/$1" -f sha="$GITHUB_SHA" -F force=true --silent 2> /dev/null ||
+    gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$1" -f sha="$GITHUB_SHA" --silent
+}
+
+# publish <tag> <title> <notes>: a new release has the right date. All its files are up before an
+# old one with this tag goes, so the link is away only for a moment.
+publish() {
+  gh release create "$next" --draft --prerelease --title "$2" --notes "$3" rnote-* latest.json SHA256SUMS
+  if releases '.[] | select(.isDraft | not) | .tagName' | grep -x "$1" > /dev/null; then
+    gh release delete "$1" --yes
+  fi
+  # The tag moves after the delete. The plan of the next night compares it, and must not see it on the old release.
+  again set_tag "$1"
+  again gh release edit "$next" --tag "$1" --draft=false
+}
+
 echo "$3" > latest.json
 sha256sum rnote-* latest.json > SHA256SUMS
 build=$(jq -r '"\(.date) (\(.commit))"' latest.json)
@@ -21,24 +47,13 @@ notes="Built from trunk, with the newest code. It can have faults that a stable 
 Commit: $GITHUB_SHA"
 
 # A run that was stopped can leave a draft, which has no tag.
-drafts=$(releases ".[] | select(.isDraft and (.tagName == \"$next\" or (.tagName | test(\"$is_night\")))) | .tagName")
+drafts=$(releases ".[] | select(.isDraft and .tagName == \"$next\") | .tagName")
 for tag in $drafts; do gh release delete "$tag" --yes; done
 
-# The same commit again, with `force`.
-published=$(releases '.[] | select(.isDraft | not) | .tagName')
-if grep -qx "$label" <<< "$published"; then gh release delete "$label" --cleanup-tag --yes; fi
-gh release create "$label" --prerelease --target "$GITHUB_SHA" --title "nightly $build" --notes "$notes" \
-  rnote-* latest.json SHA256SUMS
-
-# install.sh and rnote read the release `nightly`. A new one has the right date, and it is all
-# there before the old one goes, so the link is away only for a moment.
-gh release create "$next" --draft --prerelease --target "$GITHUB_SHA" --title "nightly (newest): $build" \
-  --notes "$notes
-The same files as [$label](https://github.com/$GH_REPO/releases/tag/$label). This link always has the newest nightly." \
-  rnote-* latest.json SHA256SUMS
-if grep -qx nightly <<< "$published"; then gh release delete nightly --cleanup-tag --yes; fi
-publish=(gh release edit "$next" --tag nightly --target "$GITHUB_SHA" --draft=false)
-"${publish[@]}" || { sleep 10; "${publish[@]}"; }
+publish "$label" "nightly $build" "$notes"
+# install.sh and rnote read this one.
+publish nightly "nightly (newest): $build" "$notes
+The same files as [$label](https://github.com/$GH_REPO/releases/tag/$label). This link always has the newest nightly."
 
 old=$(releases "[.[] | select((.isDraft | not) and (.tagName | test(\"$is_night\")))]
   | sort_by(.publishedAt) | reverse | .[$keep:][].tagName")
