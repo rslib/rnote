@@ -25,6 +25,7 @@ For a [secret note](secret-notes.md#restore-a-version), **Undo delete** restores
 
 Choose **Move to Trash...** from **File** or right-click one file in the tree.
 Check the filename and choose **Move to Trash**.
+If [the note has its own folder](note-folders.md), choose whether to keep the notes in it.
 If the disk refuses the move, the file stays in your vault.
 If rnote can't verify the move, check both your vault and Trash before trying again.
 Sync can also remove the file from your other devices.

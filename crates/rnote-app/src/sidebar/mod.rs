@@ -474,6 +474,11 @@ impl Sidebar {
         // shows, so a note put at its path meanwhile stays.
         let vault = self.vault.read(cx);
         let base = vault.hash_of(&path);
+        let folder = tree::folder_beside(&vault.files, &path, &vault.config.attachments_dir);
+        let under = folder
+            .as_deref()
+            .map(|dir| tree::files_in(&vault.files, dir));
+        let under = under.unwrap_or_default();
         let file = std::path::Path::new(&vault.path).join(&path);
         let is_large = std::fs::symlink_metadata(file).is_ok_and(|m| m.len() > LARGE_FILE);
         cx.spawn_in(window, async move |this, cx| {
@@ -481,7 +486,7 @@ impl Sidebar {
             if base.is_none() {
                 this.update(cx, |this, cx| {
                     this.vault
-                        .update(cx, |v, cx| v.delete_note(&path, None, cx));
+                        .update(cx, |v, cx| v.delete_note(&path, None, vec![], cx));
                 })
                 .ok();
                 return;
@@ -492,6 +497,21 @@ impl Sidebar {
                 "your file manager"
             };
             let Ok(answer) = this.update_in(cx, |_, window, cx| {
+                if let Some(folder) = &folder {
+                    let (count, folder) = (under.len(), tree::file_name(folder));
+                    let (notes, they) = match count {
+                        1 => ("note", "It stays in the folder"),
+                        _ => ("notes", "They stay in the folder"),
+                    };
+                    let keep = if count == 1 { "Keep the Note" } else { "Keep the Notes" };
+                    return window.prompt(
+                        PromptLevel::Warning,
+                        &format!("Move {} to Trash?", tree::title(&path)),
+                        Some(&format!("It has {count} {notes} of its own. {they} {folder} if you keep {}. You can restore what is in Trash.", if count == 1 { "it" } else { "them" })),
+                        &[keep, "Move All to Trash", "Cancel"],
+                        cx,
+                    );
+                }
                 window.prompt(
                     PromptLevel::Warning,
                     &format!("Move {} to Trash?", tree::file_name(&path)),
@@ -508,13 +528,16 @@ impl Sidebar {
             }) else {
                 return;
             };
-            if answer.await == Ok(0) {
-                this.update(cx, |this, cx| {
-                    this.vault
-                        .update(cx, |v, cx| v.delete_note(&path, base, cx));
-                })
-                .ok();
-            }
+            let with = match answer.await {
+                Ok(0) => Vec::new(),
+                Ok(1) if folder.is_some() => under,
+                _ => return,
+            };
+            this.update(cx, |this, cx| {
+                this.vault
+                    .update(cx, |v, cx| v.delete_note(&path, base, with, cx));
+            })
+            .ok();
         })
         .detach();
     }

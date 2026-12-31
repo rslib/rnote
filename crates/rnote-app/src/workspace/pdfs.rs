@@ -720,6 +720,7 @@ impl Workspace {
             Some(v.call::<Renamed>(Op::Rename {
                 from: old.clone(),
                 to: side.clone(),
+                folder: None,
                 reason: None,
             }))
         } else {

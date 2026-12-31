@@ -2431,6 +2431,132 @@ fn rename_updates_links_and_rolls_back_as_one() {
     assert!(!t.path("Archive/Checkpoint.md").exists());
 }
 
+const FAMILY: &[(&str, &str)] = &[
+    ("Plans.md", "[[Plans/Method]] and [[Results]]"),
+    ("Plans/Method.md", "up to [[Plans]]"),
+    ("Plans/deep/Results.md", "[[Plans/Method|m]]"),
+    ("Plans/p.pdf", "%PDF"),
+    ("Plans/.p.pdf.highlights.json", "marks"),
+    ("Plans2/x.md", "x"),
+    ("ref.md", "[[Plans/deep/Results]] [[Method]] [[Plans]]"),
+];
+
+#[test]
+fn a_note_takes_its_folder_along_and_one_undo_brings_all_back() {
+    let t = T::new(FAMILY);
+    let who = Who::app();
+    let done =
+        t.v.rename_with_folder("Plans.md", "Work/Ideas.md", "Plans", &who)
+            .unwrap();
+    assert_eq!(done.moved.len(), 4);
+    assert!(!t.path("Plans").exists() && !t.path("Plans.md").exists());
+    assert_eq!(
+        t.text("Work/Ideas.md"),
+        "[[Work/Ideas/Method]] and [[Results]]"
+    );
+    assert_eq!(t.text("Work/Ideas/Method.md"), "up to [[Ideas]]");
+    assert_eq!(
+        t.text("Work/Ideas/deep/Results.md"),
+        "[[Work/Ideas/Method|m]]"
+    );
+    assert_eq!(t.text("Work/Ideas/.p.pdf.highlights.json"), "marks");
+    assert_eq!(t.text("Plans2/x.md"), "x");
+    assert_eq!(
+        t.text("ref.md"),
+        "[[Work/Ideas/deep/Results]] [[Method]] [[Ideas]]"
+    );
+    t.v.rollback(done.record, &who).unwrap();
+    for (path, text) in FAMILY {
+        assert_eq!(t.text(path), *text, "{path}");
+    }
+    assert!(t.v.index.list("Work").unwrap().is_empty());
+}
+
+#[test]
+fn a_note_and_its_folder_stay_when_one_file_cannot_move() {
+    let who = Who::app();
+    let refused = |t: &T, to: &str| {
+        let records = t.records();
+        let done = t.v.rename_with_folder("Plans.md", to, "Plans", &who);
+        assert!(done.is_err(), "{to}");
+        assert_eq!(t.records(), records, "{to}");
+        assert_eq!(t.text("Plans/Method.md"), "up to [[Plans]]");
+    };
+    let t = T::new(FAMILY);
+    refused(&t, "Plans/Plans.md");
+    refused(&t, "Plans/a/b.md");
+    t.put("Ideas/method.md", "taken");
+    t.v.observe("Ideas/method.md").unwrap();
+    refused(&t, "Ideas.md");
+    let done =
+        t.v.rename_with_folder("Plans.md", "Ideas2.md", "Plans", &agent());
+    assert!(matches!(done, Err(Error::Denied(_))));
+    // The folder keeps its name when only the case of the note changes.
+    let done =
+        t.v.rename_with_folder("Plans.md", "plans.md", "Plans", &who)
+            .unwrap();
+    assert!(done.moved.is_empty());
+    assert_eq!(t.text("Plans/Method.md"), "up to [[plans]]");
+}
+
+#[test]
+fn a_crash_while_a_folder_moves_is_finished_at_start() {
+    let mut crashed = 0;
+    for step in (5..60).step_by(5) {
+        let t = T::new(FAMILY);
+        STOP_AT.set(step);
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            t.v.rename_with_folder("Plans.md", "Ideas.md", "Plans", &Who::app())
+        }));
+        STOP_AT.set(0);
+        crashed += usize::from(crash.is_err());
+        let t = t.reopen();
+        t.v.recover().unwrap();
+        assert!(t.v.history.journal_running().unwrap().is_empty());
+        let moved = t.path("Ideas.md").exists();
+        assert!(moved || crash.is_err());
+        for (from, to) in [
+            ("Plans.md", "Ideas.md"),
+            ("Plans/Method.md", "Ideas/Method.md"),
+            ("Plans/deep/Results.md", "Ideas/deep/Results.md"),
+            ("Plans/p.pdf", "Ideas/p.pdf"),
+            (
+                "Plans/.p.pdf.highlights.json",
+                "Ideas/.p.pdf.highlights.json",
+            ),
+        ] {
+            assert_eq!(t.path(from).exists(), !moved, "{from} at {step}");
+            assert_eq!(t.path(to).exists(), moved, "{to} at {step}");
+        }
+        let link = if moved { "[[Ideas]]" } else { "[[Plans]]" };
+        assert!(t.text("ref.md").ends_with(link), "{step}");
+    }
+    assert!(crashed > 5, "{crashed}");
+}
+
+#[test]
+fn a_note_goes_to_trash_with_its_folder_as_one() {
+    let t = T::new(FAMILY);
+    let who = Who::app();
+    let with: Vec<String> = ["Method.md", "deep/Results.md", "p.pdf", "gone.md"]
+        .iter()
+        .map(|name| format!("Plans/{name}"))
+        .collect();
+    let old = Some(hash(b"old"));
+    let records = t.records();
+    assert!(t.v.delete_with("Plans.md", old, &with, &who).is_err());
+    assert!(t.v.delete_with("Plans.md", None, &with, &agent()).is_err());
+    assert_eq!(t.records(), records);
+    let base = Some(t.h("Plans.md"));
+    let done = t.v.delete_with("Plans.md", base, &with, &who).unwrap();
+    assert!(!t.path("Plans").exists() && !t.path("Plans.md").exists());
+    assert_eq!(t.text("Plans2/x.md"), "x");
+    t.v.rollback(done.record, &who).unwrap();
+    for (path, text) in FAMILY {
+        assert_eq!(t.text(path), *text, "{path}");
+    }
+}
+
 #[test]
 fn a_case_only_rename_cannot_change_the_spelling_of_the_folder() {
     let t = T::new(&[("Folder/a.md", "target"), ("ref.md", "[[a]]")]);
@@ -2829,7 +2955,7 @@ fn crash_in_a_rename_finishes_once_at_start() {
             group: g,
             old: "old.md".into(),
             new: "new.md".into(),
-            highlights: None,
+            also: vec![],
             notes: vec![
                 JournalNote {
                     path: "a.md".into(),
@@ -2869,7 +2995,7 @@ fn crash_in_a_rename_finishes_once_at_start() {
             group: g2,
             old: "a.md".into(),
             new: "z.md".into(),
-            highlights: None,
+            also: vec![],
             notes: vec![],
             state: JournalState::Running,
         })
@@ -2894,7 +3020,7 @@ fn a_rename_ends_when_a_linking_note_grew_too_large() {
             group,
             old: "old.md".into(),
             new: "new.md".into(),
-            highlights: None,
+            also: vec![],
             notes: vec![note],
             state: JournalState::Running,
         })
@@ -2928,7 +3054,7 @@ fn a_rename_that_waits_for_the_disk_holds_back_no_other() {
             group,
             old,
             new,
-            highlights: None,
+            also: vec![],
             notes,
             state,
         };

@@ -16,6 +16,7 @@ pub enum RowKind {
     Note,
     /// A note with the folder of the same name beside it, such as `X.md` and `X/`, in one row.
     Pair {
+        folder: String,
         open: bool,
         count: usize,
     },
@@ -39,17 +40,19 @@ impl Row {
 
     /// The folder whose content goes under the row.
     pub fn folder(&self) -> Option<&str> {
-        match self.kind {
+        match &self.kind {
             RowKind::Folder { .. } => Some(&self.path),
             RowKind::Note => None,
-            RowKind::Pair { .. } => folder_of(&self.path),
+            RowKind::Pair { folder, .. } => Some(folder),
         }
     }
 
     /// Whether the content of the folder shows, and the number of notes in it.
     pub fn fold(&self) -> Option<(bool, usize)> {
         match self.kind {
-            RowKind::Folder { open, count } | RowKind::Pair { open, count } => Some((open, count)),
+            RowKind::Folder { open, count } | RowKind::Pair { open, count, .. } => {
+                Some((open, count))
+            }
             RowKind::Note => None,
         }
     }
@@ -68,10 +71,24 @@ pub fn is_note(path: &str) -> bool {
     stem.len() < name.len() && !stem.is_empty()
 }
 
-/// The path of the folder that belongs to the note `path`: `A/X` for `A/X.md`.
-pub fn folder_of(path: &str) -> Option<&str> {
+/// The path of the folder that belongs to the note `path`: `A/X` for `A/X.md`. The folder on the
+/// disk can have another case.
+fn folder_of(path: &str) -> Option<&str> {
     let plain = rnote_core::strip_enc(path);
     is_note(plain).then(|| rnote_core::strip_md(plain))
+}
+
+/// The folder in `paths` that shows in the row of the note `path`, and not `hidden`.
+pub fn folder_beside(paths: &Paths, path: &str, hidden: &str) -> Option<String> {
+    let mut entries = children(paths, parent(path), hidden).into_iter();
+    let (folder, _) = entries.find(|e| e.path == path)?.under?;
+    Some(folder.to_string())
+}
+
+/// The files in `folder`, at any depth.
+pub fn files_in(paths: &Paths, folder: &str) -> Vec<String> {
+    let files = paths.prefix_range(0..paths.len(), &format!("{folder}/"));
+    files.map(|i| paths[i].to_string()).collect()
 }
 
 fn stem(name: &str) -> &str {
@@ -97,8 +114,38 @@ struct Entry<'a> {
     path: &'a str,
     /// The notes under a folder; none for a note.
     count: Option<usize>,
-    /// The notes in the folder that belongs to a note.
-    under: Option<usize>,
+    /// The folder that belongs to a note, and the number of notes in it.
+    under: Option<(&'a str, usize)>,
+}
+
+/// Puts each folder with the note of its name. One spelled the same goes first.
+fn pair(entries: &mut Vec<Entry>, hidden: &str) {
+    let mut folders: HashMap<String, Vec<(&str, usize)>> = HashMap::new();
+    for e in entries.iter().filter(|e| e.path != hidden) {
+        if let Some(count) = e.count {
+            let same = folders.entry(e.path.to_lowercase()).or_default();
+            same.push((e.path, count));
+        }
+    }
+    if folders.is_empty() {
+        return;
+    }
+    let mut taken = BTreeSet::new();
+    for is_exact in [true, false] {
+        for e in entries
+            .iter_mut()
+            .filter(|e| e.count.is_none() && e.under.is_none())
+        {
+            let Some(folder) = folder_of(e.path) else {
+                continue;
+            };
+            let same = folders.get(&folder.to_lowercase()).into_iter().flatten();
+            let mut free = same.filter(|(path, _)| !taken.contains(path));
+            e.under = free.find(|(path, _)| !is_exact || *path == folder).copied();
+            taken.extend(e.under.map(|(path, _)| path));
+        }
+    }
+    entries.retain(|e| e.count.is_none() || !taken.contains(e.path));
 }
 
 /// The paths directly under `dir`, folders first, then names ignoring case. A folder that
@@ -138,17 +185,7 @@ fn children<'a>(paths: &'a Paths, dir: &str, hidden: &str) -> Vec<Entry<'a>> {
             }
         }
     }
-    let folders = out.iter().filter(|e| e.path != hidden);
-    let mut folders: HashMap<_, _> = folders.filter_map(|e| Some((e.path, e.count?))).collect();
-    if !folders.is_empty() {
-        let mut taken = BTreeSet::new();
-        for e in out.iter_mut().filter(|e| e.count.is_none()) {
-            let folder = folder_of(e.path);
-            e.under = folder.and_then(|folder| folders.remove(folder));
-            taken.extend(folder.filter(|_| e.under.is_some()));
-        }
-        out.retain(|e| e.count.is_none() || !taken.contains(e.path));
-    }
+    pair(&mut out, hidden);
     out.sort_by_cached_key(|e| {
         (
             e.count.is_none(),
@@ -187,14 +224,15 @@ fn walk(
                 walk(paths, open, hidden, e.path, depth + 1, out);
             }
         } else {
-            let folder = folder_of(e.path).unwrap_or_default();
+            let (folder, count) = e.under.unwrap_or_default();
             let is_open = open.contains(folder);
             out.push(Row {
                 path: e.path.to_string(),
                 name: stem(name).to_string(),
                 depth,
                 kind: match e.under {
-                    Some(count) => RowKind::Pair {
+                    Some(_) => RowKind::Pair {
+                        folder: folder.to_string(),
                         open: is_open,
                         count,
                     },
@@ -306,8 +344,7 @@ fn first_matching<'a>(
             if pred(e.path) {
                 return Some(e.path);
             }
-            let folder = folder_of(e.path).filter(|_| e.under.is_some());
-            let under = folder.and_then(|folder| first_matching(paths, hidden, folder, pred));
+            let under = (e.under).and_then(|(dir, _)| first_matching(paths, hidden, dir, pred));
             if under.is_some() {
                 return under;
             }
@@ -534,6 +571,7 @@ mod tests {
             "S/s.md",
             "x.md",
             "X/n.md",
+            "y.md",
         ]);
         let rows = |open: &[&str], hidden: &str| {
             rows(
@@ -543,20 +581,25 @@ mod tests {
             )
         };
         let closed = rows(&["A"], "");
-        assert_eq!(names(&closed), ["A", " X", "X", "S", "x"]);
+        assert_eq!(names(&closed), ["A", " X", "S", "x", "y"]);
         let x = &closed[1];
         assert_eq!((x.path.as_str(), x.folder()), ("A/X.md", Some("A/X")));
         assert_eq!(x.fold(), Some((false, 2)));
         assert!(x.is_of("A/X") && x.is_of("A/X.md") && !x.is_of("A"));
-        assert_eq!(closed[3].folder(), Some("S"));
-        // The case of the names has to be the same.
+        assert_eq!(closed[2].folder(), Some("S"));
+        // A disk of macOS ignores case, so this does.
+        assert_eq!(closed[3].folder(), Some("X"));
+        assert_eq!(folder_beside(&files, "x.md", "").as_deref(), Some("X"));
+        assert_eq!(folder_beside(&files, "x.md", "X"), None);
+        assert_eq!(folder_beside(&files, "y.md", ""), None);
+        assert_eq!(files_in(&files, "A/X"), ["A/X/a.md", "A/X/b/c.md"]);
         assert_eq!(closed[4].kind, RowKind::Note);
         let open = rows(&["A", "A/X", "S"], "");
-        assert_eq!(names(&open), ["A", " X", "  b", "  a", "X", "S", " s", "x"]);
+        assert_eq!(names(&open), ["A", " X", "  b", "  a", "S", " s", "x", "y"]);
         // The hidden folder stays hidden, also beside a note of its name.
         assert_eq!(
             names(&rows(&["A", "A/X"], "A/X")),
-            ["A", " X", "X", "S", "x"]
+            ["A", " X", "S", "x", "y"]
         );
         assert_eq!(rows(&["A"], "A/X")[1].kind, RowKind::Note);
         assert_eq!(

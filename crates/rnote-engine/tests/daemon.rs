@@ -427,6 +427,7 @@ async fn read_rules_hide_notes_from_every_query() {
     let op = Op::Rename {
         from: "b.md".into(),
         to: "b2.md".into(),
+        folder: None,
         reason: None,
     };
     let r = call(&mut agent_conn, vault, agent, op).await;
@@ -678,6 +679,7 @@ async fn rename_record_undoes_only_its_move_and_links_after_100_other_changes() 
     let rename = |from: &str, to: &str| Op::Rename {
         from: from.into(),
         to: to.into(),
+        folder: None,
         reason: None,
     };
     let moved = call(&mut c, vault, None, rename("b.md", "new.md")).await;
@@ -1374,6 +1376,7 @@ async fn presence_follows_a_move_and_starts_again_with_a_new_connection() {
     let to_sea = Op::Rename {
         from: "a.md".into(),
         to: "Sea/a.md".into(),
+        folder: None,
         reason: None,
     };
     call(&mut c, vault, None, to_sea).await;
@@ -1737,6 +1740,7 @@ async fn rename_delete_and_rollback_update_or_clear_suggestions() {
         Op::Rename {
             from: "Drafts/x.md".into(),
             to: "Drafts/y.md".into(),
+            folder: None,
             reason: None,
         },
     )
@@ -1757,6 +1761,7 @@ async fn rename_delete_and_rollback_update_or_clear_suggestions() {
         Op::Delete {
             path: "Drafts/y.md".into(),
             base: None,
+            with: vec![],
             reason: None,
         },
     )
@@ -2308,6 +2313,7 @@ async fn the_rules_judge_an_agent_with_no_window_open() {
     let delete = Op::Delete {
         path: "a.md".into(),
         base: None,
+        with: vec![],
         reason: None,
     };
     let refused = agent_conn

@@ -644,6 +644,7 @@ impl Server {
         let op = Op::Rename {
             from: a.from,
             to: a.to,
+            folder: None,
             reason: a.reason,
         };
         self.run(a.vault, op, &ctx).await
@@ -660,6 +661,7 @@ impl Server {
         let op = Op::Delete {
             path: a.path,
             base: a.base,
+            with: Vec::new(),
             reason: a.reason,
         };
         self.run(a.vault, op, &ctx).await

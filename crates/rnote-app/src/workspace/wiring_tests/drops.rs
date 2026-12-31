@@ -138,6 +138,47 @@ fn a_note_with_its_folder_is_one_row(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_note_goes_with_its_folder(cx: &mut TestAppContext) {
+    let notes = [("A.md", "a"), ("X.md", "x"), ("X/a.md", "in")];
+    let (d, _) = open_vault(&notes, cx);
+    d.vault
+        .update(cx, |v, cx| v.rename_note("X.md", "Y.md", cx));
+    let vcx = &mut VisualTestContext::from_window(d.w.into(), cx);
+    wait(&d, vcx, "the rename", |cx| {
+        d.vault.read_with(cx, |v, _| v.can_undo_rename())
+    });
+    assert_eq!(on_disk(&d, "Y/a.md"), "in");
+    // The engine did not say that the file moved, so its saves go on.
+    assert!(!d.vault.read_with(vcx, |v, _| v.holds_saves("X/a.md")));
+}
+
+#[gpui_kit::test]
+fn a_delete_asks_what_to_do_with_the_notes_in_the_folder(cx: &mut TestAppContext) {
+    for (answer, stays) in [
+        ("Cancel", [true, true]),
+        ("Keep the Note", [false, true]),
+        ("Move All to Trash", [false, false]),
+    ] {
+        let notes = [("A.md", "a"), ("X.md", "x"), ("X/a.md", "in")];
+        let (d, _) = open_vault(&notes, cx);
+        let sidebar = d.ws.read_with(cx, |_, _| d.vault.clone());
+        let (sidebar, vcx) = cx.add_window_view(|_, cx| Sidebar::new(sidebar, d.ws.clone(), cx));
+        vcx.update(|window, cx| sidebar.update(cx, |s, cx| s.ask_delete("X.md", window, cx)));
+        vcx.run_until_parked();
+        let (title, detail) = vcx.pending_prompt().unwrap();
+        assert_eq!(title, "Move X to Trash?");
+        assert!(
+            detail.starts_with("It has 1 note of its own. It stays"),
+            "{detail}"
+        );
+        vcx.simulate_prompt_answer(answer);
+        let there = || ["X.md", "X/a.md"].map(|path| d.root.join(path).exists());
+        wait(&d, vcx, answer, |_| there() == stays);
+        assert_eq!(there(), stays, "{answer}");
+    }
+}
+
+#[gpui_kit::test]
 fn an_item_dropped_on_a_folder_is_a_note_there(cx: &mut TestAppContext) {
     let notes = [
         ("A.md", "- a\n- [ ] do *b*\n  - c\n- [[Old]]\n"),

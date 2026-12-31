@@ -219,7 +219,7 @@ export function* labLook(ui: SkinUi) {
       { height: 43, gap: 15, round: 12, pad: [0, 12, 0, 13 + file.depth * 16], fill: file.isOpen ? OPEN : undefined, hover: file.isOpen ? {} : { fill: HOVER } },
       icon(file.isFolder ? "folder" : file.isSecret ? (file.isOpen ? "lockOpen" : "lock") : "file", 22),
       label(file.title, { grow: true, bold: file.isOpen }),
-      file.isFolder && icon(file.isUnfolded ? "unfold" : "fold", 18),
+      file.count > 0 && icon(file.isUnfolded ? "unfold" : "fold", 18),
       file.isOpen && icon("nap", 35),
     ),
   );

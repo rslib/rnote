@@ -18,6 +18,7 @@ Choose what you want to do.
 | Guide | What it shows |
 |---|---|
 | [Fold, zoom and move items in a list](lists.md) | Use a list as an outline that you fold, zoom and rearrange with the mouse |
+| [Keep notes under another note](note-folders.md) | Show a note and its folder as one row, and rename or delete them together |
 | [Tables in a note](note-tables.md) | Edit Markdown table cells and add rows and columns |
 | [Live tables](tables.md) | List notes and files in tables or lanes and edit them in place |
 | [Whiteboards](boards.md) | Cards, shapes, arrows and pen strokes on an infinite canvas |

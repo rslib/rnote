@@ -123,6 +123,10 @@ pub enum Op {
     Rename {
         from: String,
         to: String,
+        /// The folder of the note `from`, whose files go along to the folder of `to`. Not for
+        /// agents.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
         #[serde(default)]
         reason: Option<String>,
     },
@@ -130,6 +134,9 @@ pub enum Op {
         path: String,
         #[serde(default)]
         base: Option<String>,
+        /// More files that go to Trash in the same group. Not for agents.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        with: Vec<String>,
         #[serde(default)]
         reason: Option<String>,
     },

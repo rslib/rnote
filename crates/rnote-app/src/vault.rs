@@ -278,6 +278,11 @@ impl Holds {
         }
     }
 
+    /// Ends `held` when its file did not move after all.
+    fn end(&mut self, held: &Arc<str>) {
+        self.0.retain(|h| !Arc::ptr_eq(&h.path, held));
+    }
+
     fn replayed(&mut self) -> bool {
         let before = self.0.len();
         self.0.retain(|h| !h.lost_reply);
@@ -675,6 +680,8 @@ struct RenameUndo {
     record: i64,
     /// The note's path after the rename, where the undo moves it from.
     to: String,
+    /// The new paths of the files that went along in its folder.
+    along: Vec<String>,
 }
 
 pub struct Vault {
@@ -2272,10 +2279,16 @@ impl Vault {
         self.undo = None;
         self.rename_rev += 1;
         let rev = self.rename_rev;
-        let held = self.holds.hold(from);
+        let folder = tree::folder_beside(&self.files, from, &self.config.attachments_dir);
+        let along = folder
+            .as_deref()
+            .map(|dir| tree::files_in(&self.files, dir));
+        let mut held = vec![self.holds.hold(from)];
+        held.extend(along.iter().flatten().map(|file| self.holds.hold(file)));
         let rename = self.call::<Renamed>(Op::Rename {
             from: from.to_string(),
             to: to.to_string(),
+            folder,
             reason: None,
         });
         let (from, to) = (from.to_string(), to.to_string());
@@ -2288,15 +2301,20 @@ impl Vault {
                         format!("{n} {} updated", if n == 1 { "link" } else { "links" }),
                         cx,
                     );
+                    let moved: HashSet<_> = done.moved.iter().map(|(from, _)| &**from).collect();
+                    for file in held[1..].iter().filter(|file| !moved.contains(&***file)) {
+                        v.holds.end(file);
+                    }
                     if v.rename_rev == rev {
                         v.undo = Some(RenameUndo {
                             record: done.record,
                             to,
+                            along: done.moved.into_iter().map(|(_, to)| to).collect(),
                         });
                     }
                 }
                 Err(e) => {
-                    v.move_failed(&[held], &e, cx);
+                    v.move_failed(&held, &e, cx);
                     let message = if e.kind.is_none() {
                         let name = tree::file_name(&from);
                         format!(
@@ -2436,8 +2454,14 @@ impl Vault {
     }
 
     /// Deletes `path` if its hash is still `base`, the one the user saw when asked.
-    /// Without a hash nothing is deleted.
-    pub fn delete_note(&mut self, path: &str, base: Option<String>, cx: &mut Context<Self>) {
+    /// Without a hash nothing is deleted. The files `with` go with it.
+    pub fn delete_note(
+        &mut self,
+        path: &str,
+        base: Option<String>,
+        with: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.error = None;
         let Some(base) = base else {
             self.fail(
@@ -2449,11 +2473,13 @@ impl Vault {
         if !self.may_move(path, cx) {
             return;
         }
-        let held = self.holds.hold(path);
+        let mut held = vec![self.holds.hold(path)];
+        held.extend(with.iter().map(|file| self.holds.hold(file)));
         let delete = self.call_moving(
             Op::Delete {
                 path: path.to_string(),
                 base: Some(base),
+                with,
                 reason: None,
             },
             Some(path),
@@ -2464,7 +2490,7 @@ impl Vault {
             let r = delete.await;
             this.update(cx, |v, cx| {
                 if let Err(e) = r {
-                    v.move_failed(&[held], &e, cx);
+                    v.move_failed(&held, &e, cx);
                     v.fail(delete_error(&path, &e), cx);
                 }
             })
@@ -2506,7 +2532,11 @@ impl Vault {
     #[cfg(test)]
     pub fn renamed(&mut self, to: &str) {
         let to = to.to_string();
-        self.undo = Some(RenameUndo { record: 1, to });
+        self.undo = Some(RenameUndo {
+            record: 1,
+            to,
+            along: vec![],
+        });
     }
 
     /// Cmd+Z in the tree: rolls back the last rename, with its link updates.
@@ -2518,7 +2548,8 @@ impl Vault {
         }
         let rev = self.rename_rev;
         self.error = None;
-        let held = self.holds.hold(&u.to);
+        let mut held = vec![self.holds.hold(&u.to)];
+        held.extend(u.along.iter().map(|file| self.holds.hold(file)));
         let rollback = self.call_moving(Op::Rollback { change: u.record }, None, cx);
         cx.spawn(async move |this, cx| {
             let r = rollback.await;
@@ -2527,7 +2558,7 @@ impl Vault {
                     v.set_notice("Rename undone".to_string(), cx);
                 }
                 Err(e) => {
-                    v.move_failed(&[held], &e, cx);
+                    v.move_failed(&held, &e, cx);
                     if may_undo_later(&e) && v.undo.is_none() && v.rename_rev == rev {
                         v.undo = Some(u);
                     }

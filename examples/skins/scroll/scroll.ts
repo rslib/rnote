@@ -146,7 +146,7 @@ export const scroll = skin("Scroll", {
     yield* ui.file({ height: 52, size: 22, selected: { color: "#accent" }, hover: { color: "#accent" } }, (file) =>
       row(
         label(two(file.index + 1), { width: 41, size: 15, color: file.isOpen ? "#accent" : "#muted" }),
-        label(file.isFolder ? `${file.title} \u2026` : file.title, { grow: true, pad: [0, 0, 0, file.depth * 16] }),
+        label(file.count > 0 ? `${file.title} \u2026` : file.title, { grow: true, pad: [0, 0, 0, file.depth * 16] }),
         file.isOpen && box({ width: 6, height: 6, round: 3, fill: "#accent" }),
       ),
     );

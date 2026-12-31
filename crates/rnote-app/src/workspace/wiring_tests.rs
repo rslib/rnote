@@ -5085,6 +5085,9 @@ pub(crate) fn fake_engine(
                 "delete" if rnote_pdf::is_highlights_sidecar(&arg("path")) => fail("denied"),
                 "delete" if disk.as_ref().is_some_and(|t| text_hash(t) == arg("base")) => {
                     std::fs::rename(&path, root.join("test-moved")).unwrap();
+                    for file in req["with"].as_array().into_iter().flatten() {
+                        std::fs::remove_file(root.join(file.as_str().unwrap())).unwrap();
+                    }
                     Ok(json!({"record": 1}))
                 }
                 "rollback" if req["change"] == 1 && root.join("After.md").exists() => {
@@ -5140,6 +5143,10 @@ pub(crate) fn fake_engine(
                 "rename" if root.join("deny-rename").exists() => fail("io"),
                 "rename" => {
                     std::fs::rename(root.join(arg("from")), root.join(arg("to"))).unwrap();
+                    if req["folder"].is_string() {
+                        let to = arg("to").replace(".md", "");
+                        std::fs::rename(root.join(arg("folder")), root.join(to)).unwrap();
+                    }
                     if root.join("engine-moves-sidecar").exists() {
                         fail("not_found")
                     } else {

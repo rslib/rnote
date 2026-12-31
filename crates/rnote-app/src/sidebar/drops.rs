@@ -8,7 +8,7 @@ use gpui_kit::{
 };
 
 use super::Sidebar;
-use super::tree::{self, parent, title};
+use super::tree::{parent, title};
 use crate::editor::drag::DraggedItem;
 use crate::theme::{Skin, tint};
 
@@ -91,7 +91,10 @@ impl Sidebar {
     /// Whether the row `path` takes what the mouse holds now.
     pub(super) fn takes_drop(&self, path: &str, cx: &Context<Self>) -> bool {
         let on = self.drops.on.as_ref().filter(|_| cx.has_active_drag());
-        on.is_some_and(|on| on.path() == path || tree::folder_of(path) == Some(on.path()))
+        on.is_some_and(|on| {
+            let row = self.rows.iter().find(|row| row.path == path);
+            row.is_some_and(|row| row.is_of(on.path()))
+        })
     }
 
     /// The list of files `list` with what it takes from the mouse. Each row is `row_h` px high.
@@ -142,8 +145,9 @@ impl Sidebar {
                         folder.unwrap_or(parent(&row.path))
                     });
                     let folder = folder.to_string();
-                    let own = tree::folder_of(held).map(|own| format!("{own}/"));
-                    let is_own = own.is_some_and(|own| format!("{folder}/").starts_with(&own));
+                    let own = this.rows.iter().find(|row| *row.path == **held);
+                    let own = own.and_then(|row| row.folder());
+                    let is_own = own.is_some_and(|own| rnote_core::is_at_or_in(&folder, own));
                     let is_other = e.bounds.contains(&at) && parent(held) != folder && !is_own;
                     this.drop_on(is_other.then_some(Drop::Folder(folder)), cx);
                 }),

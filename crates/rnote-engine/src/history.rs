@@ -149,6 +149,14 @@ pub struct JournalNote {
     pub after: Hash,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct JournalMove {
+    pub from: String,
+    pub to: String,
+    /// With a hash the file only moves while it still has it.
+    pub hash: Option<Hash>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JournalState {
@@ -162,7 +170,9 @@ pub struct Journal {
     pub group: i64,
     pub old: String,
     pub new: String,
-    pub highlights: Option<Hash>,
+    /// The files that move after `old`: the highlights of a PDF or the files in the folder of a
+    /// note.
+    pub also: Vec<JournalMove>,
     pub notes: Vec<JournalNote>,
     pub state: JournalState,
 }
@@ -675,8 +685,7 @@ impl History {
     }
 
     pub fn journal_begin(&self, j: &Journal) -> Result<()> {
-        let notes =
-            serde_json::to_string(&(j.highlights, &j.notes)).map_err(std::io::Error::other)?;
+        let notes = serde_json::to_string(&(&j.also, &j.notes)).map_err(std::io::Error::other)?;
         self.with(|c| {
             c.execute(
                 "INSERT INTO journal(grp, old, new, notes, state) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -711,14 +720,12 @@ impl History {
                     .as_str()
                     .ok()
                     .and_then(|s| serde_json::from_str(s).ok());
-                if let (Ok(old), Ok(new), Some((highlights, notes))) =
-                    (row.get(1), row.get(2), data)
-                {
+                if let (Ok(old), Ok(new), Some((also, notes))) = (row.get(1), row.get(2), data) {
                     running.push(Journal {
                         group,
                         old,
                         new,
-                        highlights,
+                        also,
                         notes,
                         state: JournalState::Running,
                     });
@@ -1151,7 +1158,11 @@ mod tests {
             group: g,
             old: "a.md".into(),
             new: "b.md".into(),
-            highlights: None,
+            also: vec![JournalMove {
+                from: "a/x.md".into(),
+                to: "b/x.md".into(),
+                hash: None,
+            }],
             notes: vec![JournalNote {
                 path: "c.md".into(),
                 before: rnote_core::hash(b"1"),

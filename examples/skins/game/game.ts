@@ -272,7 +272,7 @@ export const game = skin("Game", {
         },
         file.isOpen ? icon("gem", 20, 26) : icon(file.isFolder ? "chest" : "leaf", 20, 24),
         label(file.title, { grow: true }),
-        file.isFolder && label(file.isUnfolded ? "\u2212" : "+", { color: GOLD }),
+        file.count > 0 && label(file.isUnfolded ? "\u2212" : "+", { color: GOLD }),
       ),
     );
 
