@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -687,16 +687,16 @@ fn warned_of(left: &[Draft], warned: Option<&Vec<DraftId>>) -> bool {
 /// no engine) stop the quit with a notice that names their notes; a second Cmd+Q saves
 /// what it can and quits when only those notes are left.
 pub fn quit(cx: &mut App) {
-    leave(false, cx);
+    leave(None, cx);
 }
 
 /// As [`quit`], and then rnote starts as the version that waits. A note that cannot save
-/// keeps this one open.
-pub fn quit_to_update(cx: &mut App) {
-    leave(true, cx);
+/// keeps this one open. `end` is the end of its countdown.
+pub fn quit_to_update(end: Instant, cx: &mut App) {
+    leave(Some(end), cx);
 }
 
-fn leave(to_update: bool, cx: &mut App) {
+fn leave(to_update: Option<Instant>, cx: &mut App) {
     let attempt = &mut cx.default_global::<QuitAttempt>().0;
     if attempt.busy {
         return;
@@ -739,15 +739,15 @@ fn leave(to_update: bool, cx: &mut App) {
             return;
         }
         let left = cx.update(|cx| drafts_in(&shells, cx));
-        if saved || !to_update && warned_of(&left, warned.as_ref()) {
+        if saved || to_update.is_none() && warned_of(&left, warned.as_ref()) {
             cx.update(|cx| {
                 save_session(None, cx);
                 if smoke::armed(cx) {
                     smoke::mark(cx, "quit");
-                } else if to_update && !updates::is_restarting(cx) {
+                } else if to_update.is_some_and(|end| !updates::restarts_at(end, cx)) {
                     // The user stopped it while the notes were saved.
                     cx.default_global::<QuitAttempt>().0.busy = false;
-                } else if to_update {
+                } else if to_update.is_some() {
                     match updates::change(cx) {
                         Ok(program) => {
                             cx.set_restart_path(program);
@@ -768,7 +768,7 @@ fn leave(to_update: bool, cx: &mut App) {
         cx.update(|cx| {
             updates::stop_restart(cx);
             let attempt = &mut cx.default_global::<QuitAttempt>().0;
-            let then = if to_update {
+            let then = if to_update.is_some() {
                 "Save them, then update rnote again.".to_string()
             } else {
                 attempt.warned = Some(left.iter().map(|d| d.id).collect());

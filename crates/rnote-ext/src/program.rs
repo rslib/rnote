@@ -185,19 +185,22 @@ pub fn latest(args: impl Iterator<Item = OsString>) -> ! {
 }
 
 /// Gets the newest release of the channel in `args` ready beside this copy, and prints it as JSON.
-pub fn update(args: impl Iterator<Item = OsString>) -> ! {
+/// The next one of `args` is the time of the app, which can be older than this program after a
+/// power cut in the middle of an update.
+pub fn update(mut args: impl Iterator<Item = OsString>) -> ! {
     use rnote_client::install::{Lock, Place};
-    let channel = channel(args);
-    std::thread::spawn(|| {
-        std::thread::sleep(crate::update::LIMIT);
-        eprintln!("it took too long");
-        std::process::exit(1);
-    });
+    let channel = channel(&mut args);
+    let than = args.next().and_then(|time| time.to_str()?.parse().ok());
     let get = || {
         let place = Place::here().ok_or("this copy of rnote cannot replace itself")?;
         let lock = Lock::wait(&rnote_client::paths::data_dir())
             .map_err(|e| format!("the files did not go on the disk: {e}"))?;
-        let than = rnote_client::release::time();
+        let than = than.unwrap_or_else(rnote_client::release::time);
+        std::thread::spawn(|| {
+            std::thread::sleep(crate::update::LIMIT);
+            eprintln!("it took too long");
+            std::process::exit(1);
+        });
         crate::update::update(&place, than, channel, channel.folder(), &lock)
     };
     tell(get().map(Some))

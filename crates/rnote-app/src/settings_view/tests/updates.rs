@@ -167,18 +167,37 @@ fn the_x_works_while_the_notes_are_saved(cx: &mut TestAppContext) {
     type_folder(&d, &view, "Journal", cx);
     cx.update(|cx| {
         crate::updates::restart(cx);
-        crate::shell::quit_to_update(cx);
+        let end = cx.background_executor().now() + crate::updates::COUNTDOWN;
+        crate::shell::quit_to_update(end, cx);
         crate::updates::stop_restart(cx);
     });
+    // A second countdown takes its own time.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(1));
+    cx.update(crate::updates::restart);
     wait(&d, cx, "the write", |cx| {
         cx.executor()
             .advance_clock(std::time::Duration::from_millis(5));
         config(&d).contains("\"Journal\"")
     });
-    cx.executor().advance_clock(crate::updates::COUNTDOWN);
     cx.run_until_parked();
     assert_eq!(program(&root), "old");
     assert!(restarted.try_recv().unwrap().is_none());
+    cx.update(crate::updates::stop_restart);
+    cx.executor().advance_clock(crate::updates::COUNTDOWN);
+    cx.run_until_parked();
+    assert_eq!(program(&root), "old");
+}
+
+#[gpui_kit::test]
+fn try_again_restarts_when_the_files_still_wait(cx: &mut TestAppContext) {
+    let (d, view, root) = ready(cx);
+    cx.update(|cx| crate::updates::not_updated("another rnote does it now".into(), cx));
+    cx.run_until_parked();
+    assert_eq!(says(&view, "updates", cx), "Try again*");
+    click(d.w, "control-updates", cx);
+    assert_eq!(name(&view, cx), "Restarting to update");
+    assert_eq!(program(&root), "old");
 }
 
 #[gpui_kit::test]

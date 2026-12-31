@@ -282,7 +282,12 @@ fn is_busy(cx: &App) -> bool {
     matches!(now, Some(Now::Getting)) || is_restarting(cx)
 }
 
-pub fn is_restarting(cx: &App) -> bool {
+/// False after the user stopped the countdown to `end`, also when another one began.
+pub fn restarts_at(end: Instant, cx: &App) -> bool {
+    matches!(cx.global::<Updates>().now, Now::Restarting(now) if now == end)
+}
+
+fn is_restarting(cx: &App) -> bool {
     let now = cx.try_global::<Updates>().map(|updates| &updates.now);
     matches!(now, Some(Now::Restarting(_)))
 }
@@ -371,9 +376,10 @@ fn get_if_automatic(cx: &mut App) {
 
 /// Downloads the release that is newer than this one and than the one that waits.
 pub fn get(cx: &mut App) {
+    let time = this(cx).map_or(0, |this| this.time);
     get_with(
-        |channel| {
-            let text = engine("update", channel)?;
+        move |channel| {
+            let text = engine(&["update", channel.name(), &time.to_string()])?;
             Release::read(&text).ok_or_else(|| "it gave no answer".into())
         },
         cx,
@@ -423,9 +429,8 @@ pub fn restart(cx: &mut App) {
     cx.spawn(async move |cx| {
         cx.background_executor().timer(COUNTDOWN).await;
         cx.update(|cx| {
-            // The user can have stopped it, and even begun another one.
-            if matches!(cx.global::<Updates>().now, Now::Restarting(now) if now == end) {
-                crate::shell::quit_to_update(cx);
+            if restarts_at(end, cx) {
+                crate::shell::quit_to_update(end, cx);
             }
         });
     })
@@ -485,7 +490,7 @@ fn keep_answer(latest: Option<Release>, cx: &mut App) {
 
 /// `None` when there is no answer, and `Some(None)` when the channel has no release.
 fn ask(channel: Channel) -> Option<Option<Release>> {
-    match engine("latest", channel) {
+    match engine(&["latest", channel.name()]) {
         Ok(text) if text.is_empty() => Some(None),
         Ok(text) => Release::read(&text).map(Some),
         Err(why) => {
@@ -495,10 +500,10 @@ fn ask(channel: Channel) -> Option<Option<Release>> {
     }
 }
 
-/// What the engine program says to `role`, or why it failed.
-fn engine(role: &str, channel: Channel) -> Result<String, String> {
+/// What the engine program says to `args`, or why it failed.
+fn engine(args: &[&str]) -> Result<String, String> {
     let said = Command::new(rnote_client::client::engine_exe())
-        .args([role, channel.name()])
+        .args(args)
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("rnote-engine: {e}"))?;

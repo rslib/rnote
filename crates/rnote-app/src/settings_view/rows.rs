@@ -753,7 +753,13 @@ fn update_rows(cx: &App) -> Vec<Row> {
         updates::Said::NotUpdated(why) => (
             "rnote was not updated".into(),
             format!("You still have the old version, because {why}."),
-            Control::Button("Try again".into(), Act::Update),
+            Control::Button(
+                "Try again".into(),
+                match updates::ready(cx) {
+                    Some(_) => Act::Restart,
+                    None => Act::Update,
+                },
+            ),
         ),
         updates::Said::Ready(new) => (
             "A new version is ready".into(),
