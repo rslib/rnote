@@ -36,11 +36,7 @@ pub struct Tools {
 impl Tools {
     pub fn here() -> Option<Self> {
         let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-        // A terminal that is an AppImage gives its own two to all programs in it.
-        let folder = PathBuf::from(std::env::var_os("APPDIR").unwrap_or_default());
-        let is_own = folder.canonicalize().is_ok_and(|dir| exe.starts_with(dir));
-        let image = std::env::var_os("APPIMAGE").filter(|_| is_own);
-        let image = image.map(PathBuf::from);
+        let image = rnote_client::install::own_image(&exe);
         let home = PathBuf::from(std::env::var_os("HOME")?);
         let path = std::env::var_os("PATH").unwrap_or_default();
         Some(Self {

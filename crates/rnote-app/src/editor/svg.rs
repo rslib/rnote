@@ -247,7 +247,7 @@ pub fn run_helper() {
     };
     let mut socket = UnixStream::from(socket);
     socket.set_read_timeout(Some(IDLE)).ok();
-    let renderer = SvgRenderer::new(Arc::new(gpui_kit::assets::Assets));
+    let renderer = SvgRenderer::new(Arc::new(crate::icons::Icons));
     // The fonts load here, so no SVG pays for them with its time.
     let text = r#"<svg xmlns="http://www.w3.org/2000/svg"><text>a</text></svg>"#;
     try_sizes(text, &renderer).ok();

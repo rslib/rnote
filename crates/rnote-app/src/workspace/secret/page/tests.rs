@@ -21,7 +21,7 @@ fn secret_page_pictures() {
         let path = root.path().to_string_lossy().into_owned();
         let mut cx = gpui_kit::HeadlessAppContext::with_platform(
             Arc::new(gpui_apple::AppleTextSystem::new()),
-            Arc::new(gpui_kit::assets::Assets),
+            Arc::new(crate::icons::Icons),
             gpui_kit::platform::current_headless_renderer,
         );
         let vault = cx.update(|cx| {

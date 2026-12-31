@@ -132,7 +132,11 @@ pub(super) enum Act {
     Internet(bool),
     Docs,
     Check,
-    Daily(bool),
+    Automatic(bool),
+    /// Downloads the newest package.
+    Update,
+    Restart,
+    StopRestart,
     /// Opens the page with the newest package.
     Get,
     InstallTools,
@@ -734,9 +738,32 @@ fn update_rows(cx: &App) -> Vec<Row> {
             check("Check now"),
         ),
         updates::Said::Newer(new) => (
-            format!("A newer {} version is ready", channel.name().to_lowercase()),
+            format!("There is a newer {} version", channel.name().to_lowercase()),
             format!("{}. You have {}.", new.short(), this.short()),
-            Control::Button("Get it".into(), Act::Get),
+            match updates::can_update(cx) {
+                true => Control::Button("Update".into(), Act::Update),
+                false => Control::Button("Get it".into(), Act::Get),
+            },
+        ),
+        updates::Said::Getting => (
+            "Downloading the new version".into(),
+            updates::newer(cx).map_or(String::new(), |new| new.short()),
+            Control::None,
+        ),
+        updates::Said::NotUpdated(why) => (
+            "rnote was not updated".into(),
+            format!("You still have the old version, because {why}."),
+            Control::Button("Try again".into(), Act::Update),
+        ),
+        updates::Said::Ready(new) => (
+            "A new version is ready".into(),
+            format!("{}. You have {}.", new.short(), this.short()),
+            Control::Button("Restart to update".into(), Act::Restart),
+        ),
+        updates::Said::Restarting => (
+            "Restarting to update".into(),
+            "Your tabs come back.".into(),
+            Control::Button("Cancel".into(), Act::StopRestart),
         ),
         updates::Said::Current { is_ahead: false } => (
             "rnote is up to date".into(),
@@ -752,19 +779,19 @@ fn update_rows(cx: &App) -> Vec<Row> {
             check("Check now"),
         ),
     };
-    let is_new = updates::newer(cx).is_some();
+    let is_new = updates::has_news(cx);
     vec![
         Row {
             changed: is_new,
             ..Row::new("updates", name, help, control)
         },
         Row::new(
-            "updates-daily",
-            "Look once a day",
-            "Gets one small file from GitHub. It sends nothing about you or your notes.",
+            "updates-automatic",
+            "Update automatically",
+            "Looks once a day. You choose when to restart. It sends nothing about you or your notes.",
             Control::Switch {
-                on: updates::kept(cx).daily,
-                act: Act::Daily(!updates::kept(cx).daily),
+                on: updates::kept(cx).automatic,
+                act: Act::Automatic(!updates::kept(cx).automatic),
             },
         ),
         Row::new(

@@ -41,4 +41,6 @@ A slow bench turns the run red, but the packages are up, and the benches run aga
 `release.sh` writes one line of JSON about a commit.
 It goes into the programs through `RNOTE_RELEASE`, and beside the packages as `latest.json`.
 rnote compares the `time` of the two, which is the time of the commit.
+rnote then gets `SHA256SUMS`, finds the package for its computer by the end of its name and checks the sum of it.
+So a new name for a package must keep its end, such as `-macos-arm64.dmg`.
 A build with no `RNOTE_RELEASE`, such as one of a Linux distribution, never looks.

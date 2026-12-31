@@ -177,22 +177,45 @@ pub fn check_types(mut args: impl Iterator<Item = OsString>) -> ! {
 }
 
 /// Prints the newest release of the channel in `args` as JSON, or nothing when there is none.
-pub fn latest(mut args: impl Iterator<Item = OsString>) -> ! {
-    use rnote_client::release::Channel;
-    let name = args.next();
-    let channel = Channel::ALL
-        .into_iter()
-        .find(|c| name.as_ref().is_some_and(|name| name == c.name()));
-    let Some(channel) = channel else {
+pub fn latest(args: impl Iterator<Item = OsString>) -> ! {
+    use rnote_client::release::FILE;
+    let channel = channel(args);
+    let url = format!("{}/{FILE}", channel.folder());
+    tell(crate::latest::latest(channel, &url))
+}
+
+/// Gets the newest release of the channel in `args` ready beside this copy, and prints it as JSON.
+pub fn update(args: impl Iterator<Item = OsString>) -> ! {
+    use rnote_client::install::{Lock, Place};
+    let channel = channel(args);
+    let get = || {
+        let place = Place::here().ok_or("this copy of rnote cannot replace itself")?;
+        let lock = Lock::take(&rnote_client::paths::data_dir())
+            .map_err(|e| format!("the files did not go on the disk: {e}"))?;
+        let lock = lock.ok_or("another rnote does it now")?;
+        crate::update::update(&place, channel, channel.folder(), &lock)
+    };
+    tell(get().map(Some))
+}
+
+fn channel(mut args: impl Iterator<Item = OsString>) -> rnote_client::release::Channel {
+    let name = args.next().unwrap_or_default();
+    let all = rnote_client::release::Channel::ALL;
+    let Some(channel) = all.into_iter().find(|channel| name == channel.name()) else {
         eprintln!("rnote: no such channel");
         std::process::exit(2);
     };
-    match crate::latest::latest(channel, channel.url()) {
-        Ok(Some(release)) => {
-            println!("{}", serde_json::json!(release));
+    channel
+}
+
+fn tell(release: Result<Option<rnote_client::release::Release>, String>) -> ! {
+    match release {
+        Ok(release) => {
+            if let Some(release) = release {
+                println!("{}", serde_json::json!(release));
+            }
             std::process::exit(0);
         }
-        Ok(None) => std::process::exit(0),
         Err(why) => {
             eprintln!("{why}");
             std::process::exit(1);

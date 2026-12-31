@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{HeadlessAppContext, Window, WindowHandle, point, px, size};
@@ -50,7 +51,7 @@ impl Pictures {
         let path = root.to_str().unwrap().to_string();
         let mut cx = HeadlessAppContext::with_platform(
             Arc::new(gpui_apple::AppleTextSystem::new()),
-            Arc::new(gpui_kit::assets::Assets),
+            Arc::new(crate::icons::Icons),
             gpui_kit::platform::current_headless_renderer,
         );
         let vault = cx.update(|cx| {
@@ -271,13 +272,45 @@ fn take_updates(theme: &'static str) {
         pic.take(&format!("updates-{name}"));
     }
     pic.cx
-        .update(|cx| cx.update_global::<Updates, _>(|u, _| u.now = Now::Failed));
-    pic.settle();
-    pic.take("updates-failed");
-    pic.cx
         .update(|cx| updates::know(Some(updates::release(Nightly, 21)), cx));
+    pic.cx.update(|cx| updates::place(None, cx));
+    let why = "SHA256SUMS is not the file that was published";
+    let end = pic.cx.update(|cx| cx.background_executor().now()) + Duration::from_millis(3700);
+    for (name, now) in [
+        ("failed", Now::Failed),
+        ("by-hand", Now::Idle),
+        ("getting", Now::Getting),
+        ("not-updated", Now::NotUpdated(why.into())),
+    ] {
+        pic.cx
+            .update(|cx| cx.update_global::<Updates, _>(|u, _| u.now = now));
+        pic.settle();
+        pic.take(&format!("updates-{name}"));
+    }
+    let set = |now: Now, cx: &mut gpui_kit::App| {
+        cx.update_global::<Updates, _>(|u, _| {
+            u.now = now;
+            u.ready = Some(updates::release(Nightly, 21));
+        });
+    };
+    pic.cx.update(|cx| set(Now::Idle, cx));
+    pic.settle();
+    pic.take("updates-ready");
+    pic.cx.update(|cx| set(Now::Restarting(end), cx));
+    pic.settle();
+    pic.take("updates-restarting");
     pic.change(|_, _, cx| cx.emit(super::super::SettingsEvent::Close));
-    pic.take("updates-gear");
+    pic.take("updates-foot-restarting");
+    pic.cx.update(|cx| set(Now::Idle, cx));
+    pic.settle();
+    pic.take("updates-foot-ready");
+    pic.cx.update(|cx| {
+        cx.update_global::<Updates, _>(|u, _| {
+            u.ready = None;
+        })
+    });
+    pic.settle();
+    pic.take("updates-foot-gear");
 }
 
 #[test]

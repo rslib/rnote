@@ -20,6 +20,7 @@ mod fonts;
 mod frame;
 mod graph_view;
 mod history_view;
+mod icons;
 mod key_list;
 mod menus;
 mod note_tabs;
@@ -538,7 +539,8 @@ fn main() -> ExitCode {
         let recent = saved.app.recent.clone();
         cx.set_global(saved);
         cx.set_global(EngineHandle(engine.clone()));
-        updates::install(rnote_client::release::this().cloned(), cx);
+        let data = rnote_client::paths::data_dir();
+        updates::install(rnote_client::release::this().cloned(), data, cx);
         if preview.is_none() && run.is_none() {
             updates::watch(cx);
         }
@@ -560,6 +562,7 @@ fn main() -> ExitCode {
         );
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
+                updates::before_quit(cx);
                 cx.quit();
             }
         })
@@ -595,7 +598,7 @@ fn main() -> ExitCode {
     if let Some(home) = home {
         preview::run(&home, begin);
     }
-    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    let app = gpui_kit::application().with_assets(icons::Icons);
     // On macOS this only leaves out the icon in the Dock. On Linux it leaves out the windows.
     #[cfg(target_os = "macos")]
     let app = match run {

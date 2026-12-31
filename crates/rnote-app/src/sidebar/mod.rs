@@ -31,6 +31,7 @@ use crate::context_menu::{Items, open_menu};
 use crate::drawn::{GROUP, Painter, Part, Words};
 use crate::dress::{Dress, hint};
 use crate::frame;
+use crate::icons::{countdown_ring, update_icon};
 use crate::smoke;
 use crate::style::{
     AGENT_DOT, BADGE, BADGE_GAP, BADGES_W, FOOT_H, HEADER_H, MEDIUM, RECENT_GAP, RECENT_PAD_Y,
@@ -40,7 +41,7 @@ use crate::style::{
 };
 use crate::theme::{Look, Skin, fill, tint};
 use crate::vault::{Vault, VaultEvent, followed};
-use crate::workspace::Workspace;
+use crate::workspace::{Workspace, chrome_button, chrome_face};
 use recent::Item;
 use rnote_client::script::PanelSide;
 use rnote_client::script::theme::{NodeStyle, PartState, SkinNode, SkinPart};
@@ -1023,7 +1024,10 @@ impl Sidebar {
 
 /// The foot: the vault path or the state of the engine, a letter badge for each connected
 /// agent with its name on hover, and the settings button on the right.
-fn foot(status: String, agents: &[String], has_news: bool, p: Skin) -> AnyElement {
+fn foot(status: String, agents: &[String], p: Skin, window: &mut Window, cx: &App) -> AnyElement {
+    let countdown = crate::updates::countdown(cx);
+    let is_ready = crate::updates::ready(cx).is_some();
+    let has_news = !is_ready && crate::updates::has_news(cx);
     let tip = status.clone();
     let badges = h_flex()
         .flex_none()
@@ -1031,6 +1035,26 @@ fn foot(status: String, agents: &[String], has_news: bool, p: Skin) -> AnyElemen
         .overflow_hidden()
         .gap(px(BADGE_GAP))
         .children(agents.iter().enumerate().map(|(i, a)| badge(i, a, p)));
+    let (text, color) = match countdown {
+        Some((_, seconds)) => (format!("Restarting in {seconds}"), p.text),
+        None => (status, p.muted),
+    };
+    let update = is_ready.then(|| match countdown {
+        Some((left, _)) => {
+            window.request_animation_frame();
+            let stop = |_: &mut Window, cx: &mut App| crate::updates::stop_restart(cx);
+            let ring = countdown_ring(left, fill(p.line));
+            chrome_face("stop-restart", ring, p, stop).strong("Cancel")
+        }
+        None => {
+            let start = |_: &mut Window, cx: &mut App| crate::updates::restart(cx);
+            chrome_face("update", update_icon(), p, start).strong("Update rnote")
+        }
+    });
+    let settings = |window: &mut Window, cx: &mut App| {
+        window.dispatch_action(Box::new(ToggleSettings), cx);
+    };
+    let settings = chrome_button("settings", IconName::Settings, p, settings);
     h_flex()
         .h(px(FOOT_H))
         .w_full()
@@ -1046,24 +1070,16 @@ fn foot(status: String, agents: &[String], has_news: bool, p: Skin) -> AnyElemen
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_color(fill(p.muted))
+                .text_color(fill(color))
                 .tooltip(move |window, cx| hint(tip.clone(), window, cx))
-                .child(status),
+                .child(text),
         )
         .when(!agents.is_empty(), |d| d.child(badges))
-        .child(
-            div()
-                .relative()
-                .child(crate::workspace::chrome_button(
-                    "settings",
-                    IconName::Settings,
-                    p,
-                    |window, cx| window.dispatch_action(Box::new(ToggleSettings), cx),
-                ))
-                .when(has_news, |d| {
-                    d.child(crate::settings_view::news(p).right(px(4.)).top(px(4.)))
-                }),
-        )
+        .child(h_flex().flex_none().children(update).child(
+            div().relative().child(settings).when(has_news, |d| {
+                d.child(crate::settings_view::news(p).right(px(4.)).top(px(4.)))
+            }),
+        ))
         .into_any_element()
 }
 
@@ -1354,12 +1370,7 @@ impl Render for Sidebar {
                             )
                             .child(list)
                             .children(self.ext_sections(p, cx))
-                            .child(foot(
-                                status,
-                                &agents,
-                                crate::updates::newer(cx).is_some(),
-                                p,
-                            )),
+                            .child(foot(status, &agents, p, window, cx)),
                     )
             })
     }
